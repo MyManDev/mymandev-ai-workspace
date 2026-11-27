@@ -1285,4 +1285,23 @@ test("the credential loader of the key store fits the credential source as it is
       : { ok: false, reason: "unreadable" };
   const source: ClaudeCredentialSource = loader;
   expect(typeof source).toBe("function");
+  // A loader whose list of reasons grows (for example a reason for a
+  // connection of another provider) still fits.
+  const grown = async (
+    connectionId: string,
+  ): Promise<LoaderResult | { readonly ok: false; readonly reason: "x_y" }> =>
+    connectionId === "" ? { ok: false, reason: "x_y" } : loader(connectionId);
+  const grownSource: ClaudeCredentialSource = grown;
+  expect(typeof grownSource).toBe("function");
+});
+
+test("a reason that the executor does not know fails the run with credential_unavailable, never as it is", async () => {
+  const h = harness({
+    credential: async () => ({ ok: false, reason: "not_a_claude_connection" }),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "credential_unavailable",
+  });
+  expect(h.requests).toEqual([]);
 });

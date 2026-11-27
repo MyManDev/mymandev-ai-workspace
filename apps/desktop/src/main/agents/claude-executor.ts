@@ -97,10 +97,16 @@ export const CLAUDE_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
 export type ClaudeCredentialSourceFailure =
   (typeof CLAUDE_CREDENTIAL_SOURCE_FAILURES)[number];
 
-/** The API key and the model of a Claude connection, or why there is none. */
+/**
+ * The API key and the model of a Claude connection, or why there is none.
+ * The reason is any string, so that a loader whose closed list of reasons
+ * grows still fits as it is; a reason outside
+ * `CLAUDE_CREDENTIAL_SOURCE_FAILURES` fails the run with
+ * `credential_unavailable`.
+ */
 export type ClaudeCredential =
   | { readonly ok: true; readonly apiKey: string; readonly model: string }
-  | { readonly ok: false; readonly reason: ClaudeCredentialSourceFailure };
+  | { readonly ok: false; readonly reason: string };
 
 /**
  * The credential of a provider connection of this device: the contract
