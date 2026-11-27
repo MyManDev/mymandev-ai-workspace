@@ -56,10 +56,12 @@ test("a body keeps text, line feeds, tabs, and joiners, and drops what a message
   expect(chatAnswerBody("Hello\r\nworld\rnext\u2028line\u2029end")).toBe(
     "Hello\nworld\nnext\nline\nend",
   );
-  expect(chatAnswerBody("\tcode\u0000\u0007\u001b[31m\u202eok\u200b\ufeff")).toBe(
-    "code[31mok",
+  expect(
+    chatAnswerBody("\tcode\u0000\u0007\u001b[31m\u202eok\u200b\ufeff"),
+  ).toBe("code[31mok");
+  expect(chatAnswerBody("a\u200db \ud83d\udc4d \ud800 c\ue000")).toBe(
+    "a\u200db \ud83d\udc4d  c",
   );
-  expect(chatAnswerBody("a\u200db \ud83d\udc4d \ud800 c\ue000")).toBe("a\u200db \ud83d\udc4d  c");
   expect(chatAnswerBody("  padded  \n")).toBe("padded");
   expect(chatAnswerBody("")).toBeNull();
   expect(chatAnswerBody(" \n\t\u200b ")).toBeNull();
