@@ -1,0 +1,1272 @@
+import Anthropic from "@anthropic-ai/sdk";
+import type { PermissionRequest } from "@mymandev/permissions";
+import type {
+  MessageId,
+  ProjectId,
+  RepositoryId,
+  WorkspaceId,
+} from "@mymandev/protocol";
+import { afterEach, expect, test, vi } from "vitest";
+import * as z from "zod";
+import type {
+  EnforcementDenialReason,
+  EnforcementRecord,
+  HeldRun,
+} from "../permissions/enforcement.ts";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+  defineTool,
+} from "../tools/tool-dispatcher.ts";
+import type { ClaudeClientFactory } from "./claude-client.ts";
+import {
+  CLAUDE_CREDENTIAL_SOURCE_FAILURES,
+  CLAUDE_RUN_FAILURES,
+  CLAUDE_RUN_LIMITS,
+  CLAUDE_SYSTEM_PROMPT,
+  createClaudeExecutor,
+  type ClaudeCredential,
+  type ClaudeCredentialSource,
+  type ClaudeRunLimits,
+} from "./claude-executor.ts";
+import {
+  RUN_ANSWER_CUT_NOTE,
+  type RunAnswerPost,
+  type RunAnswerPostResult,
+} from "./run-answer.ts";
+import type { RunContext, RunContextResult } from "./run-context.ts";
+import {
+  RUN_EXECUTOR_REASON_PATTERN,
+  type RunActionCheck,
+  type RunExecution,
+  type RunExecutionOutcome,
+} from "./run-executor.ts";
+
+const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001";
+const AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000002";
+const DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000004";
+const PROJECT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000006" as ProjectId;
+const WORKSPACE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000007" as WorkspaceId;
+const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009" as RepositoryId;
+const CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000b";
+const OTHER_CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000c";
+const MESSAGE_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000d" as MessageId;
+const NOW = Date.parse("2026-11-27T09:00:00.000Z");
+
+const API_KEY = "sk-ant-api03-SECRET-test-key-1234567890abcdef";
+const MODEL = "claude-test-model-1";
+const FOLDER = "/work/secret-repository";
+
+const RUN: HeldRun = Object.freeze({
+  runId: RUN_ID,
+  agentId: AGENT_ID,
+  hostDeviceId: DEVICE_ID,
+  repositoryId: REPOSITORY_ID,
+  providerConnectionId: CONNECTION_ID,
+}) as HeldRun;
+
+const FILES = Object.freeze(["README.md", "src/main.ts"]);
+
+function contextOf(repository: RunContext["repository"]): RunContext {
+  return Object.freeze({
+    workspaceId: WORKSPACE_ID,
+    projectId: PROJECT_ID,
+    message: Object.freeze({
+      id: MESSAGE_ID,
+      seq: 3,
+      body: "Why does the build fail?",
+      createdAt: "2026-11-27T08:59:00.000Z",
+    }),
+    repository,
+  });
+}
+
+const WITH_LIST = contextOf(
+  Object.freeze({
+    included: true,
+    repositoryId: REPOSITORY_ID,
+    files: FILES,
+    truncated: false,
+  }),
+);
+const WITHOUT_REPOSITORY = contextOf(
+  Object.freeze({ included: false, reason: "no_repository" }),
+);
+
+type Block = Anthropic.ContentBlock;
+
+function text(value: string): Block {
+  return { type: "text", text: value, citations: null } as Block;
+}
+
+function toolUse(id: string, name: string, input: unknown): Block {
+  return {
+    type: "tool_use",
+    id,
+    name,
+    input,
+    caller: { type: "direct" },
+  } as unknown as Block;
+}
+
+function thinking(): Block {
+  return { type: "thinking", thinking: "", signature: "sig" } as Block;
+}
+
+function answer(
+  content: Block[],
+  stopReason: string,
+  usage: Partial<Anthropic.Usage> = { input_tokens: 100, output_tokens: 20 },
+): Anthropic.Message {
+  return {
+    id: "msg_01",
+    type: "message",
+    role: "assistant",
+    model: MODEL,
+    content,
+    stop_reason: stopReason,
+    stop_sequence: null,
+    usage,
+  } as unknown as Anthropic.Message;
+}
+
+const FINAL = answer([text("The build fails because of a typo.")], "end_turn");
+
+/** A request that waits for the run's abort and rejects as the SDK does. */
+function hanging(signal: AbortSignal): Promise<Anthropic.Message> {
+  return new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => {
+      reject(new Anthropic.APIUserAbortError());
+    });
+  });
+}
+
+interface HarnessOptions {
+  /** The answer of the request with this index (from 0). */
+  readonly reply?: (
+    index: number,
+    params: Anthropic.MessageCreateParamsNonStreaming,
+    signal: AbortSignal,
+  ) => Promise<Anthropic.Message> | Anthropic.Message;
+  readonly context?: RunContextResult | (() => Promise<RunContextResult>);
+  readonly credential?: () => Promise<unknown>;
+  /** A denial of a check, by the request and the count of its kind. */
+  readonly deny?: (
+    request: Record<string, unknown>,
+    count: number,
+  ) => EnforcementDenialReason | null;
+  /** Whether a check allows another request than the one asked. */
+  readonly allowOther?: (
+    request: Record<string, unknown>,
+  ) => PermissionRequest | null;
+  readonly post?: (post: RunAnswerPost) => Promise<RunAnswerPostResult>;
+  readonly limits?: Partial<ClaudeRunLimits>;
+  readonly providerKind?: "claude" | "codex";
+  readonly run?: HeldRun;
+}
+
+function harness(options: HarnessOptions = {}) {
+  const controller = new AbortController();
+  const checks: Record<string, unknown>[] = [];
+  const ends: string[] = [];
+  const counts = new Map<string, number>();
+  const requests: Anthropic.MessageCreateParamsNonStreaming[] = [];
+  const keys: string[] = [];
+  const posts: RunAnswerPost[] = [];
+  const records: EnforcementRecord[] = [];
+  const toolRuns: { name: string; path: string }[] = [];
+  const credentialReads: string[] = [];
+  const events: string[] = [];
+  let builds = 0;
+
+  const check = (request: unknown): RunActionCheck => {
+    const value = { ...(request as Record<string, unknown>) };
+    checks.push(value);
+    const capability = String(value.capability);
+    const count = (counts.get(capability) ?? 0) + 1;
+    counts.set(capability, count);
+    events.push(`check ${capability}`);
+    const denial = options.deny?.(value, count) ?? null;
+    if (denial !== null) {
+      return { allowed: false, reason: denial };
+    }
+    const allowed = options.allowOther?.(value) ?? (value as PermissionRequest);
+    return {
+      allowed: true,
+      request: allowed,
+      end: () => {
+        ends.push(capability);
+        events.push(`end ${capability}`);
+      },
+    };
+  };
+
+  const listDirectory = defineTool({
+    name: "list_directory",
+    capability: "repo.read",
+    input: z.object({ path: z.string() }).strict(),
+    recordPath: (input) => input.path,
+    run: async (input) => {
+      toolRuns.push({ name: "list_directory", path: input.path });
+      return {
+        ok: true,
+        result: {
+          path: input.path,
+          entries: [{ name: "main.ts", kind: "file" }],
+          omitted: 0,
+          truncated: false,
+        },
+      };
+    },
+  });
+  const readFile = defineTool({
+    name: "read_file",
+    capability: "repo.read",
+    input: z.object({ path: z.string() }).strict(),
+    recordPath: (input) => input.path,
+    run: async (input) => {
+      toolRuns.push({ name: "read_file", path: input.path });
+      if (input.path === "slow.ts") {
+        await new Promise(() => undefined);
+      }
+      if (input.path === "missing.ts") {
+        return { ok: false, code: "not_found" };
+      }
+      return {
+        ok: true,
+        result: {
+          path: input.path,
+          size: 9,
+          truncated: false,
+          binary: false,
+          content: "export {}",
+        },
+      };
+    },
+  });
+  const dispatcher = createToolDispatcher({
+    registry: createToolRegistry([listDirectory, readFile]),
+    resolveFolder: async (repositoryId) => ({
+      ok: true,
+      repositoryId,
+      folder: FOLDER,
+      identity: { dev: "1", ino: "2" },
+    }),
+    recorder: {
+      record: (entry) => {
+        records.push(entry);
+        return undefined;
+      },
+    },
+    now: () => new Date(NOW),
+  });
+
+  const client: ClaudeClientFactory = (apiKey) => {
+    keys.push(apiKey);
+    return {
+      create: async (params, request) => {
+        const index = requests.length;
+        requests.push(structuredClone(params));
+        events.push("request");
+        const reply = options.reply ?? (() => FINAL);
+        return reply(index, params, request.signal);
+      },
+    };
+  };
+
+  const executor = createClaudeExecutor({
+    context: {
+      build: async () => {
+        builds += 1;
+        events.push("context");
+        const given = options.context ?? { ok: true, context: WITH_LIST };
+        return typeof given === "function" ? given() : given;
+      },
+    },
+    dispatcher,
+    credentials: async (connectionId) => {
+      credentialReads.push(connectionId);
+      events.push("credential");
+      return options.credential === undefined
+        ? ({
+            ok: true,
+            apiKey: API_KEY,
+            model: MODEL,
+          } satisfies ClaudeCredential)
+        : ((await options.credential()) as ClaudeCredential);
+    },
+    client,
+    postAnswer: async (post) => {
+      posts.push(post);
+      events.push("post");
+      return options.post === undefined ? { ok: true } : options.post(post);
+    },
+    limits: { ...CLAUDE_RUN_LIMITS, ...options.limits },
+  });
+
+  const execution: RunExecution = Object.freeze({
+    run: options.run ?? RUN,
+    workspaceId: WORKSPACE_ID,
+    projectId: PROJECT_ID,
+    inputMessageId: MESSAGE_ID,
+    providerKind: options.providerKind ?? "claude",
+    signal: controller.signal,
+    check,
+  });
+
+  return {
+    controller,
+    checks,
+    ends,
+    requests,
+    keys,
+    posts,
+    records,
+    toolRuns,
+    credentialReads,
+    events,
+    builds: () => builds,
+    start: (): Promise<RunExecutionOutcome> => executor.start(execution),
+  };
+}
+
+type Harness = ReturnType<typeof harness>;
+
+/** The text blocks of the first message of a request. */
+function firstMessageTexts(
+  params: Anthropic.MessageCreateParamsNonStreaming | undefined,
+): string[] {
+  const first = params?.messages[0];
+  if (first === undefined || typeof first.content === "string") {
+    return [];
+  }
+  return first.content.map((block) =>
+    block.type === "text" ? block.text : block.type,
+  );
+}
+
+function capabilities(h: Harness): string[] {
+  return h.checks.map((request) => String(request.capability));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+test("every failure code of the executor fits the reason pattern", () => {
+  for (const code of [
+    ...CLAUDE_RUN_FAILURES,
+    ...CLAUDE_CREDENTIAL_SOURCE_FAILURES,
+  ]) {
+    expect(RUN_EXECUTOR_REASON_PATTERN.test(code), code).toBe(true);
+  }
+});
+
+test("a run without a repository asks Claude once with the model of the credential and posts the answer as the agent's message", async () => {
+  const h = harness({ context: { ok: true, context: WITHOUT_REPOSITORY } });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.credentialReads).toEqual([CONNECTION_ID]);
+  expect(h.keys).toEqual([API_KEY]);
+  expect(h.requests).toHaveLength(1);
+  const [params] = h.requests;
+  expect(params?.model).toBe(MODEL);
+  expect(params?.max_tokens).toBe(CLAUDE_RUN_LIMITS.maxOutputTokens);
+  expect(params?.system).toBe(CLAUDE_SYSTEM_PROMPT);
+  // No tools without the file list, and no parameter that differs between
+  // models.
+  expect(params).not.toHaveProperty("tools");
+  expect(params).not.toHaveProperty("tool_choice");
+  expect(params).not.toHaveProperty("thinking");
+  expect(params).not.toHaveProperty("temperature");
+  expect(params).not.toHaveProperty("output_config");
+  expect(firstMessageTexts(params)).toEqual([
+    "This request has no repository.\n<request>\nWhy does the build fail?\n</request>",
+  ]);
+  // provider.use is checked before the request, held while it runs, and
+  // ended once it settled; repo.read is never checked.
+  expect(capabilities(h)).toEqual(["provider.use"]);
+  expect(h.checks[0]).toEqual({
+    agentId: AGENT_ID,
+    capability: "provider.use",
+    providerConnectionId: CONNECTION_ID,
+  });
+  expect(h.events).toEqual([
+    "context",
+    "credential",
+    "check provider.use",
+    "request",
+    "end provider.use",
+    "post",
+  ]);
+  expect(h.posts).toEqual([
+    {
+      projectId: PROJECT_ID,
+      runId: RUN_ID,
+      agentId: AGENT_ID,
+      body: "The build fails because of a typo.",
+    },
+  ]);
+});
+
+test("the file list goes in its own block after repo.read was checked again, and the read tools are offered", async () => {
+  const h = harness();
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(capabilities(h)).toEqual(["repo.read", "provider.use"]);
+  expect(h.checks[0]).toEqual({
+    agentId: AGENT_ID,
+    capability: "repo.read",
+    repositoryId: REPOSITORY_ID,
+  });
+  const [params] = h.requests;
+  expect(firstMessageTexts(params)).toEqual([
+    '<repository_files truncated="false">\nREADME.md\nsrc/main.ts\n</repository_files>',
+    "The repository's files are listed above. You may read them with the tools.\n<request>\nWhy does the build fail?\n</request>",
+  ]);
+  expect(
+    params?.tools?.map((tool) => ("name" in tool ? tool.name : null)),
+  ).toEqual(["list_directory", "read_file"]);
+  expect(params).not.toHaveProperty("tool_choice");
+  expect(JSON.stringify(h.requests)).not.toContain(FOLDER);
+});
+
+test("a cut file list says so", async () => {
+  const h = harness({
+    context: {
+      ok: true,
+      context: contextOf({
+        included: true,
+        repositoryId: REPOSITORY_ID,
+        files: FILES,
+        truncated: true,
+      }),
+    },
+  });
+  await h.start();
+  expect(firstMessageTexts(h.requests[0])[0]).toMatch(
+    /^<repository_files truncated="true">\n/,
+  );
+});
+
+test("a repository left out of the context offers no tool and sends no list", async () => {
+  for (const reason of ["denied", "unavailable"] as const) {
+    const h = harness({
+      context: {
+        ok: true,
+        context: contextOf({ included: false, reason }),
+      },
+    });
+    await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+    expect(capabilities(h), reason).toEqual(["provider.use"]);
+    expect(h.requests[0], reason).not.toHaveProperty("tools");
+    expect(firstMessageTexts(h.requests[0]), reason).toEqual([
+      "The repository is not available to you.\n<request>\nWhy does the build fail?\n</request>",
+    ]);
+  }
+});
+
+test("tool calls run through the dispatcher, which checks repo.read and records each call, and their results go back in one message", async () => {
+  const h = harness({
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [
+              text("Let me look."),
+              toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+              toolUse("toolu_2", "read_file", { path: "missing.ts" }),
+              toolUse("toolu_3", "list_directory", { path: ".", extra: 1 }),
+              toolUse("toolu_4", "run_shell", { command: "ls" }),
+            ],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.toolRuns).toEqual([
+    { name: "read_file", path: "src/main.ts" },
+    { name: "read_file", path: "missing.ts" },
+  ]);
+  expect(h.requests).toHaveLength(2);
+  const second = h.requests[1];
+  expect(second?.messages).toHaveLength(3);
+  expect(second?.messages[1]?.role).toBe("assistant");
+  expect(second?.messages[2]).toEqual({
+    role: "user",
+    content: [
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_1",
+        content: JSON.stringify({
+          path: "src/main.ts",
+          size: 9,
+          truncated: false,
+          binary: false,
+          content: "export {}",
+        }),
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_2",
+        is_error: true,
+        content: JSON.stringify({ refused: "not_found" }),
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_3",
+        is_error: true,
+        content: JSON.stringify({ refused: "invalid_input" }),
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_4",
+        is_error: true,
+        content: JSON.stringify({ refused: "unknown_tool" }),
+      },
+    ],
+  });
+  // The dispatcher checked repo.read for each known tool; the executor
+  // checked it again before the second request, which carries the list.
+  expect(capabilities(h)).toEqual([
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "repo.read",
+    "repo.read",
+    "repo.read",
+    "provider.use",
+  ]);
+  expect(h.records).toHaveLength(3);
+  expect(
+    h.records.map((record) => (record as { result?: unknown }).result),
+  ).toEqual(["ok", "not_found", "invalid_input"]);
+  expect(firstMessageTexts(h.requests[1])).toHaveLength(2);
+});
+
+test("a tool call that the enforcement point denies runs nothing and is answered as denied", async () => {
+  const h = harness({
+    // The executor's recheck is the first repo.read; the tool's is the second.
+    deny: (request, count) =>
+      request.capability === "repo.read" && count === 2 ? "no_grant" : null,
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.toolRuns).toEqual([]);
+  const results = h.requests[1]?.messages[2];
+  expect(results?.content).toEqual([
+    {
+      type: "tool_result",
+      tool_use_id: "toolu_1",
+      is_error: true,
+      content: JSON.stringify({ refused: "denied", reason: "no_grant" }),
+    },
+  ]);
+});
+
+test("a denial of the recheck of repo.read leaves the file list out of that request and every later one, with the thinking blocks", async () => {
+  const h = harness({
+    // The first recheck allows; the second (before the second request)
+    // denies; the tool's own check in between allows.
+    deny: (request, count) =>
+      request.capability === "repo.read" && count === 3 ? "no_grant" : null,
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [
+              thinking(),
+              toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+            ],
+            "tool_use",
+          )
+        : index === 1
+          ? answer(
+              [toolUse("toolu_2", "read_file", { path: "README.md" })],
+              "tool_use",
+            )
+          : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests).toHaveLength(3);
+  expect(firstMessageTexts(h.requests[0])).toHaveLength(2);
+  for (const params of h.requests.slice(1)) {
+    expect(firstMessageTexts(params)).toEqual([
+      "The repository is no longer available to you; its tools answer as refused.\n<request>\nWhy does the build fail?\n</request>",
+    ]);
+    // The tools stay declared, because the history holds their calls.
+    expect(
+      params.tools?.map((tool) => ("name" in tool ? tool.name : null)),
+    ).toEqual(["list_directory", "read_file"]);
+    expect(JSON.stringify(params)).not.toContain("<repository_files");
+    expect(JSON.stringify(params)).not.toContain('"thinking"');
+  }
+  // After the denial, repo.read is not checked again for the list; only the
+  // tool's own check remains (which the dispatcher makes).
+  expect(capabilities(h)).toEqual([
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "provider.use",
+  ]);
+});
+
+test("a denial of the first recheck sends no list at all", async () => {
+  const h = harness({
+    deny: (request) => (request.capability === "repo.read" ? "no_grant" : null),
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(firstMessageTexts(h.requests[0])).toEqual([
+    "The repository is no longer available to you; its tools answer as refused.\n<request>\nWhy does the build fail?\n</request>",
+  ]);
+  expect(JSON.stringify(h.requests)).not.toContain("README.md");
+});
+
+test("a recheck that allows another repository counts as a denial", async () => {
+  const h = harness({
+    allowOther: (request) =>
+      request.capability === "repo.read"
+        ? ({
+            agentId: AGENT_ID,
+            capability: "repo.read",
+            repositoryId: "0192f0a0-7b3c-7d4e-8f50-0000000000ff",
+          } as PermissionRequest)
+        : null,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(firstMessageTexts(h.requests[0])).toHaveLength(1);
+});
+
+test("a denial of provider.use before a request sends nothing and fails the run", async () => {
+  const h = harness({
+    deny: (request) =>
+      request.capability === "provider.use" ? "no_grant" : null,
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "provider_use_refused",
+  });
+  expect(h.requests).toEqual([]);
+  expect(h.posts).toEqual([]);
+});
+
+test("a provider.use check that allows another connection fails the run and ends the action", async () => {
+  const h = harness({
+    allowOther: (request) =>
+      request.capability === "provider.use"
+        ? ({
+            agentId: AGENT_ID,
+            capability: "provider.use",
+            providerConnectionId: OTHER_CONNECTION_ID,
+          } as PermissionRequest)
+        : null,
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "provider_use_refused",
+  });
+  expect(h.requests).toEqual([]);
+  expect(h.ends).toContain("provider.use");
+});
+
+test("provider.use is checked before every request and held until it settled", async () => {
+  const h = harness({
+    reply: (index) =>
+      index < 2
+        ? answer(
+            [toolUse(`toolu_${index}`, "list_directory", { path: "." })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  const providerEvents = h.events.filter(
+    (event) => event.includes("provider.use") || event === "request",
+  );
+  expect(providerEvents).toEqual([
+    "check provider.use",
+    "request",
+    "end provider.use",
+    "check provider.use",
+    "request",
+    "end provider.use",
+    "check provider.use",
+    "request",
+    "end provider.use",
+  ]);
+});
+
+test("the last request allows no tool, and a tool call then fails the run with turn_limit", async () => {
+  const h = harness({
+    limits: { maxRequests: 3 },
+    reply: (index) =>
+      answer(
+        [toolUse(`toolu_${index}`, "list_directory", { path: "." })],
+        "tool_use",
+      ),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "turn_limit",
+  });
+  expect(h.requests).toHaveLength(3);
+  expect(h.requests[0]).not.toHaveProperty("tool_choice");
+  expect(h.requests[1]).not.toHaveProperty("tool_choice");
+  expect(h.requests[2]?.tool_choice).toEqual({ type: "none" });
+  expect(h.toolRuns).toHaveLength(2);
+  expect(h.posts).toEqual([]);
+});
+
+test("an answer on the last request is posted", async () => {
+  const h = harness({
+    limits: { maxRequests: 2 },
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_0", "list_directory", { path: "." })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests[1]?.tool_choice).toEqual({ type: "none" });
+});
+
+test("no request starts once the run's tokens reached the limit", async () => {
+  const h = harness({
+    limits: { maxRunTokens: 1_000 },
+    reply: () =>
+      answer(
+        [toolUse("toolu_0", "list_directory", { path: "." })],
+        "tool_use",
+        {
+          input_tokens: 600,
+          output_tokens: 100,
+          cache_creation_input_tokens: 200,
+          cache_read_input_tokens: 100,
+        },
+      ),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "token_limit",
+  });
+  expect(h.requests).toHaveLength(1);
+  expect(h.toolRuns).toHaveLength(1);
+});
+
+test("the tokens below the limit let the next request go", async () => {
+  const h = harness({
+    limits: { maxRunTokens: 1_000 },
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_0", "list_directory", { path: "." })],
+            "tool_use",
+            {
+              input_tokens: 899,
+              output_tokens: 100,
+            },
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests).toHaveLength(2);
+});
+
+test("tool calls beyond the limits of one answer and of the run are answered as refused without running", async () => {
+  const many = (index: number, count: number) =>
+    answer(
+      Array.from({ length: count }, (_value, call) =>
+        toolUse(`toolu_${index}_${call}`, "read_file", { path: "src/main.ts" }),
+      ),
+      "tool_use",
+    );
+  const h = harness({
+    limits: { maxToolCallsPerRequest: 2, maxToolCalls: 3 },
+    reply: (index) => (index < 2 ? many(index, 3) : FINAL),
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.toolRuns).toHaveLength(3);
+  const refused = JSON.stringify({ refused: "tool_call_limit" });
+  const first = h.requests[1]?.messages[2]
+    ?.content as Anthropic.ToolResultBlockParam[];
+  expect(first.map((result) => result.content === refused)).toEqual([
+    false,
+    false,
+    true,
+  ]);
+  const second = h.requests[2]?.messages[4]
+    ?.content as Anthropic.ToolResultBlockParam[];
+  expect(second.map((result) => result.content === refused)).toEqual([
+    false,
+    true,
+    true,
+  ]);
+});
+
+test("an answer cut at max_tokens is posted when it holds text, and fails the run in a tool call or without text", async () => {
+  const cut = harness({
+    reply: () => answer([text("Partial answer")], "max_tokens"),
+  });
+  await expect(cut.start()).resolves.toEqual({ outcome: "completed" });
+  expect(cut.posts[0]?.body).toBe("Partial answer");
+
+  const inTool = harness({
+    reply: () =>
+      answer(
+        [text("Reading"), toolUse("toolu_0", "read_file", { path: "src" })],
+        "max_tokens",
+      ),
+  });
+  await expect(inTool.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "output_limit",
+  });
+  expect(inTool.toolRuns).toEqual([]);
+
+  const empty = harness({ reply: () => answer([thinking()], "max_tokens") });
+  await expect(empty.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "output_limit",
+  });
+});
+
+test("each stop reason that ends without an answer fails the run with its code", async () => {
+  const cases: [Anthropic.Message, string][] = [
+    [answer([], "refusal"), "provider_refused"],
+    [answer([], "model_context_window_exceeded"), "provider_context_too_long"],
+    [answer([text("x")], "pause_turn"), "provider_answer_invalid"],
+    [answer([text("x")], "something_new"), "provider_answer_invalid"],
+    [answer([], "tool_use"), "provider_answer_invalid"],
+    [
+      answer([toolUse("toolu_0", "read_file", { path: "a" })], "end_turn"),
+      "provider_answer_invalid",
+    ],
+  ];
+  for (const [reply, reason] of cases) {
+    const h = harness({ reply: () => reply });
+    await expect(h.start(), reason).resolves.toEqual({
+      outcome: "failed",
+      reason,
+    });
+    expect(h.posts, reason).toEqual([]);
+    expect(h.toolRuns, reason).toEqual([]);
+  }
+});
+
+test("a tool call without the file list fails the run with turn_limit", async () => {
+  const h = harness({
+    context: { ok: true, context: WITHOUT_REPOSITORY },
+    reply: () =>
+      answer([toolUse("toolu_0", "read_file", { path: "a" })], "tool_use"),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "turn_limit",
+  });
+  expect(h.toolRuns).toEqual([]);
+});
+
+test("each error of the SDK fails the run with its code and ends the held provider.use", async () => {
+  const errors: [unknown, string][] = [
+    [
+      Anthropic.APIError.generate(
+        401,
+        {
+          type: "error",
+          error: { type: "authentication_error", message: API_KEY },
+        },
+        undefined,
+        new Headers(),
+      ),
+      "provider_auth_failed",
+    ],
+    [
+      Anthropic.APIError.generate(
+        429,
+        { type: "error", error: { type: "rate_limit_error", message: "slow" } },
+        undefined,
+        new Headers(),
+      ),
+      "provider_rate_limited",
+    ],
+    [
+      Anthropic.APIError.generate(
+        529,
+        { type: "error", error: { type: "overloaded_error", message: "busy" } },
+        undefined,
+        new Headers(),
+      ),
+      "provider_overloaded",
+    ],
+    [
+      Anthropic.APIError.generate(
+        413,
+        { type: "error", error: { type: "request_too_large", message: "big" } },
+        undefined,
+        new Headers(),
+      ),
+      "provider_context_too_long",
+    ],
+    [
+      Anthropic.APIError.generate(
+        404,
+        {
+          type: "error",
+          error: { type: "not_found_error", message: `model: ${MODEL}` },
+        },
+        undefined,
+        new Headers(),
+      ),
+      "provider_model_unavailable",
+    ],
+    [
+      new Anthropic.APIConnectionError({ message: "offline" }),
+      "provider_unreachable",
+    ],
+    [new Anthropic.APIConnectionTimeoutError(), "provider_timeout"],
+    [new Error(`boom ${API_KEY}`), "provider_failed"],
+  ];
+  for (const [error, reason] of errors) {
+    const h = harness({
+      reply: () => {
+        throw error;
+      },
+    });
+    const outcome = await h.start();
+    expect(outcome, reason).toEqual({ outcome: "failed", reason });
+    expect(h.ends, reason).toEqual(["repo.read", "provider.use"]);
+    expect(h.posts, reason).toEqual([]);
+    expect(JSON.stringify(outcome)).not.toContain(API_KEY);
+  }
+});
+
+test("a context that fails fails the run with its code before the credential is read", async () => {
+  for (const reason of [
+    "message_not_found",
+    "message_unavailable",
+    "context_failed",
+  ] as const) {
+    const h = harness({ context: { ok: false, reason } });
+    await expect(h.start()).resolves.toEqual({ outcome: "failed", reason });
+    expect(h.credentialReads).toEqual([]);
+    expect(h.keys).toEqual([]);
+  }
+});
+
+test("a credential that is not usable fails the run without a request", async () => {
+  const cases: [() => Promise<unknown>, string][] = [
+    [
+      async () => ({ ok: false, reason: "credential_missing" }),
+      "credential_missing",
+    ],
+    [async () => ({ ok: false, reason: "model_missing" }), "model_missing"],
+    [async () => ({ ok: false, reason: "not_signed_in" }), "not_signed_in"],
+    [
+      async () => ({ ok: false, reason: "invalid_connection" }),
+      "invalid_connection",
+    ],
+    [async () => ({ ok: false, reason: "unreadable" }), "unreadable"],
+    [
+      async () => ({ ok: false, reason: "credential_unavailable" }),
+      "credential_unavailable",
+    ],
+    [
+      async () => ({ ok: false, reason: "something" }),
+      "credential_unavailable",
+    ],
+    [async () => ({ ok: false }), "credential_unavailable"],
+    [async () => null, "credential_unavailable"],
+    [async () => "key", "credential_unavailable"],
+    [
+      async () => {
+        throw new Error(API_KEY);
+      },
+      "credential_unavailable",
+    ],
+    [
+      async () => ({ ok: true, apiKey: "", model: MODEL }),
+      "credential_missing",
+    ],
+    [
+      async () => ({ ok: true, apiKey: 42, model: MODEL }),
+      "credential_missing",
+    ],
+    [async () => ({ ok: true, apiKey: API_KEY }), "model_missing"],
+    [async () => ({ ok: true, apiKey: API_KEY, model: "" }), "model_missing"],
+    [
+      async () => ({ ok: true, apiKey: API_KEY, model: "claude opus" }),
+      "model_missing",
+    ],
+    [async () => ({ ok: true, apiKey: API_KEY, model: "-x" }), "model_missing"],
+    [
+      async () => ({ ok: true, apiKey: API_KEY, model: "m".repeat(129) }),
+      "model_missing",
+    ],
+  ];
+  for (const [credential, reason] of cases) {
+    const h = harness({ credential });
+    const outcome = await h.start();
+    expect(outcome, reason).toEqual({ outcome: "failed", reason });
+    expect(h.keys, reason).toEqual([]);
+    expect(h.requests, reason).toEqual([]);
+    expect(JSON.stringify(outcome)).not.toContain(API_KEY);
+  }
+});
+
+test("a run of another provider kind or without a provider connection fails before anything", async () => {
+  const codex = harness({ providerKind: "codex" });
+  await expect(codex.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "executor_mismatch",
+  });
+  expect(codex.builds()).toBe(0);
+  const none = harness({ run: { ...RUN, providerConnectionId: null } });
+  await expect(none.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "no_provider_connection",
+  });
+  expect(none.builds()).toBe(0);
+});
+
+test("an abort during a request aborts it through the SDK and settles with aborted, posting nothing", async () => {
+  let seen: AbortSignal | null = null;
+  const h = harness({
+    reply: (_index, _params, signal) => {
+      seen = signal;
+      return hanging(signal);
+    },
+  });
+  const outcome = h.start();
+  await vi.waitFor(() => {
+    expect(h.requests).toHaveLength(1);
+  });
+  expect(seen).not.toBeNull();
+  h.controller.abort();
+  await expect(outcome).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(seen === null ? false : (seen as AbortSignal).aborted).toBe(true);
+  expect(h.ends).toEqual(["repo.read", "provider.use"]);
+  expect(h.posts).toEqual([]);
+});
+
+test("an abort while the credential is read, while the context is built, or while the answer is posted settles at once", async () => {
+  const never = () => new Promise<never>(() => undefined);
+  const credential = harness({ credential: never });
+  const first = credential.start();
+  await vi.waitFor(() => {
+    expect(credential.credentialReads).toHaveLength(1);
+  });
+  credential.controller.abort();
+  await expect(first).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(credential.requests).toEqual([]);
+
+  const context = harness({ context: never });
+  const second = context.start();
+  await vi.waitFor(() => {
+    expect(context.builds()).toBe(1);
+  });
+  context.controller.abort();
+  await expect(second).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(context.credentialReads).toEqual([]);
+
+  const post = harness({ post: never });
+  const third = post.start();
+  await vi.waitFor(() => {
+    expect(post.posts).toHaveLength(1);
+  });
+  post.controller.abort();
+  await expect(third).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+});
+
+test("an abort during a tool call starts no other tool and no request", async () => {
+  const h = harness({
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [
+              toolUse("toolu_1", "read_file", { path: "slow.ts" }),
+              toolUse("toolu_2", "read_file", { path: "README.md" }),
+            ],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  const outcome = h.start();
+  await vi.waitFor(() => {
+    expect(h.toolRuns.length).toBeGreaterThan(0);
+  });
+  h.controller.abort();
+  await expect(outcome).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(h.toolRuns).toHaveLength(1);
+  expect(h.requests).toHaveLength(1);
+  expect(h.posts).toEqual([]);
+});
+
+test("an abort before the start does nothing", async () => {
+  const h = harness();
+  h.controller.abort();
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(h.builds()).toBe(0);
+  expect(h.requests).toEqual([]);
+});
+
+test("the answer is made to fit a chat message, and an answer without text fails with answer_empty", async () => {
+  const long = harness({
+    reply: () =>
+      answer(
+        [text(`Line one\r\nline\u202etwo\u0007 ${"x".repeat(20_000)}`)],
+        "end_turn",
+      ),
+  });
+  await expect(long.start()).resolves.toEqual({ outcome: "completed" });
+  const body = long.posts[0]?.body ?? "";
+  expect(body.startsWith("Line one\nlinetwo x")).toBe(true);
+  expect(body.endsWith(RUN_ANSWER_CUT_NOTE)).toBe(true);
+  expect(body.length).toBeLessThanOrEqual(16_000);
+
+  const blank = harness({
+    reply: () => answer([text(" \u200b\n ")], "end_turn"),
+  });
+  await expect(blank.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "answer_empty",
+  });
+  expect(blank.posts).toEqual([]);
+});
+
+test("the text blocks of the final answer are joined in order, without its thinking", async () => {
+  const h = harness({
+    reply: () =>
+      answer([thinking(), text("First."), text("Second.")], "end_turn"),
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.posts[0]?.body).toBe("First.\n\nSecond.");
+});
+
+test("a failed post fails the run with its code", async () => {
+  for (const reason of [
+    "answer_refused",
+    "answer_unavailable",
+    "answer_unknown",
+    "answer_invalid",
+  ] as const) {
+    const h = harness({ post: async () => ({ ok: false, reason }) });
+    await expect(h.start()).resolves.toEqual({ outcome: "failed", reason });
+  }
+  const throwing = harness({
+    post: async () => {
+      throw new Error(API_KEY);
+    },
+  });
+  await expect(throwing.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "executor_failed",
+  });
+});
+
+test("the API key reaches only the client factory: no request, tool call, record, answer, outcome, or log holds it", async () => {
+  const logs = (["log", "info", "warn", "error", "debug"] as const).map(
+    (name) => vi.spyOn(console, name).mockImplementation(() => undefined),
+  );
+  const h = harness({
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  const outcome = await h.start();
+  expect(outcome).toEqual({ outcome: "completed" });
+  expect(h.keys).toEqual([API_KEY]);
+  const seen = JSON.stringify({
+    outcome,
+    requests: h.requests,
+    checks: h.checks,
+    posts: h.posts,
+    records: h.records,
+    events: h.events,
+  });
+  expect(seen).not.toContain(API_KEY);
+  expect(seen).not.toContain("SECRET");
+  for (const log of logs) {
+    expect(log).not.toHaveBeenCalled();
+  }
+  // Also when the provider's error repeats the key.
+  const failing = harness({
+    reply: () => {
+      throw Anthropic.APIError.generate(
+        401,
+        {
+          type: "error",
+          error: {
+            type: "authentication_error",
+            message: `bad key ${API_KEY}`,
+          },
+        },
+        undefined,
+        new Headers(),
+      );
+    },
+  });
+  const failed = await failing.start();
+  expect(JSON.stringify(failed)).not.toContain(API_KEY);
+  for (const log of logs) {
+    expect(log).not.toHaveBeenCalled();
+  }
+});
+
+test("the credential loader of the key store fits the credential source as it is", () => {
+  // The shape of `LoadClaudeCredential` of the second slice of #30
+  // (`provider-keys/credential.ts`): a string ID, and its five reasons.
+  type LoaderResult =
+    | {
+        readonly ok: true;
+        readonly apiKey: string;
+        readonly model:
+          | "claude-fable-5-2"
+          | "claude-opus-5-5"
+          | "claude-sonnet-5-5"
+          | "claude-haiku-5-5";
+      }
+    | {
+        readonly ok: false;
+        readonly reason:
+          | "not_signed_in"
+          | "invalid_connection"
+          | "credential_missing"
+          | "model_missing"
+          | "unreadable";
+      };
+  const loader = async (connectionId: string): Promise<LoaderResult> =>
+    connectionId === ""
+      ? { ok: false, reason: "invalid_connection" }
+      : { ok: false, reason: "unreadable" };
+  const source: ClaudeCredentialSource = loader;
+  expect(typeof source).toBe("function");
+});
