@@ -377,6 +377,7 @@ test("the owner of an agent creates a run: it is queued, requested by the owner,
     providerConnectionId: request.providerConnectionId,
     hostDeviceId: owner.deviceId,
     inputMessageId: request.inputMessageId,
+    answerMessageId: null,
   });
 });
 

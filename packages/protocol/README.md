@@ -578,6 +578,27 @@ Decided by the Project Manager on 2026-11-25 (#35), who approved the defaults of
 
 An agent is created with `POST /projects/:projectId/agents` since #294 (see "Agent creation and disabling"), and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"). The desktop registers, lists, and removes this device's provider connections on its Account screen since #32 but creates no agent yet. The development seed's runs have neither a provider connection nor an input message.
 
+## Run answers
+
+**Public contract change of 2026-11-26 (#30), waiting for the Project Manager's approval.** The Project Manager decided on 2026-11-26 that a run's final answer is written to the project's chat as the agent's message, and, on the evening of 2026-11-26, that a small route is added for it when the API has none. Until the approval, this section and the route are a proposal: nothing else of the protocol changes.
+
+The route (`RUN_ROUTES`, `RUN_ROUTE_ERRORS`):
+
+| Route                                          | Who                                         | Body                                                              | Answer                                   | Codes beyond the common ones         |
+| ---------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------- | ------------------------------------ |
+| `POST /projects/:projectId/runs/:runId/answer` | the run's agent's owner, on its host device | `body`, the text of a chat message (`PostRunAnswerRequestSchema`) | the stored message, written by the agent | `not_found`, `forbidden`, `conflict` |
+
+- It needs an access token and starts with the project, as the run creation does. A non-member, a project that does not exist, and a malformed project ID get the same `404` with `not_found` before the run ID and the body are read; a malformed run ID then answers `400` to a member, as a malformed ID beside the project does on the other routes.
+- The body is the text of a chat message, with the same rules as `chat.message.send` (`multilineText(LIMITS.messageBody)`: 1 to 16,000 characters, not blank, line feeds and tabs allowed, no carriage return and no other control, format, or invisible character). Unknown keys are stripped, so an author, an agent, a run, or a sequence number in the body changes nothing: the author is the run's agent, taken from the run.
+- The server decides in this order, and writes nothing when it refuses:
+  1. `not_found`: the project has no run with this ID, also a run of another project.
+  2. `forbidden`: the caller does not own the run's agent, or the calling device is not the agent's host device. It comes before the run's state, so that only the agent's owner, on the agent's host device, learns it.
+  3. `conflict`: the run is not `running` (a queued run, a run that awaits input, and a finished run get none), the run already has its answer, the project or its workspace is archived, or the agent is disabled.
+- A run has at most one answer. The request carries no idempotency key: the same request sent again after it was stored gets `conflict`, so the desktop never sends it again on its own, and an answer that did not arrive (a lost connection, a `500`) is shown by the history, which holds the message once it was stored.
+- The answer (`PostRunAnswerResponseSchema`) is the stored `ChatMessage`, with `author: { kind: "agent", agentId }`, as a page of the history shows it. The schema refuses a message of a person; it cannot see the request, so the device checks that the message names the project of the path and the run's agent, and holds the body that it sent.
+- After the commit, the server sends the message as `chat.message.created` to every connection subscribed to the run's workspace (`SERVER_EVENT_AUDIENCES`: `members`), with a `system` actor, `deviceId: null`, the time of the store as `occurredAt`, and no `causationId`, because no event of a device caused it. It never names the host device or the agent's owner. The asking device reads the message from the answer, and gets the event too when its connection is subscribed.
+- The order in the chat: the message is numbered after every message stored before it, as a person's message is. The host device posts the answer while the run is `running` and then sends `running -> completed`; the answer is not part of the transition.
+
 ## Agent creation and disabling
 
 These rules follow the Project Manager's decisions of 2026-11-20 on #294, and the defaults listed with them, which the Project Manager accepted on 2026-11-23. `AGENT_ROUTES` fixes the paths, `AGENT_ROUTE_ERRORS` the codes, and `AGENT_COUNT_LIMITS` the limits. The general rules of the membership routes hold for both routes: an access token, only `POST`, every path parameter an ID, no query, unknown fields stripped, `200` with a body or `204` without one, and the common codes `bad_request`, `unauthorized`, `rate_limited`, and `internal_error`.

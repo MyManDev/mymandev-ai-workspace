@@ -36,6 +36,7 @@
 import * as z from "zod";
 import { AgentRunListItemSchema } from "./agent-api.ts";
 import type { ApiRoute } from "./auth-api.ts";
+import { ChatMessageSchema, multilineText } from "./entities.ts";
 import {
   AgentIdSchema,
   MessageIdSchema,
@@ -43,7 +44,7 @@ import {
   RepositoryIdSchema,
 } from "./ids.ts";
 import type { ApiErrorCode } from "./model.ts";
-import { INITIAL_RUN_STATE } from "./model.ts";
+import { INITIAL_RUN_STATE, LIMITS } from "./model.ts";
 
 function route(method: ApiRoute["method"], path: string): ApiRoute {
   return Object.freeze({ method, path });
@@ -61,6 +62,16 @@ export const RUN_ROUTES = Object.freeze({
    * the project's workspace, and only from the agent's host device.
    */
   createRun: route("POST", "/projects/:projectId/runs"),
+  /**
+   * Posts the answer of a running run to the project's chat as a message of
+   * the run's agent (#30; Project Manager decision of 2026-11-26, a public
+   * contract change waiting for the Project Manager's approval), and
+   * answers `200` with the stored message. Only the account that owns the
+   * run's agent, as an active member of the project's workspace, only from
+   * the agent's host device, only while the run is `running`, and once per
+   * run.
+   */
+  postRunAnswer: route("POST", "/projects/:projectId/runs/:runId/answer"),
 });
 export type RunRouteName = keyof typeof RUN_ROUTES;
 
@@ -108,6 +119,15 @@ function errors(...codes: readonly ApiErrorCode[]): readonly ApiErrorCode[] {
  *
  * The server sets both limits and tunes them with use (P-64); the API's
  * README records their values.
+ *
+ * The answer of a run (`postRunAnswer`) answers, decided in this order:
+ *
+ * - `not_found`: a non-member, a project that does not exist, or a run
+ *   that the project does not have;
+ * - `forbidden`: the caller does not own the run's agent, or the calling
+ *   device is not the agent's host device;
+ * - `conflict`: the run is not `running`, the run already has its answer,
+ *   the project or its workspace is archived, or the agent is disabled.
  */
 export const RUN_ROUTE_ERRORS = Object.freeze({
   createRun: errors(
@@ -117,6 +137,7 @@ export const RUN_ROUTE_ERRORS = Object.freeze({
     "run_limit",
     "run_daily_limit",
   ),
+  postRunAnswer: errors("not_found", "forbidden", "conflict"),
 } satisfies Record<RunRouteName, readonly ApiErrorCode[]>);
 
 /**
@@ -185,3 +206,38 @@ export const CreateRunResponseSchema = z
     }
   });
 export type CreateRunResponse = z.infer<typeof CreateRunResponseSchema>;
+
+/**
+ * `POST /projects/:projectId/runs/:runId/answer`: the answer of a run, as
+ * the text of a chat message (`LIMITS.messageBody`, the same rules as a
+ * message that a person sends). The run and the project are the path's;
+ * the author is the run's agent, never a field of the body. Unknown keys
+ * are stripped.
+ *
+ * The request carries no idempotency key: a run has one answer, so the same
+ * request sent again after it was stored gets `conflict`, and the desktop
+ * never sends it again on its own.
+ */
+export const PostRunAnswerRequestSchema = z.object({
+  body: multilineText(LIMITS.messageBody),
+});
+export type PostRunAnswerRequest = z.infer<typeof PostRunAnswerRequestSchema>;
+
+/**
+ * The answer of `POST /projects/:projectId/runs/:runId/answer`: the stored
+ * message, written by an agent. The schema cannot see the request, so the
+ * device checks that the message names the project of the path and the
+ * run's agent, and holds the body that it sent.
+ */
+export const PostRunAnswerResponseSchema = z
+  .object({ message: ChatMessageSchema })
+  .superRefine(({ message }, ctx) => {
+    if (message.author.kind !== "agent") {
+      ctx.addIssue({
+        code: "custom",
+        message: "The answer of a run is written by its agent",
+        path: ["message", "author"],
+      });
+    }
+  });
+export type PostRunAnswerResponse = z.infer<typeof PostRunAnswerResponseSchema>;

@@ -2,15 +2,24 @@ import {
   createRun,
   type CreateRunResult,
   type Database,
+  postRunAnswer,
+  type PostRunAnswerResult,
 } from "@mymandev/database";
 import {
   type AgentRunListItem,
   type AgentRunStateChangedEvent,
+  type ChatMessage,
+  type ChatMessageCreatedEvent,
   type CreateRunRequest,
   CreateRunRequestSchema,
   type CreateRunResponse,
+  type PostRunAnswerRequest,
+  PostRunAnswerRequestSchema,
+  type PostRunAnswerResponse,
   type ProjectId,
   RUN_ROUTES,
+  type RunId,
+  RunIdSchema,
   type WorkspaceId,
 } from "@mymandev/protocol";
 import type { FastifyInstance } from "fastify";
@@ -58,6 +67,51 @@ function refusedCreation(
     default:
       return result satisfies never;
   }
+}
+
+/** The path parameters of `POST /projects/:projectId/runs/:runId/answer`. */
+const RunPathParamsSchema = ProjectPathParamsSchema.extend({
+  runId: RunIdSchema,
+});
+
+/**
+ * The answer to a refused answer of a run (#30). An account that stopped
+ * being an active member after the membership check gets the check's
+ * `404`. Each refusal of the database has its own case: one that it adds
+ * fails the type check here.
+ */
+function refusedAnswer(
+  result: Extract<PostRunAnswerResult, { posted: false }>,
+): ApiError {
+  switch (result.refusal) {
+    case "not_member":
+      return new ApiError("not_found");
+    case "not_found":
+    case "forbidden":
+    case "conflict":
+      return new ApiError(result.refusal);
+    default:
+      return result.refusal satisfies never;
+  }
+}
+
+/**
+ * The event that tells a workspace's members that a run's answer was stored
+ * (#30): `chat.message.created` with the agent's message, from the server,
+ * with a `system` actor and `deviceId: null`, so that the members never see
+ * the host device, and without `causationId`, because no event of a device
+ * caused it. It occurred when the message was stored.
+ */
+export function runAnswerEvent(
+  workspaceId: WorkspaceId,
+  message: ChatMessage,
+  now: Date,
+): ChatMessageCreatedEvent {
+  return {
+    ...serverEventHeader(workspaceId, now),
+    type: "chat.message.created",
+    payload: { message },
+  };
 }
 
 /**
@@ -172,6 +226,77 @@ export function registerRunRoutes(
         );
       }
       return { run: created.run };
+    },
+  );
+
+  /**
+   * The answer of a run (#30; Project Manager decision of 2026-11-26, a
+   * public contract change waiting for the Project Manager's approval).
+   * Registered on the same scope as the creation, so a non-member, a removed
+   * member, and an unknown, foreign, or malformed project ID get the same
+   * `404` before the path and the body are validated; a malformed run ID
+   * then answers `400` to a member, as a malformed ID beside the project
+   * does on the other routes. The body is validated with
+   * `PostRunAnswerRequestSchema`, the rules of a chat message. One
+   * transaction checks the account and the device again (`lockActor`) and
+   * then decides in the database (`postRunAnswer`): only the account that
+   * owns the run's agent, only from the agent's host device, only while the
+   * run is `running`, and once per run. After the commit, the message goes
+   * to the connections subscribed to the run's workspace as
+   * `chat.message.created`; the asking device reads it from the answer, and
+   * gets the event too when its connection is subscribed.
+   */
+  project.post(
+    RUN_ROUTES.postRunAnswer.path,
+    {
+      schema: {
+        params: RunPathParamsSchema,
+        body: PostRunAnswerRequestSchema,
+      },
+    },
+    async (request): Promise<PostRunAnswerResponse> => {
+      const auth = authOf(request);
+      const { projectId, runId } = request.params as {
+        projectId: ProjectId;
+        runId: RunId;
+      };
+      const { body } = request.body as PostRunAnswerRequest;
+      const now = new Date(options.now());
+      const posted = await database.transaction(async (tx) => {
+        await lockActor(tx, auth, now.getTime());
+        const result = await postRunAnswer(tx, {
+          userId: auth.userId,
+          deviceId: auth.deviceId,
+          projectId,
+          runId,
+          body,
+          now,
+        });
+        if (!result.posted) {
+          throw refusedAnswer(result);
+        }
+        return result;
+      });
+      // The message is committed, so a failure to tell the subscribers never
+      // fails the answer; they read it at their next reload of the history.
+      const event = runAnswerEvent(posted.workspaceId, posted.message, now);
+      try {
+        const sent = connections.sendToWorkspace(event);
+        request.log.debug(
+          { eventType: event.type, workspaceId: event.workspaceId, sent },
+          "run answer posted",
+        );
+      } catch (error) {
+        request.log.error(
+          {
+            eventType: event.type,
+            workspaceId: event.workspaceId,
+            errorType: error instanceof Error ? error.name : typeof error,
+          },
+          "run answer event failed",
+        );
+      }
+      return { message: posted.message };
     },
   );
 }

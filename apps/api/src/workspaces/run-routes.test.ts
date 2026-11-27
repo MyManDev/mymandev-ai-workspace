@@ -6,9 +6,11 @@ import {
   devices,
   MAX_NEW_RUNS_PER_AGENT_PER_DAY,
   MAX_UNFINISHED_RUNS_PER_AGENT,
+  messages,
   postChatMessage,
   projects,
   providerConnections,
+  recordRunTransition,
   removeMember,
   repositories,
   workspaceMembers,
@@ -18,19 +20,23 @@ import {
   type AgentId,
   AgentRunListResponseSchema,
   ApiErrorBodySchema,
+  ChatHistoryResponseSchema,
   CreateRunResponseSchema,
   decodeServerMessage,
   type DeviceId,
   type EventId,
+  LIMITS,
   type MemberId,
   type MemberRole,
   type MessageId,
   newId,
+  PostRunAnswerResponseSchema,
   type ProjectId,
   type ProviderConnectionId,
   type RepositoryId,
   RUN_ROUTE_ERRORS,
   type RunId,
+  type RunState,
   type ServerEvent,
   SERVER_EVENT_AUDIENCES,
   type UserId,
@@ -983,5 +989,341 @@ test("a creation whose commit fails stores no run and sends no event, and the sa
   const { event } = await nextEvent(bobConnection.client);
   assert.ok(event.type === "agent.run.state_changed", event.type);
   assert.equal(event.payload.runId, run.id);
+  await quiet(bobConnection.client);
+});
+
+// The answer of a run (#30; Project Manager decision of 2026-11-26, a
+// public contract change waiting for the Project Manager's approval).
+
+/** Ada's team with a run of Ada's agent that her host device started. */
+async function answering(
+  t: TestContext,
+  ids: readonly [ada: number, bob: number],
+  options: Readonly<{ clock?: FakeClock; through?: Database }> = {},
+) {
+  const setUp = await team(t, ids, options);
+  const run = createdRun(await post(setUp.ada, setUp.projectId, setUp.body));
+  await moveRun(setUp, run.id, "queued", "running");
+  return { ...setUp, runId: run.id };
+}
+
+/** Moves a run of Ada's agent as her host device. */
+async function moveRun(
+  setUp: Readonly<{
+    ada: Account;
+    workspaceId: WorkspaceId;
+    agentId: AgentId;
+  }>,
+  runId: RunId,
+  previousState: RunState,
+  state: RunState,
+) {
+  const result = await recordRunTransition(database(), {
+    actor: {
+      workspaceId: setUp.workspaceId,
+      userId: setUp.ada.device.userId,
+      deviceId: setUp.ada.device.deviceId as DeviceId,
+    },
+    agentId: setUp.agentId,
+    runId,
+    eventId: newId<EventId>(),
+    previousState,
+    state,
+    occurredAt: new Date(),
+    now: new Date(),
+  });
+  assert.ok(result.recorded, JSON.stringify(result));
+}
+
+function postAnswer(
+  account: Account,
+  projectId: string,
+  runId: string,
+  payload?: object,
+) {
+  return account.app.inject({
+    method: "POST",
+    url: `/projects/${projectId}/runs/${runId}/answer`,
+    headers: { authorization: `Bearer ${account.token}` },
+    ...(payload === undefined ? {} : { payload }),
+  });
+}
+
+function answerErrorCode(response: Answer): string {
+  const body = ApiErrorBodySchema.parse(response.json());
+  assert.equal(body.statusCode, response.statusCode);
+  assert.ok(
+    RUN_ROUTE_ERRORS.postRunAnswer.includes(body.code),
+    `${body.code} is not a code of the route`,
+  );
+  return body.code;
+}
+
+async function answerOf(runId: RunId) {
+  const [row] = await database()
+    .select({ answerMessageId: agentRuns.answerMessageId })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, runId));
+  assert.ok(row !== undefined);
+  return row.answerMessageId;
+}
+
+async function agentMessageCount(agentId: AgentId): Promise<number> {
+  const [row] = await database()
+    .select({ n: count() })
+    .from(messages)
+    .where(eq(messages.authorAgentId, agentId));
+  return row?.n ?? 0;
+}
+
+const ANSWER = { body: "The build uses Vite.\n\tIt runs in CI." };
+
+test("the host device of a running run posts its answer: the answer is the agent's message, and the workspace's subscribers get it from the system after the commit, without the host device", async (t) => {
+  const clock = fakeClock();
+  const { ada, bob, workspaceId, projectId, agentId, runId } = await answering(
+    t,
+    [4301, 4302],
+    { clock },
+  );
+  const adaConnection = await connected(t, ada.app, ada.device);
+  const bobConnection = await connected(t, bob.app, bob.device);
+  await subscribed(adaConnection.client, workspaceId);
+  await subscribed(bobConnection.client, workspaceId);
+  await drained(adaConnection.client, bobConnection.client);
+
+  const response = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(response.statusCode, 200, response.body);
+  const { message } = PostRunAnswerResponseSchema.parse(response.json());
+  const createdAt = new Date(clock.now()).toISOString();
+  assert.deepEqual(message, {
+    id: message.id,
+    projectId,
+    seq: 2,
+    author: { kind: "agent", agentId },
+    body: ANSWER.body,
+    createdAt,
+  });
+  assert.equal(await answerOf(runId), message.id);
+  const [row] = await database()
+    .select()
+    .from(messages)
+    .where(eq(messages.id, message.id));
+  assert.equal(row?.senderDeviceId, ada.device.deviceId);
+  assert.equal(row?.authorUserId, null);
+
+  for (const client of [adaConnection.client, bobConnection.client]) {
+    const { raw, event } = await nextEvent(client);
+    assert.deepEqual(event, {
+      protocolVersion: 0,
+      id: event.id,
+      type: "chat.message.created",
+      occurredAt: createdAt,
+      workspaceId,
+      actor: { kind: "system" },
+      deviceId: null,
+      payload: { message },
+    });
+    assert.equal(raw.includes(ada.device.deviceId), false);
+    assert.equal(raw.includes(ada.device.userId), false);
+    assert.equal(raw.includes("causationId"), false);
+  }
+  await quiet(adaConnection.client, bobConnection.client);
+  assert.equal(SERVER_EVENT_AUDIENCES["chat.message.created"], "members");
+
+  // The history shows it to every member, and the run then completes.
+  const history = await bob.app.inject({
+    method: "GET",
+    url: `/projects/${projectId}/messages`,
+    headers: { authorization: `Bearer ${bob.token}` },
+  });
+  assert.equal(history.statusCode, 200, history.body);
+  assert.deepEqual(
+    ChatHistoryResponseSchema.parse(history.json()).messages[0],
+    message,
+  );
+  await moveRun({ ada, workspaceId, agentId }, runId, "running", "completed");
+});
+
+test("a run has one answer: a second is 409 with conflict, also with another body, and nothing more is stored or sent", async (t) => {
+  const { ada, workspaceId, projectId, agentId, runId } = await answering(
+    t,
+    [4311, 4312],
+  );
+  const first = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(first.statusCode, 200, first.body);
+  const adaConnection = await connected(t, ada.app, ada.device);
+  await subscribed(adaConnection.client, workspaceId);
+  await drained(adaConnection.client);
+  for (const payload of [ANSWER, { body: "Something else" }]) {
+    const again = await postAnswer(ada, projectId, runId, payload);
+    assert.equal(again.statusCode, 409, again.body);
+    assert.equal(answerErrorCode(again), "conflict");
+  }
+  assert.equal(await agentMessageCount(agentId), 1);
+  await quiet(adaConnection.client);
+});
+
+test("only a running run gets an answer: a queued run and a completed one are 409 with conflict", async (t) => {
+  const { ada, workspaceId, projectId, agentId, runId, body } = await answering(
+    t,
+    [4321, 4322],
+  );
+  const queued = createdRun(
+    await post(ada, projectId, {
+      ...body,
+      inputMessageId: await messageIn(workspaceId, projectId, ada.device),
+    }),
+  );
+  const refusedQueued = await postAnswer(ada, projectId, queued.id, ANSWER);
+  assert.equal(refusedQueued.statusCode, 409, refusedQueued.body);
+  assert.equal(answerErrorCode(refusedQueued), "conflict");
+  await moveRun({ ada, workspaceId, agentId }, runId, "running", "completed");
+  const refusedDone = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(refusedDone.statusCode, 409, refusedDone.body);
+  assert.equal(answerErrorCode(refusedDone), "conflict");
+  assert.equal(await agentMessageCount(agentId), 0);
+});
+
+test("only the agent's owner on its host device answers: another member and another device of the owner are 403, and nothing is stored", async (t) => {
+  const { ada, bob, projectId, agentId, runId } = await answering(
+    t,
+    [4331, 4332],
+  );
+  const byMember = await postAnswer(bob, projectId, runId, ANSWER);
+  assert.equal(byMember.statusCode, 403, byMember.body);
+  assert.equal(answerErrorCode(byMember), "forbidden");
+  const adasDesktop = await signInDevice(ada.app);
+  const fromDesktop: Account = {
+    app: ada.app,
+    device: adasDesktop,
+    token: await accessToken(ada.app, adasDesktop),
+  };
+  const byOtherDevice = await postAnswer(fromDesktop, projectId, runId, ANSWER);
+  assert.equal(byOtherDevice.statusCode, 403, byOtherDevice.body);
+  assert.equal(answerErrorCode(byOtherDevice), "forbidden");
+  assert.equal(await agentMessageCount(agentId), 0);
+  assert.equal(await answerOf(runId), null);
+});
+
+test("a request without a token is 401; a non-member, an unknown or malformed project, an unknown run, and a run of another project are 404", async (t) => {
+  const { account, ada, workspaceId, projectId, agentId, runId } =
+    await answering(t, [4341, 4342]);
+  const cleo = await account(4343);
+  const noToken = await ada.app.inject({
+    method: "POST",
+    url: `/projects/${projectId}/runs/${runId}/answer`,
+    payload: ANSWER,
+  });
+  assert.equal(noToken.statusCode, 401, noToken.body);
+  const otherProject = await projectIn(workspaceId, ada.device, "Other");
+  const answers = [
+    await postAnswer(cleo, projectId, runId, ANSWER),
+    await postAnswer(ada, newId<ProjectId>(), runId, ANSWER),
+    await postAnswer(ada, "not-a-project", runId, ANSWER),
+    await postAnswer(ada, projectId, newId<RunId>(), ANSWER),
+    await postAnswer(ada, otherProject, runId, ANSWER),
+  ];
+  for (const answer of answers) {
+    assert.deepEqual(
+      { statusCode: answer.statusCode, code: answerErrorCode(answer) },
+      { statusCode: 404, code: "not_found" },
+      answer.body,
+    );
+  }
+  assert.equal(await agentMessageCount(agentId), 0);
+});
+
+test("a malformed run ID or body is 400: no body, blank, too long, a carriage return, a control or format character; unknown keys are stripped", async (t) => {
+  const { ada, projectId, agentId, runId } = await answering(t, [4351, 4352]);
+  const malformedRun = await postAnswer(ada, projectId, "run", ANSWER);
+  assert.equal(malformedRun.statusCode, 400, malformedRun.body);
+  assert.equal(answerErrorCode(malformedRun), "bad_request");
+  const payloads: (object | undefined)[] = [
+    undefined,
+    {},
+    { body: "" },
+    { body: " \n\t " },
+    { body: "x".repeat(LIMITS.messageBody + 1) },
+    { body: "line\r\nline" },
+    { body: "bell\u0007" },
+    { body: "hidden\u202Eright-to-left" },
+    { body: 7 },
+  ];
+  for (const payload of payloads) {
+    const response = await postAnswer(ada, projectId, runId, payload);
+    assert.equal(response.statusCode, 400, JSON.stringify(payload));
+    assert.equal(answerErrorCode(response), "bad_request");
+  }
+  assert.equal(await agentMessageCount(agentId), 0);
+  // The largest body is taken; an author, an agent, or a seq in the body
+  // change nothing.
+  const largest = "x".repeat(LIMITS.messageBody);
+  const response = await postAnswer(ada, projectId, runId, {
+    body: largest,
+    author: { kind: "member", memberId: newId<MemberId>() },
+    agentId: newId<AgentId>(),
+    seq: 99,
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const { message } = PostRunAnswerResponseSchema.parse(response.json());
+  assert.deepEqual(message.author, { kind: "agent", agentId });
+  assert.equal(message.body, largest);
+  assert.equal(message.seq, 2);
+});
+
+test("a disabled agent and an archived project are 409 with conflict, and nothing is stored or sent", async (t) => {
+  const { ada, workspaceId, projectId, agentId, runId } = await answering(
+    t,
+    [4361, 4362],
+  );
+  const adaConnection = await connected(t, ada.app, ada.device);
+  await subscribed(adaConnection.client, workspaceId);
+  await drained(adaConnection.client);
+  await database()
+    .update(agents)
+    .set({ disabledAt: new Date() })
+    .where(eq(agents.id, agentId));
+  const disabled = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(disabled.statusCode, 409, disabled.body);
+  assert.equal(answerErrorCode(disabled), "conflict");
+  await database()
+    .update(agents)
+    .set({ disabledAt: null })
+    .where(eq(agents.id, agentId));
+  await database()
+    .update(projects)
+    .set({ archivedAt: new Date() })
+    .where(eq(projects.id, projectId));
+  const archived = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(archived.statusCode, 409, archived.body);
+  assert.equal(answerErrorCode(archived), "conflict");
+  assert.equal(await agentMessageCount(agentId), 0);
+  await quiet(adaConnection.client);
+});
+
+test("an answer whose commit fails stores nothing and sends no event, and the same request, once it commits, sends one", async (t) => {
+  const commits = failingCommits(database());
+  const { ada, bob, workspaceId, projectId, agentId, runId } = await answering(
+    t,
+    [4371, 4372],
+    { through: commits.database },
+  );
+  const bobConnection = await connected(t, bob.app, bob.device);
+  await subscribed(bobConnection.client, workspaceId);
+  await drained(bobConnection.client);
+
+  commits.failNextCommit();
+  const rolledBack = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(rolledBack.statusCode, 500, rolledBack.body);
+  assert.deepEqual(commits.failedCommits(), ["run-routes.ts"]);
+  assert.equal(await agentMessageCount(agentId), 0);
+  assert.equal(await answerOf(runId), null);
+  await quiet(bobConnection.client);
+
+  const response = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(response.statusCode, 200, response.body);
+  const { event } = await nextEvent(bobConnection.client);
+  assert.ok(event.type === "chat.message.created", event.type);
+  assert.deepEqual(event.payload.message.author, { kind: "agent", agentId });
   await quiet(bobConnection.client);
 });

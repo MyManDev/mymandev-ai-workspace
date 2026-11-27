@@ -292,6 +292,12 @@ export {
   MAX_UNFINISHED_RUNS_PER_AGENT,
 } from "./runs.ts";
 export {
+  postRunAnswer,
+  type PostRunAnswerInput,
+  type PostRunAnswerRefusal,
+  type PostRunAnswerResult,
+} from "./run-answers.ts";
+export {
   DatabaseError,
   toDatabaseError,
   withDatabaseErrors,

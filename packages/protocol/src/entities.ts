@@ -149,9 +149,12 @@ export type AgentRun = z.infer<typeof AgentRunSchema>;
 /**
  * Who wrote a chat message (#27): a person of the project's workspace, or an
  * agent of the project. A person is shown through their person row, also
- * after they were removed (ADR 0014, "People and roles"). Servers of M2 send
- * only `member`; a device shows an `agent` author as well, so that agent
- * messages need no new protocol version later.
+ * after they were removed (ADR 0014, "People and roles"). A person writes
+ * with `chat.message.send`; an agent writes only the answer of one of its
+ * runs, which its host device posts with `POST
+ * /projects/:projectId/runs/:runId/answer` (#30, a public contract change
+ * of 2026-11-26 waiting for the Project Manager's approval). A device shows
+ * both authors.
  */
 export const ChatMessageAuthorSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("member"), memberId: MemberIdSchema }),
