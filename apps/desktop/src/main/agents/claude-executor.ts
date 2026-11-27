@@ -73,11 +73,13 @@ import type {
 
 /**
  * Why the credential of a connection is not usable, a closed list. The
- * first five are the reasons of the key store's credential loader (the
+ * first seven are the reasons of the key store's credential loader (the
  * second slice of #30), which the executor passes on as the run's reason:
  *
- * - `not_signed_in`: no signed-in device, so no key can be opened.
  * - `invalid_connection`: the connection ID is not a lowercase UUIDv7.
+ * - `not_signed_in`: no signed-in device, so no key can be opened.
+ * - `not_listed`: the connection is not a known connection of this device.
+ * - `not_claude`: the connection is not a Claude connection.
  * - `credential_missing`: no usable API key is stored for the connection;
  *   the executor also gives it for an empty key.
  * - `model_missing`: no model of the closed list is stored with the key;
@@ -87,8 +89,10 @@ import type {
  *   answered something that is not a credential or a reason of this list.
  */
 export const CLAUDE_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
-  "not_signed_in",
   "invalid_connection",
+  "not_signed_in",
+  "not_listed",
+  "not_claude",
   "credential_missing",
   "model_missing",
   "unreadable",
@@ -113,10 +117,11 @@ export type ClaudeCredential =
  * with the key store (#357), which keeps the model next to the key (the
  * second slice of #30). It reads the key on demand, for the main process
  * only; nothing caches it. The loader of that slice,
- * `createClaudeCredentialLoader({ keys, deviceId })`, fits it as it is: it
- * takes the connection ID as a string and answers `{ ok: true, apiKey,
- * model }` or `{ ok: false, reason }` with one of its five reasons. A source
- * that rejects fails the run with `credential_unavailable`.
+ * `createClaudeCredentialLoader({ keys, deviceId, connectionKind })`, fits
+ * it as it is: it takes the connection ID as a string and answers `{ ok:
+ * true, apiKey, model }` or `{ ok: false, reason }` with one of its seven
+ * reasons. A source that rejects fails the run with
+ * `credential_unavailable`.
  */
 export type ClaudeCredentialSource = (
   providerConnectionId: ProviderConnectionId,

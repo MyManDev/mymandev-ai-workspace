@@ -989,6 +989,8 @@ test("a credential that is not usable fails the run without a request", async ()
       "invalid_connection",
     ],
     [async () => ({ ok: false, reason: "unreadable" }), "unreadable"],
+    [async () => ({ ok: false, reason: "not_listed" }), "not_listed"],
+    [async () => ({ ok: false, reason: "not_claude" }), "not_claude"],
     [
       async () => ({ ok: false, reason: "credential_unavailable" }),
       "credential_unavailable",
@@ -1259,7 +1261,7 @@ test("the API key reaches only the client factory: no request, tool call, record
 
 test("the credential loader of the key store fits the credential source as it is", () => {
   // The shape of `LoadClaudeCredential` of the second slice of #30
-  // (`provider-keys/credential.ts`): a string ID, and its five reasons.
+  // (`provider-keys/credential.ts`): a string ID, and its seven reasons.
   type LoaderResult =
     | {
         readonly ok: true;
@@ -1273,8 +1275,10 @@ test("the credential loader of the key store fits the credential source as it is
     | {
         readonly ok: false;
         readonly reason:
-          | "not_signed_in"
           | "invalid_connection"
+          | "not_signed_in"
+          | "not_listed"
+          | "not_claude"
           | "credential_missing"
           | "model_missing"
           | "unreadable";
