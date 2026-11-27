@@ -232,6 +232,10 @@ function harness(options: HarnessOptions = {}) {
       if (input.path === "missing.ts") {
         return { ok: false, code: "not_found" };
       }
+      if (input.path === "busy.ts") {
+        // A folder on the path changed too recently (#369).
+        return { ok: false, code: "path_refused", reason: "unsettled" };
+      }
       return {
         ok: true,
         result: {
@@ -475,6 +479,7 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
               toolUse("toolu_2", "read_file", { path: "missing.ts" }),
               toolUse("toolu_3", "list_directory", { path: ".", extra: 1 }),
               toolUse("toolu_4", "run_shell", { command: "ls" }),
+              toolUse("toolu_5", "read_file", { path: "busy.ts" }),
             ],
             "tool_use",
           )
@@ -484,6 +489,7 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
   expect(h.toolRuns).toEqual([
     { name: "read_file", path: "src/main.ts" },
     { name: "read_file", path: "missing.ts" },
+    { name: "read_file", path: "busy.ts" },
   ]);
   expect(h.requests).toHaveLength(2);
   const second = h.requests[1];
@@ -521,6 +527,15 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
         is_error: true,
         content: JSON.stringify({ refused: "unknown_tool" }),
       },
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_5",
+        is_error: true,
+        content: JSON.stringify({
+          refused: "path_refused",
+          reason: "unsettled",
+        }),
+      },
     ],
   });
   // The dispatcher checked repo.read for each known tool; the executor
@@ -532,12 +547,13 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
     "repo.read",
     "repo.read",
     "repo.read",
+    "repo.read",
     "provider.use",
   ]);
-  expect(h.records).toHaveLength(3);
+  expect(h.records).toHaveLength(4);
   expect(
     h.records.map((record) => (record as { result?: unknown }).result),
-  ).toEqual(["ok", "not_found", "invalid_input"]);
+  ).toEqual(["ok", "not_found", "invalid_input", "path_refused"]);
   expect(firstMessageTexts(h.requests[1])).toHaveLength(2);
 });
 
