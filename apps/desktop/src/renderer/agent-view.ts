@@ -425,12 +425,14 @@ export function formatAgentTime(
 export const MAX_AGENT_NAME_LENGTH = 64;
 
 /**
- * The most enabled agents of a project, and of new agents of an account in
+ * The most enabled agents of a project, of agents created in a project over
+ * its lifetime, disabled ones included, and of new agents of an account in
  * 24 hours (the protocol's `AGENT_COUNT_LIMITS`), for the sentences of
  * `agent_limit` and `rate_limited`; the tests check them against the
  * protocol.
  */
 export const MAX_ENABLED_AGENTS_PER_PROJECT = 20;
+export const MAX_AGENTS_PER_PROJECT = 500;
 export const MAX_NEW_AGENTS_PER_DAY = 20;
 
 /** The fixed texts of the form that creates an agent. */
@@ -479,7 +481,7 @@ export const AGENT_CREATE_REFUSAL_MESSAGES: Readonly<
     `This device sent many changes in a short time. Try again in ${wait}.`,
   rateLimited: (wait: string) =>
     `The server asked to wait. Try again in ${wait}. An account creates at most ${String(MAX_NEW_AGENTS_PER_DAY)} agents in 24 hours.`,
-  agent_limit: `This project already has as many agents as it allows, at most ${String(MAX_ENABLED_AGENTS_PER_PROJECT)} enabled ones. An agent's owner, or the workspace's owner or an admin, frees a place by disabling an agent.`,
+  agent_limit: `This project has reached one of its limits on agents: at most ${String(MAX_ENABLED_AGENTS_PER_PROJECT)} enabled agents at a time, and at most ${String(MAX_AGENTS_PER_PROJECT)} agents created in it over its lifetime, disabled ones included. Ask one of its enabled agents instead, or create the agent in another project.`,
   not_found:
     "The server does not know this project for your account. Check the list of projects.",
   conflict:

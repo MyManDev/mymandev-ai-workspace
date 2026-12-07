@@ -606,7 +606,7 @@ test("each result of a creation has its own sentence, with the wait of a wait", 
       retryAfterMs: null,
     }),
   ).toBe(
-    "The agent could not be created. This project already has as many agents as it allows, at most 20 enabled ones. An agent's owner, or the workspace's owner or an admin, frees a place by disabling an agent.",
+    "The agent could not be created. This project has reached one of its limits on agents: at most 20 enabled agents at a time, and at most 500 agents created in it over its lifetime, disabled ones included. Ask one of its enabled agents instead, or create the agent in another project.",
   );
 });
 

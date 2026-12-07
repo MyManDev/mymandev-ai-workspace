@@ -24,6 +24,7 @@ import {
   agentNamePrompt,
   agentNameToSend,
   MAX_AGENT_NAME_LENGTH,
+  MAX_AGENTS_PER_PROJECT,
   MAX_ENABLED_AGENTS_PER_PROJECT,
   MAX_NEW_AGENTS_PER_DAY,
   RUN_CANCEL_MESSAGES,
@@ -62,6 +63,7 @@ test("the agent panel's form counts an agent's name and its limits as the protoc
   expect(MAX_ENABLED_AGENTS_PER_PROJECT).toBe(
     AGENT_COUNT_LIMITS.enabledPerProject,
   );
+  expect(MAX_AGENTS_PER_PROJECT).toBe(AGENT_COUNT_LIMITS.perProject);
   expect(MAX_NEW_AGENTS_PER_DAY).toBe(AGENT_COUNT_LIMITS.perDay);
   for (const text of [
     "Reviewer",
