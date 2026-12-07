@@ -151,8 +151,9 @@ function isOwnAnswer(
     agent.name === sent.name &&
     // A null own person matches no owner.
     agent.ownerMemberId === sent.ownMemberId &&
-    // A server before #342 sends no host device; any other device is
-    // another request's agent.
+    // A server between #325 and #344 (#342) sends no host device; any
+    // other device is another request's agent. Remove the exception once
+    // no server of that range can answer (see the README).
     (agent.hostDeviceId === undefined ||
       agent.hostDeviceId === (sent.deviceId as DeviceId))
   );
