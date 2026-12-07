@@ -13,6 +13,8 @@ import {
   CreateProjectResponseSchema,
   CreateRunRequestSchema,
   CreateRunResponseSchema,
+  PostRunAnswerRequestSchema,
+  PostRunAnswerResponseSchema,
   CreateWorkspaceRequestSchema,
   CreateWorkspaceResponseSchema,
   DefineMemberRequestSchema,
@@ -76,6 +78,7 @@ const AGENT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819341";
 const GRANT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819351";
 const CONNECTION_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819361";
 const MESSAGE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819371";
+const RUN_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819381";
 /** The body of a run creation (#35). */
 const RUN = {
   agentId: AGENT_ID,
@@ -85,6 +88,7 @@ const RUN = {
 const OF_AGENT = { agentId: AGENT_ID };
 const OF_GRANT = { agentId: AGENT_ID, grantId: GRANT_ID };
 const IN_PROJECT = { projectId: PROJECT_ID };
+const OF_RUN = { projectId: PROJECT_ID, runId: RUN_ID };
 const OF_REPOSITORY = { projectId: PROJECT_ID, repositoryId: REPOSITORY_ID };
 /** An invitation code of the protocol's format, as a person pastes it. */
 const CODE = `mmdi_${"Q7x-_9kPz2".repeat(4)}Lmw`;
@@ -336,6 +340,14 @@ const ACTIONS: [
       inputMessageId: MESSAGE_ID,
     },
   ],
+  [
+    "postRunAnswer",
+    OF_RUN,
+    // The answer of a run (#30): its text only, with its line breaks.
+    { body: "The build fails in\n\tsrc/main.ts." },
+    `/projects/${PROJECT_ID}/runs/${RUN_ID}/answer`,
+    { body: "The build fails in\n\tsrc/main.ts." },
+  ],
 ];
 
 /** The `:name` parameters of a route path, in order. */
@@ -345,7 +357,7 @@ function pathParams(path: string): string[] {
   );
 }
 
-test("the allowlist holds exactly the 31 POST writes of the screens, the repositories, the grants, the provider connections, and the run creation, frozen, each the protocol's route with its path parameters", () => {
+test("the allowlist holds exactly the 32 POST writes of the screens, the repositories, the grants, the provider connections, the run creation, and the run answer, frozen, each the protocol's route with its path parameters", () => {
   expect(Object.keys(WORKSPACE_ACTIONS)).toEqual(ACTIONS.map(([name]) => name));
   expect(Object.isFrozen(WORKSPACE_ACTIONS)).toBe(true);
   for (const [name, entry] of Object.entries(WORKSPACE_ACTIONS)) {
@@ -363,8 +375,8 @@ test("the allowlist holds exactly the 31 POST writes of the screens, the reposit
             : name === "registerProviderConnection" ||
                 name === "removeProviderConnection"
               ? PROVIDER_CONNECTION_ROUTES[name]
-              : name === "createRun"
-                ? RUN_ROUTES.createRun
+              : name === "createRun" || name === "postRunAnswer"
+                ? RUN_ROUTES[name]
                 : MEMBERSHIP_ROUTES[name as keyof typeof MEMBERSHIP_ROUTES];
     expect(entry.route, name).toBe(protocol);
   }
@@ -467,6 +479,7 @@ test("each write's request and answer schemas are the protocol's", () => {
     ],
     removeProviderConnection: [null, "empty"],
     createRun: [CreateRunRequestSchema, CreateRunResponseSchema],
+    postRunAnswer: [PostRunAnswerRequestSchema, PostRunAnswerResponseSchema],
   };
   expect(Object.keys(WORKSPACE_ACTIONS).sort()).toEqual(
     Object.keys(schemas).sort(),
@@ -739,6 +752,23 @@ test("a name off the allowlist, a missing, extra, or invalid path parameter, or 
     ["createRun", IN_PROJECT, { ...RUN, text: "Fix the build" }],
     ["createRun", IN_PROJECT, { ...RUN, state: "running" }],
     ["createRun", IN_PROJECT, { ...RUN, idempotencyKey: MESSAGE_ID }],
+    // The answer of a run (#30): its text only, within the chat's rules,
+    // and no author, run, or state beside it.
+    ["postRunAnswer", IN_PROJECT, { body: "Done." }],
+    ["postRunAnswer", { runId: RUN_ID }, { body: "Done." }],
+    [
+      "postRunAnswer",
+      { ...OF_RUN, runId: RUN_ID.toUpperCase() },
+      { body: "Done." },
+    ],
+    ["postRunAnswer", OF_RUN, undefined],
+    ["postRunAnswer", OF_RUN, {}],
+    ["postRunAnswer", OF_RUN, { body: "" }],
+    ["postRunAnswer", OF_RUN, { body: "   " }],
+    ["postRunAnswer", OF_RUN, { body: "a\r\nb" }],
+    ["postRunAnswer", OF_RUN, { body: "a\u202eb" }],
+    ["postRunAnswer", OF_RUN, { body: "x".repeat(16_001) }],
+    ["postRunAnswer", OF_RUN, { body: "Done.", agentId: AGENT_ID }],
   ];
   for (const [name, params, body] of refused) {
     expect(
@@ -915,6 +945,7 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     revokeGrant: GRANT_ROUTE_ERRORS.revokeGrant,
     ...PROVIDER_CONNECTION_ROUTE_ERRORS,
     createRun: RUN_ROUTE_ERRORS.createRun,
+    postRunAnswer: RUN_ROUTE_ERRORS.postRunAnswer,
   };
   for (const name of Object.keys(WORKSPACE_ACTIONS)) {
     expect(routeErrors[name], name).toBeDefined();

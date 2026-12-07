@@ -12,7 +12,7 @@ import {
 import { AUTH_ROUTES, routePath } from "./auth-api.ts";
 import { CHAT_ROUTE_ERRORS, CHAT_ROUTES } from "./chat-api.ts";
 import { decodeClientEvent } from "./decode.ts";
-import { AgentRunSchema } from "./entities.ts";
+import { AgentRunSchema, ChatMessageSchema } from "./entities.ts";
 import {
   AgentRunStateChangedPayloadSchema,
   isApproverEventType,
@@ -28,12 +28,15 @@ import {
   API_ERROR_CODES,
   API_ERROR_STATUS,
   type ApiErrorCode,
+  LIMITS,
   RUN_STATES,
 } from "./model.ts";
 import { PROJECT_ROUTE_ERRORS, PROJECT_ROUTES } from "./project-api.ts";
 import {
   CreateRunRequestSchema,
   CreateRunResponseSchema,
+  PostRunAnswerRequestSchema,
+  PostRunAnswerResponseSchema,
   RUN_ROUTE_ERRORS,
   RUN_ROUTES,
 } from "./run-api.ts";
@@ -119,26 +122,44 @@ function without(value: Json, key: string): Json {
   return copy;
 }
 
-test("the run route is fixed, frozen, and creates a run in a project", () => {
+test("the run routes are fixed, frozen, create a run in a project, and post a run's answer", () => {
   assert.deepEqual(
     Object.values(RUN_ROUTES).map((route) => `${route.method} ${route.path}`),
-    ["POST /projects/:projectId/runs"],
+    [
+      "POST /projects/:projectId/runs",
+      "POST /projects/:projectId/runs/:runId/answer",
+    ],
   );
   assert.equal(Object.isFrozen(RUN_ROUTES), true);
   for (const [name, route] of Object.entries(RUN_ROUTES)) {
     assert.equal(Object.isFrozen(route), true, name);
     assert.equal(route.path.includes("?"), false, `${name}: query`);
+    const run: Record<string, string> = route.path.includes(":runId")
+      ? { runId: RUN_ID }
+      : {};
     assert.equal(
-      routePath(route.path, { projectId: PROJECT_ID }),
-      route.path.replace(":projectId", PROJECT_ID),
+      routePath(route.path, { projectId: PROJECT_ID, ...run }),
+      route.path.replace(":projectId", PROJECT_ID).replace(":runId", RUN_ID),
       name,
     );
     assert.throws(
-      () => routePath(route.path, { projectId: PROJECT_ID.toUpperCase() }),
+      () =>
+        routePath(route.path, {
+          projectId: PROJECT_ID.toUpperCase(),
+          ...run,
+        }),
       TypeError,
       name,
     );
   }
+  assert.throws(
+    () =>
+      routePath(RUN_ROUTES.postRunAnswer.path, {
+        projectId: PROJECT_ID,
+        runId: "run",
+      }),
+    TypeError,
+  );
   // The creation shares its path with the run list and differs by method.
   assert.equal(RUN_ROUTES.createRun.path, AGENT_ROUTES.listRuns.path);
   assert.notEqual(RUN_ROUTES.createRun.method, AGENT_ROUTES.listRuns.method);
@@ -191,6 +212,16 @@ test("a run creation answers the common codes, not_found, forbidden, conflict, a
       .map(([name]) => name);
   assert.deepEqual(holders("run_limit"), ["createRun"]);
   assert.deepEqual(holders("run_daily_limit"), ["createRun"]);
+});
+
+test("a run's answer answers the common codes, not_found, forbidden, and conflict, and no limit of a creation", () => {
+  assert.deepEqual(RUN_ROUTE_ERRORS.postRunAnswer, [
+    ...COMMON_CODES,
+    "not_found",
+    "forbidden",
+    "conflict",
+  ]);
+  assert.equal(Object.isFrozen(RUN_ROUTE_ERRORS.postRunAnswer), true);
 });
 
 test("run_limit is a 409 without a wait, and run_daily_limit a 429", () => {
@@ -591,10 +622,87 @@ test("the event for a new run goes to every member of the workspace, as the audi
   );
 });
 
+/** A run's answer as the server stores it: a message of the run's agent. */
+function answerMessage(fields: Json = {}): Json {
+  return {
+    id: MESSAGE_ID,
+    projectId: PROJECT_ID,
+    seq: 2,
+    author: { kind: "agent", agentId: AGENT_ID },
+    body: "The build uses Vite.\n\tIt runs in CI.",
+    createdAt: LATER,
+    ...fields,
+  };
+}
+
+test("a run's answer is the text of a chat message: from 1 to the limit of a message, lines and tabs allowed, nothing else of the author or the run", () => {
+  assert.deepEqual(
+    PostRunAnswerRequestSchema.parse({ body: "Done.\n\tAll tests pass." }),
+    { body: "Done.\n\tAll tests pass." },
+  );
+  const largest = "x".repeat(LIMITS.messageBody);
+  assert.equal(
+    PostRunAnswerRequestSchema.parse({ body: largest }).body,
+    largest,
+  );
+  // Unknown keys are stripped: the author and the run come from the path
+  // and the server, never from the body.
+  assert.deepEqual(
+    PostRunAnswerRequestSchema.parse({
+      body: "Done.",
+      author: { kind: "member", memberId: USER_ID },
+      agentId: OTHER_AGENT_ID,
+      runId: OTHER_RUN_ID,
+    }),
+    { body: "Done." },
+  );
+  for (const body of [
+    undefined,
+    "",
+    " \n\t ",
+    "x".repeat(LIMITS.messageBody + 1),
+    "line\r\nline",
+    "bell\u0007",
+    "hidden\u202Eright-to-left",
+    "\u2028",
+    7,
+  ]) {
+    assert.equal(
+      PostRunAnswerRequestSchema.safeParse({ body }).success,
+      false,
+      JSON.stringify(body),
+    );
+  }
+});
+
+test("the answer of a run's answer is the stored message, and only a message of an agent", () => {
+  const parsed = PostRunAnswerResponseSchema.parse({
+    message: answerMessage(),
+  });
+  assert.deepEqual(parsed.message, ChatMessageSchema.parse(answerMessage()));
+  assert.equal(
+    PostRunAnswerResponseSchema.safeParse({
+      message: answerMessage({
+        author: { kind: "member", memberId: USER_ID },
+      }),
+    }).success,
+    false,
+  );
+  assert.equal(PostRunAnswerResponseSchema.safeParse({}).success, false);
+  assert.equal(
+    PostRunAnswerResponseSchema.safeParse({
+      message: answerMessage({ body: "" }),
+    }).success,
+    false,
+  );
+});
+
 test("the run schemas export to JSON Schema for documentation", () => {
   for (const schema of [
     CreateRunRequestSchema,
     CreateRunResponseSchema,
+    PostRunAnswerRequestSchema,
+    PostRunAnswerResponseSchema,
     AgentRunListItemSchema,
     AgentRunStateChangedPayloadSchema,
   ]) {
