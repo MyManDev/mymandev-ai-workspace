@@ -387,7 +387,7 @@ export const WORKSPACE_ACTIONS = Object.freeze({
   /**
    * Posts the answer of a running run of this device's agent to the
    * project's chat as the agent's message (#30; a public contract change
-   * that waits for the Project Manager's approval). Only the executor of
+   * approved by the Project Manager on 2026-11-27). Only the executor of
    * the run sends it, through `createRunAnswerPoster`
    * (`agents/run-answer.ts`), once: a second answer of a run is refused
    * with `conflict`, so it is never sent again on its own.

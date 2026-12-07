@@ -153,7 +153,7 @@ export type AgentRun = z.infer<typeof AgentRunSchema>;
  * with `chat.message.send`; an agent writes only the answer of one of its
  * runs, which its host device posts with `POST
  * /projects/:projectId/runs/:runId/answer` (#30, a public contract change
- * of 2026-11-26 waiting for the Project Manager's approval). A device shows
+ * of 2026-11-26, approved by the Project Manager on 2026-11-27). A device shows
  * both authors.
  */
 export const ChatMessageAuthorSchema = z.discriminatedUnion("kind", [

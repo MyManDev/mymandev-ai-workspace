@@ -580,7 +580,7 @@ An agent is created with `POST /projects/:projectId/agents` since #294 (see "Age
 
 ## Run answers
 
-**Public contract change of 2026-11-26 (#30), waiting for the Project Manager's approval.** The Project Manager decided on 2026-11-26 that a run's final answer is written to the project's chat as the agent's message, and, on the evening of 2026-11-26, that a small route is added for it when the API has none. Until the approval, this section and the route are a proposal: nothing else of the protocol changes.
+**Public contract change of 2026-11-26 (#30), approved by the Project Manager on 2026-11-27.** The Project Manager decided on 2026-11-26 that a run's final answer is written to the project's chat as the agent's message, and, on the evening of 2026-11-26, that a small route is added for it when the API has none. Nothing else of the protocol changes.
 
 The route (`RUN_ROUTES`, `RUN_ROUTE_ERRORS`):
 

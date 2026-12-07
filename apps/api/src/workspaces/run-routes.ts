@@ -231,7 +231,7 @@ export function registerRunRoutes(
 
   /**
    * The answer of a run (#30; Project Manager decision of 2026-11-26, a
-   * public contract change waiting for the Project Manager's approval).
+   * public contract change approved by the Project Manager on 2026-11-27).
    * Registered on the same scope as the creation, so a non-member, a removed
    * member, and an unknown, foreign, or malformed project ID get the same
    * `404` before the path and the body are validated; a malformed run ID

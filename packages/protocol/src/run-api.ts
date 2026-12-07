@@ -65,7 +65,7 @@ export const RUN_ROUTES = Object.freeze({
   /**
    * Posts the answer of a running run to the project's chat as a message of
    * the run's agent (#30; Project Manager decision of 2026-11-26, a public
-   * contract change waiting for the Project Manager's approval), and
+   * contract change approved by the Project Manager on 2026-11-27), and
    * answers `200` with the stored message. Only the account that owns the
    * run's agent, as an active member of the project's workspace, only from
    * the agent's host device, only while the run is `running`, and once per

@@ -22,7 +22,7 @@ import {
 } from "./schema/index.ts";
 
 // The answer of a run (#30; Project Manager decision of 2026-11-26, a public
-// contract change waiting for the Project Manager's approval): the host
+// contract change approved by the Project Manager on 2026-11-27): the host
 // device of a run's agent posts the run's answer to the project's chat as a
 // message of the agent, once, while the run is `running`.
 //

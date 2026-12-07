@@ -995,7 +995,7 @@ test("a creation whose commit fails stores no run and sends no event, and the sa
 });
 
 // The answer of a run (#30; Project Manager decision of 2026-11-26, a
-// public contract change waiting for the Project Manager's approval).
+// public contract change approved by the Project Manager on 2026-11-27).
 
 /** Ada's team with a run of Ada's agent that her host device started. */
 async function answering(
