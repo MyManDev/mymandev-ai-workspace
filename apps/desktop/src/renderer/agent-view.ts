@@ -103,12 +103,15 @@ const AI_PROVIDERS = "on the Account screen under AI providers";
  * supervisor's own codes (`HOST_RUN_REASONS`), the codes of a run context
  * that could not be built (`RUN_CONTEXT_FAILURES`), and the codes of the
  * provider executors, of the credential of their connection, of the
- * provider's answers, and of posting the answer to the chat. Each says what
+ * provider's answers, and of posting the answer to the chat. Only codes
+ * that end a run are here: a refusal that goes back to the AI during a
+ * run, such as `tool_call_limit`, is never a run's reason. Each says what
  * happened and what a person can do. Every member of the workspace reads
  * them, so each one names the device that hosts the agent as "the agent's
  * device". The renderer cannot import the main process's lists, so the
  * codes are written out here; `run-reason-texts.test.ts` checks the main
- * process's lists against them. A code that is not here shows as it is.
+ * process's lists against them both ways, so that a missing and a stale
+ * code fail. A code that is not here shows as it is.
  */
 export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
   Object.freeze({
@@ -166,10 +169,6 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Stopped because the run reached its limit of AI tokens. Ask a narrower question, or split the work into several requests.",
     output_limit:
       "Stopped because the AI's answer was longer than one run allows. Ask for a shorter answer.",
-    tool_call_limit:
-      "Stopped because the agent used the most tools that one run allows. Ask a narrower question, or split the work into several requests.",
-    tool_output_limit:
-      "Stopped because a tool's result was larger than one run allows. Ask about a smaller part of the repository.",
     provider_refused:
       "The AI declined the request. Rephrase the request, then ask again.",
     provider_answer_invalid:
@@ -201,12 +200,10 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     provider_failed:
       "Failed because of an error at the AI provider. Ask again later.",
     // Posting the answer to the chat.
-    answer_failed:
-      "The agent finished, but its answer could not be posted to the chat. Ask again.",
     answer_refused:
       "The agent finished, but the server refused its answer to the chat, for example because the run had already ended. Ask again if the answer is missing.",
     answer_unavailable:
-      "The agent finished, but its answer could not be posted to the chat because the server could not be reached. Ask again.",
+      "The agent finished, but its answer could not be sent to the server (the agent's device was offline, signed out, or sending too many changes). Ask again.",
     answer_unknown:
       "The agent finished, but it is not known whether its answer reached the chat. Check the chat, and ask again if the answer is missing.",
     answer_invalid:
