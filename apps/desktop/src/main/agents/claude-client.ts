@@ -61,11 +61,32 @@ export type ClaudeFetch = NonNullable<
 
 export interface AnthropicClientFactoryOptions {
   /**
-   * The `fetch` that the SDK uses, for example Electron's `net.fetch`, so
-   * that the system's proxy applies. Without it, the SDK uses the global
-   * `fetch`.
+   * The `fetch` that the SDK uses, for example Electron's `net.fetch`
+   * through `claudeFetchFrom`, so that the system's proxy applies. Without
+   * it, the SDK uses the global `fetch`.
    */
   readonly fetch?: ClaudeFetch;
+}
+
+/**
+ * A `fetch` that takes its resource as text or a `Request` only, such as
+ * Electron's `net.fetch`, whose type does not take a `URL`.
+ */
+export type TextResourceFetch = (
+  input: string | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+/**
+ * The SDK's `fetch` from `fetch`: a `URL` goes to it as its `href`, every
+ * other resource and `init` as they are. The SDK builds each request's URL
+ * as text, so this changes the type only.
+ */
+export function claudeFetchFrom(
+  fetch: TextResourceFetch,
+): NonNullable<ClaudeFetch> {
+  return (input, init) =>
+    fetch(input instanceof URL ? input.href : input, init);
 }
 
 /**

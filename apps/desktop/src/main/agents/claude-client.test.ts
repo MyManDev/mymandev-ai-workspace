@@ -16,8 +16,10 @@ import {
   ANTHROPIC_API_ORIGIN,
   CLAUDE_FAILURES,
   claudeFailureOf,
+  claudeFetchFrom,
   createAnthropicClientFactory,
   type ClaudeFetch,
+  type TextResourceFetch,
 } from "./claude-client.ts";
 import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
 
@@ -390,4 +392,47 @@ test("the real client starts no span and sends no trace header, also with OpenTe
   } finally {
     telemetry.unregister();
   }
+});
+
+test("claudeFetchFrom passes a URL as its href, and every other resource and the request's options as they are", async () => {
+  const calls: { input: string | Request; init: RequestInit | undefined }[] =
+    [];
+  const textFetch: TextResourceFetch = async (input, init) => {
+    calls.push({ input, init });
+    return new Response("{}");
+  };
+  const fetch = claudeFetchFrom(textFetch);
+  const init: RequestInit = { method: "POST", body: "{}" };
+  const request = new Request(`${ANTHROPIC_API_ORIGIN}/v1/models`);
+  await fetch(new URL(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`), init);
+  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`, init);
+  await fetch(request);
+  expect(calls).toHaveLength(3);
+  expect(calls[0]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`);
+  expect(calls[0]?.init).toBe(init);
+  expect(calls[1]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages`);
+  expect(calls[1]?.init).toBe(init);
+  expect(calls[2]?.input).toBe(request);
+  expect(calls[2]?.init).toBeUndefined();
+});
+
+test("a client built with claudeFetchFrom sends each request through the given fetch to Anthropic's API with the run's key", async () => {
+  const { fetch: recording, requests } = recordingFetch();
+  const inputs: unknown[] = [];
+  const textFetch: TextResourceFetch = (input, init) => {
+    inputs.push(input);
+    return recording(input, init);
+  };
+  const client = createAnthropicClientFactory({
+    fetch: claudeFetchFrom(textFetch),
+  })(API_KEY);
+  await expect(
+    client.create(PARAMS, { signal: new AbortController().signal }),
+  ).resolves.toMatchObject({ id: MESSAGE.id });
+  expect(inputs).toHaveLength(1);
+  expect(typeof inputs[0]).toBe("string");
+  expect(
+    requests[0]?.url.startsWith(`${ANTHROPIC_API_ORIGIN}/v1/messages`),
+  ).toBe(true);
+  expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
 });
