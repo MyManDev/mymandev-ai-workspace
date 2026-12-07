@@ -10,9 +10,16 @@
 // the environment set in code, so that no environment variable of this
 // machine moves the key to another host, logs a request, or traces one:
 // the base URL is Anthropic's own, logging is off with a logger that
-// writes nothing, and OpenTelemetry is off. A failure is mapped to a code
-// of `CLAUDE_FAILURES` (`claudeFailureOf`); the SDK's error, whose message
-// is the provider's text, never leaves this module.
+// writes nothing, and OpenTelemetry is off. The SDK merges the headers of
+// `ANTHROPIC_CUSTOM_HEADERS` into every request, after the credential's,
+// and has no option that turns that off; the client's own `defaultHeaders`
+// win over them, so the credential headers are set there
+// (`credentialHeaders`), and an environment variable cannot replace the
+// run's key with another credential. Its other headers still go with the
+// request, which goes to Anthropic's API with the run's key all the same.
+// A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
+// the SDK's error, whose message is the provider's text, never leaves this
+// module.
 import Anthropic from "@anthropic-ai/sdk";
 
 /** Anthropic's API, set in code so that `ANTHROPIC_BASE_URL` is never read. */
@@ -61,6 +68,17 @@ export interface AnthropicClientFactoryOptions {
   readonly fetch?: ClaudeFetch;
 }
 
+/**
+ * The credential headers of a run's client: the run's key as the bearer
+ * credential, as the SDK sends it, and no `X-Api-Key`. As the client's
+ * `defaultHeaders` they win over the headers of `ANTHROPIC_CUSTOM_HEADERS`,
+ * whatever their case, which the SDK would otherwise send after the key's
+ * own header.
+ */
+function credentialHeaders(apiKey: string): Record<string, string | null> {
+  return { Authorization: `Bearer ${apiKey}`, "X-Api-Key": null };
+}
+
 const SILENT_LOGGER = Object.freeze({
   error: () => undefined,
   warn: () => undefined,
@@ -86,6 +104,7 @@ export function createAnthropicClientFactory(
       logLevel: "off",
       logger: SILENT_LOGGER,
       openTelemetry: false,
+      defaultHeaders: credentialHeaders(apiKey),
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     });
     return Object.freeze({

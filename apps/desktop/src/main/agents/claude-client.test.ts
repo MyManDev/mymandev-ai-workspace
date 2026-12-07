@@ -1,4 +1,16 @@
 import Anthropic, { type APIError } from "@anthropic-ai/sdk";
+// The SDK's own dependency, the API through which it traces: the tests
+// register a tracer, a propagator, and an active span with it.
+import {
+  context,
+  type ContextManager,
+  propagation,
+  ROOT_CONTEXT,
+  type SpanContext,
+  type TextMapPropagator,
+  trace,
+  type Tracer,
+} from "@opentelemetry/api";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   ANTHROPIC_API_ORIGIN,
@@ -34,6 +46,10 @@ const ENVIRONMENT = [
   "ANTHROPIC_LOG",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_OPEN_TELEMETRY",
+  "ANTHROPIC_OPEN_TELEMETRY_PROPAGATION",
+  "ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE",
 ] as const;
 const saved = new Map<string, string | undefined>(
   ENVIRONMENT.map((name) => [name, process.env[name]]),
@@ -227,4 +243,151 @@ test("the real client maps a refused key to provider_auth_failed without retryin
   );
   expect(calls).toBe(1);
   expect(claudeFailureOf(error, signal)).toBe("provider_auth_failed");
+});
+
+/** A `fetch` that answers `MESSAGE` and keeps each request's URL and headers. */
+function recordingFetch() {
+  const requests: { url: string; headers: Headers }[] = [];
+  const fetch: ClaudeFetch = async (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const headers = new Headers(
+      input instanceof Request ? input.headers : undefined,
+    );
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    requests.push({ url, headers });
+    return new Response(JSON.stringify(MESSAGE), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { fetch, requests };
+}
+
+test("ANTHROPIC_CUSTOM_HEADERS cannot replace the run's key with another credential", async () => {
+  process.env.ANTHROPIC_CUSTOM_HEADERS = [
+    "authorization: Bearer token-from-the-environment",
+    "X-Api-Key: key-from-the-environment",
+    "X-Extra: kept",
+  ].join("\n");
+  const { fetch, requests } = recordingFetch();
+  const client = createAnthropicClientFactory({ fetch })(API_KEY);
+  await client.create(PARAMS, { signal: new AbortController().signal });
+  expect(requests).toHaveLength(1);
+  const [request] = requests;
+  expect(request?.url.startsWith(`${ANTHROPIC_API_ORIGIN}/v1/messages`)).toBe(
+    true,
+  );
+  expect(request?.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
+  expect(request?.headers.get("x-api-key")).toBeNull();
+  // Another header of the variable still goes with the request.
+  expect(request?.headers.get("x-extra")).toBe("kept");
+});
+
+const SDK_SPAN: SpanContext = Object.freeze({
+  traceId: "0af7651916cd43dd8448eb211c80319c",
+  spanId: "b7ad6b7169203331",
+  traceFlags: 1,
+});
+const APPLICATION_SPAN: SpanContext = Object.freeze({
+  traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
+  spanId: "00f067aa0ba902b7",
+  traceFlags: 1,
+});
+
+/**
+ * Registers a tracer that records the spans it starts, a propagator that
+ * writes `traceparent` for the span of a context, and a context manager
+ * whose active context holds an application's span, as an application
+ * with OpenTelemetry would; `unregister` removes them.
+ */
+function registerTelemetry() {
+  const spans: string[] = [];
+  const tracer = {
+    startSpan: (name: string) => {
+      spans.push(name);
+      return trace.wrapSpanContext(SDK_SPAN);
+    },
+  } as unknown as Tracer;
+  const propagator: TextMapPropagator = {
+    inject: (carrierContext, carrier, setter) => {
+      const span = trace.getSpan(carrierContext)?.spanContext();
+      if (span !== undefined) {
+        setter.set(
+          carrier,
+          "traceparent",
+          `00-${span.traceId}-${span.spanId}-01`,
+        );
+      }
+    },
+    extract: (carrierContext) => carrierContext,
+    fields: () => ["traceparent"],
+  };
+  const active = trace.setSpan(
+    ROOT_CONTEXT,
+    trace.wrapSpanContext(APPLICATION_SPAN),
+  );
+  const manager: ContextManager = {
+    active: () => active,
+    with: (_context, fn, thisArg, ...args) => fn.call(thisArg, ...args),
+    bind: (_context, target) => target,
+    enable() {
+      return this;
+    },
+    disable() {
+      return this;
+    },
+  };
+  expect(trace.setGlobalTracerProvider({ getTracer: () => tracer })).toBe(true);
+  expect(propagation.setGlobalPropagator(propagator)).toBe(true);
+  expect(context.setGlobalContextManager(manager)).toBe(true);
+  return {
+    spans,
+    unregister: () => {
+      trace.disable();
+      propagation.disable();
+      context.disable();
+    },
+  };
+}
+
+test("the real client starts no span and sends no trace header, also with OpenTelemetry's environment variables, a tracer, and an active span registered", async () => {
+  process.env.ANTHROPIC_OPEN_TELEMETRY = "true";
+  process.env.ANTHROPIC_OPEN_TELEMETRY_PROPAGATION = "true";
+  process.env.ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE = "content";
+  const telemetry = registerTelemetry();
+  try {
+    const signal = new AbortController().signal;
+    // The check of the test itself: a client of the SDK without the
+    // option traces the request and sends the header.
+    const traced = recordingFetch();
+    const sdkClient = new Anthropic({
+      apiKey: API_KEY,
+      baseURL: ANTHROPIC_API_ORIGIN,
+      maxRetries: 0,
+      fetch: traced.fetch,
+    });
+    await sdkClient.messages.create(PARAMS, { signal });
+    expect(telemetry.spans).not.toEqual([]);
+    expect(traced.requests[0]?.headers.get("traceparent")).toBe(
+      `00-${SDK_SPAN.traceId}-${SDK_SPAN.spanId}-01`,
+    );
+
+    telemetry.spans.length = 0;
+    const { fetch, requests } = recordingFetch();
+    const client = createAnthropicClientFactory({ fetch })(API_KEY);
+    await client.create(PARAMS, { signal });
+    expect(requests).toHaveLength(1);
+    expect(telemetry.spans).toEqual([]);
+    expect(requests[0]?.headers.get("traceparent")).toBeNull();
+    expect(requests[0]?.headers.get("tracestate")).toBeNull();
+  } finally {
+    telemetry.unregister();
+  }
 });
