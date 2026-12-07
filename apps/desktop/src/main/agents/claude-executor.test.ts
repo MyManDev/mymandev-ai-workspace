@@ -6,7 +6,7 @@ import type {
   RepositoryId,
   WorkspaceId,
 } from "@mymandev/protocol";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, assert, expect, test, vi } from "vitest";
 import * as z from "zod";
 import type {
   EnforcementDenialReason,
@@ -21,6 +21,8 @@ import {
 import type { ClaudeClientFactory } from "./claude-client.ts";
 import {
   CLAUDE_CREDENTIAL_SOURCE_FAILURES,
+  CLAUDE_ESTIMATE_BYTES_PER_TOKEN,
+  CLAUDE_ESTIMATE_OVERHEAD_TOKENS,
   CLAUDE_RUN_FAILURES,
   CLAUDE_RUN_LIMITS,
   CLAUDE_SYSTEM_PROMPT,
@@ -28,6 +30,7 @@ import {
   type ClaudeCredential,
   type ClaudeCredentialSource,
   type ClaudeRunLimits,
+  estimateRequestTokens,
 } from "./claude-executor.ts";
 import {
   RUN_ANSWER_CUT_NOTE,
@@ -583,24 +586,26 @@ test("a tool call that the enforcement point denies runs nothing and is answered
   ]);
 });
 
-test("a denial of the recheck of repo.read leaves the file list out of that request and every later one, with the thinking blocks", async () => {
+test("a denial of the recheck of repo.read without a tool result that holds content leaves the file list out of that request and every later one, with the thinking blocks, and the run goes on", async () => {
   const h = harness({
     // The first recheck allows; the second (before the second request)
     // denies; the tool's own check in between allows.
     deny: (request, count) =>
       request.capability === "repo.read" && count === 3 ? "no_grant" : null,
+    // Each tool answers without content: a file that does not exist, and a
+    // path whose folder changed too recently.
     reply: (index) =>
       index === 0
         ? answer(
             [
               thinking(),
-              toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+              toolUse("toolu_1", "read_file", { path: "missing.ts" }),
             ],
             "tool_use",
           )
         : index === 1
           ? answer(
-              [toolUse("toolu_2", "read_file", { path: "README.md" })],
+              [toolUse("toolu_2", "read_file", { path: "busy.ts" })],
               "tool_use",
             )
           : FINAL,
@@ -630,6 +635,109 @@ test("a denial of the recheck of repo.read leaves the file list out of that requ
     "repo.read",
     "provider.use",
   ]);
+});
+
+test("a denial of the recheck after a read tool gave content fails the run with repository_revoked, and nothing is sent again", async () => {
+  for (const use of [
+    toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+    toolUse("toolu_1", "list_directory", { path: "src" }),
+  ]) {
+    const h = harness({
+      // The first recheck and the tool's check allow; the recheck before
+      // the second request denies.
+      deny: (request, count) =>
+        request.capability === "repo.read" && count === 3 ? "no_grant" : null,
+      reply: (index) => (index === 0 ? answer([use], "tool_use") : FINAL),
+    });
+    await expect(h.start()).resolves.toEqual({
+      outcome: "failed",
+      reason: "repository_revoked",
+    });
+    expect(h.toolRuns).toHaveLength(1);
+    // The content went to no request: the only one was sent before it was
+    // read.
+    expect(h.requests).toHaveLength(1);
+    expect(JSON.stringify(h.requests)).not.toContain("export {}");
+    expect(JSON.stringify(h.requests)).not.toContain('main.ts\\"');
+    expect(h.posts).toEqual([]);
+    expect(capabilities(h)).toEqual([
+      "repo.read",
+      "provider.use",
+      "repo.read",
+      "repo.read",
+    ]);
+  }
+});
+
+test("repo.read is checked again before every request whose history holds content of a read tool, also once the file list was left out", async () => {
+  // The first recheck denies, so the list is never sent; the grant comes
+  // back for the tool's check, whose content then needs a recheck before
+  // the next request.
+  const revoked = harness({
+    deny: (request, count) =>
+      request.capability === "repo.read" && (count === 1 || count === 3)
+        ? "no_grant"
+        : null,
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(revoked.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "repository_revoked",
+  });
+  expect(revoked.requests).toHaveLength(1);
+  expect(capabilities(revoked)).toEqual([
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "repo.read",
+  ]);
+
+  const allowed = harness({
+    deny: (request, count) =>
+      request.capability === "repo.read" && count === 1 ? "no_grant" : null,
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(allowed.start()).resolves.toEqual({ outcome: "completed" });
+  expect(allowed.requests).toHaveLength(2);
+  expect(JSON.stringify(allowed.requests[1])).toContain("export {}");
+  expect(capabilities(allowed)).toEqual([
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "repo.read",
+    "provider.use",
+  ]);
+});
+
+test("a result withheld by the limit of tool output is no content that a denial of the recheck ends the run for", async () => {
+  const h = harness({
+    limits: { maxToolResultBytesPerTurn: 1 },
+    deny: (request, count) =>
+      request.capability === "repo.read" && count === 3 ? "no_grant" : null,
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests).toHaveLength(2);
+  expect(JSON.stringify(h.requests[1])).not.toContain("export {}");
+  expect(firstMessageTexts(h.requests[1])).toHaveLength(1);
 });
 
 test("a denial of the first recheck sends no list at all", async () => {
@@ -755,16 +863,16 @@ test("an answer on the last request is posted", async () => {
 
 test("no request starts once the run's tokens reached the limit", async () => {
   const h = harness({
-    limits: { maxRunTokens: 1_000 },
+    limits: { maxOutputTokens: 100, maxRunTokens: 10_000 },
     reply: () =>
       answer(
         [toolUse("toolu_0", "list_directory", { path: "." })],
         "tool_use",
         {
-          input_tokens: 600,
-          output_tokens: 100,
-          cache_creation_input_tokens: 200,
-          cache_read_input_tokens: 100,
+          input_tokens: 6_000,
+          output_tokens: 1_000,
+          cache_creation_input_tokens: 2_000,
+          cache_read_input_tokens: 1_000,
         },
       ),
   });
@@ -778,21 +886,230 @@ test("no request starts once the run's tokens reached the limit", async () => {
 
 test("the tokens below the limit let the next request go", async () => {
   const h = harness({
-    limits: { maxRunTokens: 1_000 },
+    limits: { maxOutputTokens: 100, maxRunTokens: 10_000 },
     reply: (index) =>
       index === 0
         ? answer(
             [toolUse("toolu_0", "list_directory", { path: "." })],
             "tool_use",
-            {
-              input_tokens: 899,
-              output_tokens: 100,
-            },
+            { input_tokens: 899, output_tokens: 100 },
           )
         : FINAL,
   });
   await expect(h.start()).resolves.toEqual({ outcome: "completed" });
   expect(h.requests).toHaveLength(2);
+  expect(h.requests[1]).not.toHaveProperty("tool_choice");
+});
+
+test("a request's estimate is its body's UTF-8 bytes divided by 3, rounded up, with 1,000 tokens added and its max_tokens", () => {
+  expect(CLAUDE_ESTIMATE_BYTES_PER_TOKEN).toBe(3);
+  expect(CLAUDE_ESTIMATE_OVERHEAD_TOKENS).toBe(1_000);
+  const params: Anthropic.MessageCreateParamsNonStreaming = {
+    model: MODEL,
+    max_tokens: 100,
+    // Two bytes in UTF-8 for one UTF-16 code unit.
+    messages: [{ role: "user", content: "\u00e9" }],
+  };
+  const bytes = Buffer.byteLength(JSON.stringify(params), "utf8");
+  expect(bytes).toBe(JSON.stringify(params).length + 1);
+  expect(estimateRequestTokens(params)).toBe(
+    Math.ceil(bytes / 3) + 1_000 + 100,
+  );
+});
+
+test("a request whose estimate passes what is left of the run is sent before nothing: the first request of a run too small for it fails with token_limit", async () => {
+  const h = harness({ limits: { maxOutputTokens: 100, maxRunTokens: 1_000 } });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "token_limit",
+  });
+  expect(h.requests).toEqual([]);
+  expect(capabilities(h)).toEqual(["repo.read"]);
+  expect(h.posts).toEqual([]);
+});
+
+/** `message` as an answer that used `input` input tokens and no others. */
+function withInputTokens(
+  message: Anthropic.Message,
+  input: number,
+): Anthropic.Message {
+  return {
+    ...message,
+    usage: { input_tokens: input, output_tokens: 0 } as Anthropic.Usage,
+  };
+}
+
+/**
+ * The second request of a run whose first answer reads a missing file,
+ * `src/main.ts`, and the folder `src`, as the executor sends it when the run
+ * has room for it (`whole`), and the last request that it sends instead when
+ * it has not (`omitted(count)`), without the thinking blocks and with the
+ * first `count` results that hold content left out.
+ */
+async function secondRequests() {
+  const first = answer(
+    [
+      thinking(),
+      toolUse("toolu_1", "read_file", { path: "missing.ts" }),
+      toolUse("toolu_2", "read_file", { path: "src/main.ts" }),
+      toolUse("toolu_3", "list_directory", { path: "src" }),
+    ],
+    "tool_use",
+    { input_tokens: 0, output_tokens: 0 },
+  );
+  const roomy = harness({
+    limits: { maxOutputTokens: 100 },
+    reply: (index) => (index === 0 ? first : FINAL),
+  });
+  await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
+  const whole = roomy.requests[1];
+  assert(whole !== undefined);
+  const omitted = (
+    count: number,
+  ): Anthropic.MessageCreateParamsNonStreaming => {
+    const params = structuredClone(whole);
+    params.tool_choice = { type: "none" };
+    const [request, assistant, results] = params.messages;
+    assert(assistant !== undefined && typeof assistant.content !== "string");
+    assert(results !== undefined && typeof results.content !== "string");
+    assistant.content = assistant.content.filter(
+      (block) => block.type !== "thinking",
+    );
+    results.content = results.content.map((block, index) =>
+      index >= 1 && index <= count && block.type === "tool_result"
+        ? {
+            type: "tool_result",
+            tool_use_id: block.tool_use_id,
+            is_error: true,
+            content: JSON.stringify({ omitted: "token_limit" }),
+          }
+        : block,
+    );
+    params.messages = [request as Anthropic.MessageParam, assistant, results];
+    return params;
+  };
+  return { first, whole, omitted };
+}
+
+test("a request whose estimate passes what is left of the run goes as the last request, without tools, thinking, and the oldest results that hold content until it fits", async () => {
+  const { first, whole, omitted } = await secondRequests();
+  const maxRunTokens = 100_000;
+  for (const count of [0, 1, 2]) {
+    const expected = omitted(count);
+    // What is left of the run after the first answer: exactly the estimate
+    // of the last request with `count` results left out.
+    const used = maxRunTokens - estimateRequestTokens(expected);
+    if (count < 2) {
+      expect(estimateRequestTokens(omitted(count + 1))).toBeLessThan(
+        estimateRequestTokens(expected),
+      );
+    }
+    expect(estimateRequestTokens(whole)).toBeGreaterThan(maxRunTokens - used);
+    const h = harness({
+      limits: { maxOutputTokens: 100, maxRunTokens },
+      reply: (index) => (index === 0 ? withInputTokens(first, used) : FINAL),
+    });
+    await expect(h.start(), String(count)).resolves.toEqual({
+      outcome: "completed",
+    });
+    expect(h.requests, String(count)).toHaveLength(2);
+    expect(h.requests[1], String(count)).toEqual(expected);
+  }
+  // The refusal of the missing file is a fixed code and stays.
+  expect(JSON.stringify(omitted(2))).toContain("not_found");
+  expect(JSON.stringify(omitted(2))).not.toContain("export {}");
+});
+
+test("a tool call on a request that went as the last one because of the token limit fails the run with turn_limit", async () => {
+  const { first, omitted } = await secondRequests();
+  const maxRunTokens = 100_000;
+  const used = maxRunTokens - estimateRequestTokens(omitted(0));
+  const h = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens },
+    reply: (index) =>
+      index === 0
+        ? withInputTokens(first, used)
+        : answer(
+            [toolUse("toolu_9", "read_file", { path: "README.md" })],
+            "tool_use",
+            { input_tokens: 0, output_tokens: 0 },
+          ),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "turn_limit",
+  });
+  expect(h.requests).toHaveLength(2);
+  expect(h.requests[1]?.tool_choice).toEqual({ type: "none" });
+  expect(h.toolRuns.map((run) => run.path)).not.toContain("README.md");
+});
+
+test("a last request that does not fit even without the results that hold content fails the run with token_limit before it is sent", async () => {
+  const { first, omitted } = await secondRequests();
+  const maxRunTokens = 100_000;
+  const used = maxRunTokens - estimateRequestTokens(omitted(2)) + 1;
+  const h = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens },
+    reply: (index) => (index === 0 ? withInputTokens(first, used) : FINAL),
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "token_limit",
+  });
+  expect(h.requests).toHaveLength(1);
+  expect(
+    capabilities(h).filter((name) => name === "provider.use"),
+  ).toHaveLength(1);
+  expect(h.posts).toEqual([]);
+});
+
+test("the results of one answer go back with at most maxToolResultBytesPerTurn bytes of content; every later call is refused with tool_output_limit", async () => {
+  const fileResult = (path: string) =>
+    JSON.stringify({
+      path,
+      size: 9,
+      truncated: false,
+      binary: false,
+      content: "export {}",
+    });
+  const firstBytes = Buffer.byteLength(fileResult("src/main.ts"), "utf8");
+  const h = harness({
+    // Exactly the first result: the second would pass the limit.
+    limits: { maxToolResultBytesPerTurn: firstBytes },
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [
+              toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+              // A refusal's fixed code does not count.
+              toolUse("toolu_2", "read_file", { path: "missing.ts" }),
+              toolUse("toolu_3", "read_file", { path: "README.md" }),
+              toolUse("toolu_4", "list_directory", { path: "." }),
+            ],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  // The withheld call ran (the dispatcher recorded it); the call after it
+  // did not.
+  expect(h.toolRuns.map((run) => run.path)).toEqual([
+    "src/main.ts",
+    "missing.ts",
+    "README.md",
+  ]);
+  const results = h.requests[1]?.messages[2]
+    ?.content as Anthropic.ToolResultBlockParam[];
+  const limited = JSON.stringify({ refused: "tool_output_limit" });
+  expect(results.map((result) => result.content)).toEqual([
+    fileResult("src/main.ts"),
+    JSON.stringify({ refused: "not_found" }),
+    limited,
+    limited,
+  ]);
+  expect(results[2]?.is_error).toBe(true);
+  expect(results[3]?.is_error).toBe(true);
+  expect(CLAUDE_RUN_LIMITS.maxToolResultBytesPerTurn).toBe(256 * 1024);
 });
 
 test("tool calls beyond the limits of one answer and of the run are answered as refused without running", async () => {
@@ -876,7 +1193,7 @@ test("each stop reason that ends without an answer fails the run with its code",
   }
 });
 
-test("a tool call without the file list fails the run with turn_limit", async () => {
+test("a tool call when no tool was offered fails the run with provider_answer_invalid", async () => {
   const h = harness({
     context: { ok: true, context: WITHOUT_REPOSITORY },
     reply: () =>
@@ -884,9 +1201,12 @@ test("a tool call without the file list fails the run with turn_limit", async ()
   });
   await expect(h.start()).resolves.toEqual({
     outcome: "failed",
-    reason: "turn_limit",
+    reason: "provider_answer_invalid",
   });
+  expect(h.requests).toHaveLength(1);
+  expect(h.requests[0]).not.toHaveProperty("tools");
   expect(h.toolRuns).toEqual([]);
+  expect(h.posts).toEqual([]);
 });
 
 test("each error of the SDK fails the run with its code and ends the held provider.use", async () => {
