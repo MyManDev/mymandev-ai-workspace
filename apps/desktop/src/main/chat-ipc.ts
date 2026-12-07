@@ -15,6 +15,7 @@ import {
   type ChatStatusView,
   type ChatView,
 } from "../shared/ipc-contract.ts";
+import type { AgentActivityService } from "./agents/service.ts";
 import type {
   ChatPendingCopy,
   ChatSendResult,
@@ -275,6 +276,12 @@ export interface ChatIpcOptions {
    * account's own person, whose messages are `writtenByMe` (#35).
    */
   readonly workspaces: Pick<WorkspaceService, "onChange" | "ownMemberId">;
+  /**
+   * A new agent list of the agent activity may change the name of an agent
+   * that wrote a message. Changes of the runs alone keep the list, and
+   * publish nothing here.
+   */
+  readonly agents?: Pick<AgentActivityService, "state" | "onChange">;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
@@ -309,11 +316,13 @@ export interface ChatIpc {
  *   the same chat, and 60 s after `rate_limited`), so that a renderer
  *   cannot read the API in a loop.
  *
- * A change of the chat service, and a change of the workspace service,
- * which also reports a new name of a person, raise the view's revision at
- * once and publish the latest view after `CHAT_PUBLISH_INTERVAL_MS`, so at
- * most one view goes out in each interval and the last change of a burst is
- * always sent. Call it before the first window loads.
+ * A change of the chat service, a change of the workspace service, which
+ * also reports a new name of a person, and a new agent list of the agent
+ * activity, which may name an agent that wrote a message, raise the view's
+ * revision at once and publish the latest view after
+ * `CHAT_PUBLISH_INTERVAL_MS`, so at most one view goes out in each interval
+ * and the last change of a burst is always sent. Call it before the first
+ * window loads.
  */
 export function registerChatIpc(
   ipc: IpcRegistry,
@@ -470,6 +479,18 @@ export function registerChatIpc(
     ),
   );
   const removers = [chat.onChange(chatChanged), workspaces.onChange(changed)];
+  const { agents } = options;
+  if (agents !== undefined) {
+    let agentList = agents.state().agents;
+    removers.push(
+      agents.onChange((state) => {
+        if (state.agents !== agentList) {
+          agentList = state.agents;
+          changed();
+        }
+      }),
+    );
+  }
 
   return Object.freeze({
     close: () => {

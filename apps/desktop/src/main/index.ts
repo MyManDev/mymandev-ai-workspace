@@ -567,10 +567,12 @@ function start(): void {
   // connection's `sendAs`. Messages that wait for the connection stay in
   // memory only. The logs are fixed text with a failure code at most, never
   // a name, an ID, or a message body.
+  // The agent activity's list names the agents that wrote messages.
   const chat = createChatService({
     account,
     connection,
     workspaces,
+    agents,
     log: (message) => console.info(message),
   });
   closables.add(chat);
@@ -740,6 +742,7 @@ function start(): void {
   const chatIpc = registerChatIpc(ipcMain, rendererUrl, {
     chat,
     workspaces,
+    agents,
   });
   closables.add(chatIpc);
 

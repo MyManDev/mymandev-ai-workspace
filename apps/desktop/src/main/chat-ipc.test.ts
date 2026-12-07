@@ -49,6 +49,7 @@ import {
   UNKNOWN_MEMBER_NAME,
   type WorkspaceState,
 } from "./workspace/service.ts";
+import type { AgentActivityState } from "./agents/service.ts";
 
 const DEV_URL = "http://localhost:5173/";
 
@@ -185,6 +186,12 @@ function fakeServices(initial: ChatState = chatState()) {
   ]);
   const chatListeners = new Set<(state: ChatState) => void>();
   const workspaceListeners = new Set<(state: WorkspaceState) => void>();
+  const agentNames = new Map<string, string>();
+  const agentListeners = new Set<(state: AgentActivityState) => void>();
+  /** The agent activity's state; only its agent list is read. */
+  let agentState = {
+    agents: Object.freeze([]),
+  } as unknown as AgentActivityState;
   const timers: Timer[] = [];
   const errors: string[] = [];
   const calls: { method: string; args: unknown[] }[] = [];
@@ -236,6 +243,24 @@ function fakeServices(initial: ChatState = chatState()) {
         listener(workspaceState);
       }
     },
+    /** A new agent list of the agent activity, with the agent's new name. */
+    renameAgent(agentId: string, name: string) {
+      agentNames.set(agentId, name);
+      agentState = {
+        agents: Object.freeze([{ id: agentId, name }]),
+      } as unknown as AgentActivityState;
+      for (const listener of [...agentListeners]) {
+        listener(agentState);
+      }
+    },
+    /** A change of the agent activity's runs alone: the same agent list. */
+    changeRuns() {
+      agentState = { ...agentState } as AgentActivityState;
+      for (const listener of [...agentListeners]) {
+        listener(agentState);
+      }
+    },
+    agentListeners,
     /** Fires every waiting timer once. */
     fire() {
       for (const timer of [...timers]) {
@@ -276,7 +301,16 @@ function fakeServices(initial: ChatState = chatState()) {
         authorName: (author: ChatMessageAuthor) =>
           author.kind === "member"
             ? (names.get(author.memberId) ?? UNKNOWN_MEMBER_NAME)
-            : UNKNOWN_AGENT_NAME,
+            : (agentNames.get(author.agentId) ?? UNKNOWN_AGENT_NAME),
+      },
+      agents: {
+        state: () => agentState,
+        onChange: (listener: (state: AgentActivityState) => void) => {
+          agentListeners.add(listener);
+          return () => {
+            agentListeners.delete(listener);
+          };
+        },
       },
       workspaces: {
         onChange: (listener: (state: WorkspaceState) => void) => {
@@ -1251,6 +1285,29 @@ test("a burst of changes publishes once, after the interval, with the last state
   expect(fake.errors).toEqual([]);
 });
 
+test("a new agent list publishes the agent's name, and a change of the runs alone publishes nothing", () => {
+  const fake = fakeServices();
+  const { subscribe } = register(fake);
+  const { first, payloads } = subscribe();
+  expect(first.messages[1]?.authorName).toBe(UNKNOWN_AGENT_NAME);
+
+  fake.changeRuns();
+  expect(fake.waiting()).toEqual([]);
+
+  fake.renameAgent(AGENT, "Reviewer");
+  expect(fake.waiting()).toHaveLength(1);
+  fake.fire();
+  expect(payloads()).toHaveLength(1);
+  expect(payloads()[0]?.messages[1]).toMatchObject({
+    authorKind: "agent",
+    authorName: "Reviewer",
+  });
+
+  fake.changeRuns();
+  expect(fake.waiting()).toEqual([]);
+  expect(fake.errors).toEqual([]);
+});
+
 test("close cancels the waiting publish and stops listening", () => {
   const fake = fakeServices();
   const { subscribe, chatIpc } = register(fake);
@@ -1262,6 +1319,7 @@ test("close cancels the waiting publish and stops listening", () => {
   expect(timer?.cancelled).toBe(true);
   expect(fake.chatListeners.size).toBe(0);
   expect(fake.workspaceListeners.size).toBe(0);
+  expect(fake.agentListeners.size).toBe(0);
   timer?.callback();
   fake.fire();
   expect(payloads()).toEqual([]);
