@@ -56,6 +56,7 @@ import {
   signInDevice,
   useTestDatabase,
 } from "../auth/device-test-support.ts";
+import { ApiError } from "../errors.ts";
 import { ConnectionRegistry } from "../gateway.ts";
 import {
   type Client,
@@ -64,6 +65,7 @@ import {
   nextFrame,
   settle,
 } from "../gateway-test-support.ts";
+import { refusedAnswer } from "./run-routes.ts";
 
 const database = useTestDatabase();
 
@@ -1326,4 +1328,43 @@ test("an answer whose commit fails stores nothing and sends no event, and the sa
   assert.ok(event.type === "chat.message.created", event.type);
   assert.deepEqual(event.payload.message.author, { kind: "agent", agentId });
   await quiet(bobConnection.client);
+});
+
+test("a device that was revoked after the request was authenticated posts no answer", async (t) => {
+  const intercepting = interceptingDatabase(database());
+  const { ada, bob, workspaceId, projectId, agentId, runId } = await answering(
+    t,
+    [4381, 4382],
+    { through: intercepting.database },
+  );
+  const bobConnection = await connected(t, bob.app, bob.device);
+  await subscribed(bobConnection.client, workspaceId);
+  await drained(bobConnection.client);
+  // The revocation commits between the membership check, which reads the
+  // project, and the route's transaction.
+  intercepting.interceptNext("select", projects, () =>
+    database()
+      .update(devices)
+      .set({ revokedAt: new Date(), revocationReason: "lost" })
+      .where(eq(devices.id, ada.device.deviceId as DeviceId)),
+  );
+  const response = await postAnswer(ada, projectId, runId, ANSWER);
+  assert.equal(response.statusCode, 401, response.body);
+  assert.equal(ApiErrorBodySchema.parse(response.json()).code, "unauthorized");
+  assert.equal(await agentMessageCount(agentId), 0);
+  assert.equal(await answerOf(runId), null);
+  await quiet(bobConnection.client);
+});
+
+test("a refused answer of an account that stopped being an active member is the membership check's 404", () => {
+  const error = refusedAnswer({ posted: false, refusal: "not_member" });
+  assert.ok(error instanceof ApiError);
+  assert.deepEqual(
+    { code: error.code, statusCode: error.statusCode },
+    { code: "not_found", statusCode: 404 },
+  );
+  for (const refusal of ["not_found", "forbidden", "conflict"] as const) {
+    const refused = refusedAnswer({ posted: false, refusal });
+    assert.equal(refused.code, refusal);
+  }
 });

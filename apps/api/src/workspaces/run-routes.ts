@@ -78,9 +78,9 @@ const RunPathParamsSchema = ProjectPathParamsSchema.extend({
  * The answer to a refused answer of a run (#30). An account that stopped
  * being an active member after the membership check gets the check's
  * `404`. Each refusal of the database has its own case: one that it adds
- * fails the type check here.
+ * fails the type check here. Exported for its test only.
  */
-function refusedAnswer(
+export function refusedAnswer(
   result: Extract<PostRunAnswerResult, { posted: false }>,
 ): ApiError {
   switch (result.refusal) {
