@@ -57,7 +57,6 @@ import { HOST_RUN_ACK_TIMEOUT_MS } from "./host-run.ts";
 import { createProviderUseStartCheck } from "./run-start-check.ts";
 import {
   createRunExecutorRegistry,
-  PRODUCTION_RUN_EXECUTORS,
   type RunExecution,
   type RunExecutionOutcome,
   type RunExecutor,
@@ -941,7 +940,7 @@ test("a failed read of the provider connections sends nothing and is retried wit
 });
 
 test("with an empty executor registry, every queued run with a provider connection fails at once, and the seeded ones stay queued", async () => {
-  expect(PRODUCTION_RUN_EXECUTORS.kinds()).toEqual([]);
+  expect(createRunExecutorRegistry({}).kinds()).toEqual([]);
   const h = new Harness({
     runs: [
       run(1, "queued"),
