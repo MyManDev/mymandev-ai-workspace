@@ -3,6 +3,7 @@ import type { PermissionRequest } from "@mymandev/permissions";
 import type {
   MessageId,
   ProjectId,
+  ProviderConnectionId,
   RepositoryId,
   WorkspaceId,
 } from "@mymandev/protocol";
@@ -18,6 +19,10 @@ import {
   createToolRegistry,
   defineTool,
 } from "../tools/tool-dispatcher.ts";
+import {
+  CLAUDE_CREDENTIAL_FAILURES,
+  createClaudeCredentialLoader,
+} from "../provider-keys/credential.ts";
 import type { ClaudeClientFactory } from "./claude-client.ts";
 import {
   CLAUDE_CREDENTIAL_SOURCE_FAILURES,
@@ -1579,44 +1584,44 @@ test("the API key reaches only the client factory: no request, tool call, record
   }
 });
 
-test("the credential loader of the key store fits the credential source as it is", () => {
-  // The shape of `LoadClaudeCredential` of the second slice of #30
-  // (`provider-keys/credential.ts`): a string ID, and its seven reasons.
-  type LoaderResult =
-    | {
-        readonly ok: true;
-        readonly apiKey: string;
-        readonly model:
-          | "claude-fable-5-2"
-          | "claude-opus-5-5"
-          | "claude-sonnet-5-5"
-          | "claude-haiku-5-5";
-      }
-    | {
-        readonly ok: false;
-        readonly reason:
-          | "invalid_connection"
-          | "not_signed_in"
-          | "not_listed"
-          | "not_claude"
-          | "credential_missing"
-          | "model_missing"
-          | "unreadable";
-      };
-  const loader = async (connectionId: string): Promise<LoaderResult> =>
-    connectionId === ""
-      ? { ok: false, reason: "invalid_connection" }
-      : { ok: false, reason: "unreadable" };
-  const source: ClaudeCredentialSource = loader;
-  expect(typeof source).toBe("function");
-  // A loader whose list of reasons grows (for example a reason for a
-  // connection of another provider) still fits.
-  const grown = async (
-    connectionId: string,
-  ): Promise<LoaderResult | { readonly ok: false; readonly reason: "x_y" }> =>
-    connectionId === "" ? { ok: false, reason: "x_y" } : loader(connectionId);
-  const grownSource: ClaudeCredentialSource = grown;
-  expect(typeof grownSource).toBe("function");
+test("the credential loader of the key store fits the credential source as it is, and its reasons are the run's", async () => {
+  const loaderOf = (kind: string | null, model: string | null) =>
+    createClaudeCredentialLoader({
+      keys: { read: async () => ({ key: API_KEY, model }) },
+      deviceId: () => DEVICE_ID,
+      connectionKind: () => kind,
+    });
+  // Passed in as it is: the type check is the contract.
+  const source: ClaudeCredentialSource = loaderOf("claude", "claude-opus-5-5");
+  expect(await source(CONNECTION_ID as ProviderConnectionId)).toEqual({
+    ok: true,
+    apiKey: API_KEY,
+    model: "claude-opus-5-5",
+  });
+  for (const reason of CLAUDE_CREDENTIAL_FAILURES) {
+    expect(CLAUDE_CREDENTIAL_SOURCE_FAILURES, reason).toContain(reason);
+  }
+
+  const ready = harness({
+    credential: () => source(CONNECTION_ID as ProviderConnectionId),
+  });
+  await expect(ready.start()).resolves.toEqual({ outcome: "completed" });
+  expect(ready.requests[0]?.model).toBe("claude-opus-5-5");
+
+  for (const [load, reason] of [
+    [loaderOf(null, "claude-opus-5-5"), "not_listed"],
+    [loaderOf("codex", "claude-opus-5-5"), "not_claude"],
+    [loaderOf("claude", null), "model_missing"],
+  ] as const) {
+    const h = harness({
+      credential: () => load(CONNECTION_ID as ProviderConnectionId),
+    });
+    await expect(h.start(), reason).resolves.toEqual({
+      outcome: "failed",
+      reason,
+    });
+    expect(h.requests, reason).toEqual([]);
+  }
 });
 
 test("a reason that the executor does not know fails the run with credential_unavailable, never as it is", async () => {
