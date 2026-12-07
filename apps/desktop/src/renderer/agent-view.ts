@@ -91,11 +91,138 @@ export const RUN_CANCEL_MESSAGES = Object.freeze({
 });
 export type RunCancelCode = keyof typeof RUN_CANCEL_MESSAGES;
 
-/** A run's reason: a known cancellation code with its own text, or text. */
+/** Where a person adds or changes an API key and a model. */
+const AI_PROVIDERS = "on the Account screen under AI providers";
+
+/**
+ * The texts of the codes that the agent's host device writes as the reason
+ * of a run that it ends as `failed` or `cancelled`: the host run
+ * supervisor's own codes (`HOST_RUN_REASONS`), the codes of a run context
+ * that could not be built (`RUN_CONTEXT_FAILURES`), and the codes of the
+ * provider executors, of the credential of their connection, of the
+ * provider's answers, and of posting the answer to the chat. Each says what
+ * happened and what a person can do. Every member of the workspace reads
+ * them, so each one names the device that hosts the agent as "the agent's
+ * device". The renderer cannot import the main process's lists, so the
+ * codes are written out here; `run-reason-texts.test.ts` checks the main
+ * process's lists against them. A code that is not here shows as it is.
+ */
+export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
+  Object.freeze({
+    // The host run supervisor.
+    no_executor:
+      "Failed because the agent's device cannot run agents with this AI provider. Ask again with a connection of another AI provider, or update the app on the agent's device.",
+    provider_connection_missing: `Failed because the AI provider connection of the run is no longer on the agent's device. Add a connection ${AI_PROVIDERS} on that device, then ask again.`,
+    host_interrupted:
+      "Stopped because the agent's device restarted, quit the app, or lost its connection during the run. Ask again to start a new run.",
+    grant_inactive:
+      "Stopped because a permission that the run relied on was revoked or expired. Grant it again on the Permissions screen, then ask again.",
+    signed_out:
+      "Stopped because the agent's device signed out. Sign in again on that device, then ask again.",
+    grant_check_unavailable:
+      "Failed because the agent's device could not check the agent's permissions. Restart the app on that device, then ask again.",
+    provider_use_denied:
+      "Failed because the agent may not use this AI provider connection. Grant it the use of the connection on the Permissions screen, then ask again.",
+    executor_failed:
+      "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
+    // The run context.
+    aborted: "Stopped before it finished. Ask again to start a new run.",
+    message_missing:
+      "Failed because the run has no chat message to answer. Ask for a run from a message in the chat.",
+    message_not_found:
+      "Failed because the chat message of the run was not found. Ask again from a message that is still in the chat.",
+    message_unavailable:
+      "Failed because the agent's device could not read the chat message of the run. Check that device's connection, then ask again.",
+    context_failed:
+      "Failed while the agent's device prepared the run. Ask again; if it keeps failing, restart the app on that device.",
+    // The credential of the run's provider connection.
+    invalid_connection:
+      "Failed because the AI provider connection of the run is not valid. Ask again with another connection.",
+    not_signed_in:
+      "Failed because the agent's device is not signed in. Sign in on that device on the Account screen, then ask again.",
+    not_listed:
+      "Failed because the AI provider connection is not one of the agent's device. Ask again with a connection of that device.",
+    not_claude:
+      "Failed because the AI provider connection is not a Claude connection. Ask again with a Claude connection.",
+    credential_missing: `Failed because no API key is saved for the AI provider connection. Add an API key ${AI_PROVIDERS} on the agent's device, then ask again.`,
+    model_missing: `Failed because no model is chosen for the AI provider connection. Choose a model ${AI_PROVIDERS} on the agent's device, then ask again.`,
+    unreadable: `Failed because the agent's device could not read the saved API key. Save the key again ${AI_PROVIDERS} on that device, then ask again.`,
+    credential_unavailable: `Failed because the API key could not be loaded on the agent's device. Check the key ${AI_PROVIDERS} on that device, then ask again.`,
+    // The provider executor.
+    executor_mismatch:
+      "Failed because the run reached the executor of another AI provider. Ask again.",
+    no_provider_connection:
+      "Failed because the run has no AI provider connection. Ask again and choose a connection.",
+    provider_use_refused:
+      "Failed because the agent was not allowed to use the AI provider connection. Check its permissions on the Permissions screen, then ask again.",
+    repository_revoked:
+      "Stopped because the agent's permission to read the repository was revoked during the run. Grant it again on the Permissions screen if the agent should read it, then ask again.",
+    turn_limit:
+      "Stopped because the agent reached the most steps that one run may take. Ask a narrower question, or split the work into several requests.",
+    token_limit:
+      "Stopped because the run reached its limit of AI tokens. Ask a narrower question, or split the work into several requests.",
+    output_limit:
+      "Stopped because the AI's answer was longer than one run allows. Ask for a shorter answer.",
+    tool_call_limit:
+      "Stopped because the agent used the most tools that one run allows. Ask a narrower question, or split the work into several requests.",
+    tool_output_limit:
+      "Stopped because a tool's result was larger than one run allows. Ask about a smaller part of the repository.",
+    provider_refused:
+      "The AI declined the request. Rephrase the request, then ask again.",
+    provider_answer_invalid:
+      "Failed because the AI provider gave an answer that the app cannot use. Ask again.",
+    answer_empty:
+      "Failed because the AI's answer was empty. Ask again, with more detail if you can.",
+    // The provider's answers.
+    provider_auth_failed: `Failed because the AI provider did not accept the API key. Replace the key ${AI_PROVIDERS} on the agent's device, then ask again.`,
+    provider_billing:
+      "Failed because of a billing problem with the AI provider account. Check the plan and the credits with the provider, then ask again.",
+    provider_forbidden: `Failed because the API key may not use this model. Check the key with the provider, or choose another model ${AI_PROVIDERS} on the agent's device.`,
+    provider_model_unavailable: `Failed because the chosen model is not available. Choose another model ${AI_PROVIDERS} on the agent's device, then ask again.`,
+    provider_context_too_long:
+      "Failed because the request was too long for the model. Ask a narrower question, or choose a model with a larger context.",
+    provider_spend_limit:
+      "Failed because the AI provider account reached its spending limit. Raise the limit with the provider, then ask again.",
+    provider_rate_limited:
+      "Failed because the AI provider asked to slow down. Wait a minute, then ask again.",
+    provider_overloaded:
+      "Failed because the AI provider is overloaded. Wait a few minutes, then ask again.",
+    provider_unavailable:
+      "Failed because the AI provider is not available right now. Wait a few minutes, then ask again.",
+    provider_timeout:
+      "Failed because the AI provider took too long to answer. Ask again, with a narrower question if you can.",
+    provider_unreachable:
+      "Failed because the agent's device could not reach the AI provider. Check that device's internet connection, then ask again.",
+    provider_request_invalid:
+      "Failed because the AI provider refused the request, for example because it was too long for the model. Ask a narrower question, or choose another model.",
+    provider_failed:
+      "Failed because of an error at the AI provider. Ask again later.",
+    // Posting the answer to the chat.
+    answer_failed:
+      "The agent finished, but its answer could not be posted to the chat. Ask again.",
+    answer_refused:
+      "The agent finished, but the server refused its answer to the chat, for example because the run had already ended. Ask again if the answer is missing.",
+    answer_unavailable:
+      "The agent finished, but its answer could not be posted to the chat because the server could not be reached. Ask again.",
+    answer_unknown:
+      "The agent finished, but it is not known whether its answer reached the chat. Check the chat, and ask again if the answer is missing.",
+    answer_invalid:
+      "The agent finished, but its answer could not be posted to the chat. Ask again.",
+  });
+
+/**
+ * A run's reason: a known cancellation code of the server or a known code of
+ * the agent's host device, each with its own text, or text.
+ */
 export type RunReason =
   | {
       readonly kind: "cancel_code";
       readonly code: RunCancelCode;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "host_code";
+      readonly code: string;
       readonly text: string;
     }
   | { readonly kind: "text"; readonly text: string };
@@ -132,8 +259,9 @@ function isRunCancelCode(reason: string): reason is RunCancelCode {
 }
 
 /**
- * The reason of a run: a known cancellation code of a cancelled run as its
- * own text, any other reason as the text it is, or null without one.
+ * The reason of a run: a known cancellation code of a cancelled run, and a
+ * known code of the host device of a failed or cancelled run, as its own
+ * text; any other reason as the text it is, or null without one.
  */
 export function describeRunReason(run: AgentRunView): RunReason | null {
   if (run.reason === null) {
@@ -144,6 +272,16 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
       kind: "cancel_code",
       code: run.reason,
       text: RUN_CANCEL_MESSAGES[run.reason],
+    };
+  }
+  if (
+    (run.state === "failed" || run.state === "cancelled") &&
+    Object.hasOwn(RUN_HOST_MESSAGES, run.reason)
+  ) {
+    return {
+      kind: "host_code",
+      code: run.reason,
+      text: RUN_HOST_MESSAGES[run.reason] ?? run.reason,
     };
   }
   return { kind: "text", text: run.reason };

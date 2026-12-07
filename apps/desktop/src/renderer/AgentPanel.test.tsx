@@ -289,6 +289,36 @@ test("only a known cancellation code of a cancelled run is replaced by its own t
   );
 });
 
+test("a known code of the host device of a failed or cancelled run is replaced by its own text, and an unknown code stays as it is", () => {
+  const html = render(
+    known({
+      unfinishedRuns: [run("e311", BUILDER, "running", "credential_missing")],
+      finishedRuns: [
+        run("e312", BUILDER, "failed", "credential_missing"),
+        run("e313", BUILDER, "cancelled", "signed_out"),
+        run("e314", BUILDER, "failed", "provider_exploded"),
+      ],
+    }),
+  );
+
+  expect(attributeValues(html, "data-reason-code")).toEqual([
+    "credential_missing",
+    "signed_out",
+  ]);
+  expect(html).toContain(
+    '<p class="agent-run-reason" data-reason-code="credential_missing">Failed because no API key is saved for the AI provider connection. Add an API key on the Account screen under AI providers on the agent&#x27;s device, then ask again.</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" data-reason-code="signed_out">Stopped because the agent&#x27;s device signed out. Sign in again on that device, then ask again.</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" dir="auto">credential_missing</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" dir="auto">provider_exploded</p>',
+  );
+});
+
 test("names and reasons are rendered as text, never as markup", () => {
   const html = render(
     known({

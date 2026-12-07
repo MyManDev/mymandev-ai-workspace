@@ -18,6 +18,7 @@ import {
   formatAgentTime,
   initialAgentPanelView,
   RUN_CANCEL_MESSAGES,
+  RUN_HOST_MESSAGES,
   RUN_STATE_LABELS,
   type AgentPanelView,
 } from "./agent-view.ts";
@@ -384,6 +385,102 @@ test("a known cancellation code of a cancelled run is its own text, and every ot
     ["cancelled", "Stopped by its owner."],
   ] as const) {
     expect(reason(state, text)).toEqual({ kind: "text", text });
+  }
+});
+
+test("a known code of the host device of a failed or cancelled run is its own text, and every other reason is the text it is", () => {
+  const reason = (state: AgentRunStateView, text: string | null) =>
+    describeRunReason(run("f102", BUILDER, state, text));
+
+  expect(reason("failed", "credential_missing")).toEqual({
+    kind: "host_code",
+    code: "credential_missing",
+    text: "Failed because no API key is saved for the AI provider connection. Add an API key on the Account screen under AI providers on the agent's device, then ask again.",
+  });
+  expect(reason("cancelled", "grant_inactive")).toEqual({
+    kind: "host_code",
+    code: "grant_inactive",
+    text: "Stopped because a permission that the run relied on was revoked or expired. Grant it again on the Permissions screen, then ask again.",
+  });
+  for (const code of Object.keys(RUN_HOST_MESSAGES)) {
+    for (const state of ["failed", "cancelled"] as const) {
+      expect(reason(state, code)).toEqual({
+        kind: "host_code",
+        code,
+        text: RUN_HOST_MESSAGES[code],
+      });
+    }
+    // A code of a run that has not ended, or that completed, is text.
+    for (const state of [
+      "queued",
+      "running",
+      "awaiting_input",
+      "completed",
+    ] as const) {
+      expect(reason(state, code)).toEqual({ kind: "text", text: code });
+    }
+  }
+  // An unknown code, another case, spaces, and the names of the object's
+  // prototype are text.
+  for (const text of [
+    "provider_exploded",
+    "CREDENTIAL_MISSING",
+    " credential_missing",
+    "credential_missing ",
+    "toString",
+    "constructor",
+    "__proto__",
+    "hasOwnProperty",
+    "The key was wrong.",
+  ]) {
+    expect(reason("failed", text)).toEqual({ kind: "text", text });
+  }
+  // The server's cancellation codes keep their own texts.
+  expect(reason("cancelled", "agent_disabled")?.kind).toBe("cancel_code");
+});
+
+test("every code of the host device has a sentence that says what to do", () => {
+  expect(Object.isFrozen(RUN_HOST_MESSAGES)).toBe(true);
+  const codes = Object.keys(RUN_HOST_MESSAGES);
+  // The codes that the task lists, at least.
+  for (const code of [
+    "provider_use_denied",
+    "credential_missing",
+    "model_missing",
+    "not_listed",
+    "not_claude",
+    "not_signed_in",
+    "invalid_connection",
+    "unreadable",
+    "credential_unavailable",
+    "provider_auth_failed",
+    "provider_billing",
+    "provider_rate_limited",
+    "provider_overloaded",
+    "provider_unavailable",
+    "provider_answer_invalid",
+    "token_limit",
+    "turn_limit",
+    "tool_call_limit",
+    "repository_revoked",
+    "answer_failed",
+    "no_executor",
+    "context_failed",
+    "message_unavailable",
+    "aborted",
+  ]) {
+    expect(codes).toContain(code);
+  }
+  for (const code of codes) {
+    expect(code).toMatch(/^[a-z][a-z0-9_]{0,63}$/);
+    expect(Object.keys(RUN_CANCEL_MESSAGES)).not.toContain(code);
+    const text = RUN_HOST_MESSAGES[code] ?? "";
+    expect(text).toMatch(/^[A-Z].*\.$/);
+    // Each one names a step that a person can take.
+    expect(text).toMatch(
+      /\b(Ask|Add|Choose|Grant|Sign in|Restart|Check|Replace|Raise|Wait|Save|Rephrase)\b/,
+    );
+    expect(text).not.toContain("_");
   }
 });
 

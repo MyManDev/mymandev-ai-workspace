@@ -176,6 +176,10 @@ function RunItem({
         <p className="agent-run-reason" data-cancel-code={reason.code}>
           {reason.text}
         </p>
+      ) : reason.kind === "host_code" ? (
+        <p className="agent-run-reason" data-reason-code={reason.code}>
+          {reason.text}
+        </p>
       ) : (
         <p className="agent-run-reason" dir="auto">
           {reason.text}
