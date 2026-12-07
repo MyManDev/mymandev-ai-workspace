@@ -3,8 +3,9 @@
 // registration and removal of a project's repositories (#286), granting
 // and revoking an agent's capabilities (#342), registering and removing
 // a provider connection of this device (#32, #295), requesting a run
-// of an agent from the project chat (#35), and creating an agent on this
-// device (#294): a frozen
+// of an agent from the project chat (#35), creating an agent on this
+// device (#294), and posting a run's answer as its agent's chat message
+// (#30): a frozen
 // allowlist of `POST` routes, each with its path parameters, the protocol's
 // request schema or none, and the protocol's answer schema or `empty` for a
 // `204`. The account service sends them with the device session
@@ -49,6 +50,10 @@ import {
   type CreateRunRequest,
   CreateRunRequestSchema,
   type CreateRunResponse,
+  type PostRunAnswerRequest,
+  PostRunAnswerRequestSchema,
+  type PostRunAnswerResponse,
+  PostRunAnswerResponseSchema,
   CreateRunResponseSchema,
   type CreateWorkspaceRequest,
   CreateWorkspaceRequestSchema,
@@ -97,6 +102,8 @@ import {
   type RepositoryId,
   RepositoryIdSchema,
   RUN_ROUTES,
+  type RunId,
+  RunIdSchema,
   type WorkspaceId,
   WorkspaceIdSchema,
 } from "@mymandev/protocol";
@@ -117,6 +124,7 @@ const PATH_PARAMS = Object.freeze({
   agentId: AgentIdSchema,
   grantId: PermissionGrantIdSchema,
   providerConnectionId: ProviderConnectionIdSchema,
+  runId: RunIdSchema,
 });
 export type WorkspaceActionParam = keyof typeof PATH_PARAMS;
 
@@ -397,6 +405,20 @@ export const WORKSPACE_ACTIONS = Object.freeze({
     CreateAgentRequestSchema,
     CreateAgentResponseSchema,
   ),
+  /**
+   * Posts the answer of a running run of this device's agent to the
+   * project's chat as the agent's message (#30; a public contract change
+   * approved by the Project Manager on 2026-11-27). Only the executor of
+   * the run sends it, through `createRunAnswerPoster`
+   * (`agents/run-answer.ts`), once: a second answer of a run is refused
+   * with `conflict`, so it is never sent again on its own.
+   */
+  postRunAnswer: action(
+    RUN_ROUTES.postRunAnswer,
+    ["projectId", "runId"],
+    PostRunAnswerRequestSchema,
+    PostRunAnswerResponseSchema,
+  ),
 });
 export type WorkspaceActionName = keyof typeof WORKSPACE_ACTIONS;
 
@@ -450,6 +472,10 @@ export interface WorkspaceActionParams {
   };
   readonly createRun: { readonly projectId: ProjectId };
   readonly createAgent: { readonly projectId: ProjectId };
+  readonly postRunAnswer: {
+    readonly projectId: ProjectId;
+    readonly runId: RunId;
+  };
 }
 
 /** The body of each write, as the caller passes it; `never` for none. */
@@ -492,6 +518,7 @@ export interface WorkspaceActionBody {
   /** IDs only; never a text (#35). */
   readonly createRun: CreateRunRequest;
   readonly createAgent: CreateAgentRequest;
+  readonly postRunAnswer: PostRunAnswerRequest;
 }
 
 /**
@@ -540,6 +567,7 @@ export interface WorkspaceActionAnswer {
   readonly removeProviderConnection: null;
   readonly createRun: CreateRunResponse;
   readonly createAgent: CreateAgentResponse;
+  readonly postRunAnswer: PostRunAnswerResponse;
 }
 
 /**

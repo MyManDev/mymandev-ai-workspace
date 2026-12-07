@@ -333,6 +333,16 @@ The limits of a creation, each with its own code. Both values were decided by th
 
 An agent is created with `POST /projects/:projectId/agents` since #294, and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"), and the desktop registers this device's provider connections since #32 and requests a run from the project chat since #35. The desktop creates no agent yet, so in production an account can request a run only of an agent that was created with the route itself.
 
+### Run answers
+
+A run's answer is posted over HTTP by its agent's host device (#30; the Project Manager's decisions of 2026-11-26). **This is a public contract change, approved by the Project Manager on 2026-11-27**; the [protocol README](../../packages/protocol/README.md#run-answers) holds the contract.
+
+- `POST /projects/:projectId/runs/:runId/answer` (`RUN_ROUTES.postRunAnswer`, `src/workspaces/run-routes.ts`) with `body` (`PostRunAnswerRequestSchema`, the rules of a chat message, so the size cap of 16,000 characters and the text rules are checked by the server before anything is read) answers `200` with the stored message of the run's agent (`PostRunAnswerResponseSchema`). It lies in the scope of the run creation, under the same check (`requireProjectMember`): a project that does not exist, a project of a workspace that the account is not an active member of, also after a removal, and a malformed project ID get the same `404` with `not_found` before the path and the body are validated; a malformed run ID then answers `400` with `bad_request`, and the account's request limit of every authenticated route applies.
+- One transaction locks the account and the device again (`lockActor`), so a device that was revoked after the request was authenticated posts nothing, and then posts with `postRunAnswer`, which decides in this order: `404` with `not_found` for a run that the project does not have, also one of another project, and for an account that stopped being an active member; `403` with `forbidden` for a run whose agent the account does not own or that the calling device does not host, also another device of the owner; `409` with `conflict` for a run that is not `running`, a run that already has its answer, an archived project or workspace, and a disabled agent.
+- After the commit, the message goes to every connection subscribed to the run's workspace as `chat.message.created` (`runAnswerEvent`), with a `system` actor, `deviceId: null`, the store's time as `occurredAt`, and no `causationId`. It never holds the host device or the agent's owner. An answer whose commit fails stores and sends nothing, and a failure to send is logged with the event type, the workspace ID, and the error's type only, as for a run's creation.
+- The answer is not rate limited beyond the account's request limit: a run has one answer, and the run limits of the creation bound the runs.
+- An answer writes no audit record: it is not an administrative action of ADR 0014.
+
 ### Provider connections
 
 A host device registers, lists, and removes its own provider connections over HTTP (#295; the Project Manager's decisions of 2026-11-20, whose defaults the Project Manager accepted on 2026-11-23). The [protocol README](../../packages/protocol/README.md#provider-connections) holds the contract.
