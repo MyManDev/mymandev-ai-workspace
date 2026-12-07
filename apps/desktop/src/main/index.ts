@@ -86,6 +86,10 @@ import { createGrantStore, signedInDevice } from "./permissions/grant-store.ts";
 import { createSystemEnforcementRecorder } from "./permissions/file-recorder-system.ts";
 import { registerProviderConnectionIpc } from "./provider-connection-ipc.ts";
 import { registerRunRequestIpc } from "./run-request-ipc.ts";
+import {
+  createAgentCreation,
+  registerAgentCreationIpc,
+} from "./agent-creation-ipc.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
 import { registerProjectRepositoryIpc } from "./project-repository-ipc.ts";
@@ -765,6 +769,21 @@ function start(): void {
   });
   closables.add(runRequests);
   registerRunRequestIpc(ipcMain, rendererUrl, { service: runRequests });
+
+  // Creating an agent from the agent panel (#294): one strict channel, and
+  // one write of the allowlist with the name only, sent once and never
+  // again on its own. The API makes this device the agent's host device and
+  // the signed-in account its owner; the renderer chooses neither. The new
+  // agent shows through the agent activity. The logs are fixed text, never
+  // an ID or a name.
+  const agentCreation = createAgentCreation({
+    account,
+    agents,
+    workspaces,
+    log: (message) => console.info(message),
+  });
+  closables.add(agentCreation);
+  registerAgentCreationIpc(ipcMain, rendererUrl, { creation: agentCreation });
 
   // A quit, for example with Cmd+Q on macOS, closes the window first. When
   // the person confirms closing it with waiting chat messages, the quit is

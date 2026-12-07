@@ -3218,6 +3218,77 @@ export const RunRequestOutcomeSchema = z.discriminatedUnion("outcome", [
 ]);
 export type RunRequestOutcome = z.infer<typeof RunRequestOutcomeSchema>;
 
+// Creating an agent from the agent panel (#294).
+
+/**
+ * The name of a new agent that the renderer sends: 1 to
+ * `AGENT_LIMITS.agentName` (64) characters, counted as the protocol counts
+ * them (code points). A longer string is refused before anything else
+ * runs. The renderer trims it. The main process checks it with the
+ * protocol's request schema as well, which also refuses a blank name, a
+ * line break, and control, format, and invisible characters. The API
+ * stores it as sent; names are not unique.
+ */
+export const NewAgentNameSchema = z
+  .string()
+  .min(1)
+  .max(AGENT_LIMITS.agentName, { abort: true });
+
+/**
+ * Why creating an agent was refused. Only the outcome `unknown` leaves open
+ * whether the API created it; after a refusal it did not. The first ones
+ * are the main process's own checks, and nothing was sent:
+ *
+ * - `invalid`: the project ID is not one, or the name is outside the
+ *   protocol's rule.
+ * - `not_open`: the project is not the open one of the selected workspace,
+ *   for example after a switch.
+ * - `busy`: another agent creation is still waiting for its answer, so
+ *   that a second press never creates a second agent.
+ *
+ * Then the answers of the server, as for the other writes:
+ *
+ * - `not_signed_in`, `unavailable`, `too_soon`: as for the other writes.
+ * - `rate_limited`: the API's limit, with `retryAfterMs`, also the
+ *   account's limit of 20 new agents in 24 hours.
+ * - `agent_limit`: the project holds 20 enabled agents, or 500 agents in
+ *   all. It carries no wait: only disabling an agent frees a place of the
+ *   enabled ones.
+ * - `not_found`: the API does not know the project for this account.
+ * - `conflict`: the project or its workspace is archived.
+ * - `failed`: the API refused it otherwise.
+ */
+export const CREATE_AGENT_REFUSALS = Object.freeze([
+  "invalid",
+  "not_open",
+  "busy",
+  "not_signed_in",
+  "unavailable",
+  "too_soon",
+  "rate_limited",
+  "agent_limit",
+  "not_found",
+  "conflict",
+  "failed",
+] as const);
+export type CreateAgentRefusal = (typeof CREATE_AGENT_REFUSALS)[number];
+
+/**
+ * The result of creating an agent: `ok` with the new agent's ID, which the
+ * agent activity lists once it reloads; `refused` with a reason, and
+ * `retryAfterMs` for `too_soon` and `rate_limited` only, null otherwise; or
+ * `unknown` when whether the API created it is not known (no answer, a
+ * timeout, or an answer outside its schema or for another request). A
+ * creation is never sent again on its own: the same name sent again would
+ * create a second agent.
+ */
+export const CreateAgentResultSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("ok"), agentId: ProtocolIdSchema }),
+  createRefusedSchema(CREATE_AGENT_REFUSALS),
+  CreateUnknownSchema,
+]);
+export type CreateAgentResult = z.infer<typeof CreateAgentResultSchema>;
+
 // The chat of the open project (#27).
 
 /**
@@ -4450,6 +4521,11 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: z.tuple([ProtocolIdSchema]),
     /** Null when nothing is kept for it. */
     result: RunRequestOutcomeSchema.nullable(),
+  }),
+  [INVOKE_CHANNELS.createAgent]: Object.freeze({
+    /** The open project's ID and the new agent's name. */
+    args: z.tuple([ProtocolIdSchema, NewAgentNameSchema]),
+    result: CreateAgentResultSchema,
   }),
   [INVOKE_CHANNELS.getGrantState]: Object.freeze({
     args: NoArgumentsSchema,

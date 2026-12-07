@@ -341,6 +341,13 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   takeRunRequestOutcome: "agents:take-run-request-outcome",
   /**
+   * Creates an agent in the open project (#294), by the project ID and the
+   * agent's name. The main process sends it from this device, which the
+   * API makes the agent's host device, as the signed-in account, which
+   * owns it. The renderer never names a device, an owner, or a provider.
+   */
+  createAgent: "agents:create",
+  /**
    * What the renderer may know of the grants of the open project's agents
    * (#342), from this device's grant records: never an account or a host
    * device.
