@@ -2,14 +2,27 @@ import { expect, test } from "vitest";
 import type { AgentBridge } from "../shared/desktop-bridge.ts";
 import {
   AGENT_ACTIVITY_PROBLEMS,
+  AGENT_LIMITS,
   AGENT_RUN_STATES,
+  CREATE_AGENT_REFUSALS,
+  type CreateAgentResult,
   type AgentActivityView,
   type AgentRunStateView,
   type AgentRunView,
 } from "../shared/ipc-contract.ts";
 import {
+  AGENT_CREATE_MESSAGES,
+  AGENT_CREATE_REFUSAL_MESSAGES,
   AGENT_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  agentNamePrompt,
+  agentNameToSend,
+  describeAgentCreateResult,
+  editAgentDraft,
+  idleAgentCreate,
+  MAX_AGENT_NAME_LENGTH,
+  startAgentCreate,
+  type AgentCreateView,
   agentTimeFormat,
   describeAgentPanel,
   describeMoreUnfinishedRuns,
@@ -530,4 +543,157 @@ test("a time is shown in the time zone of the format, by default the system's, a
   expect(defaults.timeStyle).toBe("short");
   // Each call makes a new format, so a changed system zone is used.
   expect(agentTimeFormat()).not.toBe(agentTimeFormat());
+});
+
+// Creating an agent (#294).
+
+test("an agent's name is trimmed, not normalized, and counted in characters up to the contract's limit", () => {
+  expect(MAX_AGENT_NAME_LENGTH).toBe(AGENT_LIMITS.agentName);
+  expect(agentNameToSend("  Reviewer \t")).toBe("Reviewer");
+  // Not normalized: the API stores the name as sent.
+  const decomposed = "Cafe\u0301";
+  expect(agentNameToSend(decomposed)).toBe(decomposed);
+  expect(agentNamePrompt("")).toBe(AGENT_CREATE_MESSAGES.nameMissing);
+  expect(agentNamePrompt(agentNameToSend("   "))).toBe("Enter a name.");
+  expect(agentNamePrompt("x".repeat(64))).toBeUndefined();
+  expect(agentNamePrompt("\u{1F600}".repeat(64))).toBeUndefined();
+  expect(agentNamePrompt("x".repeat(65))).toBe(
+    "A name has at most 64 characters.",
+  );
+  expect(agentNamePrompt("\u{1F600}".repeat(65))).toBe(
+    AGENT_CREATE_MESSAGES.nameTooLong,
+  );
+});
+
+test("each result of a creation has its own sentence, with the wait of a wait", () => {
+  expect(describeAgentCreateResult({ outcome: "ok", agentId: BUILDER })).toBe(
+    AGENT_CREATE_MESSAGES.done,
+  );
+  expect(describeAgentCreateResult({ outcome: "unknown" })).toBe(
+    AGENT_CREATE_MESSAGES.unknown,
+  );
+  const sentences = new Set<string>();
+  for (const reason of CREATE_AGENT_REFUSALS) {
+    const wait = reason === "too_soon" || reason === "rate_limited";
+    const sentence = describeAgentCreateResult({
+      outcome: "refused",
+      reason,
+      retryAfterMs: wait ? 90_000 : null,
+    } as CreateAgentResult);
+    expect(sentence, reason).toMatch(/^The agent could not be created\. \S/);
+    if (wait) {
+      expect(sentence, reason).toContain("2 minutes");
+    }
+    sentences.add(sentence);
+  }
+  expect(sentences.size).toBe(CREATE_AGENT_REFUSALS.length);
+  // The messages cover the refusals of the contract, and no other.
+  expect(
+    [
+      ...Object.keys(AGENT_CREATE_REFUSAL_MESSAGES).filter(
+        (key) => key !== "tooSoon" && key !== "rateLimited",
+      ),
+      "too_soon",
+      "rate_limited",
+    ].sort(),
+  ).toEqual([...CREATE_AGENT_REFUSALS].sort());
+  expect(
+    describeAgentCreateResult({
+      outcome: "refused",
+      reason: "agent_limit",
+      retryAfterMs: null,
+    }),
+  ).toBe(
+    "The agent could not be created. This project already has as many agents as it allows, at most 20 enabled ones. An agent's owner, or the workspace's owner or an admin, frees a place by disabling an agent.",
+  );
+});
+
+function fakeCreate(answer: () => Promise<CreateAgentResult>) {
+  const calls: unknown[][] = [];
+  return {
+    calls,
+    agents: {
+      createAgent: (...args: unknown[]) => {
+        calls.push(args);
+        return answer();
+      },
+    },
+  };
+}
+
+function draftOf(text: string, projectId = PROJECT): AgentCreateView {
+  return editAgentDraft(idleAgentCreate(projectId), text);
+}
+
+test("a creation sends the open project and the trimmed name once, and its answer clears the field only after a created agent", async () => {
+  const fake = fakeCreate(() =>
+    Promise.resolve({ outcome: "ok", agentId: BUILDER }),
+  );
+  const { next, answer } = startAgentCreate(
+    fake.agents,
+    draftOf("  Reviewer "),
+  );
+  expect(fake.calls).toEqual([[PROJECT, "Reviewer"]]);
+  expect(next).toEqual({
+    projectId: PROJECT,
+    draft: "  Reviewer ",
+    problem: undefined,
+    running: true,
+    sentence: AGENT_CREATE_MESSAGES.creating,
+  });
+  // While it runs, another start sends nothing.
+  expect(startAgentCreate(fake.agents, next)).toEqual({
+    next,
+    answer: null,
+  });
+  expect(fake.calls).toHaveLength(1);
+  const settle = await answer;
+  expect(settle?.(next)).toEqual({
+    projectId: PROJECT,
+    draft: "",
+    problem: undefined,
+    running: false,
+    sentence: AGENT_CREATE_MESSAGES.done,
+  });
+  // The answer for a form of another project changes nothing.
+  const other = draftOf("Builder", OTHER_PROJECT);
+  expect(settle?.(other)).toBe(other);
+
+  // A refusal keeps the name, so that the person can correct it.
+  const refusing = fakeCreate(() =>
+    Promise.resolve({
+      outcome: "refused",
+      reason: "invalid",
+      retryAfterMs: null,
+    }),
+  );
+  const refused = startAgentCreate(refusing.agents, draftOf("Reviewer"));
+  expect((await refused.answer)?.(refused.next)).toMatchObject({
+    draft: "Reviewer",
+    running: false,
+    sentence: `${AGENT_CREATE_MESSAGES.notDone} ${AGENT_CREATE_REFUSAL_MESSAGES.invalid}`,
+  });
+  // A call that fails on its way says that nothing was sent.
+  const failing = fakeCreate(() => Promise.reject(new Error("secret")));
+  const failed = startAgentCreate(failing.agents, draftOf("Reviewer"));
+  expect((await failed.answer)?.(failed.next)).toMatchObject({
+    draft: "Reviewer",
+    running: false,
+    sentence: AGENT_CREATE_MESSAGES.notSent,
+  });
+});
+
+test("a name with a problem is not sent, and typing clears the problem", () => {
+  const fake = fakeCreate(() => Promise.resolve({ outcome: "unknown" }));
+  for (const [text, problem] of [
+    ["", AGENT_CREATE_MESSAGES.nameMissing],
+    ["  \t ", AGENT_CREATE_MESSAGES.nameMissing],
+    ["x".repeat(65), AGENT_CREATE_MESSAGES.nameTooLong],
+  ] as const) {
+    const { next, answer } = startAgentCreate(fake.agents, draftOf(text));
+    expect(answer).toBeNull();
+    expect(next).toMatchObject({ draft: text, problem, running: false });
+    expect(editAgentDraft(next, "R").problem).toBeUndefined();
+  }
+  expect(fake.calls).toEqual([]);
 });

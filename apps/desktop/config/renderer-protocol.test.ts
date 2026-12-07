@@ -2,6 +2,8 @@
 // the Node.js types, because the renderer's own tests cannot import the
 // protocol package, whose device authentication uses Node.js.
 import {
+  AGENT_COUNT_LIMITS,
+  CreateAgentRequestSchema,
   CreateProjectRequestSchema,
   CreateWorkspaceRequestSchema,
   INVITATION_CODE_PATTERN,
@@ -18,7 +20,14 @@ import {
   WorkspaceIdSchema,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import { RUN_CANCEL_MESSAGES } from "../src/renderer/agent-view.ts";
+import {
+  agentNamePrompt,
+  agentNameToSend,
+  MAX_AGENT_NAME_LENGTH,
+  MAX_ENABLED_AGENTS_PER_PROJECT,
+  MAX_NEW_AGENTS_PER_DAY,
+  RUN_CANCEL_MESSAGES,
+} from "../src/renderer/agent-view.ts";
 import {
   MAX_NEW_NAME_LENGTH,
   nameToSend,
@@ -46,6 +55,34 @@ test("the agent panel has its own text for every cancellation code of the protoc
   expect(Object.keys(RUN_CANCEL_MESSAGES).sort()).toEqual(
     [...RUN_CANCEL_REASONS].sort(),
   );
+});
+
+test("the agent panel's form counts an agent's name and its limits as the protocol does, and sends only names that the protocol accepts", () => {
+  expect(MAX_AGENT_NAME_LENGTH).toBe(LIMITS.agentName);
+  expect(MAX_ENABLED_AGENTS_PER_PROJECT).toBe(
+    AGENT_COUNT_LIMITS.enabledPerProject,
+  );
+  expect(MAX_NEW_AGENTS_PER_DAY).toBe(AGENT_COUNT_LIMITS.perDay);
+  for (const text of [
+    "Reviewer",
+    "  Reviewer  ",
+    "x".repeat(LIMITS.agentName),
+    "\u{1F600}".repeat(LIMITS.agentName),
+    "Café",
+  ]) {
+    const name = agentNameToSend(text);
+    expect(agentNamePrompt(name), text).toBeUndefined();
+    expect(CreateAgentRequestSchema.safeParse({ name }).success, text).toBe(
+      true,
+    );
+  }
+  for (const text of ["", "   ", "x".repeat(LIMITS.agentName + 1)]) {
+    const name = agentNameToSend(text);
+    expect(agentNamePrompt(name), text).toBeDefined();
+    expect(CreateAgentRequestSchema.safeParse({ name }).success, text).toBe(
+      false,
+    );
+  }
 });
 
 test("the people screen has a text for every role of the protocol, and for no other", () => {

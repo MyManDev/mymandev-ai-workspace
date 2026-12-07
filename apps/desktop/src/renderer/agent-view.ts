@@ -5,7 +5,10 @@ import type {
   AgentRunStateView,
   AgentRunView,
   AgentView,
+  CreateAgentRefusal,
+  CreateAgentResult,
 } from "../shared/ipc-contract.ts";
+import { describeWait } from "./wait-text.ts";
 
 /** What the agent panel knows about the open project's agent activity. */
 export type AgentPanelView =
@@ -412,4 +415,213 @@ export function formatAgentTime(
 ): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);
+}
+
+// Creating an agent from the panel (#294).
+
+/**
+ * The longest name of an agent in characters (Unicode code points), as the
+ * contract and the protocol count it (`AGENT_LIMITS.agentName` and
+ * `LIMITS.agentName`). The renderer imports no value of the contract, so
+ * the tests check that the two match.
+ */
+export const MAX_AGENT_NAME_LENGTH = 64;
+
+/**
+ * The most enabled agents of a project, and of new agents of an account in
+ * 24 hours (the protocol's `AGENT_COUNT_LIMITS`), for the sentences of
+ * `agent_limit` and `rate_limited`; the tests check them against the
+ * protocol.
+ */
+export const MAX_ENABLED_AGENTS_PER_PROJECT = 20;
+export const MAX_NEW_AGENTS_PER_DAY = 20;
+
+/** The fixed texts of the form that creates an agent. */
+export const AGENT_CREATE_MESSAGES = Object.freeze({
+  title: "Create an agent",
+  /**
+   * What creating an agent does (#294): this device becomes its host
+   * device, the person owns it, and an agent has no AI provider of its own
+   * (ADR 0007, update of 2026-11-14): a run names one of the host device's
+   * provider connections.
+   */
+  hint: "The agent runs on this device, and you own it. Everyone in the workspace sees it. You choose one of this device's AI provider connections each time you ask it for a run in the chat.",
+  nameLabel: "Name",
+  create: "Create agent",
+  nameMissing: "Enter a name.",
+  nameTooLong: `A name has at most ${String(MAX_AGENT_NAME_LENGTH)} characters.`,
+  creating: "Creating the agent.",
+  done: "The agent was created. It shows in the list once the agents reload. Grant it permissions on the Permissions screen before you ask it for a run.",
+  unknown:
+    "It is not known whether the agent was created. Check the list of agents before you create it again; the request is not sent again on its own.",
+  notDone: "The agent could not be created.",
+  /** After a call that failed on its way; nothing was sent. */
+  notSent: "The agent could not be created. It was not sent. Try again.",
+});
+
+/**
+ * Why creating an agent was refused, after "The agent could not be
+ * created." `too_soon` and `rate_limited` say how long to wait.
+ */
+export const AGENT_CREATE_REFUSAL_MESSAGES: Readonly<
+  Record<Exclude<CreateAgentRefusal, "too_soon" | "rate_limited">, string>
+> & {
+  readonly tooSoon: (wait: string) => string;
+  readonly rateLimited: (wait: string) => string;
+} = Object.freeze({
+  invalid:
+    "The name is not allowed. Use visible characters, without line breaks.",
+  not_open:
+    "The project was closed before it was sent. Open the project, then try again.",
+  busy: "Another agent is being created. Wait for its answer, then try again.",
+  not_signed_in:
+    "This device is not signed in, or the server did not accept its sign-in. Sign in on the Account screen, then try again.",
+  unavailable:
+    "This device cannot send it now. Wait until the sign-in or the current change of the account is finished, then try again.",
+  tooSoon: (wait: string) =>
+    `This device sent many changes in a short time. Try again in ${wait}.`,
+  rateLimited: (wait: string) =>
+    `The server asked to wait. Try again in ${wait}. An account creates at most ${String(MAX_NEW_AGENTS_PER_DAY)} agents in 24 hours.`,
+  agent_limit: `This project already has as many agents as it allows, at most ${String(MAX_ENABLED_AGENTS_PER_PROJECT)} enabled ones. An agent's owner, or the workspace's owner or an admin, frees a place by disabling an agent.`,
+  not_found:
+    "The server does not know this project for your account. Check the list of projects.",
+  conflict:
+    "The project or its workspace is archived, so it takes no new agents.",
+  failed: "The server refused it.",
+});
+
+/** The sentence after a result of creating an agent. */
+export function describeAgentCreateResult(result: CreateAgentResult): string {
+  switch (result.outcome) {
+    case "ok":
+      return AGENT_CREATE_MESSAGES.done;
+    case "unknown":
+      return AGENT_CREATE_MESSAGES.unknown;
+    case "refused": {
+      const { reason, retryAfterMs } = result;
+      const text =
+        reason === "too_soon"
+          ? AGENT_CREATE_REFUSAL_MESSAGES.tooSoon(
+              describeWait(retryAfterMs ?? 1_000),
+            )
+          : reason === "rate_limited"
+            ? AGENT_CREATE_REFUSAL_MESSAGES.rateLimited(
+                describeWait(retryAfterMs ?? 60_000),
+              )
+            : AGENT_CREATE_REFUSAL_MESSAGES[reason];
+      return `${AGENT_CREATE_MESSAGES.notDone} ${text}`;
+    }
+  }
+}
+
+/**
+ * The name as the renderer sends it: trimmed of white space at the start
+ * and the end, which nobody sees. It is not normalized: the API stores an
+ * agent's name as sent (ADR 0005, update of 2026-11-02).
+ */
+export function agentNameToSend(text: string): string {
+  return text.trim();
+}
+
+/**
+ * The problem of a name before it is sent, or undefined: none after
+ * `agentNameToSend`, or longer than the limit in characters (code points),
+ * as the contract and the protocol count it. The main process refuses
+ * both. The characters are counted only when the name is longer in UTF-16
+ * code units.
+ */
+export function agentNamePrompt(name: string): string | undefined {
+  if (name === "") {
+    return AGENT_CREATE_MESSAGES.nameMissing;
+  }
+  return name.length > MAX_AGENT_NAME_LENGTH &&
+    Array.from(name).length > MAX_AGENT_NAME_LENGTH
+    ? AGENT_CREATE_MESSAGES.nameTooLong
+    : undefined;
+}
+
+/**
+ * The form that creates an agent, for one project: the field's text, why
+ * the last name was not sent, whether a creation waits for its answer, and
+ * the sentence after the last answer.
+ */
+export interface AgentCreateView {
+  readonly projectId: string;
+  readonly draft: string;
+  readonly problem: string | undefined;
+  readonly running: boolean;
+  readonly sentence: string;
+}
+
+export function idleAgentCreate(projectId: string): AgentCreateView {
+  return {
+    projectId,
+    draft: "",
+    problem: undefined,
+    running: false,
+    sentence: "",
+  };
+}
+
+/** The form after the person typed `text`: the old problem goes. */
+export function editAgentDraft(
+  view: AgentCreateView,
+  text: string,
+): AgentCreateView {
+  return { ...view, draft: text, problem: undefined };
+}
+
+/**
+ * Starts creating the agent of the form's draft, unless one is running.
+ * `next` is the form at once: with the name's problem and nothing sent, or
+ * running. `answer`, when something is sent, settles with a function that
+ * gives the form after the answer, applied to the form as it is then; for a
+ * form of another project it changes nothing. The call is made once, and
+ * never again on its own; a rejected call says that nothing was sent.
+ */
+export function startAgentCreate(
+  agents: Pick<AgentBridge, "createAgent">,
+  view: AgentCreateView,
+): {
+  readonly next: AgentCreateView;
+  readonly answer: Promise<
+    (current: AgentCreateView) => AgentCreateView
+  > | null;
+} {
+  if (view.running) {
+    return { next: view, answer: null };
+  }
+  const name = agentNameToSend(view.draft);
+  const problem = agentNamePrompt(name);
+  if (problem !== undefined) {
+    return { next: { ...view, problem }, answer: null };
+  }
+  const { projectId } = view;
+  const settle =
+    (sentence: string, created: boolean) =>
+    (current: AgentCreateView): AgentCreateView =>
+      current.projectId !== projectId
+        ? current
+        : {
+            ...current,
+            running: false,
+            sentence,
+            // A created agent's name leaves the field; any other answer
+            // keeps it, so that the person can correct it or try again.
+            draft: created ? "" : current.draft,
+          };
+  const answer = agents.createAgent(projectId, name).then(
+    (result) =>
+      settle(describeAgentCreateResult(result), result.outcome === "ok"),
+    () => settle(AGENT_CREATE_MESSAGES.notSent, false),
+  );
+  return {
+    next: {
+      ...view,
+      problem: undefined,
+      running: true,
+      sentence: AGENT_CREATE_MESSAGES.creating,
+    },
+    answer,
+  };
 }

@@ -7,9 +7,11 @@ import {
   type AgentRunStateView,
   type AgentRunView,
 } from "../shared/ipc-contract.ts";
-import { AgentPanelContent } from "./AgentPanel.tsx";
+import { AgentPanelContent, type AgentCreateControls } from "./AgentPanel.tsx";
 import {
+  AGENT_CREATE_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  idleAgentCreate,
   agentTimeFormat,
   formatAgentTime,
   RUN_STATE_LABELS,
@@ -414,4 +416,107 @@ test("the panel's ids are unique, every reference points to one of them, and not
   ]) {
     expect(html).not.toContain(id);
   }
+});
+
+// The form that creates an agent (#294).
+
+function controls(
+  overrides: Partial<AgentCreateControls["view"]> = {},
+): AgentCreateControls {
+  return {
+    view: { ...idleAgentCreate(PROJECT), ...overrides },
+    onDraft: () => undefined,
+    onCreate: () => undefined,
+  };
+}
+
+function renderWithCreate(
+  view: AgentPanelView,
+  create: AgentCreateControls | undefined,
+  projectId = PROJECT,
+): string {
+  return renderToString(
+    <AgentPanelContent
+      view={view}
+      projectId={projectId}
+      timeFormat={TOKYO_TIMES}
+      create={create}
+    />,
+  );
+}
+
+test("the form that creates an agent follows the agent list, labelled, with its hint, its field, its alert, and its status", () => {
+  const html = renderWithCreate(known(), controls());
+
+  expect(html).toContain(
+    '<form class="agent-create" aria-labelledby="agent-create-title">' +
+      '<h3 class="agent-runs-heading" id="agent-create-title">Create an agent</h3>' +
+      `<p class="agent-note" id="agent-create-hint">${AGENT_CREATE_MESSAGES.hint.replaceAll("'", "&#x27;")}</p>` +
+      '<label class="account-label" for="agent-create-name">Name</label>' +
+      '<input id="agent-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-describedby="agent-create-hint agent-create-problem" value=""/>' +
+      '<p class="panel-message" id="agent-create-problem" role="alert"></p>' +
+      '<div class="account-actions"><button type="submit" class="panel-action">Create agent</button></div>' +
+      '<p class="agent-note" id="agent-create-status" role="status"></p></form>',
+  );
+  // After the agent list, before the runs.
+  expect(html.indexOf('class="agent-list"')).toBeLessThan(
+    html.indexOf("agent-create"),
+  );
+  expect(html.indexOf("agent-create")).toBeLessThan(
+    html.indexOf("unfinished-runs-heading"),
+  );
+  // The hint says where the agent runs and how its provider is chosen.
+  expect(AGENT_CREATE_MESSAGES.hint).toContain("runs on this device");
+  expect(AGENT_CREATE_MESSAGES.hint).toContain("AI provider connections");
+  // Nothing in the form chooses a device or a provider.
+  expect(html).not.toContain("<select");
+  expect(attributeValues(html, "type")).toEqual(["text", "submit"]);
+});
+
+test("the form shows its problem, its sentence, and an inert button while a creation runs, and names as text", () => {
+  const html = renderWithCreate(
+    known(),
+    controls({
+      draft: '<img src="x" onerror="alert(1)">',
+      problem: AGENT_CREATE_MESSAGES.nameTooLong,
+      running: true,
+      sentence: AGENT_CREATE_MESSAGES.creating,
+    }),
+  );
+
+  expect(html).toContain('aria-invalid="true"');
+  expect(html).toContain(
+    '<p class="panel-message" id="agent-create-problem" role="alert">A name has at most 64 characters.</p>',
+  );
+  expect(html).toContain(
+    '<button type="submit" class="panel-action" aria-disabled="true">Create agent</button>',
+  );
+  expect(html).toContain(
+    '<p class="agent-note" id="agent-create-status" role="status">Creating the agent.</p>',
+  );
+  expect(html).toContain(
+    'value="&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;"',
+  );
+  expect(html).not.toContain("<img");
+});
+
+test("the form shows only with the agent list of the shown project and with the bridge", () => {
+  expect(renderWithCreate(known(), undefined)).not.toContain("agent-create");
+  for (const view of [
+    { kind: "unavailable" },
+    { kind: "pending" },
+    known({ status: "no_project", projectId: null }),
+    known({ status: "loading" }),
+  ] as AgentPanelView[]) {
+    expect(renderWithCreate(view, controls())).not.toContain("agent-create");
+  }
+  expect(renderWithCreate(known(), controls(), OTHER_PROJECT)).not.toContain(
+    "agent-create",
+  );
+  // Also an empty project gets the form, after "No agents yet.".
+  const empty = renderWithCreate(
+    known({ agents: [], unfinishedRuns: [], finishedRuns: [] }),
+    controls(),
+  );
+  expect(empty).toContain('<p>No agents yet.</p><form class="agent-create"');
 });
