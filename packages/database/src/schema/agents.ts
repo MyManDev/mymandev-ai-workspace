@@ -128,6 +128,15 @@ export const agentRuns = pgTable(
     inputMessageId: uuid("input_message_id")
       .$type<MessageId>()
       .references((): AnyPgColumn => messages.id, { onDelete: "restrict" }),
+    /**
+     * The run's answer (#30): the chat message of the run's agent that its
+     * host device posted while the run was `running`, set once and never
+     * changed. That it is a message of the run's agent in the chat of the
+     * run's project is the writer's rule (`postRunAnswer`).
+     */
+    answerMessageId: uuid("answer_message_id")
+      .$type<MessageId>()
+      .references((): AnyPgColumn => messages.id, { onDelete: "restrict" }),
   },
   (t) => [
     index("agent_runs_agent_id_created_at_idx").on(t.agentId, t.createdAt),
@@ -139,6 +148,8 @@ export const agentRuns = pgTable(
     // Targets of composite foreign keys from the transition log (#28).
     unique("agent_runs_id_agent_id_key").on(t.id, t.agentId),
     unique("agent_runs_id_repository_id_key").on(t.id, t.repositoryId),
+    // A message is the answer of at most one run (#30).
+    unique("agent_runs_answer_message_id_key").on(t.answerMessageId),
     check(
       "agent_runs_state_check",
       sql`${t.state} in ('queued', 'running', 'awaiting_input', 'completed', 'failed', 'cancelled')`,
