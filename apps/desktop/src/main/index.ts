@@ -4,7 +4,6 @@ import {
   clipboard,
   dialog,
   ipcMain,
-  net,
   protocol,
   session,
 } from "electron";
@@ -39,6 +38,7 @@ import {
 import {
   claudeFetchFrom,
   createAnthropicClientFactory,
+  providerSessionFetch,
 } from "./agents/claude-client.ts";
 import { createClaudeExecutor } from "./agents/claude-executor.ts";
 import { createRunAnswerPoster } from "./agents/run-answer.ts";
@@ -584,19 +584,28 @@ function start(): void {
 
   // The executor of the runs of a Claude connection (#30): it builds the
   // run's context, reads the credential, calls Claude through the official
-  // SDK with Electron's `net.fetch` (the network stack of Chromium, which
-  // follows the system's proxy settings, as the device session's requests
-  // do; `claudeFetchFrom` adapts its type, which takes no `URL`), runs the
-  // read tools through the dispatcher, and posts the final answer as the
-  // agent's chat message through the account service. Every request to Claude is checked with
-  // `provider.use`, and every request that carries repository content with
-  // `repo.read`, through the supervisor's `check`.
+  // SDK, runs the read tools through the dispatcher, and posts the final
+  // answer as the agent's chat message through the account service. Every
+  // request to Claude is checked with `provider.use`, and every request that
+  // carries repository content with `repo.read`, through the supervisor's
+  // `check`. The SDK's requests go through the `fetch` of an in-memory
+  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
+  // Electron at the first request, once the application is ready), never
+  // the default session's, so that no cookie, cache, or HTTP
+  // authentication of the default session goes with them. It is Chromium's
+  // network stack, which follows the system's proxy settings, as the device
+  // session's requests do; `claudeFetchFrom` adapts its type, which takes no
+  // `URL`. The client forces on every request that no redirect is followed
+  // and that neither credentials nor a cache are used
+  // (`PROVIDER_REQUEST_OPTIONS`).
   const claudeExecutor = createClaudeExecutor({
     context: runContextBuilder,
     dispatcher: toolDispatcher,
     credentials: claudeCredentials,
     client: createAnthropicClientFactory({
-      fetch: claudeFetchFrom((input, init) => net.fetch(input, init)),
+      fetch: claudeFetchFrom(
+        providerSessionFetch((partition) => session.fromPartition(partition)),
+      ),
     }),
     postAnswer: createRunAnswerPoster(account),
   });

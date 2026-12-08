@@ -17,6 +17,12 @@
 // (`credentialHeaders`), and an environment variable cannot replace the
 // run's key with another credential. Its other headers still go with the
 // request, which goes to Anthropic's API with the run's key all the same.
+// Every request goes with `PROVIDER_REQUEST_OPTIONS` over whatever the SDK
+// or its caller set: no redirect is followed, no cookie or other credential
+// of a session goes with it, and no cache is read or written. In
+// production, the `fetch` is the one of an in-memory Electron session that
+// only the requests to the provider use (`providerSessionFetch`), never the
+// default session's.
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
 // the SDK's error, whose message is the provider's text, never leaves this
 // module.
@@ -61,11 +67,69 @@ export type ClaudeFetch = NonNullable<
 
 export interface AnthropicClientFactoryOptions {
   /**
-   * The `fetch` that the SDK uses, for example Electron's `net.fetch`
-   * through `claudeFetchFrom`, so that the system's proxy applies. Without
-   * it, the SDK uses the global `fetch`.
+   * The `fetch` that the SDK uses, for example the `fetch` of the provider
+   * requests' Electron session (`providerSessionFetch`) through
+   * `claudeFetchFrom`, so that the system's proxy applies. Without it, the
+   * global `fetch`. Either way, each request goes with
+   * `PROVIDER_REQUEST_OPTIONS`.
    */
   readonly fetch?: ClaudeFetch;
+}
+
+/**
+ * The options of every request to the provider, set over the SDK's and its
+ * caller's, as the API calls of the device session set them
+ * (`session/api-call.ts`): a redirect fails the request instead of taking
+ * the key to another URL, no cookie or HTTP authentication of a session
+ * goes with it (and a `401` asks for no login), and nothing is read from or
+ * written to a cache.
+ */
+export const PROVIDER_REQUEST_OPTIONS = Object.freeze({
+  redirect: "error",
+  credentials: "omit",
+  cache: "no-store",
+} as const satisfies RequestInit);
+
+/** `fetch` with `PROVIDER_REQUEST_OPTIONS` over the options of each request. */
+export function withProviderRequestOptions(
+  fetch: NonNullable<ClaudeFetch>,
+): NonNullable<ClaudeFetch> {
+  return (input, init) =>
+    fetch(input, { ...init, ...PROVIDER_REQUEST_OPTIONS });
+}
+
+/**
+ * The partition of the Electron session that only the requests to the
+ * provider use. It has no `persist:` prefix, so the session lives in memory
+ * only: none of its cookies, cache, or HTTP authentication reaches the disk
+ * or any other session, and the default session's never reach it. Like the
+ * default session, it is given no proxy configuration (no `setProxy`), so
+ * Electron takes the proxy settings of the operating system for it, unless
+ * a command-line switch sets a proxy (Electron's `ProxyConfig`), which the
+ * application never does.
+ */
+export const PROVIDER_SESSION_PARTITION = "mymandev-provider-requests";
+
+/** The part of an Electron `Session` that `providerSessionFetch` uses. */
+export interface ProviderSession {
+  readonly fetch: TextResourceFetch;
+}
+
+/**
+ * The `fetch` of the provider requests' session: `fromPartition` (Electron's
+ * `session.fromPartition`) is called with `PROVIDER_SESSION_PARTITION` at
+ * the first request, never before, because Electron gives a session only
+ * once the application is ready, and its session is then kept for every
+ * later request.
+ */
+export function providerSessionFetch(
+  fromPartition: (partition: string) => ProviderSession,
+): TextResourceFetch {
+  let held: ProviderSession | null = null;
+  return (input, init) => {
+    held ??= fromPartition(PROVIDER_SESSION_PARTITION);
+    return held.fetch(input, init);
+  };
 }
 
 /**
@@ -126,7 +190,9 @@ export function createAnthropicClientFactory(
       logger: SILENT_LOGGER,
       openTelemetry: false,
       defaultHeaders: credentialHeaders(apiKey),
-      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      fetch: withProviderRequestOptions(
+        options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+      ),
     });
     return Object.freeze({
       create: (

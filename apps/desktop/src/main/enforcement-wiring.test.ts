@@ -254,7 +254,7 @@ test("the dispatcher runs the read tools and the builder lists files with the wa
   );
 });
 
-test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over net.fetch, and the answer poster", () => {
+test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {
   const executor = lines(
     callArguments("claudeExecutor", "createClaudeExecutor"),
   );
@@ -263,7 +263,9 @@ test("the host run supervisor registers the Claude executor, which gets the one 
     "dispatcher: toolDispatcher,",
     "credentials: claudeCredentials,",
     "client: createAnthropicClientFactory({",
-    "fetch: claudeFetchFrom((input, init) => net.fetch(input, init)),",
+    "fetch: claudeFetchFrom(",
+    "providerSessionFetch((partition) => session.fromPartition(partition)),",
+    "),",
     "}),",
     "postAnswer: createRunAnswerPoster(account),",
   ]);
@@ -296,13 +298,22 @@ test("the host run supervisor registers the Claude executor, which gets the one 
     ["createClaudeExecutor", "./agents/claude-executor.ts"],
     ["createAnthropicClientFactory", "./agents/claude-client.ts"],
     ["claudeFetchFrom", "./agents/claude-client.ts"],
+    ["providerSessionFetch", "./agents/claude-client.ts"],
     ["createRunAnswerPoster", "./agents/run-answer.ts"],
     ["createRunExecutorRegistry", "./agents/run-executor.ts"],
     ["createClaudeCredentialLoader", "./provider-keys/credential.ts"],
   ] as const) {
     expect(imports(name, module), name).toBe(true);
   }
-  expect(ENTRY).toMatch(/import \{[^}]*\bnet,[^}]*\} from "electron";/);
+  expect(ENTRY).toMatch(/import \{[^}]*\bsession,[^}]*\} from "electron";/);
+  // No request to the provider goes through the default session: the
+  // entry point uses neither `net.fetch` nor the default session's `fetch`,
+  // and takes the provider requests' session only through
+  // `providerSessionFetch`.
+  expect(ENTRY).not.toMatch(/\bnet\.fetch\(/);
+  expect(ENTRY).not.toMatch(/defaultSession\.fetch\(/);
+  expect(ENTRY.match(/\bsession\.fromPartition\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bproviderSessionFetch\(/g)).toHaveLength(1);
   // The provider key store and the provider connection service are the
   // ones that the Account screen uses.
   expect(ENTRY).toMatch(
