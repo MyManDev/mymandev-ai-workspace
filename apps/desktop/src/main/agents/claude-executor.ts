@@ -225,11 +225,14 @@ export const CLAUDE_ESTIMATE_OVERHEAD_TOKENS = 1_000;
  *
  * `inputScale` is the executor's correction for text that counts more
  * tokens than its bytes divided by 3, such as CJK text, emoji, or long hex
- * strings: the input tokens that Claude reported for the previous request
- * of the run, cache reads and writes included, divided by that request's
- * estimated input (`max(1, reported / estimated)`). A scale below 1, or one
- * that is not a finite number, counts as 1, so the estimate never gets
- * smaller than the bytes give.
+ * strings: the highest ratio of a request of the run so far, each ratio
+ * being the input tokens that Claude reported for the request, cache reads
+ * and writes included, divided by that request's estimated input
+ * (`max(1, reported / estimated)`). The highest one is kept, so that a
+ * request whose new text is plain ASCII does not lower the scale of a
+ * history that still holds the denser text. A scale below 1, or one that is
+ * not a finite number, counts as 1, so the estimate never gets smaller than
+ * the bytes give.
  */
 export function estimateRequestTokens(
   params: Anthropic.MessageCreateParamsNonStreaming,
@@ -261,9 +264,10 @@ function estimateRequestTokensOfBytes(
 }
 
 /**
- * The scale of the next request's input estimate: the input tokens that
- * Claude reported for a request divided by the estimate of its input, at
- * least 1 (see `estimateRequestTokens`).
+ * The ratio of one request: the input tokens that Claude reported for it
+ * divided by the estimate of its input, at least 1. The scale of the next
+ * request's estimate is the highest ratio of the run so far (see
+ * `estimateRequestTokens`).
  */
 function inputScaleOf(message: Anthropic.Message, bytes: number): number {
   const reported = inputTokensOf(message);
@@ -657,8 +661,9 @@ export function createClaudeExecutor(
       },
     ];
 
-    // The scale of the input estimate, from the reported input tokens of the
-    // previous request (`estimateRequestTokens`): 1 until a request answered.
+    // The scale of the input estimate, the highest ratio of the reported
+    // input tokens of a request of the run so far (`estimateRequestTokens`):
+    // 1 until a request answered.
     let inputScale = 1;
 
     const paramsOf = (
@@ -822,7 +827,10 @@ export function createClaudeExecutor(
       }
       stopIfAborted();
       tokens += tokensOf(answer);
-      inputScale = inputScaleOf(answer, jsonBytes(params));
+      inputScale = Math.max(
+        inputScale,
+        inputScaleOf(answer, jsonBytes(params)),
+      );
 
       const toolUses = answer.content.filter(
         (block): block is Anthropic.ToolUseBlock => block.type === "tool_use",
