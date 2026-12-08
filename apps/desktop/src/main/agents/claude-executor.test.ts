@@ -1648,6 +1648,36 @@ test("an abort after the final answer arrived and before it is posted posts noth
   expect(h.posts).toEqual([]);
 });
 
+test("an abort while the answer is posted does not cancel the post, which takes no signal: the run fails with aborted at once, and the post that settles later changes nothing", async () => {
+  let settle: (result: RunAnswerPostResult) => void = () => undefined;
+  const h = harness({
+    post: () =>
+      new Promise<RunAnswerPostResult>((resolve) => {
+        settle = resolve;
+      }),
+  });
+  const outcome = h.start();
+  await vi.waitFor(() => {
+    expect(h.posts).toHaveLength(1);
+  });
+  // The poster gets the run, its agent, and the body, and no signal.
+  expect(Object.keys(h.posts[0] ?? {}).sort()).toEqual([
+    "agentId",
+    "body",
+    "projectId",
+    "runId",
+  ]);
+  h.controller.abort();
+  await expect(outcome).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  settle({ ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(h.posts).toHaveLength(1);
+  expect(h.requests).toHaveLength(1);
+});
+
 test("an abort before the start does nothing", async () => {
   const h = harness();
   h.controller.abort();
