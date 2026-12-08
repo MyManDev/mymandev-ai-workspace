@@ -199,122 +199,134 @@ test("lists and reads inside the repository; .git and secret names are left out 
   );
 });
 
-test("on the real file system a hidden file and folder are read and walked, .git is refused at any depth, and every class of the secret list is refused", async () => {
-  const { repo } = await layout();
-  const { list, read } = toolsOf();
-  // Hidden names are read and listed (Project Manager decision of
-  // 2026-12-07).
-  await writeFile(path.join(repo, ".gitignore"), "node_modules\n");
-  await writeFile(path.join(repo, ".env.example"), "TOKEN=\n");
-  await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
-  await writeFile(
-    path.join(repo, ".github", "workflows", "ci.yml"),
-    "name: ci\n",
-  );
-  expect(await runTool(read, repo, { path: ".gitignore" })).toMatchObject({
-    ok: true,
-    result: { path: ".gitignore", content: "node_modules\n" },
-  });
-  expect(await runTool(read, repo, { path: ".env.example" })).toMatchObject({
-    ok: true,
-    result: { path: ".env.example", content: "TOKEN=\n" },
-  });
-  expect(await runTool(list, repo, { path: ".github" })).toEqual({
-    ok: true,
-    result: {
-      path: ".github",
-      entries: [{ name: "workflows", kind: "directory" }],
-      omitted: 0,
-      truncated: false,
-    },
-  });
-  expect(
-    await runTool(read, repo, { path: ".github/workflows/ci.yml" }),
-  ).toMatchObject({
-    ok: true,
-    result: { path: ".github/workflows/ci.yml", content: "name: ci\n" },
-  });
+test(
+  "on the real file system a hidden file and folder are read and walked, .git is refused at any depth, and every class of the secret list is refused",
+  async () => {
+    const { repo } = await layout();
+    const { list, read } = toolsOf();
+    // Hidden names are read and listed (Project Manager decision of
+    // 2026-12-07).
+    await writeFile(path.join(repo, ".gitignore"), "node_modules\n");
+    await writeFile(path.join(repo, ".env.example"), "TOKEN=\n");
+    await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
+    await writeFile(
+      path.join(repo, ".github", "workflows", "ci.yml"),
+      "name: ci\n",
+    );
+    expect(await runTool(read, repo, { path: ".gitignore" })).toMatchObject({
+      ok: true,
+      result: { path: ".gitignore", content: "node_modules\n" },
+    });
+    expect(await runTool(read, repo, { path: ".env.example" })).toMatchObject({
+      ok: true,
+      result: { path: ".env.example", content: "TOKEN=\n" },
+    });
+    expect(await runTool(list, repo, { path: ".github" })).toEqual({
+      ok: true,
+      result: {
+        path: ".github",
+        entries: [{ name: "workflows", kind: "directory" }],
+        omitted: 0,
+        truncated: false,
+      },
+    });
+    expect(
+      await runTool(read, repo, { path: ".github/workflows/ci.yml" }),
+    ).toMatchObject({
+      ok: true,
+      result: { path: ".github/workflows/ci.yml", content: "name: ci\n" },
+    });
 
-  // A Git folder below the repository's folder, and a `.git` file, as a
-  // worktree has: refused at any depth and in any case.
-  await mkdir(path.join(repo, "src", "nested", ".GIT"), { recursive: true });
-  await writeFile(
-    path.join(repo, "src", "nested", ".GIT", "config"),
-    "[core]\n",
-  );
-  await writeFile(path.join(repo, "src", "sub", ".git"), "gitdir: elsewhere\n");
-  for (const refused of [
-    "src/nested/.GIT/config",
-    "src/nested/.git",
-    "src/sub/.git",
-  ]) {
-    expect(await runTool(read, repo, { path: refused }), refused).toEqual(
+    // A Git folder below the repository's folder, and a `.git` file, as a
+    // worktree has: refused at any depth and in any case.
+    await mkdir(path.join(repo, "src", "nested", ".GIT"), { recursive: true });
+    await writeFile(
+      path.join(repo, "src", "nested", ".GIT", "config"),
+      "[core]\n",
+    );
+    await writeFile(
+      path.join(repo, "src", "sub", ".git"),
+      "gitdir: elsewhere\n",
+    );
+    for (const refused of [
+      "src/nested/.GIT/config",
+      "src/nested/.git",
+      "src/sub/.git",
+    ]) {
+      expect(await runTool(read, repo, { path: refused }), refused).toEqual(
+        refusal("git"),
+      );
+    }
+    expect(await runTool(list, repo, { path: "src/nested/.git" })).toEqual(
       refusal("git"),
     );
-  }
-  expect(await runTool(list, repo, { path: "src/nested/.git" })).toEqual(
-    refusal("git"),
-  );
-  expect(await runTool(list, repo, { path: "src/nested" })).toEqual({
-    ok: true,
-    result: {
-      path: "src/nested",
-      entries: [],
-      omitted: 1,
-      truncated: false,
-    },
-  });
+    expect(await runTool(list, repo, { path: "src/nested" })).toEqual({
+      ok: true,
+      result: {
+        path: "src/nested",
+        entries: [],
+        omitted: 1,
+        truncated: false,
+      },
+    });
 
-  // One file per class of the secret list, each on disk, each refused
-  // without being read: the whole name, an extension, a prefix, a stem with
-  // any extension, a folder of secrets, the folder that a tool writes its
-  // credential into today, a Terraform state, and an environment file,
-  // `.envrc` among them, which starts with `.env` and holds no dot after it.
-  const secrets = [
-    ".npmrc",
-    "server.pem",
-    "id_ed25519",
-    "credentials.toml",
-    ".ssh/config",
-    ".docker/config.json",
-    ".kube/config",
-    ".cargo/credentials.toml",
-    "terraform.tfstate",
-    ".env.production",
-    ".envrc",
-  ];
-  for (const secret of secrets) {
-    const parts = secret.split("/");
-    if (parts.length > 1) {
-      await mkdir(path.join(repo, ...parts.slice(0, -1)), { recursive: true });
+    // One file per class of the secret list, each on disk, each refused
+    // without being read: the whole name, an extension, a prefix, a stem with
+    // any extension, a folder of secrets, the folder that a tool writes its
+    // credential into today, a Terraform state, and an environment file,
+    // `.envrc` among them, which starts with `.env` and holds no dot after it.
+    const secrets = [
+      ".npmrc",
+      "server.pem",
+      "id_ed25519",
+      "credentials.toml",
+      ".ssh/config",
+      ".docker/config.json",
+      ".kube/config",
+      ".cargo/credentials.toml",
+      "terraform.tfstate",
+      ".env.production",
+      ".envrc",
+    ];
+    for (const secret of secrets) {
+      const parts = secret.split("/");
+      if (parts.length > 1) {
+        await mkdir(path.join(repo, ...parts.slice(0, -1)), {
+          recursive: true,
+        });
+      }
+      await writeFile(path.join(repo, ...parts), "SECRET\n");
     }
-    await writeFile(path.join(repo, ...parts), "SECRET\n");
-  }
-  for (const secret of secrets) {
-    expect(await runTool(read, repo, { path: secret }), secret).toEqual(
-      refusal("secret_path"),
-    );
-  }
-  for (const folder of [".ssh", ".docker", ".kube", ".cargo"]) {
-    expect(await runTool(list, repo, { path: folder }), folder).toEqual(
-      refusal("secret_path"),
-    );
-  }
-  // No secret name, and no `.git`, is in the listing of the repository's
-  // folder, while the hidden names are.
-  const outcome = await runTool(list, repo, { path: "." });
-  expect(outcome.ok).toBe(true);
-  const names = (
-    outcome as { result: { entries: readonly { name: string }[] } }
-  ).result.entries.map((entry) => entry.name);
-  expect(names).toEqual([
-    ".env.example",
-    ".github",
-    ".gitignore",
-    "README.md",
-    "src",
-  ]);
-});
+    for (const secret of secrets) {
+      expect(await runTool(read, repo, { path: secret }), secret).toEqual(
+        refusal("secret_path"),
+      );
+    }
+    for (const folder of [".ssh", ".docker", ".kube", ".cargo"]) {
+      expect(await runTool(list, repo, { path: folder }), folder).toEqual(
+        refusal("secret_path"),
+      );
+    }
+    // No secret name, and no `.git`, is in the listing of the repository's
+    // folder, while the hidden names are.
+    const outcome = await runTool(list, repo, { path: "." });
+    expect(outcome.ok).toBe(true);
+    const names = (
+      outcome as { result: { entries: readonly { name: string }[] } }
+    ).result.entries.map((entry) => entry.name);
+    expect(names).toEqual([
+      ".env.example",
+      ".github",
+      ".gitignore",
+      "README.md",
+      "src",
+    ]);
+    // One class of the secret list per file, and the listings in between, wait
+    // for the change times of the folders they touch to settle, so this test
+    // takes the longer timeout of the waiting tests.
+  },
+  WAITING_TEST_TIMEOUT_MS,
+);
 
 test("a folder link (a junction on Windows) that leaves the repository is refused as outside", async () => {
   const { repo, outside } = await layout();
