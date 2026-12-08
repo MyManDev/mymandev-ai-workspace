@@ -2796,6 +2796,18 @@ test("an action about to happen is flushed to disk before the record returns, wi
   ]);
   expect(read(1)).toBe(`${DENIAL_LINE}\n`);
   expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n`);
+  // A shell start flushes the other way round: its own file first, then the
+  // file of the tool calls.
+  expect(recorder.record(START)).toBeUndefined();
+  expect(
+    spy
+      .named("fsyncSync")
+      .slice(2)
+      .map((call) => descriptors.get(Number(call.args[0]))),
+  ).toEqual([
+    "enforcement-00000001.jsonl",
+    "enforcement-tool-calls-00000001.jsonl",
+  ]);
 });
 
 test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of the other series' flush does not fail it", () => {

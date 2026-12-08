@@ -37,6 +37,10 @@ import {
   type ToolCallRecord,
 } from "../permissions/tool-call-record.ts";
 import { createReadTools } from "./read-tools.ts";
+import {
+  MAX_REPOSITORY_PATH_LENGTH,
+  MAX_REPOSITORY_PATH_SEGMENT_LENGTH,
+} from "./repository-path.ts";
 
 const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001";
 const AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000002";
@@ -1393,6 +1397,28 @@ test("a shell tool's record holds the first 1 KiB of the command's text, cut wit
   expect((harness.records[2] as ToolActionRecord).subject).toBe(
     "npm run check",
   );
+});
+
+test("a path subject is recorded whole, however many bytes it takes: only a command's text is cut", async () => {
+  const probe = actionProbe("write_probe", "path");
+  const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+  // Three bytes of UTF-8 each, so the path is longer than the bound of a
+  // command's text, and the longest path that a tool takes.
+  const segment = "❤".repeat(MAX_REPOSITORY_PATH_SEGMENT_LENGTH);
+  const long = [segment, segment, segment, segment].join("/");
+  expect(long.length).toBeLessThanOrEqual(MAX_REPOSITORY_PATH_LENGTH);
+  expect(long.length).toBeGreaterThan(MAX_REPOSITORY_PATH_LENGTH - 2);
+  expect(Buffer.byteLength(long, "utf8")).toBeGreaterThan(
+    MAX_RECORDED_COMMAND_BYTES,
+  );
+  expect(
+    (
+      await harness.dispatcher.call(harness.context, "write_probe", {
+        value: long,
+      })
+    ).ok,
+  ).toBe(true);
+  expect((harness.records[0] as ToolActionRecord).subject).toBe(long);
 });
 
 test("a subject that may not be recorded refuses the call: nothing runs and nothing is recorded", async () => {
