@@ -63,7 +63,12 @@
 //   a tool is about to take, is flushed to disk (`fsync`) before `record`
 //   returns, and so are the lines written before it in its file; then the
 //   open file of the other series is flushed too, ignoring an error, which
-//   never fails the action. A denial, an allowed
+//   never fails the action, and only when a line was written to it since its
+//   last flush, so that an action never pays for a flush of a file with
+//   nothing pending. Each flush is synchronous on the main process, and one
+//   was measured at about nineteen times the cost of a tool call, so moving
+//   the recorder off the main process should be considered before the write
+//   tools ship. A denial, an allowed
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
 //   the next shell start, the next rotation of their series, or when their
@@ -749,6 +754,13 @@ interface Series {
   failing: EnforcementRecordFailure | null;
   /** Its failures of the disk in a row, or null after a write. */
   retry: Retry | null;
+  /**
+   * Whether a line was written to its open file since that file was last
+   * flushed. A durable record of the other series flushes this one only
+   * then: a flush of a file with nothing pending costs a synchronous
+   * `fsync` on the main process and changes nothing on disk.
+   */
+  dirty: boolean;
 }
 
 /**
@@ -799,6 +811,7 @@ export function createFileEnforcementRecorder(
     current: null,
     failing: null,
     retry: null,
+    dirty: false,
   };
   /**
    * The allowed tool calls, the actions about to happen, and the walks of a
@@ -810,6 +823,7 @@ export function createFileEnforcementRecorder(
     current: null,
     failing: null,
     retry: null,
+    dirty: false,
   };
   let closed = false;
 
@@ -867,6 +881,8 @@ export function createFileEnforcementRecorder(
       }
       closeQuietly(fd);
     }
+    // No open file is left, so nothing of this series is pending.
+    series.dirty = false;
   }
 
   /**
@@ -1134,6 +1150,7 @@ export function createFileEnforcementRecorder(
     series.current = null;
     try {
       step("sync_failed", () => fileSystem.fsyncSync(open.fd));
+      series.dirty = false;
     } finally {
       closeQuietly(open.fd);
     }
@@ -1146,12 +1163,14 @@ export function createFileEnforcementRecorder(
   /**
    * Flushes the open file of the series, ignoring an error: the records
    * written to the other series before a durable record reach the disk with
-   * it.
+   * it. A series with nothing pending since its last flush is left alone, so
+   * that a durable record pays for one flush and not two.
    */
   function flushQuietly(series: Series): void {
-    if (series.current !== null) {
+    if (series.current !== null && series.dirty) {
       try {
         fileSystem.fsyncSync(series.current.fd);
+        series.dirty = false;
       } catch {
         // Flushed at its next rotation, drop, or close.
       }
@@ -1194,8 +1213,10 @@ export function createFileEnforcementRecorder(
         throw new EnforcementRecordError("write_failed");
       }
       open.size += written;
+      series.dirty = true;
       if (durable) {
         step("sync_failed", () => fileSystem.fsyncSync(open.fd));
+        series.dirty = false;
         // Deleted or replaced between the check and the flush: the record
         // is not at the path, so the action is not allowed to happen.
         if (!inPlace(open.fd, open.file)) {

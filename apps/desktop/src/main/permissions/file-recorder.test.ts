@@ -2849,7 +2849,8 @@ test("an action about to happen is flushed to disk before the record returns, wi
   expect(read(1)).toBe(`${DENIAL_LINE}\n`);
   expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n`);
   // A shell start flushes the other way round: its own file first, then the
-  // file of the tool calls.
+  // file of the tool calls, which has a line pending again.
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
   expect(recorder.record(START)).toBeUndefined();
   expect(
     spy
@@ -2860,6 +2861,46 @@ test("an action about to happen is flushed to disk before the record returns, wi
     "enforcement-00000001.jsonl",
     "enforcement-tool-calls-00000001.jsonl",
   ]);
+});
+
+test("a durable record flushes the other series only when a line is pending in it: nothing was written to it since its last flush", () => {
+  const descriptors = new Map<number, string>();
+  const spy = spyFileSystem({
+    openSync: (file, flags, mode) => {
+      const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
+      descriptors.set(fd, path.basename(file));
+      return fd;
+    },
+  });
+  const { recorder } = setup({
+    fileSystem: spy.fileSystem,
+    platform: "win32",
+  });
+  const flushed = () =>
+    spy.named("fsyncSync").map((call) => descriptors.get(Number(call.args[0])));
+  const tools = "enforcement-tool-calls-00000001.jsonl";
+  const denials = "enforcement-00000001.jsonl";
+  // A denial is pending, so the first action flushes both files.
+  recorder.record(DENIAL);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials]);
+  // Nothing was written to the denials' file since, so the next two actions
+  // flush their own file only.
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials, tools, tools]);
+  // A denial again, and the action after it flushes both.
+  recorder.record(DENIAL);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials, tools, tools, tools, denials]);
+  // A shell start the same way round: the action above left the tool calls'
+  // file flushed, so the start flushes its own file only.
+  expect(recorder.record(START)).toBeUndefined();
+  expect(flushed().slice(6)).toEqual([denials]);
+  // Once a tool call is pending again, the next start flushes both.
+  recorder.record(TOOL_CALL);
+  expect(recorder.record(START)).toBeUndefined();
+  expect(flushed().slice(7)).toEqual([denials, tools]);
 });
 
 test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of the other series' flush does not fail it", () => {
