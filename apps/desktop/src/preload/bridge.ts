@@ -43,6 +43,7 @@ import type {
   ClaimsView,
   ConnectionStatus,
   CopyWorkspaceIdResult,
+  CreateAgentResult,
   CreateInvitationResult,
   CreateJoinRequestResult,
   CreateProjectResult,
@@ -240,7 +241,7 @@ function subscribeRevisions<T extends { readonly revision: number }>(
  * of `providerConnections.saveKey`, two strings in a new object of its own,
  * the ID of `providerConnections.removeKey`, a string, the four IDs of
  * `agents.requestRun`, each a string, and its repository ID, a string or
- * null, in a new object of its own, and the project ID of `agents.takeRunRequestOutcome`, a string.
+ * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings.
  * `account.startSignIn` passes on a fixed option of its own when the
  * renderer asks for another browser, and `workspaces.select` and
  * `workspaces.openProject` when it asks to discard the chat messages that
@@ -856,8 +857,9 @@ export function createDesktopBridge(
   });
 
   // Only a new object with the four IDs of a run request goes on, each a
-  // string, and a project ID string for a kept outcome; the main process
-  // checks each value. Another value is refused here without naming it.
+  // string, a project ID string for a kept outcome, and a project ID and a
+  // name string for a new agent; the main process checks each value.
+  // Another value is refused here without naming it.
   const agents: AgentBridge = Object.freeze({
     getState: () =>
       ipc.invoke(INVOKE_CHANNELS.getAgentState) as Promise<AgentActivityView>,
@@ -895,6 +897,16 @@ export function createDesktopBridge(
           ) as Promise<RunRequestOutcome | null>)
         : Promise.reject(
             new TypeError("takeRunRequestOutcome needs a project ID string."),
+          ),
+    createAgent: (projectId: string, name: string) =>
+      typeof projectId === "string" && typeof name === "string"
+        ? (ipc.invoke(
+            INVOKE_CHANNELS.createAgent,
+            projectId,
+            name,
+          ) as Promise<CreateAgentResult>)
+        : Promise.reject(
+            new TypeError("createAgent needs a project ID and a name string."),
           ),
   });
 

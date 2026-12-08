@@ -46,6 +46,7 @@ import {
 } from "@mymandev/protocol";
 import type { AccountStatus } from "../../shared/ipc-contract.ts";
 import type { AccountService } from "../account.ts";
+import type { AgentActivityService } from "../agents/service.ts";
 import {
   MESSAGE_PAGE_LIMIT,
   type WorkspaceReadFailure,
@@ -95,8 +96,9 @@ export const CHAT_RATE_LIMITED_RETRY_MS = 10_000;
 export const CHAT_RESEND_INTERVAL_MS = 1_000;
 
 /**
- * The name shown for an agent that wrote a message. Agent names come with
- * the agent service (#28); until then every agent shows this text.
+ * The name shown for an agent that wrote a message when the agent activity
+ * of the chat's project does not list it: before the agents loaded, without
+ * an agent activity, or for an agent that its list does not hold.
  */
 export const UNKNOWN_AGENT_NAME = "Unknown agent";
 
@@ -217,6 +219,11 @@ export interface ChatServiceOptions {
   readonly account: ChatAccount;
   readonly connection: ChatConnection;
   readonly workspaces: ChatWorkspaces;
+  /**
+   * The agent activity, whose agent list names the agents that wrote
+   * messages. Without it, every agent shows as `UNKNOWN_AGENT_NAME`.
+   */
+  readonly agents?: Pick<AgentActivityService, "state">;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
@@ -257,7 +264,11 @@ export interface ChatService {
   readonly loadOlder: () => ChatLoadOlderResult;
   /**
    * The name shown for a message's author: the person's display name from
-   * the workspace service, or `UNKNOWN_AGENT_NAME` for an agent.
+   * the workspace service, or the agent's name from the agent activity's
+   * list of the chat's project, disabled agents included. An agent that the
+   * list does not hold, a list of another workspace or project, and no
+   * agent activity show `UNKNOWN_AGENT_NAME`. The name is text that a
+   * person entered, never markup.
    */
   readonly authorName: (author: ChatMessageAuthor) => string;
   /**
@@ -337,6 +348,32 @@ const NO_PENDING: readonly ChatPendingCopy[] = Object.freeze([]);
 const PAGE_QUERY: ChatPageQuery = Object.freeze({ limit: MESSAGE_PAGE_LIMIT });
 const SWITCHED: ChatSwitchResult = Object.freeze({ kind: "switched" });
 const SWITCH_REFUSED: ChatSwitchResult = Object.freeze({ kind: "refused" });
+
+/**
+ * The name of an agent of the chat's project in the agent activity, or
+ * `UNKNOWN_AGENT_NAME`. Only a list of the same workspace and project
+ * counts, so that an agent of another project never names a message.
+ */
+function agentNameIn(
+  agents: Pick<AgentActivityService, "state"> | undefined,
+  chat: Pick<ChatState, "workspaceId" | "projectId">,
+  agentId: string,
+): string {
+  if (agents === undefined) {
+    return UNKNOWN_AGENT_NAME;
+  }
+  const activity = agents.state();
+  if (
+    activity.workspaceId !== chat.workspaceId ||
+    activity.projectId !== chat.projectId
+  ) {
+    return UNKNOWN_AGENT_NAME;
+  }
+  return (
+    activity.agents.find((agent) => agent.id === agentId)?.name ??
+    UNKNOWN_AGENT_NAME
+  );
+}
 
 export function createChatService(options: ChatServiceOptions): ChatService {
   const { account, connection, workspaces } = options;
@@ -1164,6 +1201,10 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   current = buildState();
   dirty = false;
 
+  function agentName(agentId: string): string {
+    return agentNameIn(options.agents, current, agentId);
+  }
+
   return Object.freeze({
     state: () => current,
     onChange: (listener: (state: ChatState) => void) => {
@@ -1180,7 +1221,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     authorName: (author: ChatMessageAuthor) =>
       author.kind === "member"
         ? workspaces.memberName(author.memberId)
-        : UNKNOWN_AGENT_NAME,
+        : agentName(author.agentId),
     switchProject: (
       projectId: ProjectId | null,
       switchOptions: ChatSwitchOptions,

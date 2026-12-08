@@ -94,6 +94,10 @@ import { createGrantStore, signedInDevice } from "./permissions/grant-store.ts";
 import { createSystemEnforcementRecorder } from "./permissions/file-recorder-system.ts";
 import { registerProviderConnectionIpc } from "./provider-connection-ipc.ts";
 import { registerRunRequestIpc } from "./run-request-ipc.ts";
+import {
+  createAgentCreation,
+  registerAgentCreationIpc,
+} from "./agent-creation-ipc.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
 import { createClaudeCredentialLoader } from "./provider-keys/credential.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
@@ -663,10 +667,12 @@ function start(): void {
   // connection's `sendAs`. Messages that wait for the connection stay in
   // memory only. The logs are fixed text with a failure code at most, never
   // a name, an ID, or a message body.
+  // The agent activity's list names the agents that wrote messages.
   const chat = createChatService({
     account,
     connection,
     workspaces,
+    agents,
     log: (message) => console.info(message),
   });
   closables.add(chat);
@@ -836,6 +842,7 @@ function start(): void {
   const chatIpc = registerChatIpc(ipcMain, rendererUrl, {
     chat,
     workspaces,
+    agents,
   });
   closables.add(chatIpc);
 
@@ -858,6 +865,21 @@ function start(): void {
   });
   closables.add(runRequests);
   registerRunRequestIpc(ipcMain, rendererUrl, { service: runRequests });
+
+  // Creating an agent from the agent panel (#294): one strict channel, and
+  // one write of the allowlist with the name only, sent once and never
+  // again on its own. The API makes this device the agent's host device and
+  // the signed-in account its owner; the renderer chooses neither. The new
+  // agent shows through the agent activity. The logs are fixed text, never
+  // an ID or a name.
+  const agentCreation = createAgentCreation({
+    account,
+    agents,
+    workspaces,
+    log: (message) => console.info(message),
+  });
+  closables.add(agentCreation);
+  registerAgentCreationIpc(ipcMain, rendererUrl, { creation: agentCreation });
 
   // A quit, for example with Cmd+Q on macOS, closes the window first. When
   // the person confirms closing it with waiting chat messages, the quit is

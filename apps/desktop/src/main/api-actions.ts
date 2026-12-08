@@ -3,8 +3,9 @@
 // registration and removal of a project's repositories (#286), granting
 // and revoking an agent's capabilities (#342), registering and removing
 // a provider connection of this device (#32, #295), requesting a run
-// of an agent from the project chat (#35), and posting a run's answer as
-// its agent's chat message (#30): a frozen
+// of an agent from the project chat (#35), creating an agent on this
+// device (#294), and posting a run's answer as its agent's chat message
+// (#30): a frozen
 // allowlist of `POST` routes, each with its path parameters, the protocol's
 // request schema or none, and the protocol's answer schema or `empty` for a
 // `204`. The account service sends them with the device session
@@ -19,6 +20,7 @@
 // refusal names a fixed reason only.
 import {
   type AcceptInvitationRequest,
+  AGENT_ROUTES,
   type AgentId,
   AgentIdSchema,
   AcceptInvitationRequestSchema,
@@ -30,6 +32,10 @@ import {
   ApproveJoinRequestRequestSchema,
   type ApproveJoinRequestResponse,
   ApproveJoinRequestResponseSchema,
+  type CreateAgentRequest,
+  CreateAgentRequestSchema,
+  type CreateAgentResponse,
+  CreateAgentResponseSchema,
   type CreateInvitationRequest,
   CreateInvitationRequestSchema,
   type CreateInvitationResponse,
@@ -385,6 +391,21 @@ export const WORKSPACE_ACTIONS = Object.freeze({
     CreateRunResponseSchema,
   ),
   /**
+   * Creates an agent in the project (#294; the Project Manager's decisions
+   * of 2026-11-20): its name only. The body's schema knows no other key, so
+   * a host device, an owner, or a provider kind sent beside it is refused
+   * here before anything is sent. The API makes the calling device the
+   * agent's host device and the caller's person its owner. Its failures add
+   * the project's count limits, `agent_limit`
+   * (`AGENT_CREATION_FAILURES`).
+   */
+  createAgent: action(
+    AGENT_ROUTES.createAgent,
+    ["projectId"],
+    CreateAgentRequestSchema,
+    CreateAgentResponseSchema,
+  ),
+  /**
    * Posts the answer of a running run of this device's agent to the
    * project's chat as the agent's message (#30; a public contract change
    * approved by the Project Manager on 2026-11-27). Only the executor of
@@ -450,6 +471,7 @@ export interface WorkspaceActionParams {
     readonly providerConnectionId: ProviderConnectionId;
   };
   readonly createRun: { readonly projectId: ProjectId };
+  readonly createAgent: { readonly projectId: ProjectId };
   readonly postRunAnswer: {
     readonly projectId: ProjectId;
     readonly runId: RunId;
@@ -495,6 +517,7 @@ export interface WorkspaceActionBody {
   readonly removeProviderConnection: never;
   /** IDs only; never a text (#35). */
   readonly createRun: CreateRunRequest;
+  readonly createAgent: CreateAgentRequest;
   readonly postRunAnswer: PostRunAnswerRequest;
 }
 
@@ -543,6 +566,7 @@ export interface WorkspaceActionAnswer {
   readonly registerProviderConnection: RegisterProviderConnectionResponse;
   readonly removeProviderConnection: null;
   readonly createRun: CreateRunResponse;
+  readonly createAgent: CreateAgentResponse;
   readonly postRunAnswer: PostRunAnswerResponse;
 }
 
@@ -620,7 +644,8 @@ export const RUN_DAILY_LIMIT_WAIT_MS = 24 * 60 * 60 * 1000;
  *   shows, and the person decides.
  * - `failed`: the API refused it otherwise, for example as `bad_request`.
  *
- * A run creation adds its two limits (`RUN_CREATION_FAILURES`); every
+ * A run creation adds its two limits (`RUN_CREATION_FAILURES`), and an
+ * agent creation the project's limits (`AGENT_CREATION_FAILURES`); every
  * other write answers them as `failed`, as before #35.
  */
 export const WORKSPACE_ACTION_FAILURES = Object.freeze([
@@ -669,9 +694,37 @@ export const RUN_CREATION_FAILURES = Object.freeze([
 ] as const);
 export type RunCreationFailure = (typeof RUN_CREATION_FAILURES)[number];
 
-/** The failures of the write `N`: a run creation's include its limits. */
+/**
+ * Why an agent creation failed (#294): every failure of a write, and the
+ * API's count limits of a project (`AGENT_ROUTE_ERRORS.createAgent`).
+ *
+ * - `agent_limit`: the project holds as many enabled agents, or as many
+ *   agents in all, as the server allows (`AGENT_COUNT_LIMITS`). No wait:
+ *   only disabling an agent frees a place of the enabled ones.
+ *
+ * The account's limit of new agents in 24 hours is `rate_limited`, with
+ * its wait. A set of its own, as the run's limits are.
+ */
+export const AGENT_CREATION_FAILURES = Object.freeze([
+  ...WORKSPACE_ACTION_FAILURES,
+  "agent_limit",
+] as const);
+export type AgentCreationFailure = (typeof AGENT_CREATION_FAILURES)[number];
+
+/** Every failure that any write can have. */
+export type AnyWorkspaceActionFailure =
+  RunCreationFailure | AgentCreationFailure;
+
+/**
+ * The failures of the write `N`: a run creation's and an agent creation's
+ * include their limits.
+ */
 export type WorkspaceActionFailureOf<N extends WorkspaceActionName> =
-  N extends "createRun" ? RunCreationFailure : WorkspaceActionFailure;
+  N extends "createRun"
+    ? RunCreationFailure
+    : N extends "createAgent"
+      ? AgentCreationFailure
+      : WorkspaceActionFailure;
 
 /** The failures that say when the next write may go. */
 type WaitFailure = "too_soon" | "rate_limited" | "run_daily_limit";
@@ -682,7 +735,7 @@ type WaitFailure = "too_soon" | "rate_limited" | "run_daily_limit";
  */
 export type WorkspaceActionResult<
   T,
-  F extends RunCreationFailure = WorkspaceActionFailure,
+  F extends AnyWorkspaceActionFailure = WorkspaceActionFailure,
 > =
   | { readonly ok: true; readonly value: T }
   | {
@@ -704,12 +757,12 @@ export type WorkspaceActionResult<
 export function workspaceActionSent(
   failure: WorkspaceActionResult<never>,
 ): WorkspaceActionResult<never>;
-export function workspaceActionSent<F extends RunCreationFailure>(
+export function workspaceActionSent<F extends AnyWorkspaceActionFailure>(
   failure: WorkspaceActionResult<never, F>,
 ): WorkspaceActionResult<never, F>;
 export function workspaceActionSent(
-  failure: WorkspaceActionResult<never, RunCreationFailure>,
-): WorkspaceActionResult<never, RunCreationFailure> {
+  failure: WorkspaceActionResult<never, AnyWorkspaceActionFailure>,
+): WorkspaceActionResult<never, AnyWorkspaceActionFailure> {
   return failure.ok ? failure : Object.freeze({ ...failure, sent: true });
 }
 
@@ -724,12 +777,14 @@ export function workspaceActionSent(
  * before the request.
  */
 export function workspaceActionMayHaveSent(
-  result: WorkspaceActionResult<unknown, RunCreationFailure>,
+  result: WorkspaceActionResult<unknown, AnyWorkspaceActionFailure>,
 ): boolean {
   return result.ok || result.sent === true;
 }
 
-function isWaitFailure(reason: RunCreationFailure): reason is WaitFailure {
+function isWaitFailure(
+  reason: AnyWorkspaceActionFailure,
+): reason is WaitFailure {
   return (
     reason === "too_soon" ||
     reason === "rate_limited" ||
@@ -738,16 +793,16 @@ function isWaitFailure(reason: RunCreationFailure): reason is WaitFailure {
 }
 
 export function workspaceActionFailed<
-  R extends Exclude<RunCreationFailure, WaitFailure>,
+  R extends Exclude<AnyWorkspaceActionFailure, WaitFailure>,
 >(reason: R): WorkspaceActionResult<never, R>;
 export function workspaceActionFailed<R extends WaitFailure>(
   reason: R,
   retryAfterMs: number,
 ): WorkspaceActionResult<never, R>;
 export function workspaceActionFailed(
-  reason: RunCreationFailure,
+  reason: AnyWorkspaceActionFailure,
   retryAfterMs?: number,
-): WorkspaceActionResult<never, RunCreationFailure> {
+): WorkspaceActionResult<never, AnyWorkspaceActionFailure> {
   return isWaitFailure(reason)
     ? Object.freeze({
         ok: false,
@@ -873,8 +928,9 @@ const RUN_CREATION_CODES: ReadonlySet<ApiErrorCode> = new Set<ApiErrorCode>([
 /**
  * The closed failure of a write for a failure of the device session. With
  * `name`, the failure of that write: a run creation (`createRun`) keeps
- * `run_limit` and `run_daily_limit`, which every other write, and a call
- * without a name, answers as `failed`.
+ * `run_limit` and `run_daily_limit`, and an agent creation (`createAgent`)
+ * keeps `agent_limit`, which every other write, and a call without a name,
+ * answers as `failed`.
  */
 export function workspaceActionFailureOf(
   failure: SessionFailure,
@@ -886,7 +942,7 @@ export function workspaceActionFailureOf<N extends WorkspaceActionName>(
 export function workspaceActionFailureOf(
   failure: SessionFailure,
   name?: WorkspaceActionName,
-): RunCreationFailure {
+): AnyWorkspaceActionFailure {
   switch (failure.reason) {
     case "no_device":
     case "key_lost":
@@ -907,6 +963,9 @@ export function workspaceActionFailureOf(
       }
       if (RUN_CREATION_CODES.has(code)) {
         return name === "createRun" ? (code as RunCreationFailure) : "failed";
+      }
+      if (code === "agent_limit") {
+        return name === "createAgent" ? "agent_limit" : "failed";
       }
       if (NOT_SIGNED_IN_CODES.has(code)) {
         return "not_signed_in";
@@ -957,7 +1016,7 @@ export function workspaceActionFailedFor<N extends WorkspaceActionName>(
 export function workspaceActionFailedFor(
   failure: SessionFailure,
   name?: WorkspaceActionName,
-): WorkspaceActionResult<never, RunCreationFailure> {
+): WorkspaceActionResult<never, AnyWorkspaceActionFailure> {
   const reason =
     name === undefined
       ? workspaceActionFailureOf(failure)
