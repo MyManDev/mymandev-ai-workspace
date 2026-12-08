@@ -489,7 +489,15 @@ test("the path of a call's record is the path when it passes the lexical rules, 
       const parsed = tool.parse({ path: value });
       return parsed.ok ? parsed.path : "invalid";
     };
-    for (const taken of [".", "src", "src/index.ts", "docs/read me.md"]) {
+    for (const taken of [
+      ".",
+      "src",
+      "src/index.ts",
+      "docs/read me.md",
+      // A hidden path passes the lexical rules, so it is recorded.
+      ".gitignore",
+      ".github/workflows/ci.yml",
+    ]) {
       expect(pathOf(taken), taken).toBe(taken);
     }
     for (const refused of [
@@ -502,7 +510,12 @@ test("the path of a call's record is the path when it passes the lexical rules, 
       "../outside",
       "src/../..",
       ".git/config",
+      // A secret path records null, like `.git`, so its name reaches
+      // neither the record nor the answer.
       ".env",
+      "id_rsa",
+      ".ssh/config",
+      "apps/api/.env.production",
       "",
     ]) {
       expect(pathOf(refused), refused).toBeNull();
@@ -524,26 +537,83 @@ test("read_file answers a text file with its relative path, size, and content", 
   });
 });
 
-test("list_directory answers the names sorted, with their kinds, and leaves out .git, hidden names, and names a path could not name", async () => {
+test("read_file reads a hidden file and a hidden folder is listed, while a secret file that is there is refused without being read", async () => {
+  const files = repository()
+    .file(`${ROOT}/.gitignore`, "node_modules\n")
+    .dir(`${ROOT}/.github`)
+    .dir(`${ROOT}/.github/workflows`)
+    .file(`${ROOT}/.github/workflows/ci.yml`, "name: ci\n")
+    .file(`${ROOT}/.env.example`, "TOKEN=\n")
+    .dir(`${ROOT}/.ssh`)
+    .file(`${ROOT}/.ssh/config`, "Host *\n")
+    .file(`${ROOT}/id_rsa`, "PRIVATE")
+    .file(`${ROOT}/server.pem`, "PRIVATE");
+  const { list, read } = toolsOf(files);
+  expect(await runTool(read, { path: ".gitignore" })).toMatchObject({
+    ok: true,
+    result: { path: ".gitignore", content: "node_modules\n" },
+  });
+  expect(
+    await runTool(read, { path: ".github/workflows/ci.yml" }),
+  ).toMatchObject({
+    ok: true,
+    result: { path: ".github/workflows/ci.yml", content: "name: ci\n" },
+  });
+  expect(await runTool(read, { path: ".env.example" })).toMatchObject({
+    ok: true,
+    result: { path: ".env.example", content: "TOKEN=\n" },
+  });
+  expect(await runTool(list, { path: ".github/workflows" })).toEqual({
+    ok: true,
+    result: {
+      path: ".github/workflows",
+      entries: [{ name: "ci.yml", kind: "file" }],
+      omitted: 0,
+      truncated: false,
+    },
+  });
+  const opens = files.opens;
+  for (const secret of [".env", ".ssh/config", "id_rsa", "server.pem"]) {
+    expect(await runTool(read, { path: secret }), secret).toEqual(
+      refusal("secret_path"),
+    );
+  }
+  expect(await runTool(list, { path: ".ssh" })).toEqual(refusal("secret_path"));
+  // Nothing of a secret path was opened.
+  expect(files.opens).toBe(opens);
+});
+
+test("list_directory answers the names sorted, with their kinds, shows hidden names, and leaves out .git, secret names, and names a path could not name", async () => {
   const files = repository()
     .link(`${ROOT}/zz-link`, `${ROOT}/src`)
     .fifo(`${ROOT}/pipe`)
     .file(`${ROOT}/nul.txt`, "")
     .file(`${ROOT}/a:b`, "")
     .file(`${ROOT}/back\\slash`, "")
-    .file(`${ROOT}/end.`, "");
+    .file(`${ROOT}/end.`, "")
+    // Hidden, and shown since the Project Manager's decision of 2026-12-07.
+    .file(`${ROOT}/.gitignore`, "node_modules\n")
+    .file(`${ROOT}/.env.example`, "TOKEN=\n")
+    .dir(`${ROOT}/.github`)
+    // Secret, and left out whether hidden or not.
+    .file(`${ROOT}/id_rsa`, "key")
+    .file(`${ROOT}/server.pem`, "key")
+    .dir(`${ROOT}/.ssh`);
   const { list } = toolsOf(files);
   expect(await runTool(list, { path: "." })).toEqual({
     ok: true,
     result: {
       path: ".",
       entries: [
+        { name: ".env.example", kind: "file" },
+        { name: ".github", kind: "directory" },
+        { name: ".gitignore", kind: "file" },
         { name: "README.md", kind: "file" },
         { name: "pipe", kind: "other" },
         { name: "src", kind: "directory" },
         { name: "zz-link", kind: "link" },
       ],
-      omitted: 6,
+      omitted: 9,
       truncated: false,
     },
   });
@@ -570,7 +640,11 @@ test("a refused path touches no file", async () => {
     [".GIT/config", "git"],
     [".git", "git"],
     [".git./config", "trailing_dot_space"],
-    [".env", "hidden"],
+    [".env", "secret_path"],
+    [".env.local", "secret_path"],
+    ["src/id_rsa", "secret_path"],
+    [".ssh/config", "secret_path"],
+    ["certs/server.pem", "secret_path"],
   ] as const) {
     for (const tool of [list, read]) {
       expect(await runTool(tool, { path: value }), value).toEqual(

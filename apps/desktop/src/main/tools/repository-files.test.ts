@@ -225,19 +225,25 @@ test("the bounds and the skipped folder names are those of the decision of 2026-
   ]);
 });
 
-test("the walk lists every file, relative and sorted, and skips hidden names, .git, links, other entries, and the skipped folders at any depth", async () => {
+test("the walk lists every file, relative and sorted, walks hidden names, and skips .git, secret names, links, other entries, and the skipped folders at any depth", async () => {
   const files = repository()
     .file(`${ROOT}/README.md`)
+    .file(`${ROOT}/.gitignore`)
+    // Secret: left out, and a folder of secrets is never entered.
     .file(`${ROOT}/.env`)
+    .file(`${ROOT}/id_rsa`)
+    .dir(`${ROOT}/.ssh`)
+    .file(`${ROOT}/.ssh/config`)
     .dir(`${ROOT}/.git`)
     .file(`${ROOT}/.git/config`)
+    // Hidden, and walked since the Project Manager's decision of 2026-12-07.
     .dir(`${ROOT}/.github`)
     .file(`${ROOT}/.github/ci.yml`)
     .dir(`${ROOT}/src`)
     .file(`${ROOT}/src/index.ts`)
     .dir(`${ROOT}/src/lib`)
     .file(`${ROOT}/src/lib/a.ts`)
-    .file(`${ROOT}/src/lib/.secret`)
+    .file(`${ROOT}/src/lib/private.key`)
     .dir(`${ROOT}/src/lib/build`)
     .file(`${ROOT}/src/lib/build/generated.ts`)
     .dir(`${ROOT}/node_modules`)
@@ -263,19 +269,22 @@ test("the walk lists every file, relative and sorted, and skips hidden names, .g
   expect(outcome).toEqual({
     ok: true,
     files: [
+      ".github/ci.yml",
+      ".gitignore",
       "Build/kept.txt",
       "README.md",
       "src/index.ts",
       "src/lib/a.ts",
       "src/out",
     ],
-    // The repository's folder, `Build`, `src`, and `src/lib`.
-    folders: 4,
+    // The repository's folder, `.github`, `Build`, `src`, and `src/lib`.
+    folders: 5,
     truncated: false,
   });
-  // No skipped folder, hidden folder, or link was ever listed.
+  // No skipped folder, folder of secrets, or link was ever listed.
   expect(files.listed).toEqual([
     ROOT,
+    `${ROOT}/.github`,
     `${ROOT}/Build`,
     `${ROOT}/src`,
     `${ROOT}/src/lib`,
@@ -431,8 +440,10 @@ test("an abort while a listing does not return answers the files found so far on
 
 test("a folder with more entries than one listing reads makes the list say that it was cut", async () => {
   const files = repository().dir(`${ROOT}/many`);
+  // Names that the tool leaves out, so that the one name it would show
+  // falls outside the entries that one listing reads.
   for (let index = 0; index < 1_000; index += 1) {
-    files.file(`${ROOT}/many/.hidden${index}`);
+    files.file(`${ROOT}/many/key${index}.pem`);
   }
   files.file(`${ROOT}/many/visible.txt`);
   expect(await walk(files)).toEqual({
