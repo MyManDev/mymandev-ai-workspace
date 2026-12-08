@@ -92,6 +92,29 @@ function folderLink(target: string, at: string): Promise<void> {
   return symlink(target, at, "junction");
 }
 
+/**
+ * The 8.3 short name of an entry (`GIT~1` for `.git`), or null where the
+ * volume generates none: an administrator can turn 8.3 names off, and a
+ * name that already fits 8.3 has no second one.
+ */
+function shortName(target: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "cmd.exe",
+      ["/d", "/c", `for %I in ("${target}") do @echo %~sI`],
+      { windowsVerbatimArguments: true },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        const name = path.basename(stdout.trim());
+        resolve(name === "" || name === path.basename(target) ? null : name);
+      },
+    );
+  });
+}
+
 /** A link to a file, or false where the system does not allow one. */
 async function fileLink(target: string, at: string): Promise<boolean> {
   try {
@@ -142,7 +165,7 @@ function refusal(reason: string) {
   return { ok: false, code: "path_refused", reason };
 }
 
-test("lists and reads inside the repository; .git and hidden names are left out and refused", async () => {
+test("lists and reads inside the repository; .git and secret names are left out and refused", async () => {
   const { repo } = await layout();
   const { list, read } = toolsOf();
   expect(await runTool(list, repo, { path: "." })).toEqual({
@@ -172,9 +195,138 @@ test("lists and reads inside the repository; .git and hidden names are left out 
   );
   expect(await runTool(list, repo, { path: ".git" })).toEqual(refusal("git"));
   expect(await runTool(read, repo, { path: ".env" })).toEqual(
-    refusal("hidden"),
+    refusal("secret_path"),
   );
 });
+
+test(
+  "on the real file system a hidden file and folder are read and walked, .git is refused at any depth, and every class of the secret list is refused",
+  async () => {
+    const { repo } = await layout();
+    const { list, read } = toolsOf();
+    // Hidden names are read and listed (Project Manager decision of
+    // 2026-12-07).
+    await writeFile(path.join(repo, ".gitignore"), "node_modules\n");
+    await writeFile(path.join(repo, ".env.example"), "TOKEN=\n");
+    await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
+    await writeFile(
+      path.join(repo, ".github", "workflows", "ci.yml"),
+      "name: ci\n",
+    );
+    expect(await runTool(read, repo, { path: ".gitignore" })).toMatchObject({
+      ok: true,
+      result: { path: ".gitignore", content: "node_modules\n" },
+    });
+    expect(await runTool(read, repo, { path: ".env.example" })).toMatchObject({
+      ok: true,
+      result: { path: ".env.example", content: "TOKEN=\n" },
+    });
+    expect(await runTool(list, repo, { path: ".github" })).toEqual({
+      ok: true,
+      result: {
+        path: ".github",
+        entries: [{ name: "workflows", kind: "directory" }],
+        omitted: 0,
+        truncated: false,
+      },
+    });
+    expect(
+      await runTool(read, repo, { path: ".github/workflows/ci.yml" }),
+    ).toMatchObject({
+      ok: true,
+      result: { path: ".github/workflows/ci.yml", content: "name: ci\n" },
+    });
+
+    // A Git folder below the repository's folder, and a `.git` file, as a
+    // worktree has: refused at any depth and in any case.
+    await mkdir(path.join(repo, "src", "nested", ".GIT"), { recursive: true });
+    await writeFile(
+      path.join(repo, "src", "nested", ".GIT", "config"),
+      "[core]\n",
+    );
+    await writeFile(
+      path.join(repo, "src", "sub", ".git"),
+      "gitdir: elsewhere\n",
+    );
+    for (const refused of [
+      "src/nested/.GIT/config",
+      "src/nested/.git",
+      "src/sub/.git",
+    ]) {
+      expect(await runTool(read, repo, { path: refused }), refused).toEqual(
+        refusal("git"),
+      );
+    }
+    expect(await runTool(list, repo, { path: "src/nested/.git" })).toEqual(
+      refusal("git"),
+    );
+    expect(await runTool(list, repo, { path: "src/nested" })).toEqual({
+      ok: true,
+      result: {
+        path: "src/nested",
+        entries: [],
+        omitted: 1,
+        truncated: false,
+      },
+    });
+
+    // One file per class of the secret list, each on disk, each refused
+    // without being read: the whole name, an extension, a prefix, a stem with
+    // any extension, a folder of secrets, the folder that a tool writes its
+    // credential into today, a Terraform state, and an environment file,
+    // `.envrc` among them, which starts with `.env` and holds no dot after it.
+    const secrets = [
+      ".npmrc",
+      "server.pem",
+      "id_ed25519",
+      "credentials.toml",
+      ".ssh/config",
+      ".docker/config.json",
+      ".kube/config",
+      ".cargo/credentials.toml",
+      "terraform.tfstate",
+      ".env.production",
+      ".envrc",
+    ];
+    for (const secret of secrets) {
+      const parts = secret.split("/");
+      if (parts.length > 1) {
+        await mkdir(path.join(repo, ...parts.slice(0, -1)), {
+          recursive: true,
+        });
+      }
+      await writeFile(path.join(repo, ...parts), "SECRET\n");
+    }
+    for (const secret of secrets) {
+      expect(await runTool(read, repo, { path: secret }), secret).toEqual(
+        refusal("secret_path"),
+      );
+    }
+    for (const folder of [".ssh", ".docker", ".kube", ".cargo"]) {
+      expect(await runTool(list, repo, { path: folder }), folder).toEqual(
+        refusal("secret_path"),
+      );
+    }
+    // No secret name, and no `.git`, is in the listing of the repository's
+    // folder, while the hidden names are.
+    const outcome = await runTool(list, repo, { path: "." });
+    expect(outcome.ok).toBe(true);
+    const names = (
+      outcome as { result: { entries: readonly { name: string }[] } }
+    ).result.entries.map((entry) => entry.name);
+    expect(names).toEqual([
+      ".env.example",
+      ".github",
+      ".gitignore",
+      "README.md",
+      "src",
+    ]);
+    // One class of the secret list per file, and the listings in between, wait
+    // for the change times of the folders they touch to settle, so this test
+    // takes the longer timeout of the waiting tests.
+  },
+  WAITING_TEST_TIMEOUT_MS,
+);
 
 test("a folder link (a junction on Windows) that leaves the repository is refused as outside", async () => {
   const { repo, outside } = await layout();
@@ -241,6 +393,46 @@ test("on Windows, a path in another case is refused as an alias", async (context
   expect(await runTool(read, repo, { path: "readme.md" })).toEqual(
     refusal("alias"),
   );
+});
+
+test("on Windows, an 8.3 short name of .git or of a secret file is refused, and a secret name in another case is refused by the name rules", async (context) => {
+  if (!windows) {
+    context.skip("only Windows gives an entry an 8.3 short name");
+    return;
+  }
+  const { repo } = await layout();
+  const gitShort = await shortName(path.join(repo, ".git"));
+  const envShort = await shortName(path.join(repo, ".env"));
+  if (gitShort === null || envShort === null) {
+    context.skip("8.3 short names are turned off on this volume");
+    return;
+  }
+  expect(gitShort).not.toBe(".git");
+  expect(envShort).not.toBe(".env");
+  const { list, read } = toolsOf();
+  // The lexical rules compare an exact lower-cased name, so `GIT~1` is
+  // neither `.git` nor a secret name and they let it through. What refuses
+  // it is the identity check of the real path (`alias`), which the short
+  // name does not survive. The `alias` default must not be relaxed without
+  // checking this again.
+  expect(await runTool(read, repo, { path: `${gitShort}/config` })).toEqual(
+    refusal("alias"),
+  );
+  expect(await runTool(list, repo, { path: gitShort })).toEqual(
+    refusal("alias"),
+  );
+  expect(await runTool(read, repo, { path: envShort })).toEqual(
+    refusal("alias"),
+  );
+  // A secret name written in another case is refused by the name rules
+  // themselves, before anything on the file system is read, because every
+  // segment is compared in lower case.
+  await writeFile(path.join(repo, "id_rsa"), "KEY\n");
+  for (const refused of [".ENV", "ID_RSA"]) {
+    expect(await runTool(read, repo, { path: refused }), refused).toEqual(
+      refusal("secret_path"),
+    );
+  }
 });
 
 /** The system's file system, with a hook before every call. */

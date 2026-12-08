@@ -9,8 +9,9 @@
 // listing passes the same lexical rules (`repository-path.ts`) and the same
 // checks on the file system: the repository's folder must still be the one
 // that the link recorded, a path through a link or a junction is refused,
-// and so is one on another device. On top of the tool's own rules (hidden
-// names and `.git` left out), the walk never follows a link (`link`), skips
+// and so is one on another device. On top of the tool's own rules (`.git`
+// and the secret paths left out, hidden names listed since the Project
+// Manager's decision of 2026-12-07), the walk never follows a link (`link`), skips
 // what is neither a file nor a folder (`other`), and does not enter a folder
 // named `node_modules`, `dist`, `out`, or `build`, at any depth.
 //

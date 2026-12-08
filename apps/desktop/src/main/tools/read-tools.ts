@@ -8,8 +8,9 @@
 // Path safety, in this order, for every call:
 //
 // 1. The path passes the lexical rules of `repository-path.ts`: relative,
-//    POSIX form, no `..`, no `.git`, no hidden name, no device name, no
-//    stream.
+//    POSIX form, no `..`, no `.git`, no secret path, no device name, no
+//    stream. A hidden name is allowed (Project Manager decision of
+//    2026-12-07), so `.gitignore` and `.github/**` are listed and read.
 // 2. The repository's folder, as the resolution named it, and its real path
 //    must each be a folder, not a link, with the identity (device and file
 //    number) that the link recorded (`changed`).
@@ -678,8 +679,8 @@ export function createReadTools(options: ReadToolOptions): readonly Tool[] {
       return ABORTED;
     }
     const read = listing.entries.slice(0, READ_TOOL_LIMITS.maxDirectoryEntries);
-    // Hidden names, `.git`, and names that a path could not name again are
-    // left out and counted.
+    // `.git`, a secret name, and names that a path could not name again are
+    // left out and counted; a hidden name is shown.
     const entries = read
       .filter((entry) => shown(entry.name))
       .map((entry) => ({ name: entry.name, kind: entry.kind }))
@@ -862,7 +863,10 @@ export function createReadTools(options: ReadToolOptions): readonly Tool[] {
  * The path of a call's record: the path that the tool got, when it passes
  * the lexical rules, so that it is relative to the repository and never
  * absolute; null otherwise. A path that the lexical rules refuse is never
- * recorded, since it may name a folder outside the repository.
+ * recorded, since it may name a folder outside the repository; a secret path
+ * (`secret_path`) is one of them, so a refused secret path is recorded like
+ * `.git` is, with the path null and the result `path_refused`, and its name
+ * reaches neither the record nor the answer.
  */
 function recordPath(input: { path: string }): string | null {
   const parsed = parseRepositoryPath(input.path);

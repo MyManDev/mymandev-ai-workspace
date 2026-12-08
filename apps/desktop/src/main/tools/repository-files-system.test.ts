@@ -168,7 +168,7 @@ function builderFor(repo: string, allowed: boolean) {
   };
 }
 
-test("with repo.read, the context lists the repository's files, relative, without hidden names, links, or the skipped folders, and never its folder", async () => {
+test("with repo.read, the context lists the repository's files, relative, with hidden names but without .git, secret names, links, or the skipped folders, and never its folder", async () => {
   const { repo } = await layout();
   const harness = builderFor(repo, true);
   const result = await harness.build();
@@ -178,12 +178,20 @@ test("with repo.read, the context lists the repository's files, relative, withou
   expect(result.context.repository).toEqual({
     included: true,
     repositoryId: REPOSITORY_ID,
-    files: ["README.md", "src/a.ts", "src/out", "src/sub/b.txt"],
+    // `.github/ci.yml` is hidden and listed; `.git/config` and `.env` are
+    // not (Project Manager decision of 2026-12-07).
+    files: [
+      ".github/ci.yml",
+      "README.md",
+      "src/a.ts",
+      "src/out",
+      "src/sub/b.txt",
+    ],
     truncated: false,
   });
   expect(harness.ends).toEqual([1]);
   // One line in the series of the tool calls: the repository's folder,
-  // `src`, and `src/sub` were listed; never a name or a path.
+  // `.github`, `src`, and `src/sub` were listed; never a name or a path.
   expect(await readdir(harness.records)).toEqual([
     "enforcement-tool-calls-00000001.jsonl",
   ]);
@@ -192,8 +200,8 @@ test("with repo.read, the context lists the repository's files, relative, withou
     "utf8",
   );
   expect(line).toBe(
-    '{"version":1,"kind":"context_walk","result":"ok","files":4,' +
-      '"folders":3,"truncated":false,' +
+    '{"version":1,"kind":"context_walk","result":"ok","files":5,' +
+      '"folders":4,"truncated":false,' +
       `"runId":"${RUN.runId}","agentId":"${AGENT_ID}",` +
       `"repositoryId":"${REPOSITORY_ID}","providerConnectionId":null,` +
       '"at":"2026-11-26T12:00:00.000Z"}\n',
