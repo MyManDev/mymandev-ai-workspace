@@ -1,7 +1,8 @@
 // The executor interface of the host run supervisor (#35, second part): what
 // runs a run on this device, one implementation for each provider kind. The
-// provider adapters (#30 for Claude, #31 for Codex) implement it; until they
-// land, production registers none, so no run executes on any device.
+// provider adapters (#30 for Claude, #31 for Codex) implement it; `index.ts`
+// registers the Claude executor (`claude-executor.ts`), so a run of a Codex
+// connection still fails with `no_executor` until #31.
 //
 // The supervisor (`run-supervisor.ts`) owns the run's lifecycle: it sends
 // `queued -> running` and starts the executor only after the server's
@@ -144,15 +145,3 @@ export function createRunExecutorRegistry(
     kinds: () => kinds,
   });
 }
-
-/**
- * The executors of a production build: none, until the adapters of #30 and
- * #31 land. With an empty registry, the supervisor fails every queued run of
- * this device that has a provider connection with `no_executor` or
- * `provider_connection_missing` (default 5 of 2026-11-24 on #35; default
- * until the Project Manager decides), leaves the runs without one (of the
- * development seed) queued, and reports the runs that a restart, a crash,
- * or a lost connection interrupted (see `run-supervisor.ts`).
- */
-export const PRODUCTION_RUN_EXECUTORS: RunExecutorRegistry =
-  createRunExecutorRegistry({});

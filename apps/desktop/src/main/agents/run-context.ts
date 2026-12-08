@@ -7,8 +7,9 @@
 // - Who calls it. The executor of the run's provider kind (#30, #31), as its
 //   first step, with the `RunExecution` that the host run supervisor gave
 //   it, before any provider call; a failed build fails the run with its
-//   reason, which is a code of `RUN_EXECUTOR_REASON_PATTERN`. No executor
-//   exists yet, so nothing calls it, and `index.ts` creates no builder.
+//   reason, which is a code of `RUN_EXECUTOR_REASON_PATTERN`. The Claude
+//   executor (#30) calls it; `index.ts` creates the one builder, with the
+//   enforcement point's recorder.
 // - The message. `GET /projects/:projectId/messages/:messageId` of the read
 //   allowlist (`getMessage`), with the device session of the signed-in
 //   account. An answer that names another message or project is refused.

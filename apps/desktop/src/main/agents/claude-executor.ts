@@ -31,7 +31,10 @@
 // 4. Limits (`CLAUDE_RUN_LIMITS`): at most `maxRequests` requests, at most
 //    `maxOutputTokens` output tokens in each, and at most `maxRunTokens`
 //    input and output tokens over the run. Before each request, its input
-//    is estimated from the size of its body (`estimateRequestTokens`); a
+//    is estimated from the size of its body (`estimateRequestTokens`),
+//    scaled up by how far the previous request's reported input tokens
+//    passed its own estimate, so that text which counts more tokens than
+//    its bytes suggest is not undercounted again on every turn; a
 //    request whose estimate and `max_tokens` exceed what is left of the run
 //    is replaced by the last request, with the oldest tool results left out
 //    as needed, or the run fails with `token_limit` before anything is
@@ -55,7 +58,8 @@
 // was already sent may still be stored by the server.
 //
 // Defaults until the Project Manager decides (#30): the limits' values, the
-// estimate of a request's tokens, the tool results that count as content,
+// estimate of a request's tokens and its scale from the previous request's
+// reported input, the tool results that count as content,
 // system prompt's text, the shape of the first message, requests that are
 // not streamed, no `thinking`, `effort`, sampling, or caching parameter
 // (the model is the person's choice, and those differ between models), the
@@ -196,7 +200,9 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
  * not shorter: a tool result is JSON text inside JSON, so each of its quotes
  * and line breaks is escaped twice. Text that is mostly rare characters
  * could still count more tokens than its bytes divided by 3; the run's
- * tally then corrects with the counts that Claude reports. The SDK's
+ * tally then corrects with the counts that Claude reports, and the estimate
+ * of every later request is scaled by how far the previous request's
+ * reported input passed its estimate (`estimateRequestTokens`). The SDK's
  * `countTokens` is not used: it is another request to the provider that
  * sends the same repository content, so it would need its own checks of
  * `provider.use` and `repo.read`, and it adds a round trip and its own rate
@@ -215,24 +221,58 @@ export const CLAUDE_ESTIMATE_OVERHEAD_TOKENS = 1_000;
  * The most tokens that a request may cost, as the executor estimates them
  * before sending it: its input, from the UTF-8 size of its JSON body
  * (`CLAUDE_ESTIMATE_BYTES_PER_TOKEN`, `CLAUDE_ESTIMATE_OVERHEAD_TOKENS`),
- * and its `max_tokens`.
+ * multiplied by `inputScale` and rounded up, and its `max_tokens`.
+ *
+ * `inputScale` is the executor's correction for text that counts more
+ * tokens than its bytes divided by 3, such as CJK text, emoji, or long hex
+ * strings: the highest ratio of a request of the run so far, each ratio
+ * being the input tokens that Claude reported for the request, cache reads
+ * and writes included, divided by that request's estimated input
+ * (`max(1, reported / estimated)`). The highest one is kept, so that a
+ * request whose new text is plain ASCII does not lower the scale of a
+ * history that still holds the denser text. A scale below 1, or one that is
+ * not a finite number, counts as 1, so the estimate never gets smaller than
+ * the bytes give.
  */
 export function estimateRequestTokens(
   params: Anthropic.MessageCreateParamsNonStreaming,
+  inputScale = 1,
 ): number {
   return estimateRequestTokensOfBytes(
-    Buffer.byteLength(JSON.stringify(params), "utf8"),
+    jsonBytes(params),
     params.max_tokens,
+    inputScale,
+  );
+}
+
+/** The estimated input tokens of a body of `bytes` bytes, before scaling. */
+function estimateInputTokensOfBytes(bytes: number): number {
+  return (
+    Math.ceil(bytes / CLAUDE_ESTIMATE_BYTES_PER_TOKEN) +
+    CLAUDE_ESTIMATE_OVERHEAD_TOKENS
   );
 }
 
 /** `estimateRequestTokens` of a body of `bytes` bytes. */
-function estimateRequestTokensOfBytes(bytes: number, maxTokens: number) {
-  return (
-    Math.ceil(bytes / CLAUDE_ESTIMATE_BYTES_PER_TOKEN) +
-    CLAUDE_ESTIMATE_OVERHEAD_TOKENS +
-    maxTokens
-  );
+function estimateRequestTokensOfBytes(
+  bytes: number,
+  maxTokens: number,
+  inputScale: number,
+): number {
+  const scale = Number.isFinite(inputScale) && inputScale > 1 ? inputScale : 1;
+  return Math.ceil(estimateInputTokensOfBytes(bytes) * scale) + maxTokens;
+}
+
+/**
+ * The ratio of one request: the input tokens that Claude reported for it
+ * divided by the estimate of its input, at least 1. The scale of the next
+ * request's estimate is the highest ratio of the run so far (see
+ * `estimateRequestTokens`).
+ */
+function inputScaleOf(message: Anthropic.Message, bytes: number): number {
+  const reported = inputTokensOf(message);
+  const estimated = estimateInputTokensOfBytes(bytes);
+  return Math.max(1, reported / estimated);
 }
 
 /**
@@ -427,19 +467,26 @@ function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
+/** A count of tokens as Claude reports it, or 0 for anything else. */
+function tokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : 0;
+}
+
+/** The input tokens of one answer, cache reads and writes included. */
+function inputTokensOf(message: Anthropic.Message): number {
+  const usage = message.usage;
+  return (
+    tokenCount(usage.input_tokens) +
+    tokenCount(usage.cache_creation_input_tokens) +
+    tokenCount(usage.cache_read_input_tokens)
+  );
+}
+
 /** The tokens of one answer, as Claude reports them. */
 function tokensOf(message: Anthropic.Message): number {
-  const usage = message.usage;
-  const count = (value: unknown) =>
-    typeof value === "number" && Number.isFinite(value) && value > 0
-      ? value
-      : 0;
-  return (
-    count(usage.input_tokens) +
-    count(usage.output_tokens) +
-    count(usage.cache_creation_input_tokens) +
-    count(usage.cache_read_input_tokens)
-  );
+  return inputTokensOf(message) + tokenCount(message.usage.output_tokens);
 }
 
 /** The text of an answer, its text blocks in order. */
@@ -614,6 +661,11 @@ export function createClaudeExecutor(
       },
     ];
 
+    // The scale of the input estimate, the highest ratio of the reported
+    // input tokens of a request of the run so far (`estimateRequestTokens`):
+    // 1 until a request answered.
+    let inputScale = 1;
+
     const paramsOf = (
       history: Anthropic.MessageParam[],
       last: boolean,
@@ -656,7 +708,8 @@ export function createClaudeExecutor(
       // text is the same inside the body's.
       let bytes = jsonBytes(trimmed);
       const fits = () =>
-        estimateRequestTokensOfBytes(bytes, trimmed.max_tokens) <= budget;
+        estimateRequestTokensOfBytes(bytes, trimmed.max_tokens, inputScale) <=
+        budget;
       for (const message of history) {
         if (fits()) {
           break;
@@ -745,7 +798,7 @@ export function createClaudeExecutor(
       const left = limits.maxRunTokens - tokens;
       let last = request >= limits.maxRequests;
       let params = paramsOf(messages, last);
-      if (estimateRequestTokens(params) > left) {
+      if (estimateRequestTokens(params, inputScale) > left) {
         last = true;
         const within = lastParamsWithin(left);
         if (within === null) {
@@ -774,6 +827,10 @@ export function createClaudeExecutor(
       }
       stopIfAborted();
       tokens += tokensOf(answer);
+      inputScale = Math.max(
+        inputScale,
+        inputScaleOf(answer, jsonBytes(params)),
+      );
 
       const toolUses = answer.content.filter(
         (block): block is Anthropic.ToolUseBlock => block.type === "tool_use",

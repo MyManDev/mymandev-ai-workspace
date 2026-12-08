@@ -1,8 +1,11 @@
-// The production wiring of the permission enforcement point and the check
-// of `provider.use` before a start (#55, D13 of 2026-11-25), read from the
-// entry point's source: the entry point starts Electron, so no test runs it.
-// The behaviour of the wired parts is tested in
-// `agents/run-supervisor.test.ts` ("wired:"), on a harness wired as here.
+// The production wiring of the permission enforcement point, the check of
+// `provider.use` before a start (#55, D13 of 2026-11-25), and the Claude
+// executor of the host run supervisor (#30), read from the entry point's
+// source: the entry point starts Electron, so no test runs it. The
+// behaviour of the wired parts is tested in `agents/run-supervisor.test.ts`
+// ("wired:"), on a harness wired as here, and in
+// `agents/claude-executor.test.ts`, with the real dispatcher and the key
+// store's real credential loader.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -112,11 +115,26 @@ test("the entry point records to the append-only file recorder in the local data
   // One way of choosing the folder: no path of its own.
   expect(system.match(/getPath\(/g)).toHaveLength(1);
   expect(system).not.toMatch(/LOCALAPPDATA|APPDATA|appData|homedir/);
-  // It closes at quit, after the services that check, which are added later.
-  expect(ENTRY).toMatch(/\n {2}closables\.add\(enforcementRecorder\);\n/);
-  expect(ENTRY.indexOf("closables.add(enforcementRecorder);")).toBeLessThan(
+  // It closes at quit, after the services that check, which are added
+  // later, and only after the drain, so that the record of a tool call or a
+  // context walk that the run's abort ended is still written
+  // (quit-drain.test.ts). It is added once, and only drained.
+  const added = [
+    "closables.add(",
+    "  closeAfterDrain(enforcementRecorder, (message, error) =>",
+    "    console.error(message, error),",
+    "  ),",
+    ");",
+  ]
+    .map((line) => `  ${line}`)
+    .join("\n");
+  expect(ENTRY).toContain(`\n${added}\n`);
+  expect(ENTRY.indexOf(added)).toBeLessThan(
     ENTRY.indexOf("const enforcement = "),
   );
+  expect(ENTRY).not.toMatch(/closables\.add\(enforcementRecorder\)/);
+  expect(ENTRY.match(/\bcloseAfterDrain\(/g)).toHaveLength(1);
+  expect(imports("closeAfterDrain", "./close-on-quit.ts")).toBe(true);
   // The recorder in memory never fails, so it would never deny a start.
   expect(ENTRY).not.toMatch(/memory-recorder|MemoryEnforcementRecorder/);
 });
@@ -184,13 +202,173 @@ function expectOwnRecorder(create: string, module: string): void {
 }
 
 test("a tool dispatcher records to the enforcement point's own recorder: it is created in the entry point only, with that recorder", () => {
-  // No dispatcher is wired yet (#36: no executor calls one). Once one is,
-  // it must get the very recorder of the enforcement point.
   expectOwnRecorder("createToolDispatcher", "tool-dispatcher.ts");
+  // The entry point creates exactly one.
+  expect(ENTRY.match(/\bcreateToolDispatcher\(/g)).toHaveLength(1);
 });
 
 test("a run context builder records its walks to the enforcement point's own recorder: it is created in the entry point only, with that recorder", () => {
-  // No builder is wired yet (#34: no executor calls one). Once one is, it
-  // must get the very recorder of the enforcement point (#366).
   expectOwnRecorder("createRunContextBuilder", "run-context.ts");
+  // The entry point creates exactly one (#366).
+  expect(ENTRY.match(/\bcreateRunContextBuilder\(/g)).toHaveLength(1);
+});
+
+/** How often `name` occurs in the entry point as a whole word. */
+function uses(name: string): number {
+  return ENTRY.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0;
+}
+
+test("the dispatcher runs the read tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
+  const dispatcher = lines(
+    callArguments("toolDispatcher", "createToolDispatcher"),
+  );
+  expect(dispatcher).toEqual([
+    "registry: createToolRegistry(createReadTools({ files: readToolFiles })),",
+    "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
+    "recorder: enforcementRecorder,",
+    "now: () => new Date(),",
+  ]);
+  const builder = lines(
+    callArguments("runContextBuilder", "createRunContextBuilder"),
+  );
+  expect(builder).toEqual([
+    "account,",
+    "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
+    "listFiles: createRepositoryWalkLister({ files: readToolFiles }),",
+    "recorder: enforcementRecorder,",
+    "now: () => new Date(),",
+  ]);
+  expect(ENTRY).toMatch(
+    /\n {2}const readToolFiles = createSystemReadToolFileSystem\(\);\n/,
+  );
+  expect(ENTRY.match(/\bcreateSystemReadToolFileSystem\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateReadTools\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateRepositoryWalkLister\(/g)).toHaveLength(1);
+  expect(imports("createToolDispatcher", "./tools/tool-dispatcher.ts")).toBe(
+    true,
+  );
+  expect(imports("createToolRegistry", "./tools/tool-dispatcher.ts")).toBe(
+    true,
+  );
+  expect(imports("createReadTools", "./tools/read-tools.ts")).toBe(true);
+  expect(
+    imports("createSystemReadToolFileSystem", "./tools/read-tools.ts"),
+  ).toBe(true);
+  expect(
+    imports("createRepositoryWalkLister", "./tools/repository-files.ts"),
+  ).toBe(true);
+  expect(imports("createRunContextBuilder", "./agents/run-context.ts")).toBe(
+    true,
+  );
+  // The repository links resolve, so they come first.
+  expect(ENTRY.indexOf("const projectRepositories = ")).toBeLessThan(
+    ENTRY.indexOf("const toolDispatcher = "),
+  );
+  expect(ENTRY.indexOf("const projectRepositories = ")).toBeLessThan(
+    ENTRY.indexOf("const runContextBuilder = "),
+  );
+});
+
+test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {
+  const executor = lines(
+    callArguments("claudeExecutor", "createClaudeExecutor"),
+  );
+  expect(executor).toEqual([
+    "context: runContextBuilder,",
+    "dispatcher: toolDispatcher,",
+    "credentials: claudeCredentials,",
+    "client: createAnthropicClientFactory({",
+    "fetch: claudeFetchFrom(",
+    "providerSessionFetch((partition) => session.fromPartition(partition)),",
+    "),",
+    "}),",
+    "postAnswer: createRunAnswerPoster(account),",
+  ]);
+  // The executor is the only user of the dispatcher and the builder, and
+  // of the credential loader: each is named where it is created and where
+  // the executor gets it.
+  expect(uses("toolDispatcher")).toBe(2);
+  expect(uses("runContextBuilder")).toBe(2);
+  expect(uses("claudeCredentials")).toBe(2);
+  expect(uses("claudeExecutor")).toBe(2);
+  expect(
+    lines(callArguments("claudeCredentials", "createClaudeCredentialLoader")),
+  ).toEqual([
+    "keys: providerKeys,",
+    "deviceId: () => signedInDevice(account.status()),",
+    "connectionKind: (id) => providerConnections.connectionKind(id),",
+  ]);
+  expect(ENTRY.match(/\bcreateAnthropicClientFactory\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateRunAnswerPoster\(/g)).toHaveLength(1);
+  // The supervisor registers the Claude executor under `claude`, and
+  // nothing else.
+  expect(
+    lines(callArguments("runSupervisor", "createRunSupervisor")),
+  ).toContain(
+    "executors: createRunExecutorRegistry({ claude: claudeExecutor }),",
+  );
+  expect(ENTRY.match(/\bcreateRunExecutorRegistry\(/g)).toHaveLength(1);
+  expect(ENTRY).not.toMatch(/PRODUCTION_RUN_EXECUTORS/);
+  for (const [name, module] of [
+    ["createClaudeExecutor", "./agents/claude-executor.ts"],
+    ["createAnthropicClientFactory", "./agents/claude-client.ts"],
+    ["claudeFetchFrom", "./agents/claude-client.ts"],
+    ["providerSessionFetch", "./agents/claude-client.ts"],
+    ["createRunAnswerPoster", "./agents/run-answer.ts"],
+    ["createRunExecutorRegistry", "./agents/run-executor.ts"],
+    ["createClaudeCredentialLoader", "./provider-keys/credential.ts"],
+  ] as const) {
+    expect(imports(name, module), name).toBe(true);
+  }
+  expect(ENTRY).toMatch(/import \{[^}]*\bsession,[^}]*\} from "electron";/);
+  // No request to the provider goes through the default session: the
+  // entry point uses neither `net.fetch` nor the default session's `fetch`,
+  // and takes the provider requests' session only through
+  // `providerSessionFetch`.
+  expect(ENTRY).not.toMatch(/\bnet\.fetch\(/);
+  expect(ENTRY).not.toMatch(/defaultSession\.fetch\(/);
+  expect(ENTRY.match(/\bsession\.fromPartition\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bproviderSessionFetch\(/g)).toHaveLength(1);
+  // The provider key store and the provider connection service are the
+  // ones that the Account screen uses.
+  expect(ENTRY).toMatch(
+    /\bconst providerKeys = createSystemProviderKeyStore\(/,
+  );
+  expect(ENTRY).toMatch(
+    /\bconst providerConnections = createProviderConnectionService\(\{/,
+  );
+});
+
+test("the supervisor and its executor's parts come after every service that they use, so that the supervisor closes first at quit, and after the enforcement point and its recorder", () => {
+  const supervisor = ENTRY.indexOf("const runSupervisor = ");
+  const closed = ENTRY.indexOf("closables.add(runSupervisor);");
+  expect(supervisor).toBeGreaterThan(-1);
+  expect(closed).toBeGreaterThan(supervisor);
+  for (const [service, closing] of [
+    ["connection", "closables.add(connection);"],
+    ["agents", "closables.add(agents);"],
+    ["grantStore", "closables.add(grantStore);"],
+    ["enforcementRecorder", "closeAfterDrain(enforcementRecorder,"],
+    ["providerConnections", "closables.add(providerConnections);"],
+    ["projectRepositories", "closables.add(projectRepositories);"],
+  ] as const) {
+    const added = ENTRY.indexOf(closing);
+    expect(added, service).toBeGreaterThan(-1);
+    expect(added, service).toBeLessThan(
+      ENTRY.indexOf("const toolDispatcher = "),
+    );
+    expect(added, service).toBeLessThan(supervisor);
+  }
+  for (const part of [
+    "const readToolFiles = ",
+    "const toolDispatcher = ",
+    "const runContextBuilder = ",
+    "const claudeCredentials = ",
+    "const claudeExecutor = ",
+    "const enforcement = ",
+    "const devAgentSettings = ",
+  ]) {
+    expect(ENTRY.indexOf(part), part).toBeGreaterThan(-1);
+    expect(ENTRY.indexOf(part), part).toBeLessThan(supervisor);
+  }
 });

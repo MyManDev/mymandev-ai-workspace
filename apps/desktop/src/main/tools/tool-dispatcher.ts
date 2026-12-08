@@ -1,8 +1,10 @@
 // The tool registry and dispatcher of the desktop's main process (#36,
-// first slice: read tools; Project Manager decision of 2026-11-25). An
-// executor of #30 or #31, which do not exist yet, hands every tool call of
-// its agent to `call`, with what the host run supervisor gave it
-// (`RunExecution`): the held run, its `check`, and its `AbortSignal`.
+// first slice: read tools; Project Manager decision of 2026-11-25). The
+// executor of a provider kind (the Claude executor of #30; the one of #31
+// later) hands every tool call of its agent to `call`, with what the host
+// run supervisor gave it (`RunExecution`): the held run, its `check`, and
+// its `AbortSignal`. `index.ts` creates the one dispatcher, with the read
+// tools and the enforcement point's recorder.
 //
 // Before every call, the dispatcher asks the enforcement point, through the
 // executor's `check`, for exactly the capability that the tool names, for

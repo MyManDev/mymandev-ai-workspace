@@ -933,14 +933,17 @@ test("a request whose estimate passes what is left of the run is sent before not
   expect(h.posts).toEqual([]);
 });
 
-/** `message` as an answer that used `input` input tokens and no others. */
-function withInputTokens(
+/**
+ * `message` as an answer that used `count` output tokens and no input
+ * tokens, so that the estimate of the next request is not scaled.
+ */
+function withUsedTokens(
   message: Anthropic.Message,
-  input: number,
+  count: number,
 ): Anthropic.Message {
   return {
     ...message,
-    usage: { input_tokens: input, output_tokens: 0 } as Anthropic.Usage,
+    usage: { input_tokens: 0, output_tokens: count } as Anthropic.Usage,
   };
 }
 
@@ -967,8 +970,8 @@ async function secondRequests() {
     reply: (index) => (index === 0 ? first : FINAL),
   });
   await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
-  const whole = roomy.requests[1];
-  assert(whole !== undefined);
+  const [firstRequest, whole] = roomy.requests;
+  assert(firstRequest !== undefined && whole !== undefined);
   const omitted = (
     count: number,
   ): Anthropic.MessageCreateParamsNonStreaming => {
@@ -993,7 +996,7 @@ async function secondRequests() {
     params.messages = [request as Anthropic.MessageParam, assistant, results];
     return params;
   };
-  return { first, whole, omitted };
+  return { first, firstRequest, whole, omitted };
 }
 
 test("a request whose estimate passes what is left of the run goes as the last request, without tools, thinking, and the oldest results that hold content until it fits", async () => {
@@ -1012,7 +1015,7 @@ test("a request whose estimate passes what is left of the run goes as the last r
     expect(estimateRequestTokens(whole)).toBeGreaterThan(maxRunTokens - used);
     const h = harness({
       limits: { maxOutputTokens: 100, maxRunTokens },
-      reply: (index) => (index === 0 ? withInputTokens(first, used) : FINAL),
+      reply: (index) => (index === 0 ? withUsedTokens(first, used) : FINAL),
     });
     await expect(h.start(), String(count)).resolves.toEqual({
       outcome: "completed",
@@ -1033,7 +1036,7 @@ test("a tool call on a request that went as the last one because of the token li
     limits: { maxOutputTokens: 100, maxRunTokens },
     reply: (index) =>
       index === 0
-        ? withInputTokens(first, used)
+        ? withUsedTokens(first, used)
         : answer(
             [toolUse("toolu_9", "read_file", { path: "README.md" })],
             "tool_use",
@@ -1055,7 +1058,7 @@ test("a last request that does not fit even without the results that hold conten
   const used = maxRunTokens - estimateRequestTokens(omitted(2)) + 1;
   const h = harness({
     limits: { maxOutputTokens: 100, maxRunTokens },
-    reply: (index) => (index === 0 ? withInputTokens(first, used) : FINAL),
+    reply: (index) => (index === 0 ? withUsedTokens(first, used) : FINAL),
   });
   await expect(h.start()).resolves.toEqual({
     outcome: "failed",
@@ -1066,6 +1069,162 @@ test("a last request that does not fit even without the results that hold conten
     capabilities(h).filter((name) => name === "provider.use"),
   ).toHaveLength(1);
   expect(h.posts).toEqual([]);
+});
+
+test("a scaled estimate multiplies the estimated input and rounds it up; a scale below 1 or not finite counts as 1", () => {
+  const params: Anthropic.MessageCreateParamsNonStreaming = {
+    model: MODEL,
+    max_tokens: 100,
+    messages: [{ role: "user", content: "你好" }],
+  };
+  const input =
+    Math.ceil(Buffer.byteLength(JSON.stringify(params), "utf8") / 3) + 1_000;
+  expect(estimateRequestTokens(params, 2.5)).toBe(Math.ceil(input * 2.5) + 100);
+  expect(estimateRequestTokens(params, 1.0001)).toBe(
+    Math.ceil(input * 1.0001) + 100,
+  );
+  for (const scale of [1, 0.5, 0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(estimateRequestTokens(params, scale), String(scale)).toBe(
+      input + 100,
+    );
+  }
+});
+
+test("the next request's estimate is scaled by the previous request's reported input tokens, cache reads included, over its estimated input, and never scaled down", async () => {
+  const { first, firstRequest, whole, omitted } = await secondRequests();
+  // The estimated input of the first request, which every run below sends
+  // as it is.
+  const firstInput = estimateRequestTokens(firstRequest) - 100;
+  // Claude reports twice that, half of it as cache reads: text that counts
+  // more tokens than its bytes suggest, such as CJK text, emoji, or hex.
+  const dense = {
+    ...first,
+    usage: {
+      input_tokens: firstInput,
+      cache_read_input_tokens: firstInput,
+      output_tokens: 0,
+    } as Anthropic.Usage,
+  };
+  const used = 2 * firstInput;
+  const unscaled = estimateRequestTokens(whole);
+  const scaled = estimateRequestTokens(whole, 2);
+  expect(scaled).toBeGreaterThan(unscaled);
+  // Even the last request without any result that holds content does not
+  // fit what the bytes alone would leave room for, once scaled.
+  expect(estimateRequestTokens(omitted(2), 2)).toBeGreaterThan(unscaled);
+
+  // Room for the second request as its bytes estimate it, but not as
+  // scaled: nothing more is sent.
+  const tight = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + unscaled },
+    reply: (index) => (index === 0 ? dense : FINAL),
+  });
+  await expect(tight.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "token_limit",
+  });
+  expect(tight.requests).toHaveLength(1);
+
+  // Room for the scaled estimate: the second request goes as it is.
+  const room = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + scaled },
+    reply: (index) => (index === 0 ? dense : FINAL),
+  });
+  await expect(room.start()).resolves.toEqual({ outcome: "completed" });
+  expect(room.requests).toHaveLength(2);
+  expect(room.requests[1]).toEqual(whole);
+
+  // Fewer input tokens than estimated never scale the estimate down: the
+  // second request still needs the room that its bytes give, no less.
+  const sparse = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + unscaled },
+    reply: (index) =>
+      index === 0
+        ? {
+            ...first,
+            usage: {
+              input_tokens: Math.floor(firstInput / 2),
+              output_tokens: used - Math.floor(firstInput / 2),
+            } as Anthropic.Usage,
+          }
+        : FINAL,
+  });
+  await expect(sparse.start()).resolves.toEqual({ outcome: "completed" });
+  expect(sparse.requests[1]).toEqual(whole);
+  const short = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + unscaled - 1 },
+    reply: (index) =>
+      index === 0
+        ? {
+            ...first,
+            usage: {
+              input_tokens: Math.floor(firstInput / 2),
+              output_tokens: used - Math.floor(firstInput / 2),
+            } as Anthropic.Usage,
+          }
+        : FINAL,
+  });
+  await short.start();
+  expect(short.requests[1]).not.toEqual(whole);
+});
+
+test("the scale of the estimate is the highest ratio of the run: a request whose input counts as its bytes give, after a denser one, does not lower it", async () => {
+  const listing = answer(
+    [toolUse("toolu_1", "list_directory", { path: "src" })],
+    "tool_use",
+    { input_tokens: 0, output_tokens: 0 },
+  );
+  const reading = answer(
+    [toolUse("toolu_2", "read_file", { path: "src/main.ts" })],
+    "tool_use",
+    { input_tokens: 0, output_tokens: 0 },
+  );
+  const roomy = harness({
+    limits: { maxOutputTokens: 100 },
+    reply: (index) => (index === 0 ? listing : index === 1 ? reading : FINAL),
+  });
+  await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
+  const [first, second, third] = roomy.requests;
+  assert(first !== undefined && second !== undefined && third !== undefined);
+  const firstInput = estimateRequestTokens(first) - 100;
+  const secondInput = estimateRequestTokens(second) - 100;
+  // The first request counts twice the tokens that its bytes give, as CJK
+  // text does; the second exactly as many, as ASCII does.
+  const dense = {
+    ...listing,
+    usage: {
+      input_tokens: 2 * firstInput,
+      output_tokens: 0,
+    } as Anthropic.Usage,
+  };
+  const plain = {
+    ...reading,
+    usage: { input_tokens: secondInput, output_tokens: 0 } as Anthropic.Usage,
+  };
+  const reply = (index: number) =>
+    index === 0 ? dense : index === 1 ? plain : FINAL;
+  const used = 2 * firstInput + secondInput;
+  const unscaled = estimateRequestTokens(third);
+  const scaled = estimateRequestTokens(third, 2);
+  expect(scaled).toBeGreaterThan(unscaled);
+
+  // Room for the third request as its bytes estimate it, but not as the
+  // first request's ratio scales it: it does not go as it is.
+  const tight = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + unscaled },
+    reply,
+  });
+  await tight.start();
+  expect(tight.requests[1]).toEqual(second);
+  expect(tight.requests[2]).not.toEqual(third);
+
+  // Room for the scaled estimate: the third request goes as it is.
+  const room = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + scaled },
+    reply,
+  });
+  await expect(room.start()).resolves.toEqual({ outcome: "completed" });
+  expect(room.requests[2]).toEqual(third);
 });
 
 test("the results of one answer go back with at most maxToolResultBytesPerTurn bytes of content; every later call is refused with tool_output_limit", async () => {
@@ -1464,6 +1623,59 @@ test("an abort during a tool call starts no other tool and no request", async ()
   expect(h.toolRuns).toHaveLength(1);
   expect(h.requests).toHaveLength(1);
   expect(h.posts).toEqual([]);
+});
+
+test("an abort after the final answer arrived and before it is posted posts nothing", async () => {
+  const h = harness({
+    reply: () => {
+      // The answer's stop reason is read after the request's own check of
+      // the abort, while the final answer is taken: the run is aborted then.
+      const final = { ...FINAL };
+      Object.defineProperty(final, "stop_reason", {
+        get: () => {
+          h.controller.abort();
+          return "end_turn";
+        },
+      });
+      return final;
+    },
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  expect(h.requests).toHaveLength(1);
+  expect(h.posts).toEqual([]);
+});
+
+test("an abort while the answer is posted does not cancel the post, which takes no signal: the run fails with aborted at once, and the post that settles later changes nothing", async () => {
+  let settle: (result: RunAnswerPostResult) => void = () => undefined;
+  const h = harness({
+    post: () =>
+      new Promise<RunAnswerPostResult>((resolve) => {
+        settle = resolve;
+      }),
+  });
+  const outcome = h.start();
+  await vi.waitFor(() => {
+    expect(h.posts).toHaveLength(1);
+  });
+  // The poster gets the run, its agent, and the body, and no signal.
+  expect(Object.keys(h.posts[0] ?? {}).sort()).toEqual([
+    "agentId",
+    "body",
+    "projectId",
+    "runId",
+  ]);
+  h.controller.abort();
+  await expect(outcome).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  settle({ ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(h.posts).toHaveLength(1);
+  expect(h.requests).toHaveLength(1);
 });
 
 test("an abort before the start does nothing", async () => {
