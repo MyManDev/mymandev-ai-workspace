@@ -30,6 +30,24 @@
 // instance. A call refused before the check (`unknown_tool`, `aborted`) is not
 // recorded here, and a denial is recorded by the enforcement point.
 //
+// A tool that acts on the device is recorded before it acts as well (#36 and
+// #37, Project Manager decision of 2026-12-07: a write or a shell start is
+// recorded on the device before it happens, the record is flushed to disk at
+// once, and an action whose record cannot be written is refused). A tool
+// declares what its action acts on (`recordSubject` of `defineTool`): the
+// path relative to the repository for a path tool, or the command's text for
+// a shell tool, of which the record holds the first
+// `MAX_RECORDED_COMMAND_BYTES`. Once the call is allowed and its input
+// parsed, and before the repository's folder resolves or the tool runs, one
+// `tool_action_started` record goes to the same recorder, which flushes it
+// (`ToolActionRecord`, in `permissions/tool-action-record.ts`). A record that
+// is not taken, a clock without a valid time, or a subject that may not be
+// recorded refuses the call with `record_failed`, and nothing runs; no
+// result is recorded then, since nothing happened. A tool that declares no
+// subject, such as a read tool, is never recorded before it runs: its call
+// is recorded once it has its answer, as above. No write or shell tool
+// exists yet; this is what they will use.
+//
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,
 // or an error of the file system. An answer never holds the repository's
@@ -40,8 +58,14 @@ import type * as z from "zod";
 import type { RunExecution } from "../agents/run-executor.ts";
 import type {
   EnforcementDenialReason,
+  EnforcementRecord,
   EnforcementRecorder,
 } from "../permissions/enforcement.ts";
+import {
+  recordableSubject,
+  type ToolActionRecord,
+  type ToolActionSubjectKind,
+} from "../permissions/tool-action-record.ts";
 import {
   recordablePath,
   TOOL_CALL_RECORD_RESULTS,
@@ -191,6 +215,27 @@ export interface ToolDefinition<Input> {
    * record's path is null.
    */
   readonly recordPath?: (input: Input) => string | null;
+  /**
+   * What the tool's action acts on, for the record written before the action
+   * (#36, #37, Project Manager decision of 2026-12-07): the kind of subject
+   * that the tool has, which never changes with its input, and the subject's
+   * text from a parsed input. A tool that declares it is recorded as an
+   * action about to happen before it runs, and refused (`record_failed`)
+   * when that record is not taken; a tool without it, such as a read tool,
+   * is never recorded before it runs.
+   *
+   * `of` gives the path relative to the repository, as it passed
+   * `parseRepositoryPath`, for the kind `path`, and the command's text for
+   * the kind `command`; the record holds its first
+   * `MAX_RECORDED_COMMAND_BYTES`. It gives null for an input that names
+   * none, and a tool whose subject is null must refuse the call itself, so
+   * that no action follows a record without a subject. A text that may not
+   * be recorded refuses the call, and `of` that throws counts as null.
+   */
+  readonly recordSubject?: {
+    readonly kind: ToolActionSubjectKind;
+    readonly of: (input: Input) => string | null;
+  };
   readonly run: (
     input: Input,
     context: ToolRunContext,
@@ -202,23 +247,33 @@ export interface Tool {
   readonly name: string;
   readonly capability: Capability;
   /**
-   * Parses the input; an allowed call then runs it, and records `path`.
-   * Never throws.
+   * The kind of subject that the tool's action is recorded with before it
+   * runs, or null for a tool whose call is recorded only once it has its
+   * answer, such as a read tool (`recordSubject` of `ToolDefinition`).
+   */
+  readonly subject: ToolActionSubjectKind | null;
+  /**
+   * Parses the input; an allowed call then runs it, and records `path` and,
+   * for a tool with a subject, `subject`. Never throws.
    */
   readonly parse: (input: unknown) =>
     | {
         readonly ok: true;
         readonly path: string | null;
+        /** The text of the tool's subject, or null. */
+        readonly subject: string | null;
         readonly run: (context: ToolRunContext) => Promise<ToolRunOutcome>;
       }
     | { readonly ok: false };
 }
 
 export function defineTool<Input>(definition: ToolDefinition<Input>): Tool {
-  const { name, capability, input, recordPath, run } = definition;
+  const { name, capability, input, recordPath, recordSubject, run } =
+    definition;
   return Object.freeze({
     name,
     capability,
+    subject: recordSubject === undefined ? null : recordSubject.kind,
     parse: (value: unknown) => {
       let parsed: ReturnType<typeof input.safeParse>;
       try {
@@ -236,9 +291,16 @@ export function defineTool<Input>(definition: ToolDefinition<Input>): Tool {
       } catch {
         path = null;
       }
+      let subject: string | null;
+      try {
+        subject = recordSubject === undefined ? null : recordSubject.of(data);
+      } catch {
+        subject = null;
+      }
       return Object.freeze({
         ok: true,
         path,
+        subject,
         run: (context: ToolRunContext) => run(data, context),
       } as const);
     },
@@ -428,6 +490,25 @@ export function createToolDispatcher(
   const { registry, resolveFolder, recorder, now } = options;
 
   /**
+   * Whether the recorder took the record: it answered `undefined`, as the
+   * enforcement point counts it. Any other answer counts as not taken, a
+   * promise included, whose rejection is then handled.
+   */
+  function taken(entry: EnforcementRecord): boolean {
+    let answer: unknown;
+    try {
+      answer = recorder.record(entry);
+    } catch {
+      return false;
+    }
+    if (answer !== undefined) {
+      settleQuietly(answer);
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Records the answer of an allowed call, and gives it only when the
    * recorder took the record: `undefined`, as the enforcement point counts
    * it. Otherwise, a clock without a valid time included, the call is
@@ -448,17 +529,9 @@ export function createToolDispatcher(
       : RECORD_RESULTS.has(answer.code)
         ? (answer.code as ToolCallRecordResult)
         : "tool_failed";
-    let taken: unknown;
-    try {
-      taken = recorder.record(Object.freeze({ ...entry, result, at }));
-    } catch {
-      return refuse("record_failed");
-    }
-    if (taken !== undefined) {
-      settleQuietly(taken);
-      return refuse("record_failed");
-    }
-    return answer;
+    return taken(Object.freeze({ ...entry, result, at }))
+      ? answer
+      : refuse("record_failed");
   }
 
   /**
@@ -596,8 +669,7 @@ export function createToolDispatcher(
 
     // From here on, the call is allowed: whatever it answers is recorded
     // first, with the path that its input names when it parsed.
-    const entry = {
-      kind: "tool_call_allowed",
+    const shared = {
       tool: tool.name,
       capability: tool.capability,
       runId: run.runId,
@@ -605,6 +677,7 @@ export function createToolDispatcher(
       repositoryId: checked.repositoryId,
       providerConnectionId: run.providerConnectionId,
     } as const;
+    const entry = { kind: "tool_call_allowed", ...shared } as const;
 
     const plain = jsonInput(input);
     let parsed: ReturnType<Tool["parse"]> | undefined;
@@ -620,6 +693,33 @@ export function createToolDispatcher(
     }
     // A path that a reader could misread is recorded as null.
     const path = recordablePath(parsed.path);
+    // A tool that declares a subject is about to act on the device: the
+    // action is recorded, and the record flushed to disk, before the tool
+    // runs (#36, #37, Project Manager decision of 2026-12-07). A tool
+    // without a subject, such as a read tool, records nothing here.
+    if (tool.subject !== null) {
+      const subject = recordableSubject(tool.subject, parsed.subject);
+      const at = timeOf(now);
+      // A subject that may not be recorded, and a clock without a valid
+      // time, refuse the call: the action never runs unrecorded, and the
+      // record never names another subject than the action's.
+      const action: ToolActionRecord | null =
+        subject.ok && at !== null
+          ? {
+              kind: "tool_action_started",
+              ...shared,
+              subjectKind: tool.subject,
+              subject: subject.subject,
+              at,
+            }
+          : null;
+      if (action === null || !taken(Object.freeze(action))) {
+        // The answer of the call is withheld, and no result is recorded:
+        // nothing ran, and `record_failed` is never a recorded result.
+        end();
+        return refuse("record_failed");
+      }
+    }
     let answer: ToolCallAnswer;
     try {
       answer = await act(tool, checked.repositoryId, parsed.run, signal, end);

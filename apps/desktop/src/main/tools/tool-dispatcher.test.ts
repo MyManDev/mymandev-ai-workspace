@@ -28,9 +28,15 @@ import {
   TOOL_CALL_REFUSALS,
 } from "./tool-dispatcher.ts";
 import {
+  MAX_RECORDED_COMMAND_BYTES,
+  type ToolActionRecord,
+  type ToolActionSubjectKind,
+} from "../permissions/tool-action-record.ts";
+import {
   TOOL_CALL_RECORD_RESULTS,
   type ToolCallRecord,
 } from "../permissions/tool-call-record.ts";
+import { createReadTools } from "./read-tools.ts";
 
 const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001";
 const AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000002";
@@ -1156,6 +1162,7 @@ test("a hand-built tool whose parse throws fails with tool_failed and writes exa
   const tool: Tool = Object.freeze({
     name: "broken",
     capability: "repo.read",
+    subject: null,
     parse: () => {
       throw new Error(FOLDER);
     },
@@ -1244,5 +1251,314 @@ test("a path with a lone surrogate or a Unicode format character is recorded as 
   expect(harness.records).toEqual([
     ...unrecordable.map(() => callRecord({ path: null })),
     ...recordable.map((value) => callRecord({ path: value })),
+  ]);
+});
+
+// An action that is about to happen (#36, #37, Project Manager decision of
+// 2026-12-07): recorded before the tool runs, for a tool that declares a
+// subject. No write or shell tool exists yet.
+
+/**
+ * A test tool that declares a subject, as a write or a shell tool will: its
+ * input's `value` is its subject, and it notes its runs.
+ */
+function actionProbe(
+  name: string,
+  kind: ToolActionSubjectKind,
+  options: {
+    capability?: Capability;
+    of?: (input: { value: string }) => string | null;
+    answer?: (input: { value: string }) => Promise<ToolRunOutcome>;
+  } = {},
+) {
+  const runs: { value: string }[] = [];
+  const tool = defineTool({
+    name,
+    capability: options.capability ?? "repo.write",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: { kind, of: options.of ?? ((input) => input.value) },
+    run: async (input) => {
+      runs.push(input);
+      return options.answer === undefined
+        ? { ok: true, result: { done: true } }
+        : options.answer(input);
+    },
+  });
+  return { tool, runs };
+}
+
+/** The record of an action of `actionProbe`, with `fields` changed. */
+function actionRecord(
+  fields: Partial<ToolActionRecord> = {},
+): ToolActionRecord {
+  return {
+    kind: "tool_action_started",
+    tool: "write_probe",
+    capability: "repo.write",
+    subjectKind: "path",
+    subject: "src/a.ts",
+    runId: RUN_ID,
+    agentId: AGENT_ID,
+    repositoryId: REPOSITORY_ID,
+    providerConnectionId: PROVIDER_CONNECTION_ID,
+    at: new Date(NOW).toISOString(),
+    ...fields,
+  } as ToolActionRecord;
+}
+
+test("a tool that declares a subject is recorded before it runs, with the tool, its capability, the subject, the run's IDs, and the time; its answer is recorded after it", async () => {
+  // What the records held while the tool ran, read inside its own run.
+  const seen: EnforcementRecord[] = [];
+  const running: { harness?: ReturnType<typeof setup> } = {};
+  const probe = actionProbe("write_probe", "path", {
+    answer: async (input) => {
+      seen.push(...(running.harness?.records ?? []));
+      return { ok: true, result: { written: input.value } };
+    },
+  });
+  const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+  running.harness = harness;
+  expect(
+    await harness.dispatcher.call(harness.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({
+    ok: true,
+    tool: "write_probe",
+    result: { written: "src/a.ts" },
+  });
+  // The action's record was taken before the tool ran, and the call's
+  // record after it.
+  expect(seen).toEqual([actionRecord()]);
+  expect(harness.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "ok",
+    }),
+  ]);
+  expect(probe.runs).toEqual([{ value: "src/a.ts" }]);
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a shell tool's record holds the first 1 KiB of the command's text, cut without splitting a character", async () => {
+  const probe = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = setup([probe.tool], {
+    decide: allowRepo("terminal.execute"),
+  });
+  // Four bytes of UTF-8 each, so the bound falls inside a character.
+  const emoji = String.fromCodePoint(0x1f600);
+  const command = `echo ${emoji.repeat(300)}`;
+  expect(
+    (
+      await harness.dispatcher.call(harness.context, "shell_probe", {
+        value: command,
+      })
+    ).ok,
+  ).toBe(true);
+  const recorded = harness.records[0] as ToolActionRecord;
+  const subject = recorded.subject ?? "";
+  expect(subject).toBe(`echo ${emoji.repeat(254)}`);
+  expect(Buffer.byteLength(subject, "utf8")).toBeLessThanOrEqual(
+    MAX_RECORDED_COMMAND_BYTES,
+  );
+  expect(Buffer.byteLength(subject, "utf8")).toBeGreaterThan(
+    MAX_RECORDED_COMMAND_BYTES - 4,
+  );
+  expect(command.startsWith(subject)).toBe(true);
+  expect(subject.isWellFormed()).toBe(true);
+  expect(harness.records).toEqual([
+    actionRecord({
+      tool: "shell_probe",
+      capability: "terminal.execute",
+      subjectKind: "command",
+      subject,
+    }),
+    callRecord({
+      tool: "shell_probe",
+      capability: "terminal.execute",
+      path: null,
+      result: "ok",
+    }),
+  ]);
+  // A command within the bound is recorded whole.
+  await harness.dispatcher.call(harness.context, "shell_probe", {
+    value: "npm run check",
+  });
+  expect((harness.records[2] as ToolActionRecord).subject).toBe(
+    "npm run check",
+  );
+});
+
+test("a subject that may not be recorded refuses the call: nothing runs and nothing is recorded", async () => {
+  const char = (code: number) => String.fromCharCode(code);
+  for (const kind of ["path", "command"] as const) {
+    const probe = actionProbe(`probe_${kind}`, kind);
+    const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+    for (const value of [
+      `src/a${char(0xd800)}.ts`,
+      `src/${char(0x202e)}gpj.exe`,
+      `${char(0xfeff)}src/a.ts`,
+      `src/a${char(0x200b)}b`,
+    ]) {
+      expect(
+        await harness.dispatcher.call(harness.context, `probe_${kind}`, {
+          value,
+        }),
+        `${kind}: ${JSON.stringify(value)}`,
+      ).toEqual({ ok: false, code: "record_failed" });
+    }
+    expect(probe.runs).toEqual([]);
+    expect(harness.records).toEqual([]);
+    expect(harness.resolutions).toEqual([]);
+    await settle();
+    expect(harness.checker.ends).toBe(4);
+  }
+});
+
+test("an action's record that is not taken, or a clock without a valid time, refuses the call: nothing runs, and no result is recorded", async () => {
+  for (const record of [
+    () => {
+      throw new Error("no room");
+    },
+    () => Promise.resolve(undefined),
+    () => null,
+  ]) {
+    const probe = actionProbe("write_probe", "path");
+    const harness = setup([probe.tool], {
+      decide: allowRepo("repo.write"),
+      record,
+    });
+    expect(
+      await harness.dispatcher.call(harness.context, "write_probe", {
+        value: "src/a.ts",
+      }),
+    ).toEqual({ ok: false, code: "record_failed" });
+    // The action's record was offered once, and no result was recorded.
+    expect(harness.records).toEqual([actionRecord()]);
+    expect(probe.runs).toEqual([]);
+    expect(harness.resolutions).toEqual([]);
+    await settle();
+    expect(harness.checker.ends).toBe(1);
+  }
+
+  for (const now of [
+    () => new Date(Number.NaN),
+    () => undefined as unknown as Date,
+  ]) {
+    const probe = actionProbe("write_probe", "path");
+    const harness = setup([probe.tool], {
+      decide: allowRepo("repo.write"),
+      now,
+    });
+    expect(
+      await harness.dispatcher.call(harness.context, "write_probe", {
+        value: "src/a.ts",
+      }),
+    ).toEqual({ ok: false, code: "record_failed" });
+    expect(harness.records).toEqual([]);
+    expect(probe.runs).toEqual([]);
+  }
+});
+
+test("a subject that the input does not name is recorded as null, and the tool runs and refuses the call itself", async () => {
+  for (const of of [
+    () => null,
+    () => "",
+    () => {
+      throw new Error("no subject");
+    },
+    () => 7 as unknown as string,
+  ]) {
+    const probe = actionProbe("write_probe", "path", {
+      of,
+      answer: async () => ({
+        ok: false,
+        code: "path_refused",
+        reason: "absolute",
+      }),
+    });
+    const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+    expect(
+      await harness.dispatcher.call(harness.context, "write_probe", {
+        value: "/etc/passwd",
+      }),
+    ).toEqual({ ok: false, code: "path_refused", reason: "absolute" });
+    expect(harness.records).toEqual([
+      actionRecord({ subject: null }),
+      callRecord({
+        tool: "write_probe",
+        capability: "repo.write",
+        path: null,
+        result: "path_refused",
+      }),
+    ]);
+    expect(probe.runs).toHaveLength(1);
+  }
+});
+
+test("an input that does not parse records no action: nothing is about to happen", async () => {
+  const probe = actionProbe("write_probe", "path");
+  const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+  expect(
+    await harness.dispatcher.call(harness.context, "write_probe", {
+      value: 7,
+    }),
+  ).toEqual({ ok: false, code: "invalid_input" });
+  expect(harness.records).toEqual([
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "invalid_input",
+    }),
+  ]);
+  expect(probe.runs).toEqual([]);
+});
+
+test("a tool that declares no subject records nothing before it runs: the read tools declare none", async () => {
+  // A tool without a subject: only its answer is recorded.
+  const probe = probeTool("probe");
+  const plain = setup([probe.tool]);
+  expect(
+    (await plain.dispatcher.call(plain.context, "probe", { value: "x" })).ok,
+  ).toBe(true);
+  expect(plain.records).toEqual([callRecord()]);
+  expect(plain.records.map((entry) => entry.kind)).toEqual([
+    "tool_call_allowed",
+  ]);
+  expect(probe.tool.subject).toBeNull();
+
+  // The read tools of production declare no subject, so a read is never
+  // recorded before it runs. Their file system is never reached here.
+  const files = new Proxy(
+    {},
+    {
+      get: () => () => {
+        throw new Error("The read tools do not run in this test.");
+      },
+    },
+  ) as Parameters<typeof createReadTools>[0]["files"];
+  const readTools = createReadTools({
+    files,
+    sleep: async () => undefined,
+  });
+  expect(readTools.map((tool) => tool.name)).toEqual([
+    "list_directory",
+    "read_file",
+  ]);
+  expect(readTools.map((tool) => tool.subject)).toEqual([null, null]);
+  const reads = setup(readTools);
+  const answer = await reads.dispatcher.call(reads.context, "read_file", {
+    path: "src/a.ts",
+  });
+  expect(answer.ok).toBe(false);
+  expect(reads.records.map((entry) => entry.kind)).toEqual([
+    "tool_call_allowed",
   ]);
 });

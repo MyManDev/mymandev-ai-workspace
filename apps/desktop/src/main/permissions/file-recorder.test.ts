@@ -53,6 +53,11 @@ import {
   MAX_REPOSITORY_PATH_LENGTH,
   MAX_REPOSITORY_PATH_SEGMENT_LENGTH,
 } from "../tools/repository-path.ts";
+import {
+  MAX_RECORDED_COMMAND_BYTES,
+  TOOL_ACTION_SUBJECT_KINDS,
+  type ToolActionRecord,
+} from "./tool-action-record.ts";
 import type { ToolCallRecord } from "./tool-call-record.ts";
 
 const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001";
@@ -2582,4 +2587,375 @@ test("after two failures of the tool calls' series a walk waits as a tool call d
   time += ENFORCEMENT_RECORD_RETRY_MS;
   expect(recorder.record(WALK)).toBeUndefined();
   expect(readTools(1)).toBe(`${WALK_LINE}\n`);
+});
+
+// An action about to happen (#36, #37, Project Manager decision of
+// 2026-12-07): a new kind of version 1 in the series of the tool calls,
+// flushed to disk before the action runs.
+
+const PATH_ACTION: ToolActionRecord = Object.freeze({
+  kind: "tool_action_started",
+  tool: "write_file",
+  capability: "repo.write",
+  subjectKind: "path",
+  subject: "src/a.ts",
+  runId: RUN_ID,
+  agentId: AGENT_ID,
+  repositoryId: REPOSITORY_ID,
+  providerConnectionId: PROVIDER_CONNECTION_ID,
+  at: AT,
+}) as ToolActionRecord;
+
+const PATH_ACTION_LINE =
+  '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
+  '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
+  `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
+  `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
+
+const COMMAND_ACTION: ToolActionRecord = Object.freeze({
+  ...PATH_ACTION,
+  tool: "run_command",
+  capability: "terminal.execute",
+  subjectKind: "command",
+  subject: "npm run check",
+  providerConnectionId: null,
+}) as ToolActionRecord;
+
+const COMMAND_ACTION_LINE =
+  '{"version":1,"kind":"tool_action_started","tool":"run_command",' +
+  '"capability":"terminal.execute","subjectKind":"command",' +
+  '"subject":"npm run check",' +
+  `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
+  `"providerConnectionId":null,"at":"${AT}"}`;
+
+test("an action about to happen is one line of version 1, with its fields in a fixed order, in the series of the tool calls", () => {
+  const { recorder, readTools, files } = setup();
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  const unnamed = Object.freeze({
+    ...PATH_ACTION,
+    subject: null,
+  }) as ToolActionRecord;
+  expect(recorder.record(unnamed)).toBeUndefined();
+  expect(readTools(1)).toBe(
+    `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
+      '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
+      '"capability":"repo.write","subjectKind":"path","subject":null,' +
+      `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
+      `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`,
+  );
+  // No file of the denials and shell starts is started.
+  expect(files()).toEqual(["enforcement-tool-calls-00000001.jsonl"]);
+  // The fields are written in their fixed order, whatever the order given.
+  const reordered = Object.fromEntries(
+    Object.entries(COMMAND_ACTION).reverse(),
+  );
+  expect(enforcementRecordLine(reordered)?.line).toBe(COMMAND_ACTION_LINE);
+  expect(enforcementRecordLine(PATH_ACTION)?.kind).toBe("tool_action_started");
+  // The subject kinds are a closed list, and the version does not change
+  // for the new kind (Project Manager decision of 2026-11-26).
+  expect(TOOL_ACTION_SUBJECT_KINDS).toEqual(["path", "command"]);
+  expect(Object.isFrozen(TOOL_ACTION_SUBJECT_KINDS)).toBe(true);
+  expect(ENFORCEMENT_RECORD_FORMAT_VERSION).toBe(1);
+});
+
+test("an action outside its record type is refused, and nothing is written: content, output, a subject that does not fit its kind, an unknown subject kind, a malformed name, or a missing field", () => {
+  const spy = spyFileSystem();
+  const { recorder } = setup({ fileSystem: spy.fileSystem });
+  const refused: unknown[] = [
+    // Never a file's content, a command's output, or an answer.
+    { ...PATH_ACTION, content: "export const a = 1;" },
+    { ...COMMAND_ACTION, output: "3504 passed" },
+    { ...COMMAND_ACTION, answer: { ok: true } },
+    { ...PATH_ACTION, input: { path: "src/a.ts" } },
+    { ...PATH_ACTION, result: "ok" },
+    // A path subject is exactly a path relative to the repository.
+    { ...PATH_ACTION, subject: "/etc/passwd" },
+    { ...PATH_ACTION, subject: "C:/Windows" },
+    { ...PATH_ACTION, subject: "//host/share" },
+    { ...PATH_ACTION, subject: "src\\a.ts" },
+    { ...PATH_ACTION, subject: "../outside.ts" },
+    { ...PATH_ACTION, subject: "" },
+    // A path record takes no command: a command with a character that no
+    // path may hold is refused. A command that is also a path relative to
+    // the repository, such as `npm run check`, cannot be told apart.
+    { ...PATH_ACTION, subject: "npm run check\nnpm test" },
+    { ...COMMAND_ACTION, subject: "" },
+    { ...COMMAND_ACTION, subject: 7 },
+    // Longer than the bound of a command's text.
+    { ...COMMAND_ACTION, subject: "a".repeat(MAX_RECORDED_COMMAND_BYTES + 1) },
+    { ...COMMAND_ACTION, subject: "€".repeat(MAX_RECORDED_COMMAND_BYTES) },
+    // Outside the closed lists, and malformed fields.
+    { ...PATH_ACTION, subjectKind: "paths" },
+    { ...PATH_ACTION, subjectKind: null },
+    { ...COMMAND_ACTION, capability: "terminal.everything" },
+    { ...PATH_ACTION, tool: "Write File" },
+    { ...PATH_ACTION, tool: "" },
+    { ...PATH_ACTION, kind: "tool_action" },
+    { ...PATH_ACTION, runId: null },
+    { ...PATH_ACTION, repositoryId: null },
+    { ...PATH_ACTION, at: null },
+    Object.fromEntries(
+      Object.entries(PATH_ACTION).filter(([key]) => key !== "subject"),
+    ),
+    Object.fromEntries(
+      Object.entries(PATH_ACTION).filter(([key]) => key !== "subjectKind"),
+    ),
+  ];
+  for (const entry of refused) {
+    expect(
+      failureOf(() => recorder.record(entry as EnforcementRecord)),
+      JSON.stringify(entry),
+    ).toBe("record_invalid");
+  }
+  expect(spy.calls).toEqual([]);
+});
+
+test("an action's subject with a lone surrogate or a Unicode format character is refused, and nothing is written", () => {
+  const char = (code: number) => String.fromCharCode(code);
+  const spy = spyFileSystem();
+  const { recorder } = setup({ fileSystem: spy.fileSystem });
+  for (const subject of [
+    `src/a${char(0xd800)}.ts`,
+    `src/${char(0x202e)}gpj.exe`,
+    `${char(0xfeff)}src/a.ts`,
+    `src/a${char(0x200b)}b`,
+  ]) {
+    for (const entry of [
+      { ...PATH_ACTION, subject },
+      { ...COMMAND_ACTION, subject: `rm -rf ${subject}` },
+    ]) {
+      expect(
+        failureOf(() => recorder.record(entry as ToolActionRecord)),
+        JSON.stringify(entry),
+      ).toBe("record_invalid");
+    }
+  }
+  expect(spy.calls).toEqual([]);
+  // A pair of surrogates is well formed, and taken.
+  expect(
+    recorder.record({
+      ...COMMAND_ACTION,
+      subject: `echo ${String.fromCodePoint(0x1f600)}`,
+    } as ToolActionRecord),
+  ).toBeUndefined();
+});
+
+test("an action with the longest command text, in the longest form that JSON writes, fits in one line, and the line separators are escaped", () => {
+  // One byte of UTF-8 each, which JSON writes as six: the longest line that
+  // the bound of a command's text allows.
+  const longest = "\u0001".repeat(MAX_RECORDED_COMMAND_BYTES);
+  expect(Buffer.byteLength(longest, "utf8")).toBe(MAX_RECORDED_COMMAND_BYTES);
+  const entry = { ...COMMAND_ACTION, subject: longest } as ToolActionRecord;
+  const line = enforcementRecordLine(entry)?.line ?? "";
+  expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeGreaterThan(6_000);
+  expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(
+    ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
+  );
+  const { recorder, readTools } = setup();
+  expect(recorder.record(entry)).toBeUndefined();
+  expect(readTools(1)).toBe(`${line}\n`);
+  expect((JSON.parse(line) as { subject: string }).subject).toBe(longest);
+
+  // A command's line separators are escaped, so no reader splits the line.
+  const separators = `echo a${String.fromCharCode(0x2028)}b${String.fromCharCode(0x2029)}c`;
+  const separated = enforcementRecordLine({
+    ...COMMAND_ACTION,
+    subject: separators,
+  })?.line;
+  expect(separated).toContain("echo a\\u2028b\\u2029c");
+  expect(separated).not.toMatch(/[\u2028\u2029]/u);
+  expect((JSON.parse(separated ?? "") as { subject: string }).subject).toBe(
+    separators,
+  );
+});
+
+test("an action about to happen is flushed to disk before the record returns, with the lines before it and the other series, unlike a tool call", () => {
+  const descriptors = new Map<number, string>();
+  const spy = spyFileSystem({
+    openSync: (file, flags, mode) => {
+      const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
+      descriptors.set(fd, path.basename(file));
+      return fd;
+    },
+  });
+  const { recorder, read, readTools } = setup({
+    fileSystem: spy.fileSystem,
+    platform: "win32",
+  });
+  recorder.record(DENIAL);
+  recorder.record(TOOL_CALL);
+  expect(spy.named("fsyncSync")).toHaveLength(0);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  // Its own file first, then the file of the denials and shell starts.
+  expect(
+    spy.named("fsyncSync").map((call) => descriptors.get(Number(call.args[0]))),
+  ).toEqual([
+    "enforcement-tool-calls-00000001.jsonl",
+    "enforcement-00000001.jsonl",
+  ]);
+  expect(read(1)).toBe(`${DENIAL_LINE}\n`);
+  expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n`);
+});
+
+test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of the other series' flush does not fail it", () => {
+  const descriptors = new Map<number, string>();
+  const state = { failTools: false, failRecords: false };
+  let recordFlushes = 0;
+  const spy = spyFileSystem({
+    openSync: (file, flags, mode) => {
+      const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
+      descriptors.set(fd, path.basename(file));
+      return fd;
+    },
+    fsyncSync: (fd) => {
+      const tools = descriptors.get(fd)?.startsWith("enforcement-tool-calls-");
+      if (tools === true && state.failTools) {
+        throw errno("EIO");
+      }
+      if (tools === false) {
+        recordFlushes += 1;
+        if (state.failRecords) {
+          throw errno("EIO");
+        }
+      }
+      nodeRecorderFileSystem.fsyncSync(fd);
+    },
+  });
+  const { recorder, readTools } = setup({
+    fileSystem: spy.fileSystem,
+    platform: "win32",
+  });
+  recorder.record(DENIAL);
+  state.failTools = true;
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe("sync_failed");
+  // The other series is never reached, and the file is dropped.
+  expect(recordFlushes).toBe(0);
+  state.failTools = false;
+  state.failRecords = true;
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(recordFlushes).toBe(1);
+  // The line whose flush failed is in the file, which was dropped and
+  // opened again, and the action that followed is appended after it.
+  expect(readTools(1)).toBe(`${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`);
+});
+
+test("a record folder deleted between the check and the flush of an action fails the record, so the action does not run", () => {
+  const state = { deleteOnFlush: false, folder: "" };
+  const spy = spyFileSystem({
+    fsyncSync: (fd) => {
+      if (state.deleteOnFlush) {
+        state.deleteOnFlush = false;
+        rmSync(state.folder, { recursive: true, force: true });
+      }
+      nodeRecorderFileSystem.fsyncSync(fd);
+    },
+  });
+  const run = setup({ fileSystem: spy.fileSystem, platform: "win32" });
+  state.folder = run.folder;
+  state.deleteOnFlush = true;
+  expect(failureOf(() => run.recorder.record(PATH_ACTION))).toBe(
+    "write_failed",
+  );
+});
+
+test("an action about to happen always tries to write, as a shell start does, while a tool call of the same series waits", () => {
+  let time = 1000;
+  let broken = true;
+  const spy = spyFileSystem({
+    mkdirSync: (folder, options) => {
+      if (broken) {
+        throw errno("EACCES");
+      }
+      return nodeRecorderFileSystem.mkdirSync(folder, options);
+    },
+  });
+  const { recorder, readTools } = setup({
+    fileSystem: spy.fileSystem,
+    now: () => time,
+  });
+  const attempts = () => spy.named("mkdirSync").length;
+  expect(failureOf(() => recorder.record(TOOL_CALL))).toBe(
+    "folder_unavailable",
+  );
+  expect(failureOf(() => recorder.record(TOOL_CALL))).toBe(
+    "folder_unavailable",
+  );
+  expect(attempts()).toBe(2);
+  // Within the wait, a tool call fails at once and an action still tries.
+  time += ENFORCEMENT_RECORD_RETRY_MS - 1;
+  expect(failureOf(() => recorder.record(TOOL_CALL))).toBe(
+    "folder_unavailable",
+  );
+  expect(attempts()).toBe(2);
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe(
+    "folder_unavailable",
+  );
+  expect(attempts()).toBe(3);
+  broken = false;
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(readTools(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
+});
+
+test("the lines of the earlier kinds stay as they are, and still read, once actions about to happen are recorded", () => {
+  const first = setup();
+  first.recorder.record(DENIAL);
+  first.recorder.record(START);
+  first.recorder.record(TOOL_CALL);
+  first.recorder.record(WALK);
+  first.recorder.close();
+  const before = first.read(1);
+  const beforeTools = first.readTools(1);
+  expect(before).toBe(`${DENIAL_LINE}\n${START_LINE}\n`);
+  expect(beforeTools).toBe(`${TOOL_CALL_LINE}\n${WALK_LINE}\n`);
+
+  const second = setup({ root: first.root });
+  second.recorder.record(PATH_ACTION);
+  second.recorder.record(COMMAND_ACTION);
+  second.recorder.record(DENIAL);
+  expect(second.read(1)).toBe(`${before}${DENIAL_LINE}\n`);
+  expect(second.readTools(1)).toBe(
+    `${beforeTools}${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
+  );
+  const lines = [
+    ...second.read(1).trimEnd().split("\n"),
+    ...second.readTools(1).trimEnd().split("\n"),
+  ];
+  expect(
+    lines.map((line) => (JSON.parse(line) as { kind: string }).kind),
+  ).toEqual([
+    "denied",
+    "shell_start_allowed",
+    "denied",
+    "tool_call_allowed",
+    "context_walk",
+    "tool_action_started",
+    "tool_action_started",
+  ]);
+  for (const line of lines) {
+    const { version, ...entry } = JSON.parse(line) as Record<string, unknown>;
+    expect(version).toBe(ENFORCEMENT_RECORD_FORMAT_VERSION);
+    expect(enforcementRecordLine(entry)?.line).toBe(line);
+  }
+});
+
+test("flooding the tool calls' series with actions never deletes or changes a file of the denials and shell starts", () => {
+  const { recorder, read, readTools, files } = setup({
+    limits: SERIES_LIMITS,
+  });
+  recorder.record(DENIAL);
+  recorder.record(START);
+  const before = read(1);
+  for (let index = 0; index < 50; index += 1) {
+    expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  }
+  expect(read(1)).toBe(before);
+  expect(files().filter((name) => name.startsWith("enforcement-0"))).toEqual([
+    "enforcement-00000001.jsonl",
+  ]);
+  // Only the newest files of the tool calls' series are kept.
+  expect(
+    files().filter((name) => name.startsWith("enforcement-tool-calls-")),
+  ).toHaveLength(SERIES_LIMITS.maxFiles);
+  expect(readTools(50)).toBe(`${PATH_ACTION_LINE}\n`);
 });

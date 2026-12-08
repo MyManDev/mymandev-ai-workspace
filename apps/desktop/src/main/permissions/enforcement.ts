@@ -47,6 +47,7 @@ import {
 import * as z from "zod";
 import type { DeviceSessionState } from "../session/session.ts";
 import type { ContextWalkRecord } from "./context-walk-record.ts";
+import type { ToolActionRecord } from "./tool-action-record.ts";
 import type { ToolCallRecord } from "./tool-call-record.ts";
 
 /**
@@ -160,19 +161,27 @@ export interface ShellStartRecord {
  * What the recorder takes: what the check records (IDs, closed vocabularies,
  * and times only), the record of an allowed tool call that the tool
  * dispatcher makes (`ToolCallRecord`, #37, Project Manager decision of
- * 2026-11-26), which also holds a path relative to the repository, and the
+ * 2026-11-26), which also holds a path relative to the repository, the
+ * record of an action that the dispatcher is about to take
+ * (`ToolActionRecord`, #36 and #37, Project Manager decision of
+ * 2026-12-07), which also holds the subject that the action acts on, and the
  * record of the walk of a run's context that the context builder makes
  * (`ContextWalkRecord`, #366), which also holds two counts and a flag.
  */
 export type EnforcementRecord =
-  DenialRecord | ShellStartRecord | ToolCallRecord | ContextWalkRecord;
+  | DenialRecord
+  | ShellStartRecord
+  | ToolCallRecord
+  | ToolActionRecord
+  | ContextWalkRecord;
 
 /**
  * Receives every record. A record is frozen.
  *
  * `record` is synchronous: it returns `undefined` once it took the record,
  * and throws when it cannot. Any other result, a promise among them, counts
- * as not taken, so an allowed start of `terminal.execute` is then denied.
+ * as not taken, so an allowed start of `terminal.execute` is then denied,
+ * and an action that a tool is about to take is refused before it runs.
  */
 export interface EnforcementRecorder {
   record(entry: EnforcementRecord): undefined;

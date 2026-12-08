@@ -1,0 +1,168 @@
+// The record of an action that a tool is about to take (#36 and #37,
+// Project Manager decision of 2026-12-07: a write or a shell start is
+// recorded on the device before it happens, the record is flushed to disk at
+// once, and an action whose record cannot be written is refused): the
+// `tool_action_started` kind of the enforcement records, which the tool
+// dispatcher (`tools/tool-dispatcher.ts`) makes before it runs the tool and
+// the recorder (`file-recorder.ts`) writes, flushes, and sends to the file
+// series of the tool calls. It lives with the format of the records, as the
+// record of an allowed tool call (`tool-call-record.ts`) and the record of a
+// context walk (`context-walk-record.ts`) do; the dispatcher imports it from
+// here.
+//
+// Under the version rule of the Project Manager's decision of 2026-11-26
+// (`ENFORCEMENT_RECORD_FORMAT_VERSION` in `file-recorder.ts`), this new kind
+// keeps format version 1, and the lines of the kinds before it do not
+// change.
+import type {
+  AgentId,
+  Capability,
+  ProviderConnectionId,
+  RepositoryId,
+  RunId,
+} from "@mymandev/protocol";
+import { isRecordablePathText } from "./tool-call-record.ts";
+
+/**
+ * What an action acts on, a closed list (Project Manager decision of
+ * 2026-12-07):
+ *
+ * - `path`: a path tool, such as a write tool. The subject is the path that
+ *   the call names, relative to the repository's top-level folder, as a
+ *   tool call's path is recorded (`tool-call-record.ts`).
+ * - `command`: a shell tool. The subject is the first
+ *   `MAX_RECORDED_COMMAND_BYTES` of the command's text.
+ *
+ * A value may be added under the same format version; a reader accepts a
+ * value that it does not know. A tool's kind never changes with its input:
+ * a write tool names a path and a shell tool a command, so the kind is
+ * declared with the tool (`recordSubject` of `defineTool`).
+ */
+export const TOOL_ACTION_SUBJECT_KINDS = Object.freeze([
+  "path",
+  "command",
+] as const);
+export type ToolActionSubjectKind = (typeof TOOL_ACTION_SUBJECT_KINDS)[number];
+
+/**
+ * The most of a command's text that a record holds: its first 1 KiB,
+ * counted in the bytes of UTF-8 and cut without splitting a character
+ * (Project Manager decision of 2026-12-07). The command's output is never
+ * recorded, and neither is a file's content.
+ */
+export const MAX_RECORDED_COMMAND_BYTES = 1024;
+
+/**
+ * An action that a tool is about to take, as the dispatcher records it after
+ * the enforcement point allowed the call and before the tool runs (#36,
+ * #37, Project Manager decision of 2026-12-07). It holds IDs, the tool's
+ * name, its capability, what the action acts on, and the time: never a
+ * file's content, a command's output, an answer, or an absolute path.
+ */
+export interface ToolActionRecord {
+  readonly kind: "tool_action_started";
+  /** The tool's name (`TOOL_NAME_PATTERN`). */
+  readonly tool: string;
+  /** The capability that the tool needs, which the check allowed. */
+  readonly capability: Capability;
+  /** Which subject the tool has, declared with the tool. */
+  readonly subjectKind: ToolActionSubjectKind;
+  /**
+   * What the action acts on: for `path`, the path relative to the
+   * repository's top-level folder in POSIX form, as it passed
+   * `parseRepositoryPath`; for `command`, the first
+   * `MAX_RECORDED_COMMAND_BYTES` of the command's text. Null when the
+   * input names no subject that can be recorded, for example a path that
+   * the lexical path rules refuse; the tool then refuses the call itself,
+   * so nothing is written and no shell starts.
+   */
+  readonly subject: string | null;
+  readonly runId: RunId;
+  readonly agentId: AgentId;
+  /** The repository of the allowed request. */
+  readonly repositoryId: RepositoryId;
+  readonly providerConnectionId: ProviderConnectionId | null;
+  /** The time at which the record was made, before the action. */
+  readonly at: string;
+}
+
+/**
+ * What a subject's text gives: the text to record (null for an input that
+ * names none), or a refusal, after which the dispatcher refuses the call
+ * (`record_failed`) and the action does not run.
+ */
+export type ToolActionSubjectText =
+  | { readonly ok: true; readonly subject: string | null }
+  | { readonly ok: false };
+
+const REFUSED: ToolActionSubjectText = Object.freeze({ ok: false } as const);
+const NO_SUBJECT: ToolActionSubjectText = Object.freeze({
+  ok: true,
+  subject: null,
+} as const);
+
+/**
+ * The two high bits of a UTF-8 continuation byte, `10xxxxxx`, which is never
+ * the first byte of a character.
+ */
+const CONTINUATION_BITS = 0xc0;
+const CONTINUATION = 0x80;
+
+/** Whether the byte continues a character that began before it. */
+function continues(byte: number | undefined): boolean {
+  return byte !== undefined && (byte & CONTINUATION_BITS) === CONTINUATION;
+}
+
+/**
+ * The longest prefix of `text` that fits in `max` bytes of UTF-8, cut
+ * without splitting a character: the cut steps back over the continuation
+ * bytes of a character that the bound would split. `text` must be
+ * well-formed UTF-16, so that UTF-8 loses nothing of it.
+ */
+function cutToBytes(text: string, max: number): string {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= max) {
+    return text;
+  }
+  let end = max;
+  while (end > 0 && continues(bytes[end])) {
+    end -= 1;
+  }
+  return bytes.toString("utf8", 0, end);
+}
+
+/**
+ * The subject of an action's record: the text as it is recorded, or a
+ * refusal.
+ *
+ * - No text, or empty text: no subject (null). The tool refuses such a call
+ *   itself, so no action follows a record without a subject.
+ * - A command is cut to `MAX_RECORDED_COMMAND_BYTES`; a path is given whole,
+ *   for the recorder to validate against the lexical path rules.
+ * - Text that may not be recorded (`isRecordablePathText`: a lone
+ *   surrogate, which UTF-8 cannot hold, or a Unicode format character
+ *   `\p{Cf}`, a bidi override or a zero-width character, which would show a
+ *   reader of the record another subject than the one the action acts on) is
+ *   refused, and the action does not run. Unlike a tool call's path, which
+ *   is recorded as null while the read still happens (`tool-call-record.ts`),
+ *   an action must be recorded truthfully before it happens: recording null
+ *   instead would let a zero-width character in a command hide what ran.
+ *   Default until the Project Manager decides.
+ */
+export function recordableSubject(
+  kind: ToolActionSubjectKind,
+  text: string | null,
+): ToolActionSubjectText {
+  if (typeof text !== "string" || text === "") {
+    return NO_SUBJECT;
+  }
+  if (!text.isWellFormed()) {
+    return REFUSED;
+  }
+  const subject =
+    kind === "command" ? cutToBytes(text, MAX_RECORDED_COMMAND_BYTES) : text;
+  if (subject === "" || !isRecordablePathText(subject)) {
+    return REFUSED;
+  }
+  return Object.freeze({ ok: true, subject } as const);
+}
