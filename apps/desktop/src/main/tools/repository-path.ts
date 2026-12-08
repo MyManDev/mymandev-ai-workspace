@@ -1,12 +1,17 @@
-// The paths that an agent's tool names inside the run's repository (#36,
-// first slice: read tools). This module is lexical only: it reads no file.
-// It accepts a relative path in POSIX form, segment by segment, and refuses
-// every form that could name something outside the repository, or another
-// thing than it seems to on one of the platforms: an absolute path, a drive
-// letter, a UNC path, a `..` or `.` segment, NUL and the other control
-// characters, a backslash, a Windows device name, an alternate data stream,
-// and a name that Windows would change (a trailing dot or space). The same
-// rules hold on every platform, so that a path means the same thing on each.
+// The paths that an agent's tool names inside the run's repository (#36).
+// This module is lexical only: it reads no file. It accepts a relative path
+// in POSIX form, segment by segment, and refuses every form that could name
+// something outside the repository, or another thing than it seems to on one
+// of the platforms: an absolute path, a drive letter, a UNC path, a `..` or
+// `.` segment, NUL and the other control characters, a backslash, a Windows
+// device name, an alternate data stream, and a name that Windows would
+// change (a trailing dot or space). The same rules hold on every platform,
+// so that a path means the same thing on each.
+//
+// A hidden name is allowed, so a tool may name `.gitignore` or
+// `.github/workflows/ci.yml` (Project Manager decision of 2026-12-07).
+// Refused at any depth, for reading and for writing: `.git` and a secret
+// path (`SECRET_PATH_RULES`).
 //
 // The read tools (`read-tools.ts`) then resolve the real path and refuse
 // anything that leaves the repository's real root or reaches it through a
@@ -41,8 +46,9 @@
  *   extension (`con`, `nul.txt`, `com1`, `lpt9`, `conin$`, `clock$`).
  * - `git`: a segment is `.git`, in any case: the repository's Git folder or
  *   file, and everything in it.
- * - `hidden`: a segment starts with a dot (default until the Project Manager
- *   decides: hidden files, such as `.env`, are neither listed nor read).
+ * - `secret_path`: a segment names a secret file, or a folder that holds
+ *   secrets (`SECRET_PATH_RULES`): refused for reading and for writing
+ *   (Project Manager decision of 2026-12-07).
  * - `outside`: the real path leaves the repository's real root.
  * - `alias`: the real path is not the path itself under the real root: it
  *   passes through a symbolic link or a junction, or it names its target in
@@ -79,7 +85,7 @@ export const REPOSITORY_PATH_REFUSALS = Object.freeze([
   "trailing_dot_space",
   "device_name",
   "git",
-  "hidden",
+  "secret_path",
   "outside",
   "alias",
   "hard_link",
@@ -138,6 +144,90 @@ function refused(reason: RepositoryPathRefusal): RepositoryPathParse {
 }
 
 /**
+ * The names that make a path a secret path, one closed list (Project Manager
+ * decision of 2026-12-07; the list itself is a default until the Project
+ * Manager decides). Every rule reads one segment of the path, so a secret
+ * name refuses the entry itself and, when it is a folder, everything under
+ * it: `.ssh` and `.ssh/id_rsa` alike. Each is compared in lower case,
+ * because Windows and macOS name files without regard to case by default, so
+ * `.ENV` and `.Env` must be refused as well.
+ *
+ * The list is closed and errs on the side of refusing: it names the files
+ * that commonly hold a credential, not every file that could. It is not a
+ * search for secrets in a file's content.
+ *
+ * - `names`: the whole name, such as a credential file of a tool
+ *   (`.npmrc`, `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`, `credentials`,
+ *   `credentials.json`), and the folders of the user's own keys and
+ *   credentials, which a repository may hold a copy of (`.aws`, `.ssh`,
+ *   `.gnupg`).
+ * - `extensions`: the name ends with this, a private key, a certificate
+ *   bundle with its key, a key store, or a password database.
+ * - `prefixes`: the name starts with this: the usual names of an SSH key.
+ *   The public key (`id_rsa.pub`) is refused with it, which keeps the rule
+ *   one comparison and costs nothing an agent needs.
+ * - `environmentFile`: `.env` itself and every `.env.*` is secret, except
+ *   exactly these names, the examples that a repository publishes on
+ *   purpose.
+ */
+export const SECRET_PATH_RULES = Object.freeze({
+  names: Object.freeze([
+    ".npmrc",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".htpasswd",
+    "credentials",
+    "credentials.json",
+    ".aws",
+    ".ssh",
+    ".gnupg",
+  ] as const),
+  extensions: Object.freeze([
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".keystore",
+    ".jks",
+    ".ppk",
+    ".kdbx",
+  ] as const),
+  prefixes: Object.freeze([
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+  ] as const),
+  environmentFile: Object.freeze({
+    name: ".env",
+    allowed: Object.freeze([".env.example", ".env.sample"] as const),
+  }),
+});
+
+/** Whether one segment names a secret file or a folder of secrets. */
+function isSecretSegment(segment: string): boolean {
+  const name = segment.toLowerCase();
+  const { names, extensions, prefixes, environmentFile } = SECRET_PATH_RULES;
+  if (names.includes(name as (typeof names)[number])) {
+    return true;
+  }
+  if (extensions.some((extension) => name.endsWith(extension))) {
+    return true;
+  }
+  if (prefixes.some((prefix) => name.startsWith(prefix))) {
+    return true;
+  }
+  return (
+    (name === environmentFile.name ||
+      name.startsWith(`${environmentFile.name}.`)) &&
+    !environmentFile.allowed.includes(
+      name as (typeof environmentFile.allowed)[number],
+    )
+  );
+}
+
+/**
  * Why one segment of a path is refused, or null. The same rules decide
  * which names of a folder a listing shows, so that every name it shows can
  * be named again in a path.
@@ -179,8 +269,8 @@ export function segmentRefusal(segment: string): RepositoryPathRefusal | null {
   if (segment.toLowerCase() === ".git") {
     return "git";
   }
-  if (segment.startsWith(".")) {
-    return "hidden";
+  if (isSecretSegment(segment)) {
+    return "secret_path";
   }
   return null;
 }

@@ -408,7 +408,7 @@ test("a folder that does not resolve, and a list that fails or throws, leave the
   }
 });
 
-test("a list with a path that is absolute, leaves the repository, names .git or a hidden name, repeats, or holds the folder is left out as a whole", async () => {
+test("a list with a path that is absolute, leaves the repository, names .git or a secret path, repeats, or holds the folder is left out as a whole", async () => {
   const lists: unknown[][] = [
     [`${FOLDER}/README.md`],
     ["/etc/passwd"],

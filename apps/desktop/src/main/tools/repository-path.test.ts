@@ -5,6 +5,7 @@ import {
   parseRepositoryPath,
   REPOSITORY_PATH_REFUSALS,
   type RepositoryPathRefusal,
+  SECRET_PATH_RULES,
   segmentRefusal,
 } from "./repository-path.ts";
 
@@ -22,6 +23,19 @@ test("relative POSIX paths are accepted with their segments, and . is the root",
     ["com10", ["com10"]],
     ["git/x", ["git", "x"]],
     ["a.git/x", ["a.git", "x"]],
+    // A hidden name is allowed (Project Manager decision of 2026-12-07).
+    [".gitignore", [".gitignore"]],
+    [".github/workflows/ci.yml", [".github", "workflows", "ci.yml"]],
+    [".config/app/settings.json", [".config", "app", "settings.json"]],
+    ["src/.hidden/a.ts", ["src", ".hidden", "a.ts"]],
+    // Named like a secret, but not one of the secret names.
+    [".env.example", [".env.example"]],
+    [".env.sample", [".env.sample"]],
+    ["docs/.ENV.EXAMPLE", ["docs", ".ENV.EXAMPLE"]],
+    ["environment.ts", ["environment.ts"]],
+    ["keys.ts", ["keys.ts"]],
+    ["src/identity.ts", ["src", "identity.ts"]],
+    ["credentials.md", ["credentials.md"]],
   ] as const) {
     expect(parseRepositoryPath(text), text).toEqual({
       ok: true,
@@ -95,9 +109,39 @@ const REFUSED: readonly (readonly [unknown, RepositoryPathRefusal])[] = [
   [".git/config", "git"],
   [".GIT/HEAD", "git"],
   ["sub/.Git/objects", "git"],
-  [".env", "hidden"],
-  ["config/.secrets/key", "hidden"],
-  [".github/workflows/ci.yml", "hidden"],
+  // Every class of the secret list, at the top level and at depth, in any
+  // case (Project Manager decision of 2026-12-07).
+  [".env", "secret_path"],
+  [".ENV", "secret_path"],
+  [".env.local", "secret_path"],
+  ["apps/api/.env.production", "secret_path"],
+  [".env.example.local", "secret_path"],
+  ["server.pem", "secret_path"],
+  ["certs/private.KEY", "secret_path"],
+  ["bundle.p12", "secret_path"],
+  ["bundle.pfx", "secret_path"],
+  ["android/release.keystore", "secret_path"],
+  ["android/release.jks", "secret_path"],
+  ["putty.ppk", "secret_path"],
+  ["vault.kdbx", "secret_path"],
+  ["id_rsa", "secret_path"],
+  ["keys/id_rsa.pub", "secret_path"],
+  ["id_dsa", "secret_path"],
+  ["id_ecdsa_sk", "secret_path"],
+  ["id_ed25519", "secret_path"],
+  [".npmrc", "secret_path"],
+  ["tools/.netrc", "secret_path"],
+  ["_netrc", "secret_path"],
+  [".pgpass", "secret_path"],
+  [".htpasswd", "secret_path"],
+  ["credentials", "secret_path"],
+  ["credentials.json", "secret_path"],
+  // A folder of secrets refuses everything under it, at any depth.
+  [".aws", "secret_path"],
+  [".aws/credentials", "secret_path"],
+  ["home/.ssh/known_hosts", "secret_path"],
+  [".SSH/config", "secret_path"],
+  [".gnupg/pubring.kbx", "secret_path"],
 ];
 
 test("every refused form answers its own reason", () => {
@@ -140,13 +184,68 @@ test("the lengths are bounds: a path and a segment of exactly the bound pass", (
 test("segmentRefusal decides the names that a listing shows by the same rules", () => {
   expect(segmentRefusal("index.ts")).toBeNull();
   expect(segmentRefusal(".git")).toBe("git");
-  expect(segmentRefusal(".env")).toBe("hidden");
+  expect(segmentRefusal(".env")).toBe("secret_path");
+  expect(segmentRefusal(".ssh")).toBe("secret_path");
+  expect(segmentRefusal(".gitignore")).toBeNull();
+  expect(segmentRefusal(".env.example")).toBeNull();
   expect(segmentRefusal("nul")).toBe("device_name");
   expect(segmentRefusal("a:b")).toBe("stream");
   expect(segmentRefusal("a\\b")).toBe("backslash");
   expect(segmentRefusal("line\nbreak")).toBe("control");
   expect(segmentRefusal("end.")).toBe("trailing_dot_space");
   expect(segmentRefusal("")).toBe("empty_segment");
+});
+
+test("every entry of the secret list refuses its name, at the top level and at depth", () => {
+  const { names, extensions, prefixes, environmentFile } = SECRET_PATH_RULES;
+  const secrets = [
+    ...names,
+    ...extensions.map((extension) => `secret${extension}`),
+    ...prefixes.map((prefix) => `${prefix}`),
+    environmentFile.name,
+    `${environmentFile.name}.local`,
+  ];
+  for (const name of secrets) {
+    expect(segmentRefusal(name), name).toBe("secret_path");
+    expect(parseRepositoryPath(name), name).toEqual({
+      ok: false,
+      reason: "secret_path",
+    });
+    expect(parseRepositoryPath(`a/b/${name}`), name).toEqual({
+      ok: false,
+      reason: "secret_path",
+    });
+    expect(parseRepositoryPath(name.toUpperCase()), name).toEqual({
+      ok: false,
+      reason: "secret_path",
+    });
+  }
+  for (const allowed of environmentFile.allowed) {
+    expect(segmentRefusal(allowed), allowed).toBeNull();
+  }
+});
+
+test("the secret list is frozen in every part", () => {
+  expect(Object.isFrozen(SECRET_PATH_RULES)).toBe(true);
+  for (const part of [
+    SECRET_PATH_RULES.names,
+    SECRET_PATH_RULES.extensions,
+    SECRET_PATH_RULES.prefixes,
+    SECRET_PATH_RULES.environmentFile,
+    SECRET_PATH_RULES.environmentFile.allowed,
+  ]) {
+    expect(Object.isFrozen(part)).toBe(true);
+  }
+  // Every name is written in lower case, since a segment is compared so.
+  for (const name of [
+    ...SECRET_PATH_RULES.names,
+    ...SECRET_PATH_RULES.extensions,
+    ...SECRET_PATH_RULES.prefixes,
+    SECRET_PATH_RULES.environmentFile.name,
+    ...SECRET_PATH_RULES.environmentFile.allowed,
+  ]) {
+    expect(name, name).toBe(name.toLowerCase());
+  }
 });
 
 test("a parsed path is frozen", () => {
