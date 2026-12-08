@@ -127,8 +127,11 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Stopped because the agent's device signed out. Sign in again on that device, then ask again.",
     grant_check_unavailable:
       "Failed because the agent's device could not check the agent's permissions. Restart the app on that device, then ask again.",
+    // The supervisor's check before the start (D13): the agent was never
+    // allowed to start this run. `provider_use_refused` below is the
+    // check before each request of a run that did start.
     provider_use_denied:
-      "Failed because the agent may not use this AI provider connection. Grant it the use of the connection on the Permissions screen, then ask again.",
+      "Failed before the run started because the agent may not use this AI provider connection. Grant it the use of the connection on the Permissions screen, then ask again.",
     executor_failed:
       "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
     // The run context.
@@ -159,8 +162,11 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Failed because the run reached the executor of another AI provider. Ask again.",
     no_provider_connection:
       "Failed because the run has no AI provider connection. Ask again and choose a connection.",
+    // The executor's check before each request: the run did start, and
+    // the permission went away or changed while it was working, unlike
+    // `provider_use_denied` above.
     provider_use_refused:
-      "Failed because the agent was not allowed to use the AI provider connection. Check its permissions on the Permissions screen, then ask again.",
+      "Stopped during the run because the agent's permission to use this AI provider connection was revoked, expired, or changed. Grant it the use of the connection again on the Permissions screen, then ask again.",
     repository_revoked:
       "Stopped because the agent's permission to read the repository was revoked during the run. Grant it again on the Permissions screen if the agent should read it, then ask again.",
     turn_limit:
