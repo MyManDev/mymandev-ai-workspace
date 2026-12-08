@@ -18,8 +18,9 @@
 //   a `ShellStartRecord`, a `ToolCallRecord` (tool-call-record.ts; IDs,
 //   closed vocabularies, times, and a tool call's path relative to the
 //   repository), a `ToolActionRecord` (tool-action-record.ts; IDs, closed
-//   vocabularies, a time, and the subject of the action: a path relative to
-//   the repository, or at most 1 KiB of a command's text), or a
+//   vocabularies, a time, the subject of the action: a path relative to
+//   the repository, or at most 1 KiB of a command's text, and whether that
+//   text was cut), or a
 //   `ContextWalkRecord` (context-walk-record.ts; IDs, a result code, counts
 //   within the bounds of the file list, at least one folder, a flag, and a
 //   time) is refused, an unexpected field included. A tool call's path or an
@@ -492,7 +493,9 @@ const RecordCommandSchema = z
  * An action that a tool is about to take (#36, #37, Project Manager decision
  * of 2026-12-07): its subject must fit the kind that the tool declared, a
  * path exactly as a tool call's path and a command as `RecordCommandSchema`,
- * or be null for a call that names no subject.
+ * or be null for a call that names no subject. `subjectTruncated` says
+ * whether the subject is only the beginning of the text; only a command's
+ * text is cut, so it must be false for a path subject and for no subject.
  */
 const ToolActionLineSchema = z
   .strictObject({
@@ -501,6 +504,7 @@ const ToolActionLineSchema = z
     capability: CapabilitySchema,
     subjectKind: z.enum(TOOL_ACTION_SUBJECT_KINDS),
     subject: z.string().nullable(),
+    subjectTruncated: z.boolean(),
     runId: RunIdSchema,
     agentId: AgentIdSchema,
     repositoryId: RepositoryIdSchema,
@@ -509,11 +513,15 @@ const ToolActionLineSchema = z
   })
   .refine((action) => {
     if (action.subject === null) {
-      return true;
+      return !action.subjectTruncated;
     }
-    const subject =
-      action.subjectKind === "path" ? RecordPathSchema : RecordCommandSchema;
-    return subject.safeParse(action.subject).success;
+    if (action.subjectKind === "path") {
+      return (
+        !action.subjectTruncated &&
+        RecordPathSchema.safeParse(action.subject).success
+      );
+    }
+    return RecordCommandSchema.safeParse(action.subject).success;
   });
 
 const ToolCallLineSchema = z.strictObject({
@@ -662,6 +670,7 @@ export function enforcementRecordLine(
         capability: record.capability,
         subjectKind: record.subjectKind,
         subject: record.subject,
+        subjectTruncated: record.subjectTruncated,
         runId: record.runId,
         agentId: record.agentId,
         repositoryId: record.repositoryId,

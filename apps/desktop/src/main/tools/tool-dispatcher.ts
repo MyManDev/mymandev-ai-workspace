@@ -37,7 +37,8 @@
 // declares what its action acts on (`recordSubject` of `defineTool`): the
 // path relative to the repository for a path tool, or the command's text for
 // a shell tool, of which the record holds the first
-// `MAX_RECORDED_COMMAND_BYTES`. The registry holds every tool of a mutating
+// `MAX_RECORDED_COMMAND_BYTES` and whether it was cut there
+// (`subjectTruncated`). The registry holds every tool of a mutating
 // capability (`MUTATING_CAPABILITIES`: `repo.write`, `git.commit`,
 // `git.push`, and `terminal.execute`) to declaring one, with the kind that
 // `MUTATING_SUBJECT_KINDS` gives for its capability, so that a write or a
@@ -856,6 +857,7 @@ export function createToolDispatcher(
         ...shared,
         subjectKind: tool.subject,
         subject: subject.subject,
+        subjectTruncated: subject.truncated,
         at,
       };
       if (!taken(Object.freeze(action))) {

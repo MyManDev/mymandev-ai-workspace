@@ -2599,6 +2599,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
   capability: "repo.write",
   subjectKind: "path",
   subject: "src/a.ts",
+  subjectTruncated: false,
   runId: RUN_ID,
   agentId: AGENT_ID,
   repositoryId: REPOSITORY_ID,
@@ -2609,6 +2610,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
 const PATH_ACTION_LINE =
   '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
   '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
+  '"subjectTruncated":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
@@ -2624,7 +2626,7 @@ const COMMAND_ACTION: ToolActionRecord = Object.freeze({
 const COMMAND_ACTION_LINE =
   '{"version":1,"kind":"tool_action_started","tool":"run_command",' +
   '"capability":"terminal.execute","subjectKind":"command",' +
-  '"subject":"npm run check",' +
+  '"subject":"npm run check","subjectTruncated":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
@@ -2641,6 +2643,7 @@ test("an action about to happen is one line of version 1, with its fields in a f
     `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
       '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
       '"capability":"repo.write","subjectKind":"path","subject":null,' +
+      '"subjectTruncated":false,' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`,
   );
@@ -2700,6 +2703,17 @@ test("an action outside its record type is refused, and nothing is written: cont
     ),
     Object.fromEntries(
       Object.entries(PATH_ACTION).filter(([key]) => key !== "subjectKind"),
+    ),
+    // Only a command's text is cut: a path subject and a record without a
+    // subject are never truncated, and the flag is a boolean or nothing.
+    { ...PATH_ACTION, subjectTruncated: true },
+    { ...PATH_ACTION, subject: null, subjectTruncated: true },
+    { ...COMMAND_ACTION, subjectTruncated: "yes" },
+    { ...COMMAND_ACTION, subjectTruncated: null },
+    Object.fromEntries(
+      Object.entries(COMMAND_ACTION).filter(
+        ([key]) => key !== "subjectTruncated",
+      ),
     ),
   ];
   for (const entry of refused) {
@@ -2768,6 +2782,44 @@ test("an action with the longest command text, in the longest form that JSON wri
   expect((JSON.parse(separated ?? "") as { subject: string }).subject).toBe(
     separators,
   );
+});
+
+test("a command's text that was cut says so in its line, and a cut and a whole command of the same text are two lines", () => {
+  const { recorder, readTools } = setup();
+  const short = "a".repeat(MAX_RECORDED_COMMAND_BYTES);
+  const whole = { ...COMMAND_ACTION, subject: short } as ToolActionRecord;
+  const cut = {
+    ...COMMAND_ACTION,
+    subject: short,
+    subjectTruncated: true,
+  } as ToolActionRecord;
+  expect(recorder.record(whole)).toBeUndefined();
+  expect(recorder.record(cut)).toBeUndefined();
+  const lines = readTools(1).trimEnd().split("\n");
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).not.toBe(lines[1]);
+  expect(lines[0]).toContain('"subjectTruncated":false');
+  expect(lines[1]).toContain('"subjectTruncated":true');
+  // The flag comes right after the subject, in the line's fixed order.
+  expect(Object.keys(JSON.parse(lines[1] ?? "") as object)).toEqual([
+    "version",
+    "kind",
+    "tool",
+    "capability",
+    "subjectKind",
+    "subject",
+    "subjectTruncated",
+    "runId",
+    "agentId",
+    "repositoryId",
+    "providerConnectionId",
+    "at",
+  ]);
+  for (const line of lines) {
+    const { version, ...entry } = JSON.parse(line) as Record<string, unknown>;
+    expect(version).toBe(ENFORCEMENT_RECORD_FORMAT_VERSION);
+    expect(enforcementRecordLine(entry)?.line).toBe(line);
+  }
 });
 
 test("an action about to happen is flushed to disk before the record returns, with the lines before it and the other series, unlike a tool call", () => {
