@@ -98,10 +98,11 @@ export interface ToolActionRecord {
    * What the action acts on: for `path`, the path relative to the
    * repository's top-level folder in POSIX form, as it passed
    * `parseRepositoryPath`; for `command`, the first
-   * `MAX_RECORDED_COMMAND_BYTES` of the command's text. Null when the
-   * input names no subject that can be recorded, for example a path that
-   * the lexical path rules refuse; the tool then refuses the call itself,
-   * so nothing is written and no shell starts.
+   * `MAX_RECORDED_COMMAND_BYTES` of the command's text. The dispatcher
+   * writes no record without a subject: a call whose subject does not come
+   * out as text that may be recorded is refused before the action, and
+   * nothing runs. The field stays nullable for a reader of the files
+   * written before that rule.
    */
   readonly subject: string | null;
   readonly runId: RunId;
@@ -114,19 +115,17 @@ export interface ToolActionRecord {
 }
 
 /**
- * What a subject's text gives: the text to record (null for an input that
- * names none), or a refusal, after which the dispatcher refuses the call
- * (`record_failed`) and the action does not run.
+ * What a subject's text gives: the text to record, which is never empty, or
+ * a refusal, after which the dispatcher refuses the call (`record_failed`,
+ * recorded as `record_refused`) and the action does not run. There is no
+ * third answer: a subject that does not come out is a refusal, never a
+ * record without a subject. Whether a tool has a subject at all is said by
+ * the tool, not by its input (`recordSubject` of `defineTool`).
  */
 export type ToolActionSubjectText =
-  | { readonly ok: true; readonly subject: string | null }
-  | { readonly ok: false };
+  { readonly ok: true; readonly subject: string } | { readonly ok: false };
 
 const REFUSED: ToolActionSubjectText = Object.freeze({ ok: false } as const);
-const NO_SUBJECT: ToolActionSubjectText = Object.freeze({
-  ok: true,
-  subject: null,
-} as const);
 
 /**
  * The two high bits of a UTF-8 continuation byte, `10xxxxxx`, which is never
@@ -160,12 +159,14 @@ function cutToBytes(text: string, max: number): string {
 
 /**
  * The subject of an action's record: the text as it is recorded, or a
- * refusal.
+ * refusal, after which the action does not run.
  *
- * - No text, or empty text: no subject (null). The tool refuses such a call
- *   itself, so no action follows a record without a subject.
+ * - No text, empty text, or anything that is not text: refused. A tool
+ *   that declares a subject acts on the device, so an action whose subject
+ *   is not known is never recorded and never happens.
  * - A command is cut to `MAX_RECORDED_COMMAND_BYTES`; a path is given whole,
- *   for the recorder to validate against the lexical path rules.
+ *   which the dispatcher has already held to the lexical path rules and the
+ *   recorder validates again.
  * - Text that may not be recorded (`isRecordablePathText`: a lone
  *   surrogate, which UTF-8 cannot hold, or a Unicode format character
  *   `\p{Cf}`, a bidi override or a zero-width character, which would show a
@@ -180,10 +181,7 @@ export function recordableSubject(
   kind: ToolActionSubjectKind,
   text: string | null,
 ): ToolActionSubjectText {
-  if (typeof text !== "string" || text === "") {
-    return NO_SUBJECT;
-  }
-  if (!text.isWellFormed()) {
+  if (typeof text !== "string" || text === "" || !text.isWellFormed()) {
     return REFUSED;
   }
   const subject =

@@ -45,10 +45,18 @@
 // call is allowed and its input
 // parsed, and before the repository's folder resolves or the tool runs, one
 // `tool_action_started` record goes to the same recorder, which flushes it
-// (`ToolActionRecord`, in `permissions/tool-action-record.ts`). A record that
-// is not taken, a clock without a valid time, or a subject that may not be
-// recorded refuses the call with `record_failed`, and nothing runs; no
-// result is recorded then, since nothing happened. A tool that declares no
+// (`ToolActionRecord`, in `permissions/tool-action-record.ts`). A `path`
+// subject is held to the lexical path rules by the dispatcher itself, before
+// anything is recorded, and a path that they refuse refuses the call
+// (`path_refused`, with its reason, recorded as the call's result). A record
+// that is not taken, a clock without a valid time, or a subject that may not
+// be recorded refuses the call with `record_failed`, and nothing runs; the
+// result of the call is not recorded then, since nothing happened. A subject
+// that may not be recorded still leaves one `tool_call_allowed` line with no
+// path and the result `record_refused`, so that attempts with an
+// unrecordable subject are not invisible; a record that the recorder did not
+// take and a clock without a valid time leave no line, because none can be
+// written then. A tool that declares no
 // subject, such as a read tool, is never recorded before it runs: its call
 // is recorded once it has its answer, as above. An abort after the record
 // leaves the record of an action that did not happen, followed in the same
@@ -91,7 +99,10 @@ import type {
   RepositoryFolderFailure,
   RepositoryFolderResolution,
 } from "../repository-links/service.ts";
-import type { RepositoryPathRefusal } from "./repository-path.ts";
+import {
+  parseRepositoryPath,
+  type RepositoryPathRefusal,
+} from "./repository-path.ts";
 
 /**
  * The largest answer of one call, in bytes of its JSON text (UTF-8), the
@@ -240,13 +251,18 @@ export interface ToolDefinition<Input> {
    * throws for such a tool without a subject, and for a kind that does not
    * fit its capability.
    *
-   * `of` gives the path relative to the repository, as it passed
-   * `parseRepositoryPath`, for the kind `path`, and the command's text for
-   * the kind `command`; the record holds its first
-   * `MAX_RECORDED_COMMAND_BYTES`. It gives null for an input that names
-   * none, and a tool whose subject is null must refuse the call itself, so
-   * that no action follows a record without a subject. A text that may not
-   * be recorded refuses the call, and `of` that throws counts as null.
+   * `of` gives the path that the input names, relative to the repository,
+   * for the kind `path`, and the command's text for the kind `command`; the
+   * record holds its first `MAX_RECORDED_COMMAND_BYTES`. It gives null for
+   * an input that names none. The dispatcher holds a `path` subject to the
+   * lexical path rules itself (`parseRepositoryPath`), so `of` may give the
+   * path as the call named it, and refuses the call (`path_refused`) when it
+   * does not pass. A subject that does not come out as text that may be
+   * recorded refuses the call as well (`record_failed`, recorded as
+   * `record_refused`), and the action does not run: null, empty text, a
+   * lone surrogate, a Unicode format character, and `of` that throws or
+   * gives anything but a string or null. So no tool that declares a subject
+   * ever runs with a subject that was not recorded.
    */
   readonly recordSubject?: {
     readonly kind: ToolActionSubjectKind;
@@ -257,6 +273,26 @@ export interface ToolDefinition<Input> {
     context: ToolRunContext,
   ) => Promise<ToolRunOutcome>;
 }
+
+/**
+ * What a tool's subject reader (`recordSubject.of`) gave for a parsed
+ * input: the text of the subject, null for an input that names none, or a
+ * reader that failed (`ok: false`: it threw, or gave anything but a string
+ * or null). The three are told apart, so that a reader that failed is never
+ * taken for an input that names no subject: the dispatcher refuses the call
+ * either way, and an action is never recorded with what a failed reader
+ * left behind.
+ */
+export type ToolSubjectRead =
+  { readonly ok: true; readonly text: string | null } | { readonly ok: false };
+
+const NO_SUBJECT_READ: ToolSubjectRead = Object.freeze({
+  ok: true,
+  text: null,
+} as const);
+const SUBJECT_READ_FAILED: ToolSubjectRead = Object.freeze({
+  ok: false,
+} as const);
 
 /** A tool as the registry holds it, its input type closed in. */
 export interface Tool {
@@ -276,8 +312,8 @@ export interface Tool {
     | {
         readonly ok: true;
         readonly path: string | null;
-        /** The text of the tool's subject, or null. */
-        readonly subject: string | null;
+        /** What the tool's subject reader gave (`ToolSubjectRead`). */
+        readonly subject: ToolSubjectRead;
         readonly run: (context: ToolRunContext) => Promise<ToolRunOutcome>;
       }
     | { readonly ok: false };
@@ -307,11 +343,20 @@ export function defineTool<Input>(definition: ToolDefinition<Input>): Tool {
       } catch {
         path = null;
       }
-      let subject: string | null;
-      try {
-        subject = recordSubject === undefined ? null : recordSubject.of(data);
-      } catch {
-        subject = null;
+      // A reader that throws, or gives anything but a string or null, is
+      // its own answer: it is never taken for an input that names no
+      // subject, which would let the action run unrecorded.
+      let subject: ToolSubjectRead = NO_SUBJECT_READ;
+      if (recordSubject !== undefined) {
+        try {
+          const text: unknown = recordSubject.of(data);
+          subject =
+            typeof text === "string" || text === null
+              ? Object.freeze({ ok: true, text } as const)
+              : SUBJECT_READ_FAILED;
+        } catch {
+          subject = SUBJECT_READ_FAILED;
+        }
       }
       return Object.freeze({
         ok: true,
@@ -580,6 +625,32 @@ export function createToolDispatcher(
   }
 
   /**
+   * Refuses a call whose action could not be recorded, and leaves a line
+   * for the attempt: one `tool_call_allowed` record with no path and the
+   * result `record_refused`, so that attempts with a subject that cannot be
+   * recorded are not unbounded and invisible. The call is refused with
+   * `record_failed` whether or not that line is taken; a clock without a
+   * valid time and a recorder that refuses leave no line, because none can
+   * be written then.
+   */
+  function recordRefused(
+    entry: Omit<ToolCallRecord, "path" | "result" | "at">,
+  ): ToolCallAnswer {
+    const at = timeOf(now);
+    if (at !== null) {
+      taken(
+        Object.freeze({
+          ...entry,
+          path: null,
+          result: "record_refused",
+          at,
+        } as const),
+      );
+    }
+    return refuse("record_failed");
+  }
+
+  /**
    * Runs an allowed call whose input parsed: resolves the folder, runs the
    * tool, and checks its answer. `end` ends the held action.
    */
@@ -743,24 +814,54 @@ export function createToolDispatcher(
     // runs (#36, #37, Project Manager decision of 2026-12-07). A tool
     // without a subject, such as a read tool, records nothing here.
     if (tool.subject !== null) {
-      const subject = recordableSubject(tool.subject, parsed.subject);
+      const read = parsed.subject;
+      // The subject's reader failed: nothing is known about the action, so
+      // it does not happen. The attempt leaves one line, `record_refused`.
+      if (!read.ok) {
+        end();
+        return recordRefused(entry);
+      }
+      // A `path` subject is held to the lexical path rules here, before the
+      // recorder sees it: the dispatcher never hands raw text to the
+      // recorder, and a path that the rules refuse, null included, refuses
+      // the call with its reason instead of being recorded as no subject.
+      if (tool.subject === "path") {
+        const named = parseRepositoryPath(read.text);
+        if (!named.ok) {
+          end();
+          return recorded(refuse("path_refused", named.reason), {
+            ...entry,
+            path,
+          });
+        }
+      }
+      const subject = recordableSubject(tool.subject, read.text);
+      // A subject that may not be recorded refuses the call: the action
+      // never runs unrecorded, and the record never names another subject
+      // than the action's. With the registry's rule above, a call of a
+      // mutating capability can never run with a subject of null.
+      if (!subject.ok) {
+        end();
+        return recordRefused(entry);
+      }
+      // A clock without a valid time refuses the call and leaves no line:
+      // no record can be stamped.
       const at = timeOf(now);
-      // A subject that may not be recorded, and a clock without a valid
-      // time, refuse the call: the action never runs unrecorded, and the
-      // record never names another subject than the action's.
-      const action: ToolActionRecord | null =
-        subject.ok && at !== null
-          ? {
-              kind: "tool_action_started",
-              ...shared,
-              subjectKind: tool.subject,
-              subject: subject.subject,
-              at,
-            }
-          : null;
-      if (action === null || !taken(Object.freeze(action))) {
+      if (at === null) {
+        end();
+        return refuse("record_failed");
+      }
+      const action: ToolActionRecord = {
+        kind: "tool_action_started",
+        ...shared,
+        subjectKind: tool.subject,
+        subject: subject.subject,
+        at,
+      };
+      if (!taken(Object.freeze(action))) {
         // The answer of the call is withheld, and no result is recorded:
-        // nothing ran, and `record_failed` is never a recorded result.
+        // nothing ran, the disk just failed, and `record_failed` is never a
+        // recorded result.
         end();
         return refuse("record_failed");
       }

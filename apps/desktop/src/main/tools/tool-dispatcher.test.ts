@@ -243,6 +243,9 @@ test("the refusal codes are a closed list", () => {
         code !== "denied" &&
         code !== "record_failed",
     ),
+    // The one result that is no answer's code: the call was refused with
+    // `record_failed` because the record of its action was refused.
+    "record_refused",
   ]);
   expect(Object.isFrozen(TOOL_CALL_RECORD_RESULTS)).toBe(true);
 });
@@ -1514,8 +1517,22 @@ test("a subject that may not be recorded refuses the call: nothing runs and noth
       ).toEqual({ ok: false, code: "record_failed" });
     }
     expect(probe.runs).toEqual([]);
-    expect(harness.records).toEqual([]);
     expect(harness.resolutions).toEqual([]);
+    // No action is recorded, and each refused attempt leaves one line with
+    // no path and the result `record_refused`, so that it is not invisible.
+    expect(harness.records).toEqual(
+      Array.from({ length: 4 }, () =>
+        callRecord({
+          tool: `probe_${kind}`,
+          capability,
+          path: null,
+          result: "record_refused",
+        }),
+      ),
+    );
+    expect(
+      harness.records.every((entry) => entry.kind === "tool_call_allowed"),
+    ).toBe(true);
     await settle();
     expect(harness.checker.ends).toBe(4);
   }
@@ -1566,31 +1583,28 @@ test("an action's record that is not taken, or a clock without a valid time, ref
   }
 });
 
-test("a subject that the input does not name is recorded as null, and the tool runs and refuses the call itself", async () => {
-  for (const of of [
-    () => null,
-    () => "",
-    () => {
-      throw new Error("no subject");
-    },
-    () => 7 as unknown as string,
-  ]) {
-    const probe = actionProbe("write_probe", "path", {
-      of,
-      answer: async () => ({
-        ok: false,
-        code: "path_refused",
-        reason: "absolute",
-      }),
-    });
+test("a subject that the input does not name refuses the call before the tool runs: a path subject is held to the lexical path rules by the dispatcher", async () => {
+  // A path that the lexical rules refuse, and no path at all, are refused
+  // by the dispatcher itself, with the rules' own reason, before the folder
+  // resolves and before anything is recorded as an action.
+  for (const [of, reason] of [
+    [(input: { value: string }) => input.value, "absolute"],
+    [() => null, "not_text"],
+    [() => "", "empty"],
+    [() => "../outside.ts", "dot_dot"],
+    [() => ".git/config", "git"],
+  ] as const) {
+    const probe = actionProbe("write_probe", "path", { of });
     const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
     expect(
       await harness.dispatcher.call(harness.context, "write_probe", {
         value: "/etc/passwd",
       }),
-    ).toEqual({ ok: false, code: "path_refused", reason: "absolute" });
-    expect(harness.records).toEqual([
-      actionRecord({ subject: null }),
+      reason,
+    ).toEqual({ ok: false, code: "path_refused", reason });
+    // Only the call's record, with its result: no action was about to
+    // happen, and the tool never ran.
+    expect(harness.records, reason).toEqual([
       callRecord({
         tool: "write_probe",
         capability: "repo.write",
@@ -1598,7 +1612,124 @@ test("a subject that the input does not name is recorded as null, and the tool r
         result: "path_refused",
       }),
     ]);
-    expect(probe.runs).toHaveLength(1);
+    expect(probe.runs, reason).toEqual([]);
+    expect(harness.resolutions, reason).toEqual([]);
+    await settle();
+    expect(harness.checker.ends, reason).toBe(1);
+  }
+
+  // A shell tool whose reader names no command: refused as well, with one
+  // `record_refused` line, so that no shell starts unrecorded.
+  const shell = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+    of: () => null,
+  });
+  const harness = setup([shell.tool], {
+    decide: allowRepo("terminal.execute"),
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "shell_probe", {
+      value: "npm run check",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(harness.records).toEqual([
+    callRecord({
+      tool: "shell_probe",
+      capability: "terminal.execute",
+      path: null,
+      result: "record_refused",
+    }),
+  ]);
+  expect(shell.runs).toEqual([]);
+  expect(harness.resolutions).toEqual([]);
+});
+
+test("a subject reader that failed is not an input that names none: the call is refused and nothing runs", async () => {
+  // A reader that throws, and one that gives something that is not text:
+  // a third answer of its own, which the dispatcher refuses. Both kinds.
+  for (const of of [
+    () => {
+      throw new Error("no subject");
+    },
+    () => 7 as unknown as string,
+    () => undefined as unknown as string,
+    () => ({ path: "src/a.ts" }) as unknown as string,
+  ]) {
+    for (const kind of ["path", "command"] as const) {
+      const capability = kind === "path" ? "repo.write" : "terminal.execute";
+      const probe = actionProbe(`probe_${kind}`, kind, { capability, of });
+      const harness = setup([probe.tool], { decide: allowRepo(capability) });
+      expect(
+        await harness.dispatcher.call(harness.context, `probe_${kind}`, {
+          value: "src/a.ts",
+        }),
+        kind,
+      ).toEqual({ ok: false, code: "record_failed" });
+      // Nothing ran, nothing resolved, no action was recorded, and the
+      // attempt left one line of its own.
+      expect(probe.runs, kind).toEqual([]);
+      expect(harness.resolutions, kind).toEqual([]);
+      expect(harness.records, kind).toEqual([
+        callRecord({
+          tool: `probe_${kind}`,
+          capability,
+          path: null,
+          result: "record_refused",
+        }),
+      ]);
+      await settle();
+      expect(harness.checker.ends, kind).toBe(1);
+    }
+  }
+
+  // The reader that failed is told apart from a reader that gave null: a
+  // path subject of null is refused by the path rules (`not_text`), and a
+  // reader that failed never reaches them.
+  const read = defineTool({
+    name: "probe_read",
+    capability: "repo.write",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: {
+      kind: "path",
+      of: (input) => {
+        if (input.value === "throw") {
+          throw new Error("no subject");
+        }
+        return input.value === "null" ? null : input.value;
+      },
+    },
+    run: async () => ({ ok: true, result: { done: true } }),
+  });
+  const parsedText = read.parse({ value: "src/a.ts" });
+  const parsedNull = read.parse({ value: "null" });
+  const parsedThrow = read.parse({ value: "throw" });
+  expect(parsedText.ok && parsedText.subject).toEqual({
+    ok: true,
+    text: "src/a.ts",
+  });
+  expect(parsedNull.ok && parsedNull.subject).toEqual({ ok: true, text: null });
+  expect(parsedThrow.ok && parsedThrow.subject).toEqual({ ok: false });
+});
+
+test("a record_refused line is not written when no line can be written: a clock without a valid time leaves nothing", async () => {
+  for (const now of [
+    () => new Date(Number.NaN),
+    () => undefined as unknown as Date,
+  ]) {
+    const probe = actionProbe("write_probe", "path", {
+      of: () => `src/a${String.fromCharCode(0x200b)}.ts`,
+    });
+    const harness = setup([probe.tool], {
+      decide: allowRepo("repo.write"),
+      now,
+    });
+    expect(
+      await harness.dispatcher.call(harness.context, "write_probe", {
+        value: "src/a.ts",
+      }),
+    ).toEqual({ ok: false, code: "record_failed" });
+    expect(harness.records).toEqual([]);
+    expect(probe.runs).toEqual([]);
   }
 });
 
