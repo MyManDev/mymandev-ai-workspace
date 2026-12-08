@@ -156,13 +156,15 @@ function refused(reason: RepositoryPathRefusal): RepositoryPathParse {
  * that commonly hold a credential, not every file that could. It is not a
  * search for secrets in a file's content.
  *
- * - `names`: the whole name, such as a credential file of a tool
- *   (`.npmrc`, `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`, `credentials`,
- *   `credentials.json`), and the folders of the user's own keys and
- *   credentials, which a repository may hold a copy of (`.aws`, `.ssh`,
- *   `.gnupg`).
+ * - `names`: the whole name, a credential file of a tool (`.npmrc`,
+ *   `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`, `.git-credentials`,
+ *   `.pypirc`, `.dockercfg`, `credentials`, `credentials.json`), and the
+ *   folders of the user's own keys and credentials, which a repository may
+ *   hold a copy of (`.aws`, `.ssh`, `.gnupg`). `.git-credentials` is named
+ *   here, not caught by the `.git` rule, which matches `.git` exactly.
  * - `extensions`: the name ends with this, a private key, a certificate
- *   bundle with its key, a key store, or a password database.
+ *   bundle with its key, a key store, or a password database. `.cer` and
+ *   `.crt`, which hold a certificate without its key, are not refused.
  * - `prefixes`: the name starts with this: the usual names of an SSH key.
  *   The public key (`id_rsa.pub`) is refused with it, which keeps the rule
  *   one comparison and costs nothing an agent needs.
@@ -177,6 +179,9 @@ export const SECRET_PATH_RULES = Object.freeze({
     "_netrc",
     ".pgpass",
     ".htpasswd",
+    ".git-credentials",
+    ".pypirc",
+    ".dockercfg",
     "credentials",
     "credentials.json",
     ".aws",
@@ -186,6 +191,7 @@ export const SECRET_PATH_RULES = Object.freeze({
   extensions: Object.freeze([
     ".pem",
     ".key",
+    ".p8",
     ".p12",
     ".pfx",
     ".keystore",

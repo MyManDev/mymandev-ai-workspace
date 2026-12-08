@@ -36,6 +36,9 @@ test("relative POSIX paths are accepted with their segments, and . is the root",
     ["keys.ts", ["keys.ts"]],
     ["src/identity.ts", ["src", "identity.ts"]],
     ["credentials.md", ["credentials.md"]],
+    // A certificate without its key is not a secret.
+    ["certs/server.crt", ["certs", "server.crt"]],
+    ["certs/server.cer", ["certs", "server.cer"]],
   ] as const) {
     expect(parseRepositoryPath(text), text).toEqual({
       ok: true,
@@ -130,6 +133,10 @@ const REFUSED: readonly (readonly [unknown, RepositoryPathRefusal])[] = [
   ["id_ecdsa_sk", "secret_path"],
   ["id_ed25519", "secret_path"],
   [".npmrc", "secret_path"],
+  [".git-credentials", "secret_path"],
+  [".pypirc", "secret_path"],
+  [".dockercfg", "secret_path"],
+  ["apple/auth.p8", "secret_path"],
   ["tools/.netrc", "secret_path"],
   ["_netrc", "secret_path"],
   [".pgpass", "secret_path"],
