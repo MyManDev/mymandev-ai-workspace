@@ -456,6 +456,11 @@ export const AGENT_CREATE_MESSAGES = Object.freeze({
   notDone: "The agent could not be created.",
   /** After a call that failed on its way; nothing was sent. */
   notSent: "The agent could not be created. It was not sent. Try again.",
+  /**
+   * The button after a created agent, which only shows the Permissions
+   * screen: it grants nothing.
+   */
+  openPermissions: "Open Permissions",
 });
 
 /**
@@ -541,8 +546,9 @@ export function agentNamePrompt(name: string): string | undefined {
 
 /**
  * The form that creates an agent, for one project: the field's text, why
- * the last name was not sent, whether a creation waits for its answer, and
- * the sentence after the last answer.
+ * the last name was not sent, whether a creation waits for its answer, the
+ * sentence after the last answer, and whether that answer created an
+ * agent, which offers the Permissions screen.
  */
 export interface AgentCreateView {
   readonly projectId: string;
@@ -550,6 +556,7 @@ export interface AgentCreateView {
   readonly problem: string | undefined;
   readonly running: boolean;
   readonly sentence: string;
+  readonly created: boolean;
 }
 
 export function idleAgentCreate(projectId: string): AgentCreateView {
@@ -559,6 +566,7 @@ export function idleAgentCreate(projectId: string): AgentCreateView {
     problem: undefined,
     running: false,
     sentence: "",
+    created: false,
   };
 }
 
@@ -575,8 +583,10 @@ export function editAgentDraft(
  * `next` is the form at once: with the name's problem and nothing sent, or
  * running. `answer`, when something is sent, settles with a function that
  * gives the form after the answer, applied to the form as it is then; for a
- * form of another project it changes nothing. The call is made once, and
- * never again on its own; a rejected call says that nothing was sent.
+ * form of another project it changes nothing. A created agent's name leaves
+ * the field only while the field still holds that name, so that a name
+ * typed meanwhile stays. The call is made once, and never again on its own;
+ * a rejected call says that nothing was sent.
  */
 export function startAgentCreate(
   agents: Pick<AgentBridge, "createAgent">,
@@ -605,9 +615,14 @@ export function startAgentCreate(
             ...current,
             running: false,
             sentence,
-            // A created agent's name leaves the field; any other answer
-            // keeps it, so that the person can correct it or try again.
-            draft: created ? "" : current.draft,
+            created,
+            // A created agent's name leaves the field, unless the person
+            // typed another one meanwhile; any other answer keeps it, so
+            // that the person can correct it or try again.
+            draft:
+              created && agentNameToSend(current.draft) === name
+                ? ""
+                : current.draft,
           };
   const answer = agents.createAgent(projectId, name).then(
     (result) =>
@@ -620,7 +635,81 @@ export function startAgentCreate(
       problem: undefined,
       running: true,
       sentence: AGENT_CREATE_MESSAGES.creating,
+      created: false,
     },
     answer,
+  };
+}
+
+/**
+ * The forms of the projects that the panel showed, by project ID, so that
+ * one project's draft, running creation, and sentence never show on
+ * another project, and returning to a project shows its own form with the
+ * sentence of its last answer.
+ */
+export type AgentCreateForms = ReadonlyMap<string, AgentCreateView>;
+
+export const NO_AGENT_CREATE_FORMS: AgentCreateForms = new Map();
+
+/** The form of `projectId`, or an empty one. */
+export function agentCreateOf(
+  forms: AgentCreateForms,
+  projectId: string,
+): AgentCreateView {
+  return forms.get(projectId) ?? idleAgentCreate(projectId);
+}
+
+function withAgentCreate(
+  forms: AgentCreateForms,
+  view: AgentCreateView,
+): AgentCreateForms {
+  return new Map(forms).set(view.projectId, view);
+}
+
+/** What the form that creates an agent shows, and what it does. */
+export interface AgentCreateControls {
+  readonly view: AgentCreateView;
+  readonly onDraft: (text: string) => void;
+  readonly onCreate: () => void;
+  /**
+   * Shows the Permissions screen of the open project after a created
+   * agent; none outside the shell.
+   */
+  readonly onOpenPermissions?: (() => void) | undefined;
+}
+
+/**
+ * The controls of the form of `projectId` over the forms of every project,
+ * which `update` changes (React's state setter in `AgentPanel`). Typing
+ * changes the shown project's form only, and an answer changes the form of
+ * the project that it was sent for, also while another project is shown.
+ */
+export function agentCreateControls(
+  agents: Pick<AgentBridge, "createAgent">,
+  projectId: string,
+  forms: AgentCreateForms,
+  update: (change: (current: AgentCreateForms) => AgentCreateForms) => void,
+  onOpenPermissions?: () => void,
+): AgentCreateControls {
+  const view = agentCreateOf(forms, projectId);
+  return {
+    view,
+    onDraft: (text: string) =>
+      update((current) =>
+        withAgentCreate(
+          current,
+          editAgentDraft(agentCreateOf(current, projectId), text),
+        ),
+      ),
+    onCreate: () => {
+      const { next, answer } = startAgentCreate(agents, view);
+      update((current) => withAgentCreate(current, next));
+      void answer?.then((settle) =>
+        update((current) =>
+          withAgentCreate(current, settle(agentCreateOf(current, projectId))),
+        ),
+      );
+    },
+    onOpenPermissions,
   };
 }

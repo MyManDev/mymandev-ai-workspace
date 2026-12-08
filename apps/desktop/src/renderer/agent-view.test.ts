@@ -642,6 +642,7 @@ test("a creation sends the open project and the trimmed name once, and its answe
     problem: undefined,
     running: true,
     sentence: AGENT_CREATE_MESSAGES.creating,
+    created: false,
   });
   // While it runs, another start sends nothing.
   expect(startAgentCreate(fake.agents, next)).toEqual({
@@ -656,6 +657,7 @@ test("a creation sends the open project and the trimmed name once, and its answe
     problem: undefined,
     running: false,
     sentence: AGENT_CREATE_MESSAGES.done,
+    created: true,
   });
   // The answer for a form of another project changes nothing.
   const other = draftOf("Builder", OTHER_PROJECT);
@@ -674,6 +676,7 @@ test("a creation sends the open project and the trimmed name once, and its answe
     draft: "Reviewer",
     running: false,
     sentence: `${AGENT_CREATE_MESSAGES.notDone} ${AGENT_CREATE_REFUSAL_MESSAGES.invalid}`,
+    created: false,
   });
   // A call that fails on its way says that nothing was sent.
   const failing = fakeCreate(() => Promise.reject(new Error("secret")));
@@ -682,7 +685,44 @@ test("a creation sends the open project and the trimmed name once, and its answe
     draft: "Reviewer",
     running: false,
     sentence: AGENT_CREATE_MESSAGES.notSent,
+    created: false,
   });
+  // An unknown answer created nothing that is known.
+  const unknowing = fakeCreate(() => Promise.resolve({ outcome: "unknown" }));
+  const unknown = startAgentCreate(unknowing.agents, draftOf("Reviewer"));
+  expect((await unknown.answer)?.(unknown.next)).toMatchObject({
+    draft: "Reviewer",
+    sentence: AGENT_CREATE_MESSAGES.unknown,
+    created: false,
+  });
+  // A new creation starts without the earlier one's created agent.
+  const again = startAgentCreate(
+    fake.agents,
+    editAgentDraft(settle?.(next) ?? next, "Builder"),
+  );
+  expect(again.next.created).toBe(false);
+});
+
+test("a created agent's name leaves the field only while the field still holds the name that was sent", async () => {
+  const fake = fakeCreate(() =>
+    Promise.resolve({ outcome: "ok", agentId: BUILDER }),
+  );
+  const { next, answer } = startAgentCreate(fake.agents, draftOf(" Reviewer "));
+  const settle = await answer;
+  // The same name, with other white space around it, still leaves.
+  expect(settle?.(editAgentDraft(next, "Reviewer  "))).toMatchObject({
+    draft: "",
+    created: true,
+  });
+  // A name typed meanwhile stays, and so does an emptied field.
+  for (const typed of ["Reviewer 2", "Review", ""]) {
+    expect(settle?.(editAgentDraft(next, typed))).toMatchObject({
+      draft: typed,
+      running: false,
+      sentence: AGENT_CREATE_MESSAGES.done,
+      created: true,
+    });
+  }
 });
 
 test("a name with a problem is not sent, and typing clears the problem", () => {

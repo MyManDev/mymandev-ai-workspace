@@ -74,6 +74,7 @@ import type { RepositoryPanelView } from "./repository-view.ts";
 import {
   createShellState,
   type ProjectSummary,
+  type ShellAction,
   type ShellView,
 } from "./screens.ts";
 import {
@@ -989,11 +990,24 @@ test("the project panel's content gives the repository panel the repository brid
   // The agents tab shows the agents, and the repository panel leaves; the
   // project's repositories stay with the project panel, which passes the
   // same controls again on a switch back.
-  const agentsTab = ProjectPanelContent({ ...props, panel: "agents" });
+  const dispatched: ShellAction[] = [];
+  const agentsTab = ProjectPanelContent({
+    ...props,
+    dispatch: (action: ShellAction) => dispatched.push(action),
+    panel: "agents",
+  });
   expect(propsOf(agentsTab, RepositoryPanel)).toEqual([]);
-  expect(propsOf(agentsTab, AgentPanel)).toEqual([
-    { agents, projectId: "project-b" },
+  const agentPanels = propsOf(agentsTab, AgentPanel) as {
+    onOpenPermissions?: () => void;
+  }[];
+  expect(agentPanels).toEqual([
+    { agents, projectId: "project-b", onOpenPermissions: expect.any(Function) },
   ]);
+  // "Open Permissions" after a created agent only shows the Permissions
+  // screen of the open project; it grants nothing.
+  expect(dispatched).toEqual([]);
+  agentPanels[0]?.onOpenPermissions?.();
+  expect(dispatched).toEqual([{ type: "show-screen", screen: "permissions" }]);
   const [back] = propsOf(
     ProjectPanelContent({ ...props, panel: "repositories" }),
     RepositoryPanel,

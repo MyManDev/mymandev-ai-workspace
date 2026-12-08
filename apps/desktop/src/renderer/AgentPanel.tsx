@@ -4,16 +4,15 @@ import type { AgentView } from "../shared/ipc-contract.ts";
 import {
   AGENT_CREATE_MESSAGES,
   AGENT_MESSAGES,
+  agentCreateControls,
   agentTimeFormat,
   describeAgentPanel,
   describeMoreUnfinishedRuns,
-  editAgentDraft,
   followAgentActivity,
   formatAgentTime,
-  idleAgentCreate,
   initialAgentPanelView,
-  startAgentCreate,
-  type AgentCreateView,
+  NO_AGENT_CREATE_FORMS,
+  type AgentCreateControls,
   type AgentPanelView,
   type RunRow,
 } from "./agent-view.ts";
@@ -27,24 +26,22 @@ import {
 export function AgentPanel({
   agents,
   projectId,
+  onOpenPermissions,
 }: {
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents: AgentBridge | undefined;
   readonly projectId: string;
+  /** Shows the Permissions screen of the open project. */
+  readonly onOpenPermissions?: (() => void) | undefined;
 }) {
   const view = useAgentPanel(agents);
-  const create = useAgentCreate(agents, projectId);
+  const create = useAgentCreate(agents, projectId, onOpenPermissions);
   return (
     <AgentPanelContent view={view} projectId={projectId} create={create} />
   );
 }
 
-/** What the form that creates an agent shows, and what it does. */
-export interface AgentCreateControls {
-  readonly view: AgentCreateView;
-  readonly onDraft: (text: string) => void;
-  readonly onCreate: () => void;
-}
+export type { AgentCreateControls };
 
 export interface AgentPanelContentProps {
   readonly view: AgentPanelView;
@@ -91,6 +88,7 @@ export function AgentPanelContent({
               view={create.view}
               onDraft={create.onDraft}
               onCreate={create.onCreate}
+              onOpenPermissions={create.onOpenPermissions}
             />
           )}
           <h3 className="agent-runs-heading" id="unfinished-runs-heading">
@@ -169,14 +167,17 @@ function AgentList({
  * focusable and does nothing (`aria-disabled`). The field has no
  * `maxLength`: HTML counts it in UTF-16 code units, while the limit of a
  * name counts characters (code points), so `agentNamePrompt` alone checks
- * the length.
+ * the length. After a created agent, "Open Permissions" shows the
+ * Permissions screen, where its owner grants it what it needs; the button
+ * grants nothing itself.
  */
 export function AgentCreateForm({
   view,
   onDraft,
   onCreate,
+  onOpenPermissions,
 }: AgentCreateControls) {
-  const { draft, problem, running, sentence } = view;
+  const { draft, problem, running, sentence, created } = view;
   return (
     <form
       className="agent-create"
@@ -224,6 +225,17 @@ export function AgentCreateForm({
       <p className="agent-note" id="agent-create-status" role="status">
         {sentence}
       </p>
+      {created && onOpenPermissions !== undefined ? (
+        <div className="account-actions">
+          <button
+            type="button"
+            className="panel-action"
+            onClick={onOpenPermissions}
+          >
+            {AGENT_CREATE_MESSAGES.openPermissions}
+          </button>
+        </div>
+      ) : null}
     </form>
   );
 }
@@ -306,30 +318,24 @@ function Time({
 
 /**
  * The form that creates an agent in `projectId`, or undefined without the
- * bridge. Another project starts with an empty form, and an answer for a
- * project that is no longer shown changes nothing.
+ * bridge. Each project keeps its own form while the panel is shown
+ * (`agentCreateControls`).
  */
 function useAgentCreate(
   bridge: AgentBridge | undefined,
   projectId: string,
+  onOpenPermissions: (() => void) | undefined,
 ): AgentCreateControls | undefined {
-  const [held, setHeld] = useState(() => idleAgentCreate(projectId));
-  const view = held.projectId === projectId ? held : idleAgentCreate(projectId);
-  if (bridge === undefined) {
-    return undefined;
-  }
-  const own = (current: AgentCreateView) =>
-    current.projectId === projectId ? current : idleAgentCreate(projectId);
-  return {
-    view,
-    onDraft: (text: string) =>
-      setHeld((current) => editAgentDraft(own(current), text)),
-    onCreate: () => {
-      const { next, answer } = startAgentCreate(bridge, view);
-      setHeld(next);
-      void answer?.then((settle) => setHeld((current) => settle(current)));
-    },
-  };
+  const [forms, setForms] = useState(NO_AGENT_CREATE_FORMS);
+  return bridge === undefined
+    ? undefined
+    : agentCreateControls(
+        bridge,
+        projectId,
+        forms,
+        setForms,
+        onOpenPermissions,
+      );
 }
 
 /** Follows the agent activity while the panel is shown. */
