@@ -1528,6 +1528,38 @@ test("a subject that the input does not name is recorded as null, and the tool r
   }
 });
 
+test("an abort after the action's record answers aborted and records it: the record of an action that did not happen is followed by the result of its call", async () => {
+  const probe = actionProbe("write_probe", "path");
+  const aborting: { controller?: AbortController } = {};
+  const harness = setup([probe.tool], {
+    decide: allowRepo("repo.write"),
+    record: (entry) => {
+      if (entry.kind === "tool_action_started") {
+        aborting.controller?.abort();
+      }
+      return undefined;
+    },
+  });
+  aborting.controller = harness.controller;
+  expect(
+    await harness.dispatcher.call(harness.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "aborted",
+    }),
+  ]);
+  expect(probe.runs).toEqual([]);
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+});
+
 test("an input that does not parse records no action: nothing is about to happen", async () => {
   const probe = actionProbe("write_probe", "path");
   const harness = setup([probe.tool], { decide: allowRepo("repo.write") });

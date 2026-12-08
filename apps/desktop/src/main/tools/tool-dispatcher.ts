@@ -45,8 +45,11 @@
 // recorded refuses the call with `record_failed`, and nothing runs; no
 // result is recorded then, since nothing happened. A tool that declares no
 // subject, such as a read tool, is never recorded before it runs: its call
-// is recorded once it has its answer, as above. No write or shell tool
-// exists yet; this is what they will use.
+// is recorded once it has its answer, as above. An abort after the record
+// leaves the record of an action that did not happen, followed in the same
+// file by the record of its call with the result `aborted`, so that a reader
+// sees that nothing happened. No write or shell tool exists yet; this is
+// what they will use.
 //
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,
