@@ -189,6 +189,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "subscribeState",
   ]);
   expect(Object.keys(bridge.agents).sort()).toEqual([
+    "createAgent",
     "getState",
     "requestRun",
     "subscribeState",
@@ -2212,6 +2213,48 @@ test("a run request refuses a value of another type without calling the main pro
         providerConnectionId: GRANT_ID,
         inputMessageId: REPOSITORY_ID,
       }),
+  ]) {
+    const error = await attempt().then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(TypeError);
+    expect(String(error)).not.toContain("secret-token");
+  }
+  expect(fake.invoked).toEqual([]);
+});
+
+test("an agent creation calls its channel once with the project ID and the name strings alone, and passes the answer through (#294)", async () => {
+  const fake = fakeIpc();
+  const createAgent = createDesktopBridge("44.9.1", fake.ipc).agents
+    .createAgent as (...args: unknown[]) => Promise<unknown>;
+
+  // A third argument, such as a device or a provider kind, never goes on.
+  const answer = createAgent(PROJECT_ID, "Reviewer", "claude");
+  fake.answers[0]?.resolve({ outcome: "unknown" });
+
+  await expect(answer).resolves.toEqual({ outcome: "unknown" });
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.createAgent, args: [PROJECT_ID, "Reviewer"] },
+  ]);
+  // An answer, also `unknown`, never makes the bridge send it again.
+  await settle();
+  expect(fake.invoked).toHaveLength(1);
+});
+
+test("an agent creation refuses a value of another type without calling the main process or naming it (#294)", async () => {
+  const fake = fakeIpc();
+  const createAgent = createDesktopBridge("44.9.1", fake.ipc).agents
+    .createAgent as (...args: unknown[]) => Promise<unknown>;
+  const secret = { token: "secret-token" };
+  for (const attempt of [
+    () => createAgent(),
+    () => createAgent(PROJECT_ID),
+    () => createAgent(PROJECT_ID, secret),
+    () => createAgent(secret, "Reviewer"),
+    () => createAgent(PROJECT_ID, 7),
+    () => createAgent(null, "Reviewer"),
+    () => createAgent({ projectId: PROJECT_ID, name: "secret-token" }),
   ]) {
     const error = await attempt().then(
       () => null,

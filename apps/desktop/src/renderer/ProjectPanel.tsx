@@ -180,7 +180,13 @@ export function ProjectPanelContent({
         tabIndex={0}
       >
         {panel === "agents" ? (
-          <AgentPanel agents={agents} projectId={projectId} />
+          <AgentPanel
+            agents={agents}
+            projectId={projectId}
+            onOpenPermissions={() =>
+              dispatch({ type: "show-screen", screen: "permissions" })
+            }
+          />
         ) : (
           <RepositoryPanel
             repositories={repositories}

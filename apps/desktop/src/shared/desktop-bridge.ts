@@ -13,6 +13,7 @@ import type {
   ClaimsView,
   ConnectionStatus,
   CopyWorkspaceIdResult,
+  CreateAgentResult,
   CreateInvitationResult,
   CreateJoinRequestResult,
   CreateProjectResult,
@@ -789,9 +790,9 @@ export interface ClaimMarksBridge {
  * The agents and runs of the open project, which the main process holds.
  * The renderer reads them: an agent's owner comes as a display name, never
  * as a member ID, and nothing names a device. The newest runs come, with a
- * count of the unfinished ones left out. Its one write requests a run from
- * the project chat (#35); the new run then shows in the agent activity,
- * the only list of runs.
+ * count of the unfinished ones left out. Its writes request a run from
+ * the project chat (#35), whose new run then shows in the agent activity,
+ * the only list of runs, and create an agent on this device (#294).
  */
 export interface AgentBridge {
   /** The current agent activity. */
@@ -833,6 +834,19 @@ export interface AgentBridge {
   readonly takeRunRequestOutcome: (
     projectId: string,
   ) => Promise<RunRequestOutcome | null>;
+  /**
+   * Creates an agent in the open project (#294): the project that the
+   * panel shows and the agent's name, two strings. The main process sends
+   * it from this device, which becomes the agent's host device, as the
+   * signed-in account, which owns it; nothing here names a device, an
+   * owner, or a provider. The new agent shows in the agent activity once
+   * it reloads. `unknown` says that the agent may have been created: it is
+   * never sent again on its own.
+   */
+  readonly createAgent: (
+    projectId: string,
+    name: string,
+  ) => Promise<CreateAgentResult>;
 }
 
 /**

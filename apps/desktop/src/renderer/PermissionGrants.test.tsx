@@ -463,6 +463,7 @@ test("with the bridges, the screen subscribes once it is shown and first says th
           subscribeState: unused,
           requestRun: unused,
           takeRunRequestOutcome: unused,
+          createAgent: unused,
         } as AgentBridge
       }
       projectRepositories={

@@ -55,7 +55,7 @@ import {
 } from "./account-session.ts";
 import { SIGN_IN_START_COOLDOWN_MS } from "../shared/sign-in-timing.ts";
 import {
-  type RunCreationFailure,
+  type AnyWorkspaceActionFailure,
   WORKSPACE_ACTION_BUDGET,
   type WorkspaceActionAnswer,
   type WorkspaceActionBodyArgument,
@@ -2168,14 +2168,15 @@ export function createAccountService(
   }
 
   // Its failures are those of every write; `workspaceActionFailedFor`
-  // keeps a run creation's limits for `createRun` only, so the result fits
+  // keeps a run creation's limits for `createRun` only, and an agent
+  // creation's for `createAgent` only, so the result fits
   // `WorkspaceActionFailureOf<N>` of the interface.
   async function sendWorkspaceAction<N extends WorkspaceActionName>(
     name: N,
     params: WorkspaceActionParams[N],
     ...body: WorkspaceActionBodyArgument<N>
   ): Promise<
-    WorkspaceActionResult<WorkspaceActionAnswer[N], RunCreationFailure>
+    WorkspaceActionResult<WorkspaceActionAnswer[N], AnyWorkspaceActionFailure>
   > {
     let sent = false;
     try {

@@ -1,5 +1,6 @@
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
+import type { CreateAgentResult } from "../shared/ipc-contract.ts";
 import {
   AGENT_ACTIVITY_PROBLEMS,
   AGENT_RUN_STATES,
@@ -7,9 +8,14 @@ import {
   type AgentRunStateView,
   type AgentRunView,
 } from "../shared/ipc-contract.ts";
-import { AgentPanelContent } from "./AgentPanel.tsx";
+import { AgentPanelContent, type AgentCreateControls } from "./AgentPanel.tsx";
 import {
+  AGENT_CREATE_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  agentCreateControls,
+  idleAgentCreate,
+  NO_AGENT_CREATE_FORMS,
+  type AgentCreateForms,
   agentTimeFormat,
   formatAgentTime,
   RUN_STATE_LABELS,
@@ -289,6 +295,36 @@ test("only a known cancellation code of a cancelled run is replaced by its own t
   );
 });
 
+test("a known code of the host device of a failed or cancelled run is replaced by its own text, and an unknown code stays as it is", () => {
+  const html = render(
+    known({
+      unfinishedRuns: [run("e311", BUILDER, "running", "credential_missing")],
+      finishedRuns: [
+        run("e312", BUILDER, "failed", "credential_missing"),
+        run("e313", BUILDER, "cancelled", "signed_out"),
+        run("e314", BUILDER, "failed", "provider_exploded"),
+      ],
+    }),
+  );
+
+  expect(attributeValues(html, "data-reason-code")).toEqual([
+    "credential_missing",
+    "signed_out",
+  ]);
+  expect(html).toContain(
+    '<p class="agent-run-reason" data-reason-code="credential_missing">Failed because no API key is saved for the AI provider connection. Add an API key on the Account screen under AI providers on the agent&#x27;s device, then ask again.</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" data-reason-code="signed_out">Stopped because the agent&#x27;s device signed out. Sign in again on that device, then ask again.</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" dir="auto">credential_missing</p>',
+  );
+  expect(html).toContain(
+    '<p class="agent-run-reason" dir="auto">provider_exploded</p>',
+  );
+});
+
 test("names and reasons are rendered as text, never as markup", () => {
   const html = render(
     known({
@@ -384,4 +420,296 @@ test("the panel's ids are unique, every reference points to one of them, and not
   ]) {
     expect(html).not.toContain(id);
   }
+});
+
+// The form that creates an agent (#294).
+
+function controls(
+  overrides: Partial<AgentCreateControls["view"]> = {},
+): AgentCreateControls {
+  return {
+    view: { ...idleAgentCreate(PROJECT), ...overrides },
+    onDraft: () => undefined,
+    onCreate: () => undefined,
+  };
+}
+
+function renderWithCreate(
+  view: AgentPanelView,
+  create: AgentCreateControls | undefined,
+  projectId = PROJECT,
+): string {
+  return renderToString(
+    <AgentPanelContent
+      view={view}
+      projectId={projectId}
+      timeFormat={TOKYO_TIMES}
+      create={create}
+    />,
+  );
+}
+
+test("the form that creates an agent follows the agent list, labelled, with its hint, its field, its alert, and its status", () => {
+  const html = renderWithCreate(known(), controls());
+
+  expect(html).toContain(
+    '<form class="agent-create" aria-labelledby="agent-create-title">' +
+      '<h3 class="agent-runs-heading" id="agent-create-title">Create an agent</h3>' +
+      `<p class="agent-note" id="agent-create-hint">${AGENT_CREATE_MESSAGES.hint.replaceAll("'", "&#x27;")}</p>` +
+      '<label class="account-label" for="agent-create-name">Name</label>' +
+      '<input id="agent-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-describedby="agent-create-hint agent-create-problem" value=""/>' +
+      '<p class="panel-message" id="agent-create-problem" role="alert"></p>' +
+      '<div class="account-actions"><button type="submit" class="panel-action">Create agent</button></div>' +
+      '<p class="agent-note" id="agent-create-status" role="status"></p></form>',
+  );
+  // After the agent list, before the runs.
+  expect(html.indexOf('class="agent-list"')).toBeLessThan(
+    html.indexOf("agent-create"),
+  );
+  expect(html.indexOf("agent-create")).toBeLessThan(
+    html.indexOf("unfinished-runs-heading"),
+  );
+  // The hint says where the agent runs and how its provider is chosen.
+  expect(AGENT_CREATE_MESSAGES.hint).toContain("runs on this device");
+  expect(AGENT_CREATE_MESSAGES.hint).toContain("AI provider connections");
+  // Nothing in the form chooses a device or a provider.
+  expect(html).not.toContain("<select");
+  expect(attributeValues(html, "type")).toEqual(["text", "submit"]);
+});
+
+test("the form shows its problem, its sentence, and an inert button while a creation runs, and names as text", () => {
+  const html = renderWithCreate(
+    known(),
+    controls({
+      draft: '<img src="x" onerror="alert(1)">',
+      problem: AGENT_CREATE_MESSAGES.nameTooLong,
+      running: true,
+      sentence: AGENT_CREATE_MESSAGES.creating,
+    }),
+  );
+
+  expect(html).toContain('aria-invalid="true"');
+  expect(html).toContain(
+    '<p class="panel-message" id="agent-create-problem" role="alert">A name has at most 64 characters.</p>',
+  );
+  expect(html).toContain(
+    '<button type="submit" class="panel-action" aria-disabled="true">Create agent</button>',
+  );
+  expect(html).toContain(
+    '<p class="agent-note" id="agent-create-status" role="status">Creating the agent.</p>',
+  );
+  expect(html).toContain(
+    'value="&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;"',
+  );
+  expect(html).not.toContain("<img");
+});
+
+test("the form shows only with the agent list of the shown project and with the bridge", () => {
+  expect(renderWithCreate(known(), undefined)).not.toContain("agent-create");
+  for (const view of [
+    { kind: "unavailable" },
+    { kind: "pending" },
+    known({ status: "no_project", projectId: null }),
+    known({ status: "loading" }),
+  ] as AgentPanelView[]) {
+    expect(renderWithCreate(view, controls())).not.toContain("agent-create");
+  }
+  expect(renderWithCreate(known(), controls(), OTHER_PROJECT)).not.toContain(
+    "agent-create",
+  );
+  // Also an empty project gets the form, after "No agents yet.".
+  const empty = renderWithCreate(
+    known({ agents: [], unfinishedRuns: [], finishedRuns: [] }),
+    controls(),
+  );
+  expect(empty).toContain('<p>No agents yet.</p><form class="agent-create"');
+});
+
+test("after a created agent, the form offers the Permissions screen with a button that only calls onOpenPermissions", () => {
+  let opened = 0;
+  const created = {
+    ...controls({ sentence: AGENT_CREATE_MESSAGES.done, created: true }),
+    onOpenPermissions: () => {
+      opened += 1;
+    },
+  };
+  const html = renderWithCreate(known(), created);
+  expect(html).toContain(
+    '<p class="agent-note" id="agent-create-status" role="status">' +
+      AGENT_CREATE_MESSAGES.done +
+      '</p><div class="account-actions"><button type="button" class="panel-action">Open Permissions</button></div></form>',
+  );
+  expect(attributeValues(html, "type")).toEqual(["text", "submit", "button"]);
+  // Without a created agent, or outside the shell, there is no button.
+  for (const create of [
+    { ...created, view: { ...created.view, created: false } },
+    { ...created, onOpenPermissions: undefined },
+  ]) {
+    expect(renderWithCreate(known(), create)).not.toContain("Open Permissions");
+  }
+  expect(opened).toBe(0);
+  created.onOpenPermissions();
+  expect(opened).toBe(1);
+});
+
+// The form's controls over every project's form, driven as the panel's
+// state would drive them (`agentCreateControls` with a stand-in for React's
+// state setter), and rendered as the panel renders them.
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function formsHarness() {
+  const answers: ReturnType<typeof deferred<CreateAgentResult>>[] = [];
+  const calls: unknown[][] = [];
+  let forms: AgentCreateForms = NO_AGENT_CREATE_FORMS;
+  let openedPermissions = 0;
+  const bridge = {
+    createAgent: (...args: unknown[]) => {
+      calls.push(args);
+      const answer = deferred<CreateAgentResult>();
+      answers.push(answer);
+      return answer.promise;
+    },
+  };
+  /** The controls that the panel gets while it shows `projectId`. */
+  const shown = (projectId: string) =>
+    agentCreateControls(
+      bridge,
+      projectId,
+      forms,
+      (change) => {
+        forms = change(forms);
+      },
+      () => {
+        openedPermissions += 1;
+      },
+    );
+  /** The form as the panel renders it while it shows `projectId`. */
+  const html = (projectId: string) =>
+    renderWithCreate(known({ projectId }), shown(projectId), projectId);
+  return {
+    answers,
+    calls,
+    shown,
+    html,
+    opened: () => openedPermissions,
+  };
+}
+
+function fieldValue(html: string): string | undefined {
+  return /<input id="agent-create-name"[^>]* value="([^"]*)"/.exec(html)?.[1];
+}
+
+function formStatus(html: string): string | undefined {
+  return /<p class="agent-note" id="agent-create-status" role="status">([^<]*)<\/p>/.exec(
+    html,
+  )?.[1];
+}
+
+async function settled(): Promise<void> {
+  await new Promise((done) => setTimeout(done, 0));
+}
+
+test("another project shown while a creation waits shows its own empty form, its own typing, and none of the first project's draft, creation, or answer", async () => {
+  const harness = formsHarness();
+  harness.shown(PROJECT).onDraft("Reviewer");
+  harness.shown(PROJECT).onCreate();
+  expect(harness.calls).toEqual([[PROJECT, "Reviewer"]]);
+  const waiting = harness.html(PROJECT);
+  expect(fieldValue(waiting)).toBe("Reviewer");
+  expect(formStatus(waiting)).toBe(AGENT_CREATE_MESSAGES.creating);
+  expect(waiting).toContain('aria-disabled="true"');
+
+  // Project B, while A's answer is pending: an empty form that is not
+  // running.
+  const other = harness.html(OTHER_PROJECT);
+  expect(fieldValue(other)).toBe("");
+  expect(formStatus(other)).toBe("");
+  expect(other).not.toContain('aria-disabled="true"');
+  expect(harness.shown(OTHER_PROJECT).view).toEqual(
+    idleAgentCreate(OTHER_PROJECT),
+  );
+
+  // Typing on B changes B's form only.
+  harness.shown(OTHER_PROJECT).onDraft("Builder");
+  expect(fieldValue(harness.html(OTHER_PROJECT))).toBe("Builder");
+  expect(fieldValue(harness.html(PROJECT))).toBe("Reviewer");
+  expect(formStatus(harness.html(PROJECT))).toBe(
+    AGENT_CREATE_MESSAGES.creating,
+  );
+
+  // B creates its own agent while A's answer still waits.
+  harness.shown(OTHER_PROJECT).onCreate();
+  expect(harness.calls).toEqual([
+    [PROJECT, "Reviewer"],
+    [OTHER_PROJECT, "Builder"],
+  ]);
+
+  // A's answer, while B is shown, changes A's form only.
+  harness.answers[0]?.resolve({ outcome: "ok", agentId: BUILDER });
+  await settled();
+  const stillB = harness.html(OTHER_PROJECT);
+  expect(fieldValue(stillB)).toBe("Builder");
+  expect(formStatus(stillB)).toBe(AGENT_CREATE_MESSAGES.creating);
+  expect(stillB).not.toContain("Open Permissions");
+  harness.answers[1]?.resolve({ outcome: "unknown" });
+  await settled();
+
+  // Back on each project, its own last sentence, and the Permissions
+  // button only where an agent was created.
+  const backOnA = harness.html(PROJECT);
+  expect(fieldValue(backOnA)).toBe("");
+  expect(formStatus(backOnA)).toBe(AGENT_CREATE_MESSAGES.done);
+  expect(backOnA).toContain("Open Permissions");
+  expect(backOnA).not.toContain('aria-disabled="true"');
+  const backOnB = harness.html(OTHER_PROJECT);
+  expect(fieldValue(backOnB)).toBe("Builder");
+  expect(formStatus(backOnB)).toBe(AGENT_CREATE_MESSAGES.unknown);
+  expect(backOnB).not.toContain("Open Permissions");
+
+  // The button only shows the screen: nothing more is sent.
+  harness.shown(PROJECT).onOpenPermissions?.();
+  expect(harness.opened()).toBe(1);
+  expect(harness.calls).toHaveLength(2);
+});
+
+test("a name typed while the creation waits stays after the agent is created", async () => {
+  const harness = formsHarness();
+  harness.shown(PROJECT).onDraft("Reviewer");
+  harness.shown(PROJECT).onCreate();
+  harness.shown(PROJECT).onDraft("Reviewer 2");
+  harness.answers[0]?.resolve({ outcome: "ok", agentId: BUILDER });
+  await settled();
+  const html = harness.html(PROJECT);
+  expect(fieldValue(html)).toBe("Reviewer 2");
+  expect(formStatus(html)).toBe(AGENT_CREATE_MESSAGES.done);
+});
+
+// The hook's wiring, which needs a DOM to run.
+
+const PANEL_SOURCES = import.meta.glob<string>("./AgentPanel.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("the hook keeps every project's form in one state and hands its setter to the controls of the shown project", () => {
+  const code = (PANEL_SOURCES["./AgentPanel.tsx"] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+  expect(code).toContain(
+    "const [forms, setForms] = useState(NO_AGENT_CREATE_FORMS); return bridge === undefined ? undefined : agentCreateControls(bridge, projectId, forms, setForms, onOpenPermissions);",
+  );
+  expect(code).toContain(
+    "const create = useAgentCreate(agents, projectId, onOpenPermissions);",
+  );
 });

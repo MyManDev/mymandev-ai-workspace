@@ -1,10 +1,14 @@
 import {
   AcceptInvitationRequestSchema,
   AcceptInvitationResponseSchema,
+  AGENT_ROUTE_ERRORS,
+  AGENT_ROUTES,
   API_ERROR_CODES,
   type ApiErrorCode,
   ApproveJoinRequestRequestSchema,
   ApproveJoinRequestResponseSchema,
+  CreateAgentRequestSchema,
+  CreateAgentResponseSchema,
   CreateInvitationRequestSchema,
   CreateInvitationResponseSchema,
   CreateJoinRequestRequestSchema,
@@ -47,6 +51,7 @@ import {
 import { expect, test } from "vitest";
 import {
   ACTION_RATE_LIMITED_WAIT_MS,
+  AGENT_CREATION_FAILURES,
   RUN_CREATION_FAILURES,
   RUN_DAILY_LIMIT_WAIT_MS,
   WORKSPACE_ACTION_BUDGET,
@@ -341,6 +346,14 @@ const ACTIONS: [
     },
   ],
   [
+    "createAgent",
+    IN_PROJECT,
+    // A name, sent as it is: the API stores it as sent (ADR 0005).
+    { name: " Reviewer " },
+    `/projects/${PROJECT_ID}/agents`,
+    { name: " Reviewer " },
+  ],
+  [
     "postRunAnswer",
     OF_RUN,
     // The answer of a run (#30): its text only, with its line breaks.
@@ -357,7 +370,7 @@ function pathParams(path: string): string[] {
   );
 }
 
-test("the allowlist holds exactly the 32 POST writes of the screens, the repositories, the grants, the provider connections, the run creation, and the run answer, frozen, each the protocol's route with its path parameters", () => {
+test("the allowlist holds exactly the 33 POST writes of the screens, the repositories, the grants, the provider connections, the run creation, the agent creation, and the run answer, frozen, each the protocol's route with its path parameters", () => {
   expect(Object.keys(WORKSPACE_ACTIONS)).toEqual(ACTIONS.map(([name]) => name));
   expect(Object.isFrozen(WORKSPACE_ACTIONS)).toBe(true);
   for (const [name, entry] of Object.entries(WORKSPACE_ACTIONS)) {
@@ -377,7 +390,9 @@ test("the allowlist holds exactly the 32 POST writes of the screens, the reposit
               ? PROVIDER_CONNECTION_ROUTES[name]
               : name === "createRun" || name === "postRunAnswer"
                 ? RUN_ROUTES[name]
-                : MEMBERSHIP_ROUTES[name as keyof typeof MEMBERSHIP_ROUTES];
+                : name === "createAgent"
+                  ? AGENT_ROUTES.createAgent
+                  : MEMBERSHIP_ROUTES[name as keyof typeof MEMBERSHIP_ROUTES];
     expect(entry.route, name).toBe(protocol);
   }
   // Left out: the owner's limit of unclaimed people and project renames,
@@ -479,6 +494,7 @@ test("each write's request and answer schemas are the protocol's", () => {
     ],
     removeProviderConnection: [null, "empty"],
     createRun: [CreateRunRequestSchema, CreateRunResponseSchema],
+    createAgent: [CreateAgentRequestSchema, CreateAgentResponseSchema],
     postRunAnswer: [PostRunAnswerRequestSchema, PostRunAnswerResponseSchema],
   };
   expect(Object.keys(WORKSPACE_ACTIONS).sort()).toEqual(
@@ -752,6 +768,34 @@ test("a name off the allowlist, a missing, extra, or invalid path parameter, or 
     ["createRun", IN_PROJECT, { ...RUN, text: "Fix the build" }],
     ["createRun", IN_PROJECT, { ...RUN, state: "running" }],
     ["createRun", IN_PROJECT, { ...RUN, idempotencyKey: MESSAGE_ID }],
+    // An agent creation (#294): a name only, of 1 to 64 characters of
+    // single-line text, and no host device, owner, or provider kind beside
+    // it.
+    ["createAgent", {}, { name: "Reviewer" }],
+    ["createAgent", IN_WORKSPACE, { name: "Reviewer" }],
+    [
+      "createAgent",
+      { projectId: PROJECT_ID.toUpperCase() },
+      { name: "Reviewer" },
+    ],
+    ["createAgent", { ...IN_PROJECT, agentId: AGENT_ID }, { name: "Reviewer" }],
+    ["createAgent", IN_PROJECT, undefined],
+    ["createAgent", IN_PROJECT, {}],
+    ["createAgent", IN_PROJECT, { name: "" }],
+    ["createAgent", IN_PROJECT, { name: "   " }],
+    ["createAgent", IN_PROJECT, { name: "x".repeat(65) }],
+    ["createAgent", IN_PROJECT, { name: "a\nb" }],
+    ["createAgent", IN_PROJECT, { name: "a\u202eb" }],
+    ["createAgent", IN_PROJECT, { name: 7 }],
+    [
+      "createAgent",
+      IN_PROJECT,
+      { name: "Reviewer", hostDeviceId: CONNECTION_ID },
+    ],
+    ["createAgent", IN_PROJECT, { name: "Reviewer", deviceId: CONNECTION_ID }],
+    ["createAgent", IN_PROJECT, { name: "Reviewer", ownerMemberId: MEMBER_ID }],
+    ["createAgent", IN_PROJECT, { name: "Reviewer", providerKind: "claude" }],
+    ["createAgent", IN_PROJECT, { name: "Reviewer", kind: "claude" }],
     // The answer of a run (#30): its text only, within the chat's rules,
     // and no author, run, or state beside it.
     ["postRunAnswer", IN_PROJECT, { body: "Done." }],
@@ -912,7 +956,9 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     repository_limit: "repository_limit",
     // A grant over a count limit (#75, #342), without a wait.
     grant_limit: "grant_limit",
-    // No write of the desktop creates an agent yet (#294).
+    // Only an agent creation shows the project's agent limits (#294); every
+    // other write, and a failure mapped without a write's name, answers
+    // them as `failed`.
     agent_limit: "failed",
     // A registration on a device at its limit (#32, #295), without a wait.
     provider_connection_limit: "provider_connection_limit",
@@ -945,6 +991,7 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     revokeGrant: GRANT_ROUTE_ERRORS.revokeGrant,
     ...PROVIDER_CONNECTION_ROUTE_ERRORS,
     createRun: RUN_ROUTE_ERRORS.createRun,
+    createAgent: AGENT_ROUTE_ERRORS.createAgent,
     postRunAnswer: RUN_ROUTE_ERRORS.postRunAnswer,
   };
   for (const name of Object.keys(WORKSPACE_ACTIONS)) {
@@ -973,8 +1020,9 @@ test("a run creation keeps the API's two run limits, and every other write answe
       const failure = { ok: false as const, reason: "refused" as const, code };
       const named = workspaceActionFailureOf(failure, name);
       if (
-        name === "createRun" &&
-        (code === "run_limit" || code === "run_daily_limit")
+        (name === "createRun" &&
+          (code === "run_limit" || code === "run_daily_limit")) ||
+        (name === "createAgent" && code === "agent_limit")
       ) {
         expect(named, `${name} ${code}`).toBe(code);
       } else {
@@ -1064,6 +1112,58 @@ test("run_daily_limit waits as long as the API's Retry-After, or the whole 24 ho
       }),
     ).toEqual({ ok: false, reason: "failed" });
   }
+});
+
+test("an agent creation keeps the API's agent limit without a wait, and every other write answers it as failed (#294)", () => {
+  expect(
+    workspaceActionFailedFor(
+      {
+        ok: false,
+        reason: "refused",
+        code: "agent_limit",
+        retryAfterSeconds: 120,
+      },
+      "createAgent",
+    ),
+  ).toEqual({ ok: false, reason: "agent_limit" });
+  // The account's limit of new agents in 24 hours waits.
+  expect(
+    workspaceActionFailedFor(
+      {
+        ok: false,
+        reason: "refused",
+        code: "rate_limited",
+        retryAfterSeconds: 3_600,
+      },
+      "createAgent",
+    ),
+  ).toEqual({ ok: false, reason: "rate_limited", retryAfterMs: 3_600_000 });
+  expect(
+    workspaceActionFailedFor(
+      { ok: false, reason: "refused", code: "agent_limit" },
+      "createRun",
+    ),
+  ).toEqual({ ok: false, reason: "failed" });
+  expect(
+    workspaceActionFailedFor({
+      ok: false,
+      reason: "refused",
+      code: "agent_limit",
+    }),
+  ).toEqual({ ok: false, reason: "failed" });
+  // The run's limits are not an agent creation's.
+  expect(
+    workspaceActionFailureOf(
+      { ok: false, reason: "refused", code: "run_limit" },
+      "createAgent",
+    ),
+  ).toBe("failed");
+  expect([...AGENT_CREATION_FAILURES].sort()).toEqual(
+    [...WORKSPACE_ACTION_FAILURES, "agent_limit"].sort(),
+  );
+  expect(Object.isFrozen(AGENT_CREATION_FAILURES)).toBe(true);
+  expect(WORKSPACE_ACTION_FAILURES).not.toContain("agent_limit");
+  expect(RUN_CREATION_FAILURES).not.toContain("agent_limit");
 });
 
 test("rate_limited waits as long as the API's Retry-After, or a fixed minute without one", () => {

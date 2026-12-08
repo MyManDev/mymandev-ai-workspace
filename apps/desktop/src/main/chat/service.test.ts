@@ -2,10 +2,12 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  type AgentId,
   ChatHistoryResponseSchema,
   decodeClientMessage,
   decodeServerMessage,
   LIMITS,
+  type ChatMessageAuthor,
   type ChatMessageSendEvent,
   type DeviceId,
   type EventId,
@@ -29,6 +31,7 @@ import type {
   SendOutcome,
   ServerMessage,
 } from "../connection/client.ts";
+import type { AgentActivityState } from "../agents/service.ts";
 import { MAX_BUFFERED_EVENTS } from "../workspace/resync.ts";
 import {
   RATE_LIMITED_RETRY_MS,
@@ -350,6 +353,8 @@ class Harness {
   readonly timers: Timer[] = [];
   readonly logs: string[] = [];
   readonly states: ChatState[] = [];
+  /** The agent activity that names the agents; none listed at first. */
+  agentState: AgentActivityState = agentActivity(null, null, []);
   readonly service: ChatService;
 
   constructor(status: AccountStatus = accountStatus()) {
@@ -419,6 +424,7 @@ class Harness {
       account,
       connection,
       workspaces: this.workspaces,
+      agents: { state: () => this.agentState },
       scheduleTimer: (callback, delayMs) => {
         const timer: Timer = {
           callback,
@@ -535,6 +541,32 @@ async function settle(): Promise<void> {
  * Signed in and connected, WS_A selected and subscribed, its gate live
  * when `live`, and PROJECT_1 open with the newest page of `seqs` loaded.
  */
+function agentActivity(
+  workspaceId: WorkspaceId | null,
+  projectId: ProjectId | null,
+  agents: readonly { readonly id: string; readonly name: string }[],
+): AgentActivityState {
+  return Object.freeze({
+    revision: 0,
+    status: projectId === null ? "no_project" : "ready",
+    workspaceId,
+    projectId,
+    agents: Object.freeze(
+      agents.map((agent) =>
+        Object.freeze({
+          id: agent.id as AgentId,
+          projectId: projectId ?? PROJECT_1,
+          name: agent.name,
+          ownerMemberId: MEMBER,
+          disabledAt: null,
+        }),
+      ),
+    ),
+    unfinishedRuns: Object.freeze([]),
+    finishedRuns: Object.freeze([]),
+  }) as AgentActivityState;
+}
+
 async function withChat(
   options: { readonly live?: boolean; readonly seqs?: readonly number[] } = {},
 ): Promise<Harness> {
@@ -1516,7 +1548,7 @@ test("a sign-in again on the same device while offline loads nothing until the n
   expect(h.reads).toHaveLength(1);
 });
 
-test("authorName gives the person's name, and a fixed text for an agent", async () => {
+test("authorName gives the person's name, and a fixed text for an agent that is not listed", async () => {
   const h = await withChat();
   expect(h.service.authorName({ kind: "member", memberId: MEMBER })).toBe(
     "Grace Member",
@@ -1535,6 +1567,58 @@ test("authorName gives the person's name, and a fixed text for an agent", async 
     expect(h.service.authorName(agentMessage.author)).toBe(UNKNOWN_AGENT_NAME);
   }
   expect(UNKNOWN_AGENT_NAME).toBe("Unknown agent");
+});
+
+test("authorName gives an agent's name from the agent activity of the chat's project only", async () => {
+  const h = await withChat();
+  const author: ChatMessageAuthor = {
+    kind: "agent",
+    agentId: AGENT_ID as AgentId,
+  };
+  const name = "<b>Reviewer</b> \u202eagent";
+  h.agentState = agentActivity(WS_A, PROJECT_1, [
+    { id: "0192f0a0-7b3c-7d4e-8f50-0000000000f2", name: "Other agent" },
+    { id: AGENT_ID, name },
+  ]);
+  // The name is the agent's own text, as it is; the renderer shows text.
+  expect(h.service.authorName(author)).toBe(name);
+  // Another project's or workspace's list never names it.
+  h.agentState = agentActivity(WS_A, PROJECT_2, [{ id: AGENT_ID, name }]);
+  expect(h.service.authorName(author)).toBe(UNKNOWN_AGENT_NAME);
+  h.agentState = agentActivity(WS_B, PROJECT_1, [{ id: AGENT_ID, name }]);
+  expect(h.service.authorName(author)).toBe(UNKNOWN_AGENT_NAME);
+  // An agent that the list does not hold keeps the fixed text.
+  h.agentState = agentActivity(WS_A, PROJECT_1, [
+    { id: "0192f0a0-7b3c-7d4e-8f50-0000000000f2", name: "Other agent" },
+  ]);
+  expect(h.service.authorName(author)).toBe(UNKNOWN_AGENT_NAME);
+  // Without an open project, no list names it.
+  h.agentState = agentActivity(WS_A, PROJECT_1, [{ id: AGENT_ID, name }]);
+  h.workspaces.change(WS_A, null);
+  expect(h.state.projectId).toBeNull();
+  expect(h.service.authorName(author)).toBe(UNKNOWN_AGENT_NAME);
+});
+
+test("authorName without an agent activity shows every agent as unknown", () => {
+  const service = createChatService({
+    account: {
+      status: () => accountStatus(),
+      onStatusChange: () => () => undefined,
+      readWorkspaceData: () => new Promise(() => undefined),
+    },
+    connection: {
+      status: () => ({ state: "offline", revision: 0 }) as ConnectionStatus,
+      onStatusChange: () => () => undefined,
+      onMessage: () => () => undefined,
+      sendAs: () => "not_connected",
+      identity: () => null,
+    },
+    workspaces: new FakeWorkspaces(),
+  });
+  expect(
+    service.authorName({ kind: "agent", agentId: AGENT_ID as AgentId }),
+  ).toBe(UNKNOWN_AGENT_NAME);
+  service.close();
 });
 
 test("a listener that throws is logged, and the others still get the state", async () => {

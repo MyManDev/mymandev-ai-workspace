@@ -51,8 +51,10 @@ import {
   ConnectionStatusSchema,
   COPY_WORKSPACE_ID_REFUSALS,
   CopyWorkspaceIdResultSchema,
+  CREATE_AGENT_REFUSALS,
   CREATE_PROJECT_REFUSALS,
   CREATE_WORKSPACE_REFUSALS,
+  CreateAgentResultSchema,
   CreateProjectResultSchema,
   CreateWorkspaceResultSchema,
   DEVICE_ACTION_FAILURES,
@@ -365,9 +367,10 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.setProviderModel &&
       channel !== INVOKE_CHANNELS.removeProviderKey &&
       channel !== INVOKE_CHANNELS.requestRun &&
-      channel !== INVOKE_CHANNELS.takeRunRequestOutcome,
+      channel !== INVOKE_CHANNELS.takeRunRequestOutcome &&
+      channel !== INVOKE_CHANNELS.createAgent,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 50);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 51);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [
@@ -3175,6 +3178,87 @@ test("a run request takes exactly a project ID, an agent ID, a provider connecti
   // One argument only.
   expect(args.safeParse([]).success).toBe(false);
   expect(args.safeParse([request, request]).success).toBe(false);
+});
+
+test("an agent creation takes exactly the project ID and a name of 1 to 64 characters, and nothing that names a device, an owner, or a provider (#294)", () => {
+  const { args } = INVOKE_CONTRACT[INVOKE_CHANNELS.createAgent];
+  expect(INVOKE_CHANNELS.createAgent).toBe("agents:create");
+  expect(args.parse([AGENT_PROJECT_ID, "Reviewer"])).toEqual([
+    AGENT_PROJECT_ID,
+    "Reviewer",
+  ]);
+  // Counted in code points, as the protocol counts them.
+  const longest = "\u{1F600}".repeat(AGENT_LIMITS.agentName);
+  expect(args.parse([AGENT_PROJECT_ID, longest])).toEqual([
+    AGENT_PROJECT_ID,
+    longest,
+  ]);
+  expect(AGENT_LIMITS.agentName).toBe(64);
+  for (const value of [
+    [],
+    [AGENT_PROJECT_ID],
+    ["Reviewer"],
+    [AGENT_PROJECT_ID, ""],
+    [AGENT_PROJECT_ID, "x".repeat(AGENT_LIMITS.agentName + 1)],
+    [AGENT_PROJECT_ID, 7],
+    [AGENT_PROJECT_ID, null],
+    [AGENT_PROJECT_ID, { name: "Reviewer" }],
+    [AGENT_PROJECT_ID.toUpperCase(), "Reviewer"],
+    ["project", "Reviewer"],
+    [{ projectId: AGENT_PROJECT_ID, name: "Reviewer" }],
+    // A third argument is refused, not dropped: no device, owner, or
+    // provider kind crosses.
+    [AGENT_PROJECT_ID, "Reviewer", "claude"],
+    [AGENT_PROJECT_ID, "Reviewer", { hostDeviceId: AGENT_DEVICE_ID }],
+    [AGENT_PROJECT_ID, "Reviewer", null],
+  ]) {
+    expect(args.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+});
+
+test("an agent creation result is ok with the agent's ID, refused with a fixed reason and a wait for a wait only, or unknown (#294)", () => {
+  const schema = CreateAgentResultSchema;
+  expect(Object.isFrozen(CREATE_AGENT_REFUSALS)).toBe(true);
+  const ok = { outcome: "ok", agentId: AGENT_ID };
+  expect(schema.parse(ok)).toEqual(ok);
+  // Nothing else of the agent crosses.
+  expect(
+    schema.parse({ ...ok, hostDeviceId: AGENT_DEVICE_ID, name: "Reviewer" }),
+  ).toEqual(ok);
+  expect(schema.parse({ outcome: "unknown", agentId: AGENT_ID })).toEqual({
+    outcome: "unknown",
+  });
+  for (const reason of CREATE_AGENT_REFUSALS) {
+    const wait = reason === "too_soon" || reason === "rate_limited";
+    const value = {
+      outcome: "refused",
+      reason,
+      retryAfterMs: wait ? 1_000 : null,
+    };
+    expect(schema.parse(value), reason).toEqual(value);
+    expect(
+      schema.safeParse({ ...value, retryAfterMs: wait ? null : 1_000 }).success,
+      reason,
+    ).toBe(false);
+  }
+  for (const value of [
+    { outcome: "refused", reason: "teapot", retryAfterMs: null },
+    { outcome: "refused", reason: "run_limit", retryAfterMs: null },
+    { outcome: "ok" },
+    { outcome: "ok", agentId: "agent" },
+    { outcome: "created", agentId: AGENT_ID },
+  ]) {
+    expect(schema.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+  // Every refusal of the server's agent creation is one of them.
+  for (const reason of [
+    "not_found",
+    "conflict",
+    "agent_limit",
+    "rate_limited",
+  ]) {
+    expect(CREATE_AGENT_REFUSALS).toContain(reason);
+  }
 });
 
 test("a run request result is ok with the run's ID, refused with a fixed reason and a wait for a wait only, or unknown (#35)", () => {
