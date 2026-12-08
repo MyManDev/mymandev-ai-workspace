@@ -3,7 +3,11 @@ import {
   type Capability,
   type RepositoryId,
 } from "@mymandev/protocol";
-import { type GrantRecord, GrantRecordSchema } from "@mymandev/permissions";
+import {
+  type GrantRecord,
+  GrantRecordSchema,
+  MUTATING_CAPABILITIES,
+} from "@mymandev/permissions";
 import { expect, test } from "vitest";
 import * as z from "zod";
 import type { RunActionCheck } from "../agents/run-executor.ts";
@@ -29,6 +33,7 @@ import {
 } from "./tool-dispatcher.ts";
 import {
   MAX_RECORDED_COMMAND_BYTES,
+  MUTATING_SUBJECT_KINDS,
   type ToolActionRecord,
   type ToolActionSubjectKind,
 } from "../permissions/tool-action-record.ts";
@@ -711,10 +716,71 @@ test("the registry refuses a malformed name, a name given twice, and a capabilit
   }
   const registry = createToolRegistry([
     probeTool("probe").tool,
-    probeTool("other", "repo.write").tool,
+    actionProbe("other", "path").tool,
   ]);
   expect(registry.names()).toEqual(["probe", "other"]);
   expect(Object.isFrozen(registry)).toBe(true);
+});
+
+test("the registry refuses a tool of a mutating capability that declares no subject: a write or a shell tool cannot be added without a record before its action", () => {
+  for (const capability of [
+    "repo.write",
+    "git.commit",
+    "git.push",
+    "terminal.execute",
+  ] as const) {
+    expect(
+      () => createToolRegistry([probeTool("probe", capability).tool]),
+      capability,
+    ).toThrow("declares no subject");
+    expect(MUTATING_CAPABILITIES.has(capability), capability).toBe(true);
+  }
+  // The rule is of the mutating capabilities only: a read tool declares no
+  // subject and is held.
+  expect(MUTATING_CAPABILITIES.has("repo.read")).toBe(false);
+  expect(createToolRegistry([probeTool("probe").tool]).names()).toEqual([
+    "probe",
+  ]);
+});
+
+test("the registry refuses a subject whose kind does not fit the capability: a shell names a command, and a write, a commit, and a push a path", () => {
+  const unfit = [
+    ["repo.write", "command"],
+    ["git.commit", "command"],
+    ["git.push", "command"],
+    ["terminal.execute", "path"],
+  ] as const;
+  for (const [capability, kind] of unfit) {
+    expect(
+      () =>
+        createToolRegistry([actionProbe("probe", kind, { capability }).tool]),
+      `${capability} ${kind}`,
+    ).toThrow("does not fit its capability");
+  }
+  for (const [capability, kind] of [
+    ["repo.write", "path"],
+    ["git.commit", "path"],
+    ["git.push", "path"],
+    ["terminal.execute", "command"],
+  ] as const) {
+    expect(
+      createToolRegistry([
+        actionProbe("probe", kind, { capability }).tool,
+      ]).names(),
+      `${capability} ${kind}`,
+    ).toEqual(["probe"]);
+  }
+  // A commit and a push name a path: the part of the working tree that the
+  // action covers.
+  expect(MUTATING_SUBJECT_KINDS).toEqual({
+    "repo.write": "path",
+    "git.commit": "path",
+    "git.push": "path",
+    "terminal.execute": "command",
+  });
+  expect(Object.keys(MUTATING_SUBJECT_KINDS).sort()).toEqual(
+    [...MUTATING_CAPABILITIES].sort(),
+  );
 });
 
 // Through the real enforcement point.
@@ -841,7 +907,7 @@ test("no capability is inferred from another: every other grant on the repositor
 
 test("each tool is checked for its own capability only: a grant of repo.read allows a read tool and not a tool that needs repo.write", async () => {
   const read = probeTool("reader");
-  const write = probeTool("writer", "repo.write");
+  const write = actionProbe("writer", "path");
   const harness = realSetup([grant("repo.read")], [read.tool, write.tool]);
   expect(
     (await harness.dispatcher.call(harness.context, "reader", { value: "x" }))
@@ -913,9 +979,11 @@ test("an allowed call writes exactly one record, with the tool, its capability, 
   expect(text).not.toContain("secret-web");
 });
 
-test("the record is of the request that was checked, and the clock is read for it", async () => {
+test("the record is of the request that was checked, and the clock is read once for each record", async () => {
   let reads = 0;
-  const probe = probeTool("probe", "repo.write");
+  // A write tool, which declares a subject: its action is recorded before
+  // it runs, and its call after it.
+  const probe = actionProbe("probe", "path");
   const harness = setup([probe.tool], {
     decide: allowRepo("repo.write"),
     now: () => {
@@ -923,14 +991,18 @@ test("the record is of the request that was checked, and the clock is read for i
       return new Date(NOW + 5_000);
     },
   });
-  await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+  await harness.dispatcher.call(harness.context, "probe", {
+    value: "src/a.ts",
+  });
   expect(harness.records).toEqual([
+    actionRecord({ tool: "probe", at: new Date(NOW + 5_000).toISOString() }),
     callRecord({
       capability: "repo.write",
+      path: null,
       at: new Date(NOW + 5_000).toISOString(),
     }),
   ]);
-  expect(reads).toBe(1);
+  expect(reads).toBe(2);
 });
 
 test("every answer of an allowed call is recorded once, with its result code", async () => {
@@ -1424,8 +1496,10 @@ test("a path subject is recorded whole, however many bytes it takes: only a comm
 test("a subject that may not be recorded refuses the call: nothing runs and nothing is recorded", async () => {
   const char = (code: number) => String.fromCharCode(code);
   for (const kind of ["path", "command"] as const) {
-    const probe = actionProbe(`probe_${kind}`, kind);
-    const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
+    // The kind a tool declares fits its capability (MUTATING_SUBJECT_KINDS).
+    const capability = kind === "path" ? "repo.write" : "terminal.execute";
+    const probe = actionProbe(`probe_${kind}`, kind, { capability });
+    const harness = setup([probe.tool], { decide: allowRepo(capability) });
     for (const value of [
       `src/a${char(0xd800)}.ts`,
       `src/${char(0x202e)}gpj.exe`,

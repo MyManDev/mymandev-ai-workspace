@@ -37,7 +37,12 @@
 // declares what its action acts on (`recordSubject` of `defineTool`): the
 // path relative to the repository for a path tool, or the command's text for
 // a shell tool, of which the record holds the first
-// `MAX_RECORDED_COMMAND_BYTES`. Once the call is allowed and its input
+// `MAX_RECORDED_COMMAND_BYTES`. The registry holds every tool of a mutating
+// capability (`MUTATING_CAPABILITIES`: `repo.write`, `git.commit`,
+// `git.push`, and `terminal.execute`) to declaring one, with the kind that
+// `MUTATING_SUBJECT_KINDS` gives for its capability, so that a write or a
+// shell tool cannot be added without a record before its action. Once the
+// call is allowed and its input
 // parsed, and before the repository's folder resolves or the tool runs, one
 // `tool_action_started` record goes to the same recorder, which flushes it
 // (`ToolActionRecord`, in `permissions/tool-action-record.ts`). A record that
@@ -56,7 +61,11 @@
 // or an error of the file system. An answer never holds the repository's
 // folder.
 import type { Capability, RepositoryId } from "@mymandev/protocol";
-import { CAPABILITY_SCOPE } from "@mymandev/permissions";
+import {
+  CAPABILITY_SCOPE,
+  MUTATING_CAPABILITIES,
+  type MutatingCapability,
+} from "@mymandev/permissions";
 import type * as z from "zod";
 import type { RunExecution } from "../agents/run-executor.ts";
 import type {
@@ -65,6 +74,7 @@ import type {
   EnforcementRecorder,
 } from "../permissions/enforcement.ts";
 import {
+  MUTATING_SUBJECT_KINDS,
   recordableSubject,
   type ToolActionRecord,
   type ToolActionSubjectKind,
@@ -225,7 +235,10 @@ export interface ToolDefinition<Input> {
    * text from a parsed input. A tool that declares it is recorded as an
    * action about to happen before it runs, and refused (`record_failed`)
    * when that record is not taken; a tool without it, such as a read tool,
-   * is never recorded before it runs.
+   * is never recorded before it runs. A tool of a mutating capability must
+   * declare it, with the kind of `MUTATING_SUBJECT_KINDS`: the registry
+   * throws for such a tool without a subject, and for a kind that does not
+   * fit its capability.
    *
    * `of` gives the path relative to the repository, as it passed
    * `parseRepositoryPath`, for the kind `path`, and the command's text for
@@ -318,9 +331,29 @@ export interface ToolRegistry {
 }
 
 /**
+ * Whether the capability's actions change the device
+ * (`MUTATING_CAPABILITIES`), narrowed so that `MUTATING_SUBJECT_KINDS`
+ * holds the kind of subject that such a tool declares.
+ */
+function mutates(capability: Capability): capability is MutatingCapability {
+  return MUTATING_CAPABILITIES.has(capability);
+}
+
+/**
  * Creates the registry. It throws for a name outside `TOOL_NAME_PATTERN`,
- * a name given twice, and a capability that is not scoped to a repository,
- * so that a wrong tool never starts.
+ * a name given twice, a capability that is not scoped to a repository, a
+ * tool of a mutating capability that declares no subject, and a subject
+ * whose kind does not fit the tool's capability, so that a wrong tool never
+ * starts.
+ *
+ * A tool of a mutating capability (`MUTATING_CAPABILITIES`: `repo.write`,
+ * `git.commit`, `git.push`, and `terminal.execute`) acts on the device, so
+ * it must declare what its action acts on, and with the kind that
+ * `MUTATING_SUBJECT_KINDS` gives for its capability: `command` for
+ * `terminal.execute`, and `path` for `repo.write`, `git.commit`, and
+ * `git.push`. A commit and a push name the part of the working tree that
+ * the action covers, `.` for the whole repository. Without this rule a
+ * write or a shell tool could be added with no record before its action.
  */
 export function createToolRegistry(tools: readonly Tool[]): ToolRegistry {
   const held = new Map<string, Tool>();
@@ -336,6 +369,15 @@ export function createToolRegistry(tools: readonly Tool[]): ToolRegistry {
       CAPABILITY_SCOPE[tool.capability] !== "repository"
     ) {
       throw new Error("A tool's capability is not scoped to a repository");
+    }
+    if (mutates(tool.capability)) {
+      const kind = MUTATING_SUBJECT_KINDS[tool.capability];
+      if (tool.subject === null) {
+        throw new Error("A tool of a mutating capability declares no subject");
+      }
+      if (tool.subject !== kind) {
+        throw new Error("A tool's subject kind does not fit its capability");
+      }
     }
     held.set(tool.name, tool);
   }

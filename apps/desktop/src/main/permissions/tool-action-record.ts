@@ -21,6 +21,7 @@ import type {
   RepositoryId,
   RunId,
 } from "@mymandev/protocol";
+import type { MutatingCapability } from "@mymandev/permissions";
 import { isRecordablePathText } from "./tool-call-record.ts";
 
 /**
@@ -43,6 +44,32 @@ export const TOOL_ACTION_SUBJECT_KINDS = Object.freeze([
   "command",
 ] as const);
 export type ToolActionSubjectKind = (typeof TOOL_ACTION_SUBJECT_KINDS)[number];
+
+/**
+ * The subject kind that a tool of each mutating capability declares
+ * (`CAPABILITY_MUTATES` and `MUTATING_CAPABILITIES` of
+ * `@mymandev/permissions`), which the tool registry holds every such tool
+ * to (`createToolRegistry` in `tools/tool-dispatcher.ts`): a shell names a
+ * command, and a write, a commit, and a push name a path. The table is
+ * total over the mutating capabilities, so a capability that becomes
+ * mutating does not compile until its kind is chosen.
+ *
+ * A commit and a push name no command and no file of their own, and
+ * `TOOL_ACTION_SUBJECT_KINDS` has no value that fits them. They declare
+ * `path` all the same, and the path is the part of the working tree that
+ * the action covers, `.` for the whole repository, as a tool call's path
+ * names the repository's top-level folder (`tool-call-record.ts`). A kind
+ * of their own was the other choice: its subject would say nothing that
+ * the record's `repositoryId` does not already say, and every reader would
+ * have to learn a value whose text is empty of information, so the one
+ * rule for every action on files is kept instead.
+ */
+export const MUTATING_SUBJECT_KINDS = Object.freeze({
+  "repo.write": "path",
+  "git.commit": "path",
+  "git.push": "path",
+  "terminal.execute": "command",
+} as const satisfies Record<MutatingCapability, ToolActionSubjectKind>);
 
 /**
  * The most of a command's text that a record holds: its first 1 KiB,
