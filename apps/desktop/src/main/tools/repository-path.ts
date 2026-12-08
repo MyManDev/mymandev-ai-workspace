@@ -15,7 +15,23 @@
 //
 // The read tools (`read-tools.ts`) then resolve the real path and refuse
 // anything that leaves the repository's real root or reaches it through a
-// link; this module never decides that alone.
+// link; this module never decides that alone. Each rule here compares one
+// exact lower-cased segment, so a name that the file system resolves to the
+// same entry by another spelling passes it: a Windows 8.3 short name
+// (`GIT~1`, `ENV~1`) and, on an HFS+ volume, macOS's full case folding
+// (`.ſſh`). Those are caught by the identity check of the real path
+// (`alias`) in `read-tools.ts`, not here. A write slice cannot lean on that
+// check as it stands, because a file that does not exist yet has no real
+// path: it has to canonicalise the deepest existing ancestor and run
+// `segmentRefusal`, and its own deny list, again over the segments of that
+// real path, or `GIT~1/hooks/pre-commit` would be a writable `.git`. That
+// deny list is the write slice's own work, not these rules (Project Manager
+// decision of 2026-12-08): the write tools refuse a path that executes code
+// (`.git/**`, `.githooks/**`, `.husky/**`, `.vscode/tasks.json`,
+// `.vscode/launch.json`, `.devcontainer/**`, `.github/workflows/**`,
+// `.github/actions/**`, a `package.json`'s script fields, and `.npmrc`), so
+// that `repo.write` cannot stand in for `terminal.execute`. These read
+// tools leave those paths readable.
 
 /**
  * Why a path is refused, a closed list. The lexical reasons come from
@@ -158,19 +174,36 @@ function refused(reason: RepositoryPathRefusal): RepositoryPathParse {
  *
  * - `names`: the whole name, a credential file of a tool (`.npmrc`,
  *   `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`, `.git-credentials`,
- *   `.pypirc`, `.dockercfg`, `credentials`, `credentials.json`), and the
- *   folders of the user's own keys and credentials, which a repository may
- *   hold a copy of (`.aws`, `.ssh`, `.gnupg`). `.git-credentials` is named
- *   here, not caught by the `.git` rule, which matches `.git` exactly.
+ *   `.pypirc`, `.dockercfg`, `credentials`), and the folders of a tool's
+ *   own keys and credentials, which a repository may hold a copy of
+ *   (`.aws`, `.ssh`, `.gnupg`, `.docker`, `.kube`, `.cargo`, `.m2`,
+ *   `.gem`, `.azure`). `.git-credentials` is named here, not caught by the
+ *   `.git` rule, which matches `.git` exactly. The folders carry the file
+ *   that each tool writes today, where the legacy name above no longer
+ *   holds the credential: `.docker/config.json` (the registry logins in
+ *   `auths.<registry>.auth`, which replaced `.dockercfg`), `.kube/config`
+ *   (a client key or a token), `.cargo/credentials.toml` (the registry
+ *   token), `.m2/settings.xml`, `.gem/credentials`, and `.azure` (the
+ *   access tokens of the Azure CLI).
  * - `extensions`: the name ends with this, a private key, a certificate
- *   bundle with its key, a key store, or a password database. `.cer` and
- *   `.crt`, which hold a certificate without its key, are not refused.
+ *   bundle with its key, a key store, a password database, or a Terraform
+ *   state (`.tfstate` and `.tfstate.backup`, which keep a provider's
+ *   password in clear text; the backup needs its own ending, since it does
+ *   not end with `.tfstate`). `.cer` and `.crt`, which hold a certificate
+ *   without its key, are not refused.
  * - `prefixes`: the name starts with this: the usual names of an SSH key.
  *   The public key (`id_rsa.pub`) is refused with it, which keeps the rule
  *   one comparison and costs nothing an agent needs.
- * - `environmentFile`: `.env` itself and every `.env.*` is secret, except
- *   exactly these names, the examples that a repository publishes on
- *   purpose.
+ * - `stems`: the name is this with any extension, since the name, not the
+ *   format, says what the file holds: `credentials.json`,
+ *   `credentials.toml`, `credentials.yml`, and the like are all refused.
+ *   `credentials` with no extension is in `names`.
+ * - `environmentFile`: `.env` itself and every name that starts with
+ *   `.env` is secret, except exactly these names, the examples that a
+ *   repository publishes on purpose. The class is `.env*`, not `.env.*`:
+ *   `.envrc`, which direnv reads to export secrets into a shell, and names
+ *   such as `.env-production` and `.env_local` hold the same thing as
+ *   `.env.production`.
  */
 export const SECRET_PATH_RULES = Object.freeze({
   names: Object.freeze([
@@ -183,10 +216,15 @@ export const SECRET_PATH_RULES = Object.freeze({
     ".pypirc",
     ".dockercfg",
     "credentials",
-    "credentials.json",
     ".aws",
     ".ssh",
     ".gnupg",
+    ".docker",
+    ".kube",
+    ".cargo",
+    ".m2",
+    ".gem",
+    ".azure",
   ] as const),
   extensions: Object.freeze([
     ".pem",
@@ -198,6 +236,8 @@ export const SECRET_PATH_RULES = Object.freeze({
     ".jks",
     ".ppk",
     ".kdbx",
+    ".tfstate",
+    ".tfstate.backup",
   ] as const),
   prefixes: Object.freeze([
     "id_rsa",
@@ -205,6 +245,7 @@ export const SECRET_PATH_RULES = Object.freeze({
     "id_ecdsa",
     "id_ed25519",
   ] as const),
+  stems: Object.freeze(["credentials"] as const),
   environmentFile: Object.freeze({
     name: ".env",
     allowed: Object.freeze([".env.example", ".env.sample"] as const),
@@ -214,7 +255,8 @@ export const SECRET_PATH_RULES = Object.freeze({
 /** Whether one segment names a secret file or a folder of secrets. */
 function isSecretSegment(segment: string): boolean {
   const name = segment.toLowerCase();
-  const { names, extensions, prefixes, environmentFile } = SECRET_PATH_RULES;
+  const { names, extensions, prefixes, stems, environmentFile } =
+    SECRET_PATH_RULES;
   if (names.includes(name as (typeof names)[number])) {
     return true;
   }
@@ -224,9 +266,11 @@ function isSecretSegment(segment: string): boolean {
   if (prefixes.some((prefix) => name.startsWith(prefix))) {
     return true;
   }
+  if (stems.some((stem) => name.startsWith(`${stem}.`))) {
+    return true;
+  }
   return (
-    (name === environmentFile.name ||
-      name.startsWith(`${environmentFile.name}.`)) &&
+    name.startsWith(environmentFile.name) &&
     !environmentFile.allowed.includes(
       name as (typeof environmentFile.allowed)[number],
     )

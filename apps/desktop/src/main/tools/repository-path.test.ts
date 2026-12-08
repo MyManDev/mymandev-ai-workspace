@@ -33,9 +33,16 @@ test("relative POSIX paths are accepted with their segments, and . is the root",
     [".env.sample", [".env.sample"]],
     ["docs/.ENV.EXAMPLE", ["docs", ".ENV.EXAMPLE"]],
     ["environment.ts", ["environment.ts"]],
+    // The environment class needs the leading dot of `.env`.
+    ["envrc", ["envrc"]],
+    ["src/envs/production.ts", ["src", "envs", "production.ts"]],
     ["keys.ts", ["keys.ts"]],
     ["src/identity.ts", ["src", "identity.ts"]],
-    ["credentials.md", ["credentials.md"]],
+    ["terraform.tf", ["terraform.tf"]],
+    ["state.json", ["state.json"]],
+    // `credentials` is refused with an extension, not as a prefix.
+    ["credentials-store.ts", ["credentials-store.ts"]],
+    ["src/credentialsStore.ts", ["src", "credentialsStore.ts"]],
     // A certificate without its key is not a secret.
     ["certs/server.crt", ["certs", "server.crt"]],
     ["certs/server.cer", ["certs", "server.cer"]],
@@ -119,6 +126,13 @@ const REFUSED: readonly (readonly [unknown, RepositoryPathRefusal])[] = [
   [".env.local", "secret_path"],
   ["apps/api/.env.production", "secret_path"],
   [".env.example.local", "secret_path"],
+  // The class is `.env*`, not `.env.*`: a name that starts with `.env` and
+  // holds no dot after it is secret too.
+  [".envrc", "secret_path"],
+  [".ENVRC", "secret_path"],
+  ["apps/api/.envrc", "secret_path"],
+  [".env-production", "secret_path"],
+  [".env_local", "secret_path"],
   ["server.pem", "secret_path"],
   ["certs/private.KEY", "secret_path"],
   ["bundle.p12", "secret_path"],
@@ -142,13 +156,34 @@ const REFUSED: readonly (readonly [unknown, RepositoryPathRefusal])[] = [
   [".pgpass", "secret_path"],
   [".htpasswd", "secret_path"],
   ["credentials", "secret_path"],
+  // `credentials` with any extension, not only `.json`.
   ["credentials.json", "secret_path"],
+  ["credentials.toml", "secret_path"],
+  ["credentials.yml", "secret_path"],
+  ["credentials.md", "secret_path"],
+  ["src/credentials.JSON", "secret_path"],
+  // A Terraform state keeps a provider's password in clear text; the
+  // backup does not end with `.tfstate`, so it has its own ending.
+  ["terraform.tfstate", "secret_path"],
+  ["terraform.tfstate.backup", "secret_path"],
+  ["infra/prod.TFSTATE", "secret_path"],
   // A folder of secrets refuses everything under it, at any depth.
   [".aws", "secret_path"],
   [".aws/credentials", "secret_path"],
   ["home/.ssh/known_hosts", "secret_path"],
   [".SSH/config", "secret_path"],
   [".gnupg/pubring.kbx", "secret_path"],
+  // The folder that each tool writes its credential into today.
+  [".docker/config.json", "secret_path"],
+  [".DOCKER/config.json", "secret_path"],
+  [".kube/config", "secret_path"],
+  [".cargo/credentials.toml", "secret_path"],
+  [".cargo/config.toml", "secret_path"],
+  [".m2/settings.xml", "secret_path"],
+  [".gem/credentials", "secret_path"],
+  [".gem/specs.yml", "secret_path"],
+  [".azure/accessTokens.json", "secret_path"],
+  ["tools/.kube/config", "secret_path"],
 ];
 
 test("every refused form answers its own reason", () => {
@@ -192,9 +227,14 @@ test("segmentRefusal decides the names that a listing shows by the same rules", 
   expect(segmentRefusal("index.ts")).toBeNull();
   expect(segmentRefusal(".git")).toBe("git");
   expect(segmentRefusal(".env")).toBe("secret_path");
+  expect(segmentRefusal(".envrc")).toBe("secret_path");
   expect(segmentRefusal(".ssh")).toBe("secret_path");
+  expect(segmentRefusal(".docker")).toBe("secret_path");
+  expect(segmentRefusal("credentials.toml")).toBe("secret_path");
+  expect(segmentRefusal("terraform.tfstate")).toBe("secret_path");
   expect(segmentRefusal(".gitignore")).toBeNull();
   expect(segmentRefusal(".env.example")).toBeNull();
+  expect(segmentRefusal("envrc")).toBeNull();
   expect(segmentRefusal("nul")).toBe("device_name");
   expect(segmentRefusal("a:b")).toBe("stream");
   expect(segmentRefusal("a\\b")).toBe("backslash");
@@ -204,13 +244,17 @@ test("segmentRefusal decides the names that a listing shows by the same rules", 
 });
 
 test("every entry of the secret list refuses its name, at the top level and at depth", () => {
-  const { names, extensions, prefixes, environmentFile } = SECRET_PATH_RULES;
+  const { names, extensions, prefixes, stems, environmentFile } =
+    SECRET_PATH_RULES;
   const secrets = [
     ...names,
     ...extensions.map((extension) => `secret${extension}`),
     ...prefixes.map((prefix) => `${prefix}`),
+    ...stems.map((stem) => `${stem}.json`),
+    ...stems.map((stem) => `${stem}.toml`),
     environmentFile.name,
     `${environmentFile.name}.local`,
+    `${environmentFile.name}rc`,
   ];
   for (const name of secrets) {
     expect(segmentRefusal(name), name).toBe("secret_path");
@@ -238,6 +282,7 @@ test("the secret list is frozen in every part", () => {
     SECRET_PATH_RULES.names,
     SECRET_PATH_RULES.extensions,
     SECRET_PATH_RULES.prefixes,
+    SECRET_PATH_RULES.stems,
     SECRET_PATH_RULES.environmentFile,
     SECRET_PATH_RULES.environmentFile.allowed,
   ]) {
@@ -248,6 +293,7 @@ test("the secret list is frozen in every part", () => {
     ...SECRET_PATH_RULES.names,
     ...SECRET_PATH_RULES.extensions,
     ...SECRET_PATH_RULES.prefixes,
+    ...SECRET_PATH_RULES.stems,
     SECRET_PATH_RULES.environmentFile.name,
     ...SECRET_PATH_RULES.environmentFile.allowed,
   ]) {
