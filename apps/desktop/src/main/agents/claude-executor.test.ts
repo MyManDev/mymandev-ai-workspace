@@ -1168,6 +1168,65 @@ test("the next request's estimate is scaled by the previous request's reported i
   expect(short.requests[1]).not.toEqual(whole);
 });
 
+test("the scale of the estimate is the highest ratio of the run: a request whose input counts as its bytes give, after a denser one, does not lower it", async () => {
+  const listing = answer(
+    [toolUse("toolu_1", "list_directory", { path: "src" })],
+    "tool_use",
+    { input_tokens: 0, output_tokens: 0 },
+  );
+  const reading = answer(
+    [toolUse("toolu_2", "read_file", { path: "src/main.ts" })],
+    "tool_use",
+    { input_tokens: 0, output_tokens: 0 },
+  );
+  const roomy = harness({
+    limits: { maxOutputTokens: 100 },
+    reply: (index) => (index === 0 ? listing : index === 1 ? reading : FINAL),
+  });
+  await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
+  const [first, second, third] = roomy.requests;
+  assert(first !== undefined && second !== undefined && third !== undefined);
+  const firstInput = estimateRequestTokens(first) - 100;
+  const secondInput = estimateRequestTokens(second) - 100;
+  // The first request counts twice the tokens that its bytes give, as CJK
+  // text does; the second exactly as many, as ASCII does.
+  const dense = {
+    ...listing,
+    usage: {
+      input_tokens: 2 * firstInput,
+      output_tokens: 0,
+    } as Anthropic.Usage,
+  };
+  const plain = {
+    ...reading,
+    usage: { input_tokens: secondInput, output_tokens: 0 } as Anthropic.Usage,
+  };
+  const reply = (index: number) =>
+    index === 0 ? dense : index === 1 ? plain : FINAL;
+  const used = 2 * firstInput + secondInput;
+  const unscaled = estimateRequestTokens(third);
+  const scaled = estimateRequestTokens(third, 2);
+  expect(scaled).toBeGreaterThan(unscaled);
+
+  // Room for the third request as its bytes estimate it, but not as the
+  // first request's ratio scales it: it does not go as it is.
+  const tight = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + unscaled },
+    reply,
+  });
+  await tight.start();
+  expect(tight.requests[1]).toEqual(second);
+  expect(tight.requests[2]).not.toEqual(third);
+
+  // Room for the scaled estimate: the third request goes as it is.
+  const room = harness({
+    limits: { maxOutputTokens: 100, maxRunTokens: used + scaled },
+    reply,
+  });
+  await expect(room.start()).resolves.toEqual({ outcome: "completed" });
+  expect(room.requests[2]).toEqual(third);
+});
+
 test("the results of one answer go back with at most maxToolResultBytesPerTurn bytes of content; every later call is refused with tool_output_limit", async () => {
   const fileResult = (path: string) =>
     JSON.stringify({
@@ -1562,6 +1621,29 @@ test("an abort during a tool call starts no other tool and no request", async ()
     reason: "aborted",
   });
   expect(h.toolRuns).toHaveLength(1);
+  expect(h.requests).toHaveLength(1);
+  expect(h.posts).toEqual([]);
+});
+
+test("an abort after the final answer arrived and before it is posted posts nothing", async () => {
+  const h = harness({
+    reply: () => {
+      // The answer's stop reason is read after the request's own check of
+      // the abort, while the final answer is taken: the run is aborted then.
+      const final = { ...FINAL };
+      Object.defineProperty(final, "stop_reason", {
+        get: () => {
+          h.controller.abort();
+          return "end_turn";
+        },
+      });
+      return final;
+    },
+  });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
   expect(h.requests).toHaveLength(1);
   expect(h.posts).toEqual([]);
 });
