@@ -58,10 +58,12 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
     "This project's repositories cannot be read now. A run without a repository can still be requested.",
   /**
    * Requesting a run does not start it, and nothing here says that it
-   * will run: until this device can carry out runs of a provider (#30,
-   * #31), the host device fails the run with a reason.
+   * will run. The note names no provider: this device carries out a run
+   * of a Claude connection (#30) and fails one of a Codex connection
+   * with `no_executor` until #31, and a run can fail for other reasons
+   * too, so it says what a failure looks like instead.
    */
-  note: "Requesting a run does not start it. The run waits in the queue until this device picks it up, and a run that this device cannot carry out, for example because it does not support the AI provider yet, fails with a reason in the agent activity.",
+  note: "Requesting a run does not start it. The run waits in the queue until this device picks it up, and a run that this device cannot carry out fails with a reason in the agent activity, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.",
   continue: "Continue",
   cancel: "Cancel",
   confirmTitle: "Confirm the run request",

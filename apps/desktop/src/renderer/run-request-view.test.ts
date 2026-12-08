@@ -906,6 +906,14 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
     expect(text).not.toMatch(/\bwill (run|start|execute)\b/i);
   }
   expect(RUN_REQUEST_MESSAGES.note).toContain("does not start it");
+  // The note names no AI provider and calls none unsupported: a run of a
+  // Claude connection does run on this device (#30), while one of a Codex
+  // connection fails with its own reason until #31.
+  expect(RUN_REQUEST_MESSAGES.note).not.toMatch(/\b(Claude|Codex)\b/u);
+  expect(RUN_REQUEST_MESSAGES.note).not.toContain("does not support");
+  expect(RUN_REQUEST_MESSAGES.note).toContain(
+    "cannot carry out fails with a reason in the agent activity",
+  );
   expect(Object.keys(RUN_REFUSAL_MESSAGES).sort()).toEqual(
     [...RUN_REQUEST_REFUSALS].sort(),
   );

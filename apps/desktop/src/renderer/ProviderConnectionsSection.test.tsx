@@ -10,6 +10,7 @@ import { AccountScreen } from "./AccountScreen.tsx";
 import { deviceTimeFormat } from "./device-view.ts";
 import {
   PROVIDER_CONNECTION_MESSAGE_ID,
+  PROVIDER_CONNECTION_STATUS_HINT_ID,
   PROVIDER_CONNECTIONS_TITLE_ID,
   PROVIDER_KEY_INPUT_ID,
   PROVIDER_MODEL_INPUT_ID,
@@ -225,6 +226,30 @@ test("the section lists each connection's label as text, its provider, when it w
   expect(html).toContain(
     `<p class="account-message" id="${PROVIDER_CONNECTION_MESSAGE_ID}" role="status"></p>`,
   );
+});
+
+test('one hint above the list describes every status, so that "Ready" is not read as a provider that accepted the key', () => {
+  const html = renderToString(content(known()));
+  expect(html).toContain(
+    `<p class="account-message" id="${PROVIDER_CONNECTION_STATUS_HINT_ID}">`,
+  );
+  // One hint for the whole list, and every status is described by it.
+  expect(
+    html.split(`<dd aria-describedby="${PROVIDER_CONNECTION_STATUS_HINT_ID}">`),
+  ).toHaveLength(3);
+  expect(html.split(`id="${PROVIDER_CONNECTION_STATUS_HINT_ID}"`)).toHaveLength(
+    2,
+  );
+  const hint = PROVIDER_CONNECTION_MESSAGES.statusHint;
+  expect(hint).toContain("Ready");
+  expect(hint).toContain("never that the provider accepts it");
+  expect(html).toContain("never that the provider accepts it");
+  // No status, no hint.
+  expect(
+    renderToString(
+      content(known({ revision: 1, status: "ready", connections: [] })),
+    ),
+  ).not.toContain(PROVIDER_CONNECTION_STATUS_HINT_ID);
 });
 
 test("each state has its own status sentence, and the form shows only while a device is signed in", () => {

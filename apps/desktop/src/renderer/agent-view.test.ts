@@ -499,6 +499,24 @@ test("every code of the host device has a sentence that says what to do", () => 
   }
 });
 
+test("the two checks of the use of a provider connection have sentences that a person can tell apart", () => {
+  const denied = RUN_HOST_MESSAGES.provider_use_denied ?? "";
+  const refused = RUN_HOST_MESSAGES.provider_use_refused ?? "";
+  expect(denied).not.toBe(refused);
+  // The supervisor's check before the start: the run never started.
+  expect(denied).toContain("before the run started");
+  expect(denied).not.toContain("during the run");
+  // The executor's check before each request: the permission went away or
+  // changed while the run was working.
+  expect(refused).toContain("during the run");
+  expect(refused).toContain("revoked, expired, or changed");
+  expect(refused).not.toContain("before the run started");
+  // Both say where the permission is granted again.
+  for (const text of [denied, refused]) {
+    expect(text).toContain("Permissions screen");
+  }
+});
+
 test("the note about older runs in progress counts them, with the digits grouped in the locale", () => {
   const english = new Intl.NumberFormat("en-US");
 

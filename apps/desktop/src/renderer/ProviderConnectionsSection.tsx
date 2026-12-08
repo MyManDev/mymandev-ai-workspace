@@ -37,6 +37,10 @@ export const PROVIDER_KEY_INPUT_ID = "provider-key-input";
 /** The ID of the model select of the open key form or model form. */
 export const PROVIDER_MODEL_INPUT_ID = "provider-model-input";
 
+/** The ID of the hint that describes every connection's status. */
+export const PROVIDER_CONNECTION_STATUS_HINT_ID =
+  "provider-connection-status-hint";
+
 /** What the section needs to offer its actions. */
 export interface ProviderConnectionHandlers {
   readonly onKind: (kind: string) => void;
@@ -76,7 +80,9 @@ export interface ProviderConnectionsContentProps {
  * bridge a second one for the sentence of the last action. Each connection
  * shows its provider, its label, as text that a person entered with
  * `dir="auto"` and never translated, when it was added, and its status with
- * its sentence; its buttons are described by the label: "Enter an API
+ * its sentence, which one hint above the list describes
+ * (`aria-describedby`), so that nobody reads "Ready" as a provider that
+ * accepted the key; its buttons are described by the label: "Enter an API
  * key" (or "Replace the API key" once one is stored), "Remove the API key"
  * while one may be stored, and "Remove". The key form opens under its
  * connection with one password field that is never prefilled (#33), and for
@@ -119,21 +125,29 @@ export function ProviderConnectionsContent({
         </p>
       )}
       {rows === null ? null : (
-        <ul
-          className="device-list"
-          aria-labelledby={PROVIDER_CONNECTIONS_TITLE_ID}
-        >
-          {rows.map((row, index) => (
-            <ConnectionItem
-              key={row.id}
-              row={row}
-              index={index}
-              format={format}
-              actions={actions}
-              handlers={handlers}
-            />
-          ))}
-        </ul>
+        <>
+          <p
+            className="account-message"
+            id={PROVIDER_CONNECTION_STATUS_HINT_ID}
+          >
+            {PROVIDER_CONNECTION_MESSAGES.statusHint}
+          </p>
+          <ul
+            className="device-list"
+            aria-labelledby={PROVIDER_CONNECTIONS_TITLE_ID}
+          >
+            {rows.map((row, index) => (
+              <ConnectionItem
+                key={row.id}
+                row={row}
+                index={index}
+                format={format}
+                actions={actions}
+                handlers={handlers}
+              />
+            ))}
+          </ul>
+        </>
       )}
       {handlers === undefined || !model.signedIn ? null : (
         <RegisterForm actions={actions} handlers={handlers} />
@@ -175,7 +189,7 @@ function ConnectionItem({
           </time>
         </dd>
         <dt>{PROVIDER_CONNECTION_MESSAGES.status}</dt>
-        <dd>
+        <dd aria-describedby={PROVIDER_CONNECTION_STATUS_HINT_ID}>
           {row.statusName}. {row.statusText}
         </dd>
         {row.modelName === null ? null : (
