@@ -169,6 +169,14 @@ export const PROVIDER_CONNECTION_MESSAGES = Object.freeze({
   added: "Added",
   /** The term before a connection's status. */
   status: "Status",
+  /**
+   * Above the list, as the hint of every connection's status
+   * (`aria-describedby`): what a status says and what it does not.
+   * "Ready" is easy to read as "the provider accepts the key", which no
+   * status ever says.
+   */
+  statusHint:
+    'A status says what this device knows: "Ready" means that an API key for the connection is stored here and can be read, never that the provider accepts it. Whether the provider accepts a key shows when an agent uses the connection.',
   enterKey: "Enter an API key",
   replaceKey: "Replace the API key",
   removeKey: "Remove the API key",
