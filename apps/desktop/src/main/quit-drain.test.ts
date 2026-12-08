@@ -195,7 +195,7 @@ async function quitWhileHeld(
       error instanceof EnforcementRecordError &&
       error.code === "recorder_closed";
   }
-  let files: string[] = [];
+  let files: string[];
   try {
     files = readdirSync(folder);
   } catch {
