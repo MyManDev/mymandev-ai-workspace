@@ -16,8 +16,15 @@ import {
   ANTHROPIC_API_ORIGIN,
   CLAUDE_FAILURES,
   claudeFailureOf,
+  claudeFetchFrom,
   createAnthropicClientFactory,
+  PROVIDER_REQUEST_OPTIONS,
+  PROVIDER_SESSION_PARTITION,
+  providerSessionFetch,
+  withProviderRequestOptions,
   type ClaudeFetch,
+  type ProviderSession,
+  type TextResourceFetch,
 } from "./claude-client.ts";
 import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
 
@@ -390,4 +397,149 @@ test("the real client starts no span and sends no trace header, also with OpenTe
   } finally {
     telemetry.unregister();
   }
+});
+
+test("claudeFetchFrom passes a URL as its href, and every other resource and the request's options as they are", async () => {
+  const calls: { input: string | Request; init: RequestInit | undefined }[] =
+    [];
+  const textFetch: TextResourceFetch = async (input, init) => {
+    calls.push({ input, init });
+    return new Response("{}");
+  };
+  const fetch = claudeFetchFrom(textFetch);
+  const init: RequestInit = { method: "POST", body: "{}" };
+  const request = new Request(`${ANTHROPIC_API_ORIGIN}/v1/models`);
+  await fetch(new URL(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`), init);
+  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`, init);
+  await fetch(request);
+  expect(calls).toHaveLength(3);
+  expect(calls[0]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`);
+  expect(calls[0]?.init).toBe(init);
+  expect(calls[1]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages`);
+  expect(calls[1]?.init).toBe(init);
+  expect(calls[2]?.input).toBe(request);
+  expect(calls[2]?.init).toBeUndefined();
+});
+
+test("a client built with claudeFetchFrom sends each request through the given fetch to Anthropic's API with the run's key", async () => {
+  const { fetch: recording, requests } = recordingFetch();
+  const inputs: unknown[] = [];
+  const textFetch: TextResourceFetch = (input, init) => {
+    inputs.push(input);
+    return recording(input, init);
+  };
+  const client = createAnthropicClientFactory({
+    fetch: claudeFetchFrom(textFetch),
+  })(API_KEY);
+  await expect(
+    client.create(PARAMS, { signal: new AbortController().signal }),
+  ).resolves.toMatchObject({ id: MESSAGE.id });
+  expect(inputs).toHaveLength(1);
+  expect(typeof inputs[0]).toBe("string");
+  expect(
+    requests[0]?.url.startsWith(`${ANTHROPIC_API_ORIGIN}/v1/messages`),
+  ).toBe(true);
+  expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
+});
+
+test("every request of a client goes without redirects, credentials, or cache, over any option that the SDK or its caller set", async () => {
+  expect(PROVIDER_REQUEST_OPTIONS).toEqual({
+    redirect: "error",
+    credentials: "omit",
+    cache: "no-store",
+  });
+  // The request as a fetch reads it: a Request's own options and then the
+  // given ones over them.
+  const seen: Request[] = [];
+  const fetch: ClaudeFetch = async (input, init) => {
+    seen.push(new Request(input, init));
+    return new Response(JSON.stringify(MESSAGE), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const client = createAnthropicClientFactory({ fetch })(API_KEY);
+  await client.create(PARAMS, { signal: new AbortController().signal });
+  expect(seen).toHaveLength(1);
+  expect(seen[0]?.redirect).toBe("error");
+  expect(seen[0]?.credentials).toBe("omit");
+  expect(seen[0]?.cache).toBe("no-store");
+
+  // Options that would follow a redirect, send the session's credentials,
+  // or use the cache are replaced, also on a Request; the rest of the
+  // request's options go as they are.
+  const forced = withProviderRequestOptions(fetch);
+  const signal = new AbortController().signal;
+  const loose: RequestInit = {
+    method: "POST",
+    body: "{}",
+    signal,
+    redirect: "follow",
+    credentials: "include",
+    cache: "force-cache",
+  };
+  await forced(`${ANTHROPIC_API_ORIGIN}/v1/messages`, loose);
+  await forced(
+    new Request(`${ANTHROPIC_API_ORIGIN}/v1/messages`, {
+      redirect: "manual",
+      credentials: "same-origin",
+      cache: "reload",
+    }),
+  );
+  for (const request of seen.slice(1)) {
+    expect(request.redirect).toBe("error");
+    expect(request.credentials).toBe("omit");
+    expect(request.cache).toBe("no-store");
+  }
+  expect(seen[1]?.method).toBe("POST");
+  await expect(seen[1]?.text()).resolves.toBe("{}");
+  expect(loose.redirect).toBe("follow");
+});
+
+test("a client without a given fetch sends its requests with the global fetch, without redirects, credentials, or cache", async () => {
+  const inits: (RequestInit | undefined)[] = [];
+  vi.stubGlobal("fetch", async (_input: unknown, init?: RequestInit) => {
+    inits.push(init);
+    return new Response(JSON.stringify(MESSAGE), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  try {
+    const client = createAnthropicClientFactory()(API_KEY);
+    await client.create(PARAMS, { signal: new AbortController().signal });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(inits).toHaveLength(1);
+  expect(inits[0]).toMatchObject(PROVIDER_REQUEST_OPTIONS);
+});
+
+test("the provider requests' session is an in-memory partition of its own, taken once at the first request, and its fetch sends every request", async () => {
+  expect(PROVIDER_SESSION_PARTITION).not.toBe("");
+  expect(PROVIDER_SESSION_PARTITION.startsWith("persist:")).toBe(false);
+  const partitions: string[] = [];
+  const calls: { input: string | Request; init: RequestInit | undefined }[] =
+    [];
+  const ses: ProviderSession = {
+    fetch: async (input, init) => {
+      calls.push({ input, init });
+      return new Response("{}");
+    },
+  };
+  const fetch = providerSessionFetch((partition) => {
+    partitions.push(partition);
+    return ses;
+  });
+  // Nothing is taken from Electron before the first request: it gives a
+  // session only once the application is ready.
+  expect(partitions).toEqual([]);
+  const init: RequestInit = { method: "POST" };
+  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`, init);
+  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`);
+  expect(partitions).toEqual([PROVIDER_SESSION_PARTITION]);
+  expect(calls).toEqual([
+    { input: `${ANTHROPIC_API_ORIGIN}/v1/messages`, init },
+    { input: `${ANTHROPIC_API_ORIGIN}/v1/messages`, init: undefined },
+  ]);
 });

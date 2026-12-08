@@ -127,6 +127,15 @@ function notPosted(reason: RunAnswerPostFailure): RunAnswerPostResult {
  * of a run is refused, so a failure is never sent again on its own. The
  * answer must name the project, the run's agent as its author, and the
  * body that was sent.
+ *
+ * It takes no `AbortSignal`, because the account service's writes have
+ * none: `sendWorkspaceAction` waits for the account's background work and
+ * then sends with the device session's `callApi`, which stops only at its
+ * own timeout (`API_REQUEST_TIMEOUT_MS`). The executor checks the run's
+ * abort right before it posts, and stops waiting for the post at the
+ * abort, failing the run with `aborted`; a post that was already on its
+ * way when the run was aborted still goes, and the API may store the
+ * answer of a run that then fails.
  */
 export function createRunAnswerPoster(
   account: Pick<AccountService, "sendWorkspaceAction">,

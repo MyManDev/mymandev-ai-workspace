@@ -237,6 +237,16 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
   providerKeys:
     "the provider key store holds no file, timer, or listener open and has no close",
   enforcement: "the enforcement point keeps nothing and has no close",
+  readToolFiles:
+    "the read tools' file system opens a file or folder only for one call and has no close",
+  toolDispatcher:
+    "the tool dispatcher keeps nothing between calls and has no close",
+  runContextBuilder:
+    "the run context builder keeps nothing between builds and has no close",
+  claudeCredentials:
+    "the credential loader is a function that reads a key for one call",
+  claudeExecutor:
+    "the Claude executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
   guardSession: "a function that guards a session",
 };
 
@@ -280,9 +290,13 @@ test("the entry point registers no will-quit listener of its own and adds every 
   const created = [
     ...ENTRY.matchAll(/\bconst (\w+) = (?:create|register)\w*\(/g),
   ].map((match) => match[1] ?? "");
-  const added = [...ENTRY.matchAll(/\bclosables\.add\((\w+)\);/g)].map(
-    (match) => match[1] ?? "",
-  );
+  // A closable is added as it is, or closed after the drain of the quit's
+  // microtasks (`closeAfterDrain`).
+  const added = [
+    ...ENTRY.matchAll(
+      /\bclosables\.add\((?:\s*closeAfterDrain\(\s*(\w+),[^;]*?\)\s*,?\s*|(\w+))\);/g,
+    ),
+  ].map((match) => match[1] ?? match[2] ?? "");
   // In the order of creation, so that the list closes them in reverse.
   expect(added).toEqual(created.filter((name) => !(name in NOT_ADDED)));
   expect(added).toEqual(expect.arrayContaining(["connection", "devSwitch"]));
@@ -316,6 +330,27 @@ test("the entry point registers no will-quit listener of its own and adds every 
       "createSessionGuardInstaller",
     ),
   ).toBe("(session: GuardedSession) => void");
+  for (const [file, name, member] of [
+    ["./tools/read-tools.ts", "ReadToolFileSystem", "readdir"],
+    ["./tools/tool-dispatcher.ts", "ToolDispatcher", "call"],
+    ["./agents/run-context.ts", "RunContextBuilder", "build"],
+    ["./agents/run-executor.ts", "RunExecutor", "start"],
+  ] as const) {
+    const declared = new RegExp(
+      `export interface ${name} \\{[\\s\\S]*?\\n\\}`,
+    ).exec(mainSource(file));
+    expect(declared?.[0], name).toMatch(new RegExp(`\\b${member}\\b`));
+    expect(declared?.[0], name).not.toMatch(/^\s*(?:readonly )?close\b/m);
+  }
+  expect(
+    declaredReturnType(
+      mainSource("./provider-keys/credential.ts"),
+      "createClaudeCredentialLoader",
+    ),
+  ).toBe("LoadClaudeCredential");
+  expect(mainSource("./provider-keys/credential.ts")).toMatch(
+    /export type LoadClaudeCredential = \(\n {2}providerConnectionId: string,\n\) => Promise<ClaudeCredentialResult>;/,
+  );
 
   // A creation or registration whose result is not kept returns nothing to
   // close. This covers every `create…(` or `register…(` call that is not a

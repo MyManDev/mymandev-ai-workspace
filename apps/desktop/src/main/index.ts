@@ -35,7 +35,15 @@ import {
   createDevAgentSwitch,
   devAgentSwitchSettings,
 } from "./agents/dev-switch.ts";
-import { PRODUCTION_RUN_EXECUTORS } from "./agents/run-executor.ts";
+import {
+  claudeFetchFrom,
+  createAnthropicClientFactory,
+  providerSessionFetch,
+} from "./agents/claude-client.ts";
+import { createClaudeExecutor } from "./agents/claude-executor.ts";
+import { createRunAnswerPoster } from "./agents/run-answer.ts";
+import { createRunContextBuilder } from "./agents/run-context.ts";
+import { createRunExecutorRegistry } from "./agents/run-executor.ts";
 import { createProviderUseStartCheck } from "./agents/run-start-check.ts";
 import { createRunRequests } from "./agents/run-request.ts";
 import { createRunSupervisor } from "./agents/run-supervisor.ts";
@@ -52,7 +60,7 @@ import { registerClaimMarksIpc } from "./claim-marks-ipc.ts";
 import { createClaimMarkService } from "./claims/marks.ts";
 import { createClaimService } from "./claims/service.ts";
 import { createSystemClaimSeenStore } from "./claims/system.ts";
-import { closeOnQuit } from "./close-on-quit.ts";
+import { closeAfterDrain, closeOnQuit } from "./close-on-quit.ts";
 import {
   createSystemConnectionClient,
   followSystemResume,
@@ -91,6 +99,7 @@ import {
   registerAgentCreationIpc,
 } from "./agent-creation-ipc.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
+import { createClaudeCredentialLoader } from "./provider-keys/credential.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
 import { registerProjectRepositoryIpc } from "./project-repository-ipc.ts";
 import { registerRepositoryIpc } from "./repository-ipc.ts";
@@ -112,6 +121,15 @@ import {
 } from "./repository-system.ts";
 import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
+import {
+  createReadTools,
+  createSystemReadToolFileSystem,
+} from "./tools/read-tools.ts";
+import { createRepositoryWalkLister } from "./tools/repository-files.ts";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+} from "./tools/tool-dispatcher.ts";
 import { createMainWindowOptions } from "./window.ts";
 import { createWorkspaceService } from "./workspace/service.ts";
 import { registerWorkspaceIdIpc } from "./workspace-id-ipc.ts";
@@ -378,12 +396,20 @@ function start(): void {
   // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept
   // (defaults until the Project Manager decides). The recorder touches the
   // disk at the first record only, and it closes, flushing its file, after
-  // every service that checks. The logs are fixed text with a failure code
-  // at most, never a record, an ID, or a path.
+  // every service that checks, and only once the microtasks of the quit
+  // have drained (`closeAfterDrain`): the tool call or the context walk that
+  // the run supervisor's close aborted writes its record two microtask
+  // turns later, which a close in the same loop would refuse. The logs are
+  // fixed text with a failure code at most, never a record, an ID, or a
+  // path.
   const enforcementRecorder = createSystemEnforcementRecorder((message) =>
     console.info(message),
   );
-  closables.add(enforcementRecorder);
+  closables.add(
+    closeAfterDrain(enforcementRecorder, (message, error) =>
+      console.error(message, error),
+    ),
+  );
 
   // The permission enforcement point (#55): every check reads the grant
   // store once, the device session's state, this device's ID from the
@@ -406,38 +432,6 @@ function start(): void {
     : devAgentSwitchSettings(app.isPackaged, process.env, (message) =>
         console.info(message),
       );
-
-  // The host run supervisor (#35, second part): it picks up the open
-  // project's runs whose agent this device hosts and runs them with the
-  // executor of their provider kind. Production registers no executor until
-  // the adapters of #30 and #31, so every queued run of this device with a
-  // provider connection fails with `no_executor` or
-  // `provider_connection_missing` (default 5 of 2026-11-24, default until the
-  // Project Manager decides), a seeded run without one stays queued, and
-  // the runs that a restart, a crash, or a lost connection interrupted are
-  // reported `failed`. An executor checks each action with the enforcement
-  // point, and every change of the grants re-checks the held actions. Before
-  // each `queued -> running`, the run's agent must hold `provider.use` on the
-  // run's provider connection (D13 of 2026-11-25 on #35 and #55): without a
-  // grant the run fails with `provider_use_denied`, and every other denial
-  // leaves it queued to be checked again (decision of 2026-11-25). The check
-  // is made again once the start is acknowledged, before the executor
-  // starts. `enforcement-wiring.test.ts` guards this wiring. It never
-  // touches the runs of the development switch's agent. The logs are fixed
-  // text with a code at most, never an ID.
-  const runSupervisor = createRunSupervisor({
-    account,
-    connection,
-    agents,
-    grants: grantStore,
-    executors: PRODUCTION_RUN_EXECUTORS,
-    enforcement,
-    beforeStart: createProviderUseStartCheck(enforcement),
-    reservedAgentIds:
-      devAgentSettings === null ? [] : [devAgentSettings.agentId],
-    log: (message) => console.info(message),
-  });
-  closables.add(runSupervisor);
 
   // The agent activity reaches the renderer read-only, with the owners'
   // names resolved in the main process, whether the account owns each agent
@@ -553,7 +547,7 @@ function start(): void {
   // it was given. It moves that agent's runs as the agent, from its host
   // device, and has no IPC channel, so a packaged build sends nothing. The
   // logs are fixed text with a code at most, never an ID.
-  // The host run supervisor above leaves this agent's runs alone.
+  // The host run supervisor below leaves this agent's runs alone.
   if (!app.isPackaged && devAgentSettings !== null) {
     const devSwitch = createDevAgentSwitch({
       settings: devAgentSettings,
@@ -565,6 +559,108 @@ function start(): void {
     });
     closables.add(devSwitch);
   }
+
+  // The tools of a run (#36, first slice: the read tools `list_directory` and
+  // `read_file`) and the context of a run (#34), for the Claude executor
+  // below. Both read the repository's folder through the same file system
+  // functions of `node:fs`, resolve a repository to its folder through the
+  // repository links above for each call, and record to the enforcement
+  // point's own recorder with the wall clock: every allowed tool call, and
+  // every walk of a context's file list (#37, #366). They hold nothing that
+  // closes. `enforcement-wiring.test.ts` guards this wiring.
+  const readToolFiles = createSystemReadToolFileSystem();
+  const toolDispatcher = createToolDispatcher({
+    registry: createToolRegistry(createReadTools({ files: readToolFiles })),
+    resolveFolder: (id) => projectRepositories.resolveFolder(id),
+    recorder: enforcementRecorder,
+    now: () => new Date(),
+  });
+  const runContextBuilder = createRunContextBuilder({
+    account,
+    resolveFolder: (id) => projectRepositories.resolveFolder(id),
+    listFiles: createRepositoryWalkLister({ files: readToolFiles }),
+    recorder: enforcementRecorder,
+    now: () => new Date(),
+  });
+
+  // The API key and the model of a Claude connection for a run (#30, second
+  // slice), read from the provider key store at the run's start, only for a
+  // connection that the provider connection service lists now as a Claude
+  // connection, and only for the device signed in now. Nothing caches the
+  // key.
+  const claudeCredentials = createClaudeCredentialLoader({
+    keys: providerKeys,
+    deviceId: () => signedInDevice(account.status()),
+    connectionKind: (id) => providerConnections.connectionKind(id),
+  });
+
+  // The executor of the runs of a Claude connection (#30): it builds the
+  // run's context, reads the credential, calls Claude through the official
+  // SDK, runs the read tools through the dispatcher, and posts the final
+  // answer as the agent's chat message through the account service. Every
+  // request to Claude is checked with `provider.use`, and every request that
+  // carries repository content with `repo.read`, through the supervisor's
+  // `check`. The SDK's requests go through the `fetch` of an in-memory
+  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
+  // Electron at the first request, once the application is ready), never
+  // the default session's, so that no cookie, cache, or HTTP
+  // authentication of the default session goes with them. It is Chromium's
+  // network stack, which follows the system's proxy settings, as the device
+  // session's requests do; `claudeFetchFrom` adapts its type, which takes no
+  // `URL`. The client forces on every request that no redirect is followed
+  // and that neither credentials nor a cache are used
+  // (`PROVIDER_REQUEST_OPTIONS`).
+  const claudeExecutor = createClaudeExecutor({
+    context: runContextBuilder,
+    dispatcher: toolDispatcher,
+    credentials: claudeCredentials,
+    client: createAnthropicClientFactory({
+      fetch: claudeFetchFrom(
+        providerSessionFetch((partition) => session.fromPartition(partition)),
+      ),
+    }),
+    postAnswer: createRunAnswerPoster(account),
+  });
+
+  // The host run supervisor (#35, second part): it picks up the open
+  // project's runs whose agent this device hosts and runs them with the
+  // executor of their provider kind. Production registers the Claude
+  // executor (#30); a queued run of this device whose provider kind has no
+  // executor (Codex, until #31) fails with `no_executor`, and one whose
+  // provider connection is not this device's with
+  // `provider_connection_missing` (default 5 of 2026-11-24, default until
+  // the Project Manager decides), a seeded run without one stays queued, and
+  // the runs that a restart, a crash, or a lost connection interrupted are
+  // reported `failed`. An executor checks each action with the enforcement
+  // point, and every change of the grants re-checks the held actions. Before
+  // each `queued -> running`, the run's agent must hold `provider.use` on the
+  // run's provider connection (D13 of 2026-11-25 on #35 and #55): without a
+  // grant the run fails with `provider_use_denied`, and every other denial
+  // leaves it queued to be checked again (decision of 2026-11-25). The check
+  // is made again once the start is acknowledged, before the executor
+  // starts. It is created after every service that its executor uses, so
+  // that it closes first at quit and aborts its runs while they still work.
+  // Its close only aborts: what an aborted run still does settles in later
+  // microtasks, after the other services closed in the same loop. Only the
+  // enforcement recorder waits for that (`closeAfterDrain`), so that the
+  // record of a tool call or a context walk that the abort ended is still
+  // written.
+  // `enforcement-wiring.test.ts` guards this wiring. It never touches the
+  // runs of the development switch's agent. The logs are fixed text with a
+  // code at most, never an ID.
+  const runSupervisor = createRunSupervisor({
+    account,
+    connection,
+    agents,
+    grants: grantStore,
+    executors: createRunExecutorRegistry({ claude: claudeExecutor }),
+    enforcement,
+    beforeStart: createProviderUseStartCheck(enforcement),
+    reservedAgentIds:
+      devAgentSettings === null ? [] : [devAgentSettings.agentId],
+    log: (message) => console.info(message),
+  });
+  closables.add(runSupervisor);
 
   // The open project's chat (#27): its history, read over HTTP, its
   // `chat.message.created` events, and the person's messages, sent with the
