@@ -3002,6 +3002,47 @@ test("an action about to happen always tries to write, as a shell start does, wh
   expect(readTools(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
 });
 
+test("a record refused as invalid counts for the series that its kind names, and never marks a healthy series as failing", () => {
+  const { recorder, logs } = setup();
+  // An action whose path subject the lexical rules refuse: refused, and it
+  // is the tool calls' series that is failing, not the denials'.
+  expect(
+    failureOf(() =>
+      recorder.record({
+        ...PATH_ACTION,
+        subject: "/etc/passwd",
+      } as ToolActionRecord),
+    ),
+  ).toBe("record_invalid");
+  expect(logs).toEqual([recordFailureMessage("record_invalid")]);
+  // A denial writes without a log: its series never failed.
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs).toEqual([recordFailureMessage("record_invalid")]);
+  // The tool calls' series logs its recovery when it writes again.
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(logs).toEqual([
+    recordFailureMessage("record_invalid"),
+    RECORDS_WRITTEN_AGAIN_MESSAGE,
+  ]);
+
+  // A value whose kind cannot be read counts for the denials and shell
+  // starts, whose next record logs the recovery.
+  const unreadable = {
+    get kind(): string {
+      throw new Error("no kind");
+    },
+  };
+  expect(failureOf(() => recorder.record(unreadable as never))).toBe(
+    "record_invalid",
+  );
+  expect(logs).toHaveLength(3);
+  expect(logs[2]).toBe(recordFailureMessage("record_invalid"));
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs[3]).toBe(RECORDS_WRITTEN_AGAIN_MESSAGE);
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(logs).toHaveLength(4);
+});
+
 test("the lines of the earlier kinds stay as they are, and still read, once actions about to happen are recorded", () => {
   const first = setup();
   first.recorder.record(DENIAL);

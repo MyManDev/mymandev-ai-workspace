@@ -107,9 +107,11 @@
 //   folder link or junction is refused by its `lstat`, and a file link is
 //   refused by the check that the open file is the file at its path.
 // - Logs. Fixed text with a failure code at most, for each series once when
-//   it starts failing and once when it writes again (a record refused before
-//   its series is known counts for the denials and shell starts): never a
-//   record, an ID, or a path.
+//   it starts failing and once when it writes again: never a record, an ID,
+//   or a path. A record that is refused before it is validated counts for
+//   the series that its own `kind` names, so that a refusal never marks a
+//   healthy series as failing or logs a recovery for one; a value whose kind
+//   cannot be read counts for the denials and shell starts.
 //
 // The single-instance lock (data-folder.ts) keeps every other instance of
 // the application from writing to the same folder.
@@ -778,6 +780,18 @@ const DURABLE_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
   "tool_action_started",
 ] as const);
 
+/**
+ * The kinds written to the series of the tool calls: an allowed tool call
+ * (#37), an action that a tool is about to take (#36, #37), and a walk of a
+ * run's context (#366). Every other kind goes to the series of the denials
+ * and shell starts.
+ */
+const TOOL_CALL_KINDS: ReadonlySet<string> = new Set([
+  "tool_call_allowed",
+  "tool_action_started",
+  "context_walk",
+] as const);
+
 /** The failures that come from the disk, after which a denial may wait. */
 const DISK_FAILURES: ReadonlySet<EnforcementRecordFailure> = new Set([
   "folder_unavailable",
@@ -845,6 +859,27 @@ export function createFileEnforcementRecorder(
       return now();
     } catch {
       return Number.NaN;
+    }
+  }
+
+  /**
+   * The series that the record's own `kind` names, read before the record is
+   * validated, so that a record refused as invalid marks and logs its own
+   * series and never a healthy one. It never throws: a value that is not an
+   * object, that names no kind, or whose `kind` cannot be read counts for
+   * the denials and shell starts.
+   */
+  function namedSeries(entry: unknown): Series {
+    try {
+      const kind: unknown =
+        typeof entry === "object" && entry !== null
+          ? (entry as { kind?: unknown }).kind
+          : undefined;
+      return typeof kind === "string" && TOOL_CALL_KINDS.has(kind)
+        ? toolCalls
+        : records;
+    } catch {
+      return records;
     }
   }
 
@@ -1246,9 +1281,9 @@ export function createFileEnforcementRecorder(
 
   return Object.freeze({
     record: (entry: EnforcementRecord): undefined => {
-      // A record refused before its series is known counts for the series
-      // of the denials and shell starts.
-      let series = records;
+      // The series follows the kind that the record names, whether or not
+      // the record is valid.
+      let series = namedSeries(entry);
       try {
         if (closed) {
           throw new EnforcementRecordError("recorder_closed");
@@ -1258,14 +1293,10 @@ export function createFileEnforcementRecorder(
           throw new EnforcementRecordError("record_invalid");
         }
         // A walk of a run's context goes with the tool calls (#366), and so
-        // does an action that a tool is about to take (#36, #37).
-        if (
-          validated.kind === "tool_call_allowed" ||
-          validated.kind === "tool_action_started" ||
-          validated.kind === "context_walk"
-        ) {
-          series = toolCalls;
-        }
+        // does an action that a tool is about to take (#36, #37). The
+        // validated kind is the field that `namedSeries` read, so this is
+        // the same series for every record that is written.
+        series = TOOL_CALL_KINDS.has(validated.kind) ? toolCalls : records;
         write(series, series === toolCalls ? records : toolCalls, validated);
       } catch (error) {
         const failure =
