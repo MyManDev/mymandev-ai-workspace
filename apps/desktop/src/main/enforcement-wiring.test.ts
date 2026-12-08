@@ -115,11 +115,26 @@ test("the entry point records to the append-only file recorder in the local data
   // One way of choosing the folder: no path of its own.
   expect(system.match(/getPath\(/g)).toHaveLength(1);
   expect(system).not.toMatch(/LOCALAPPDATA|APPDATA|appData|homedir/);
-  // It closes at quit, after the services that check, which are added later.
-  expect(ENTRY).toMatch(/\n {2}closables\.add\(enforcementRecorder\);\n/);
-  expect(ENTRY.indexOf("closables.add(enforcementRecorder);")).toBeLessThan(
+  // It closes at quit, after the services that check, which are added
+  // later, and only after the drain, so that the record of a tool call or a
+  // context walk that the run's abort ended is still written
+  // (quit-drain.test.ts). It is added once, and only drained.
+  const added = [
+    "closables.add(",
+    "  closeAfterDrain(enforcementRecorder, (message, error) =>",
+    "    console.error(message, error),",
+    "  ),",
+    ");",
+  ]
+    .map((line) => `  ${line}`)
+    .join("\n");
+  expect(ENTRY).toContain(`\n${added}\n`);
+  expect(ENTRY.indexOf(added)).toBeLessThan(
     ENTRY.indexOf("const enforcement = "),
   );
+  expect(ENTRY).not.toMatch(/closables\.add\(enforcementRecorder\)/);
+  expect(ENTRY.match(/\bcloseAfterDrain\(/g)).toHaveLength(1);
+  expect(imports("closeAfterDrain", "./close-on-quit.ts")).toBe(true);
   // The recorder in memory never fails, so it would never deny a start.
   expect(ENTRY).not.toMatch(/memory-recorder|MemoryEnforcementRecorder/);
 });
@@ -329,15 +344,15 @@ test("the supervisor and its executor's parts come after every service that they
   const closed = ENTRY.indexOf("closables.add(runSupervisor);");
   expect(supervisor).toBeGreaterThan(-1);
   expect(closed).toBeGreaterThan(supervisor);
-  for (const service of [
-    "connection",
-    "agents",
-    "grantStore",
-    "enforcementRecorder",
-    "providerConnections",
-    "projectRepositories",
-  ]) {
-    const added = ENTRY.indexOf(`closables.add(${service});`);
+  for (const [service, closing] of [
+    ["connection", "closables.add(connection);"],
+    ["agents", "closables.add(agents);"],
+    ["grantStore", "closables.add(grantStore);"],
+    ["enforcementRecorder", "closeAfterDrain(enforcementRecorder,"],
+    ["providerConnections", "closables.add(providerConnections);"],
+    ["projectRepositories", "closables.add(projectRepositories);"],
+  ] as const) {
+    const added = ENTRY.indexOf(closing);
     expect(added, service).toBeGreaterThan(-1);
     expect(added, service).toBeLessThan(
       ENTRY.indexOf("const toolDispatcher = "),

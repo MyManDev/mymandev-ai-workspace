@@ -79,3 +79,56 @@ export function closeOnQuit(
     },
   });
 }
+
+/**
+ * The microtask turns that `closeAfterDrain` lets pass before it closes. A
+ * run that an earlier close aborted settles every wait on the abort at
+ * once, and the tool dispatcher and the run's context builder then write
+ * the record of the call or the walk that the abort ended two turns later
+ * (`quit-drain.test.ts`); the rest is margin.
+ */
+export const QUIT_DRAIN_MICROTASK_TURNS = 16;
+
+/**
+ * `closable`, closed more than `turns` microtask turns after its `close`
+ * was called instead of at once, so that work that an earlier close aborted can still
+ * take its last synchronous step with it, such as writing its record to
+ * the enforcement recorder. Microtasks run before control returns from the
+ * `will-quit` listener to Electron, so the close never waits for a timer
+ * or I/O and is never skipped by the quit. A `close` that throws is
+ * reported with `CLOSE_FAILED_MESSAGE`, and a report that throws is
+ * ignored. A second `close` does nothing.
+ */
+export function closeAfterDrain(
+  closable: Closable,
+  onError: (message: string, error: unknown) => void,
+  turns: number = QUIT_DRAIN_MICROTASK_TURNS,
+): Closable {
+  let draining = false;
+  return Object.freeze({
+    close: () => {
+      if (draining) {
+        return;
+      }
+      draining = true;
+      let left = turns;
+      const step = () => {
+        if (left > 0) {
+          left -= 1;
+          queueMicrotask(step);
+          return;
+        }
+        try {
+          closable.close();
+        } catch (error: unknown) {
+          try {
+            onError(CLOSE_FAILED_MESSAGE, error);
+          } catch {
+            // A failing report changes nothing.
+          }
+        }
+      };
+      queueMicrotask(step);
+    },
+  });
+}

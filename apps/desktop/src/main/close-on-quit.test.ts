@@ -290,9 +290,13 @@ test("the entry point registers no will-quit listener of its own and adds every 
   const created = [
     ...ENTRY.matchAll(/\bconst (\w+) = (?:create|register)\w*\(/g),
   ].map((match) => match[1] ?? "");
-  const added = [...ENTRY.matchAll(/\bclosables\.add\((\w+)\);/g)].map(
-    (match) => match[1] ?? "",
-  );
+  // A closable is added as it is, or closed after the drain of the quit's
+  // microtasks (`closeAfterDrain`).
+  const added = [
+    ...ENTRY.matchAll(
+      /\bclosables\.add\((?:\s*closeAfterDrain\(\s*(\w+),[^;]*?\)\s*,?\s*|(\w+))\);/g,
+    ),
+  ].map((match) => match[1] ?? match[2] ?? "");
   // In the order of creation, so that the list closes them in reverse.
   expect(added).toEqual(created.filter((name) => !(name in NOT_ADDED)));
   expect(added).toEqual(expect.arrayContaining(["connection", "devSwitch"]));

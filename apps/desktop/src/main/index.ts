@@ -60,7 +60,7 @@ import { registerClaimMarksIpc } from "./claim-marks-ipc.ts";
 import { createClaimMarkService } from "./claims/marks.ts";
 import { createClaimService } from "./claims/service.ts";
 import { createSystemClaimSeenStore } from "./claims/system.ts";
-import { closeOnQuit } from "./close-on-quit.ts";
+import { closeAfterDrain, closeOnQuit } from "./close-on-quit.ts";
 import {
   createSystemConnectionClient,
   followSystemResume,
@@ -392,12 +392,20 @@ function start(): void {
   // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept
   // (defaults until the Project Manager decides). The recorder touches the
   // disk at the first record only, and it closes, flushing its file, after
-  // every service that checks. The logs are fixed text with a failure code
-  // at most, never a record, an ID, or a path.
+  // every service that checks, and only once the microtasks of the quit
+  // have drained (`closeAfterDrain`): the tool call or the context walk that
+  // the run supervisor's close aborted writes its record two microtask
+  // turns later, which a close in the same loop would refuse. The logs are
+  // fixed text with a failure code at most, never a record, an ID, or a
+  // path.
   const enforcementRecorder = createSystemEnforcementRecorder((message) =>
     console.info(message),
   );
-  closables.add(enforcementRecorder);
+  closables.add(
+    closeAfterDrain(enforcementRecorder, (message, error) =>
+      console.error(message, error),
+    ),
+  );
 
   // The permission enforcement point (#55): every check reads the grant
   // store once, the device session's state, this device's ID from the
@@ -628,6 +636,11 @@ function start(): void {
   // is made again once the start is acknowledged, before the executor
   // starts. It is created after every service that its executor uses, so
   // that it closes first at quit and aborts its runs while they still work.
+  // Its close only aborts: what an aborted run still does settles in later
+  // microtasks, after the other services closed in the same loop. Only the
+  // enforcement recorder waits for that (`closeAfterDrain`), so that the
+  // record of a tool call or a context walk that the abort ended is still
+  // written.
   // `enforcement-wiring.test.ts` guards this wiring. It never touches the
   // runs of the development switch's agent. The logs are fixed text with a
   // code at most, never an ID.
