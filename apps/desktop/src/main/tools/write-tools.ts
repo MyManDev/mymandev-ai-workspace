@@ -2,14 +2,21 @@
 // decision of 2026-11-25: read tools first, then write and Git, then the
 // shell). Four tools, each needing exactly `repo.write` on the run's
 // repository, which the dispatcher (`tool-dispatcher.ts`) checks before the
-// tool runs; no capability is inferred from another, and `repo.write` never
-// stands in for `terminal.execute`:
+// tool runs; no capability is inferred from another, and a `repo.write`
+// grant is not a `terminal.execute` grant. It does not keep an agent away
+// from code that runs, either: the deny list below holds the declarations
+// that the Project Manager enumerated, not the files that those declarations
+// run (`write-deny-list.ts`, "What the list does not do"), so what stands
+// between a write and chosen code running in CI or on a developer's machine
+// is the person who reads the diff before a commit or a push:
 //
 // - `write_file` (`{ path, content }`): creates or replaces one text file.
 // - `create_directory` (`{ path }`): creates one folder, whose parent exists.
 // - `delete_path` (`{ path }`): deletes one file or one empty folder.
 // - `move_path` (`{ from, to }`): moves one file or folder inside the
-//   repository, without overwriting anything.
+//   repository to a path that holds nothing, read again right before the
+//   move; a file is moved by `link` and then `unlink`, so that the kernel
+//   itself never replaces what is there.
 //
 // Every write is recorded on the device before it happens (Project Manager
 // decision of 2026-12-07): each tool declares `recordSubject` with the kind
@@ -71,6 +78,17 @@
 //     check the leaf the same way, and `delete_path` checks that nothing is
 //     at the leaf.
 //
+// A move of a folder is decided over the whole tree that it carries, not
+// only over the two paths that the call names (independent security review
+// of 2026-12-09, which moved a prepared folder onto `.github`): a folder is
+// never moved to a name that is the parent of a `nested` rule (`.github`,
+// `.vscode`, from `WRITE_DENY_NESTED_PARENTS`), and the deny list must pass
+// over the destination's segments, and over the source's segments, joined
+// with every relative path inside the folder, which `readdir` reads without
+// following a link. At most `WRITE_TOOL_LIMITS.maxMovedEntries` entries are
+// read; a larger tree, and a folder of it that cannot be read, is refused
+// (`path_denied`), because a tree that was not read whole cannot be decided.
+//
 // A write is atomic: `write_file` creates a temporary file in the leaf's own
 // folder, writes the content, flushes it to disk, closes it, and renames it
 // over the leaf, so a reader of the file sees either the whole old content
@@ -78,7 +96,14 @@
 // created with `O_CREAT | O_EXCL | O_WRONLY`, and `O_NOFOLLOW` where the
 // system has it, so it is never an existing entry and never a link, and it
 // is removed again when anything fails before the rename. Its own name is
-// checked against the name rules and the deny list, as a tool's path is.
+// checked against the name rules and the deny list, as a tool's path is, and
+// it must be one name (`basename`), so that it can never name a file in
+// another folder than the leaf's own. A file that is replaced keeps its
+// permission bits, which the write sets on the temporary file before the
+// rename (`CREATE_MODE` below). A crash between the create and the rename
+// leaves the temporary file in the working tree, and nothing removes it on a
+// later run; the repository's `.gitignore` holds `.mymandev-write-*.tmp`, so
+// it is not committed by mistake.
 //
 // What the checks of #369 give and what they do not holds here as it does
 // for a read (README, "TOCTOU"): on Windows, and possibly on macOS, a
@@ -102,6 +127,7 @@ import {
   folderRefusal,
   foldersInPlace,
   isMissing,
+  READ_TOOL_LIMITS,
   READ_TOOL_SETTLING,
   type ReadToolFileSystem,
   recordedIdentity,
@@ -124,7 +150,7 @@ import {
   type ToolRunContext,
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
-import { isDeniedWritePath } from "./write-deny-list.ts";
+import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
 
 /**
  * The bounds of the write tools (defaults until the Project Manager
@@ -132,20 +158,34 @@ import { isDeniedWritePath } from "./write-deny-list.ts";
  *
  * - `maxContentBytes`: the longest content that `write_file` writes, in
  *   bytes of UTF-8, and so the largest file that it leaves behind; a longer
- *   content is refused (`content_too_large`) and nothing is written. It is
- *   smaller than the dispatcher's `MAX_TOOL_INPUT_BYTES` (64 KiB of the
- *   call's whole input as JSON text), which bounds the input of every tool:
- *   JSON escaping makes the text of a content longer than the content
- *   itself, and the path and the field names come on top, so a content that
- *   fits this bound still fits an input that the dispatcher takes. A file
+ *   content is refused (`content_too_large`) and nothing is written. A file
  *   that is being replaced may be larger: its size is not bounded, because
- *   nothing of it is read.
+ *   nothing of it is read. The dispatcher's `MAX_TOOL_INPUT_BYTES` (64 KiB
+ *   of the call's whole input as JSON text) bounds the call on top of this,
+ *   and the two do not line up (security review of 2026-12-09): JSON
+ *   escaping makes the text of a content longer than the content itself, so
+ *   a content of 32,768 newlines is 32 KiB of content and more than 64 KiB
+ *   of JSON, which the dispatcher refuses before the tool is reached, with
+ *   its own code for an input it cannot take (`invalid_input`). What always
+ *   fits is 32 KiB of characters that JSON writes as themselves; a content
+ *   with escapes fits until the whole input reaches 64 KiB. A code of its
+ *   own for an input that is too large is a question for the Project
+ *   Manager, which the desktop README holds, because a new refusal code is
+ *   also a new value of the recorded results of a call.
+ * - `maxMovedEntries`: how many entries of a moved folder's tree
+ *   `move_path` reads to decide the deny list over them, the read tools'
+ *   `READ_TOOL_LIMITS.maxDirectoryEntries`; a tree with more entries, and
+ *   one with a folder that cannot be read, is refused (`path_denied`),
+ *   because a tree that was not read whole cannot be decided.
  * - `tempPrefix`: the name of the temporary file that an atomic write
  *   creates in the leaf's own folder, before its random part and `.tmp`. It
  *   is a hidden name, which the name rules allow, and it is on no deny list.
+ *   The repository's `.gitignore` holds it, since a crash between the create
+ *   and the rename leaves such a file behind.
  */
 export const WRITE_TOOL_LIMITS = Object.freeze({
   maxContentBytes: 32 * 1024,
+  maxMovedEntries: READ_TOOL_LIMITS.maxDirectoryEntries,
   tempPrefix: ".mymandev-write-",
 });
 
@@ -165,11 +205,16 @@ export interface ToolWriteHandle {
   write(bytes: Uint8Array): Promise<number>;
   /** Flushes the file's content to disk (`fsync`). */
   sync(): Promise<void>;
+  /**
+   * Sets the file's permission bits (`fchmod`), `mode & 0o7777`; on Windows
+   * only the read-only bit of a mode has a meaning there.
+   */
+  chmod(mode: bigint): Promise<void>;
   close(): Promise<void>;
 }
 
 /**
- * The file system of the write tools, the read tools' own with the five
+ * The file system of the write tools, the read tools' own with the six
  * calls that change something; `createSystemWriteToolFileSystem`. None of
  * them follows a link at the last name, and none creates a folder that was
  * not named.
@@ -181,6 +226,13 @@ export interface WriteToolFileSystem extends ReadToolFileSystem {
    * system has it).
    */
   create(target: string): Promise<ToolWriteHandle>;
+  /**
+   * Creates another name for a file that exists (`link`), following no link
+   * at either last name. It fails with `EEXIST` when anything is at the new
+   * name, which is how `move_path` moves a file without ever replacing what
+   * is there, where `rename` would replace it.
+   */
+  link(from: string, to: string): Promise<void>;
   /** Creates one folder; its parent must exist, and nothing may be there. */
   mkdir(target: string): Promise<void>;
   /** Renames an entry, without following a link at either last name. */
@@ -619,9 +671,15 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
   ): Promise<ToolRunOutcome> {
     const name = tempName();
     // The temporary file's own name passes the rules that a tool's path
-    // passes, so an atomic write can never create a denied path.
+    // passes, so an atomic write can never create a denied path, and it is
+    // one name: a separator in it would name a file in another folder than
+    // the leaf's own, which the segment rules alone do not refuse.
     const real = realSegments(root.root, target.parent, pathApi);
-    if (real === null || writableSegments([...real, name]) !== null) {
+    if (
+      real === null ||
+      pathApi.basename(name) !== name ||
+      writableSegments([...real, name]) !== null
+    ) {
       return failed("write_failed");
     }
     const temp = pathApi.join(target.parent, name);
@@ -645,6 +703,22 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       }
       if (created.kind !== "file" || created.nlink !== 1n) {
         return failed("write_failed");
+      }
+      // The file that is replaced keeps its permission bits: a script that
+      // the repository tracks with its `+x` bit, which the deny list does
+      // not cover, would otherwise stop being executable, and a file that
+      // only its owner may read would become readable by everyone the
+      // `umask` allows, each a change that nobody asked for and that shows
+      // up in `git diff`. Only the nine permission bits are carried over,
+      // never `setuid`, `setgid`, or the sticky bit, and nothing is set when
+      // the file system gives no mode.
+      const kept = target.existing?.mode;
+      if (target.existing?.kind === "file" && kept !== undefined) {
+        try {
+          await handle.chmod(kept & 0o777n);
+        } catch {
+          return failed("write_failed");
+        }
       }
       let written = 0;
       while (written < bytes.length) {
@@ -773,6 +847,154 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
     } catch {
       return CHANGED;
     }
+  }
+
+  /**
+   * Whether anything is at the destination of a move, read right before the
+   * move itself: `exists`, or null when nothing is there. The resolution
+   * read the destination too, but awaits came between, and a `rename`
+   * replaces a file that appeared in that window, on Windows as on POSIX.
+   */
+  async function destinationOfMove(to: WriteTarget): Promise<Failure | null> {
+    try {
+      await files.lstat(to.leaf);
+    } catch (error) {
+      return isMissing(error) ? null : failed("read_failed");
+    }
+    return failed("exists");
+  }
+
+  /**
+   * The deny list over the tree that a move of a folder carries: the
+   * destination's own name, and the segments of the destination and of the
+   * source joined with every relative path inside the folder. A refusal, or
+   * null when the move may happen.
+   */
+  async function movedFolderRefusal(
+    root: Root,
+    from: WriteTarget,
+    to: WriteTarget,
+  ): Promise<Failure | null> {
+    // A folder at `.github` or at `.vscode` holds the children that the
+    // rules deny, an entry that appears in it after the walk below
+    // included, so the destination's name is refused on its own.
+    if (isNestedDenyParent(to.name)) {
+      return failed("path_denied");
+    }
+    const source = realSegments(root.root, from.parent, pathApi);
+    const destination = realSegments(root.root, to.parent, pathApi);
+    if (source === null || destination === null) {
+      return failed("path_refused", "outside");
+    }
+    // Both ends of the move: the paths that it would create, and the paths
+    // that it would take away, so that a move neither brings a path into a
+    // denied place nor carries a denied path out of one.
+    const prefixes = [
+      [...destination, to.name],
+      [...source, from.name],
+    ];
+    let left = WRITE_TOOL_LIMITS.maxMovedEntries;
+    const folders: {
+      readonly path: string;
+      readonly inside: readonly string[];
+    }[] = [{ path: from.leaf, inside: [] }];
+    for (;;) {
+      const folder = folders.pop();
+      if (folder === undefined) {
+        return null;
+      }
+      let listing: Awaited<ReturnType<ReadToolFileSystem["readdir"]>>;
+      try {
+        listing = await files.readdir(folder.path, left + 1);
+      } catch {
+        // A folder of the tree that cannot be read leaves the tree
+        // undecided, so the move is refused.
+        return failed("path_denied");
+      }
+      if (listing.more || listing.entries.length > left) {
+        return failed("path_denied");
+      }
+      left -= listing.entries.length;
+      for (const entry of listing.entries) {
+        const inside = [...folder.inside, entry.name];
+        if (
+          prefixes.some((prefix) => isDeniedWritePath([...prefix, ...inside]))
+        ) {
+          return failed("path_denied");
+        }
+        if (entry.kind === "directory") {
+          // Only a folder is read on: a link is never followed, and the
+          // name of the link itself was just decided.
+          folders.push({
+            path: pathApi.join(folder.path, entry.name),
+            inside,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Moves the leaf of `from` to the leaf of `to`: a refusal, or null when
+   * the move happened. A file is moved by `link` and then `unlink`, so that
+   * the kernel refuses a destination that something holds (`EEXIST`) instead
+   * of replacing it as `rename` does; when the second step fails, the new
+   * name is taken away again while it still names that very file, so the
+   * move is all or nothing. A folder is moved by `rename`, which the kernel
+   * refuses over a folder that holds entries and over a file.
+   */
+  async function moveLeaf(
+    from: WriteTarget,
+    to: WriteTarget,
+    existing: ToolFileStat,
+  ): Promise<Failure | null> {
+    if (existing.kind !== "file") {
+      try {
+        await files.rename(from.leaf, to.leaf);
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "ENOTEMPTY" || code === "EEXIST" || code === "ENOTDIR") {
+          return failed("exists");
+        }
+        if (isMissing(error)) {
+          return failed("not_found");
+        }
+        return failed("write_failed");
+      }
+      return null;
+    }
+    try {
+      await files.link(from.leaf, to.leaf);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "EEXIST") {
+        return failed("exists");
+      }
+      if (isMissing(error)) {
+        return failed("not_found");
+      }
+      return failed("write_failed");
+    }
+    try {
+      await files.unlink(from.leaf);
+    } catch {
+      let left = true;
+      try {
+        await files.lstat(from.leaf);
+      } catch (error) {
+        left = !isMissing(error);
+      }
+      if (!left) {
+        // The source is gone after all: the move happened.
+        return null;
+      }
+      const placed = await files.lstat(to.leaf).catch(() => null);
+      if (placed !== null && sameEntry(placed, existing)) {
+        await files.unlink(to.leaf).catch(() => undefined);
+      }
+      return failed("write_failed");
+    }
+    return null;
   }
 
   function writeFile(
@@ -940,6 +1162,19 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       if (to.existing !== null) {
         return failed("exists");
       }
+      if (existing.kind === "directory") {
+        // A folder is never moved into itself: the file system refuses it
+        // (`EINVAL`), and refusing it here says so without acting at all.
+        // It has no code of its own (`write_failed`), which is a default
+        // and a question for the Project Manager (README).
+        if (to.leaf.startsWith(`${from.leaf}${pathApi.sep}`)) {
+          return failed("write_failed");
+        }
+        const denied = await movedFolderRefusal(destination.root, from, to);
+        if (denied !== null) {
+          return denied;
+        }
+      }
       if (context.signal.aborted) {
         return ABORTED;
       }
@@ -947,17 +1182,13 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       if (!(await foldersHold(files, folders))) {
         return CHANGED;
       }
-      try {
-        await files.rename(from.leaf, to.leaf);
-      } catch (error) {
-        const code = errorCode(error);
-        if (code === "ENOTEMPTY" || code === "EEXIST") {
-          return failed("exists");
-        }
-        if (isMissing(error)) {
-          return failed("not_found");
-        }
-        return failed("write_failed");
+      const taken = await destinationOfMove(to);
+      if (taken !== null) {
+        return taken;
+      }
+      const failure = await moveLeaf(from, to, existing);
+      if (failure !== null) {
+        return failure;
       }
       let placed: ToolFileStat;
       try {
@@ -966,6 +1197,11 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         return CHANGED;
       }
       if (!sameEntry(placed, existing)) {
+        return CHANGED;
+      }
+      // A file was moved by a second name that was then taken away, so it
+      // must have exactly one name again.
+      if (placed.kind === "file" && placed.nlink !== 1n) {
         return CHANGED;
       }
       let gone = false;
@@ -1045,10 +1281,16 @@ const CREATE_FLAGS =
 
 /**
  * The mode of a file that an atomic write creates, as `fs.writeFile` uses
- * it: the system's `umask` applies to it. A file that is replaced does not
- * keep its own mode, since the write replaces it with a new file (default
- * until the Project Manager decides; no executable file of a repository is
- * writable, because every path that runs code is on the deny list).
+ * it: the system's `umask` applies to it. A file that is replaced keeps its
+ * own permission bits instead of this mode: the write `fchmod`s the
+ * temporary file to them before the rename (`writeAtomically` above). The
+ * earlier claim here, that no executable file of a repository is writable
+ * because every path that runs code is on the deny list, was wrong: the list
+ * holds declarations, not the files they run, so `scripts/check-text.mjs`,
+ * any `*.sh`, and `gradlew` are all writable (`write-deny-list.ts`, "What
+ * the list does not do"). Defaults until the Project Manager decides: this
+ * mode for a new file, the nine permission bits of a replaced file carried
+ * over, and `setuid`, `setgid`, and the sticky bit never carried over.
  */
 const CREATE_MODE = 0o666;
 
@@ -1063,6 +1305,7 @@ export function createSystemWriteToolFileSystem(): WriteToolFileSystem {
         write: async (bytes: Uint8Array) =>
           (await handle.write(bytes, 0, bytes.length)).bytesWritten,
         sync: () => handle.sync(),
+        chmod: (mode: bigint) => handle.chmod(Number(mode & 0o7777n)),
         close: () => handle.close(),
       });
     },
@@ -1070,6 +1313,7 @@ export function createSystemWriteToolFileSystem(): WriteToolFileSystem {
       await fs.promises.mkdir(target);
     },
     rename: (from: string, to: string) => fs.promises.rename(from, to),
+    link: (from: string, to: string) => fs.promises.link(from, to),
     unlink: (target: string) => fs.promises.unlink(target),
     rmdir: (target: string) => fs.promises.rmdir(target),
   });

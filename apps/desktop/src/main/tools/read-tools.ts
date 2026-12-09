@@ -171,6 +171,14 @@ export interface ToolFileStat {
    * has none.
    */
   readonly ctime: bigint;
+  /**
+   * The permission bits of the entry (`mode & 0o7777`), or undefined where
+   * they were not read: `statOf` reads them from the system's stat, while a
+   * fake file system of a test need not give them. `write_file` keeps the
+   * bits of the file that it replaces (`write-tools.ts`); no check reads
+   * them.
+   */
+  readonly mode?: bigint;
 }
 
 /** A file that the read tools opened, read-only. */
@@ -909,6 +917,7 @@ export function statOf(stats: fs.BigIntStats): ToolFileStat {
     nlink: stats.nlink,
     size: stats.size,
     ctime: stats.ctimeNs,
+    mode: stats.mode & 0o7777n,
   });
 }
 

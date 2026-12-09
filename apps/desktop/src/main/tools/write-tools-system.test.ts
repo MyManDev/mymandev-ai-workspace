@@ -5,6 +5,7 @@
 // system of `write-tools.test.ts` covers them.
 import { execFile } from "node:child_process";
 import {
+  chmod,
   link,
   lstat,
   mkdir,
@@ -13,6 +14,7 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -318,6 +320,109 @@ test("on the real file system every path of the write deny list is refused, and 
       content: "{}\n",
     }),
   ).toMatchObject({ ok: true });
+});
+
+test("on the real file system a folder is never moved into a path that the deny list holds", async () => {
+  // The security review of 2026-12-09 ran this on the real file system and
+  // every call answered `ok`, which left `.github/workflows/evil.yml` with
+  // chosen content and the repository's own `ci.yml` deletable beside it.
+  const { repo } = await layout();
+  const { write, makeDirectory, move, remove } = toolsOf();
+  expect(await runTool(makeDirectory, repo, { path: "staging" })).toMatchObject(
+    { ok: true },
+  );
+  expect(
+    await runTool(makeDirectory, repo, { path: "staging/workflows" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, repo, {
+      path: "staging/workflows/evil.yml",
+      content: "on: push\n",
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await runTool(move, repo, { from: ".github", to: "gh-away" })).toEqual(
+    DENIED,
+  );
+  expect(await runTool(move, repo, { from: "staging", to: ".github" })).toEqual(
+    { ok: false, code: "exists" },
+  );
+  expect(await runTool(move, repo, { from: "staging", to: ".vscode" })).toEqual(
+    { ok: false, code: "exists" },
+  );
+  expect(
+    await runTool(move, repo, { from: "staging", to: "src/.github" }),
+  ).toEqual(DENIED);
+  // Nothing moved, and the workflow on disk is the one that was there.
+  expect(
+    await readFile(path.join(repo, ".github", "workflows", "ci.yml"), "utf8"),
+  ).toBe("name: ci\n");
+  expect(await readdir(path.join(repo, ".github", "workflows"))).toEqual([
+    "ci.yml",
+  ]);
+  expect(await readdir(repo)).not.toContain("gh-away");
+  expect(
+    await runTool(remove, repo, { path: ".github/workflows/ci.yml" }),
+  ).toEqual(DENIED);
+  // A folder whose tree holds no denied name is moved.
+  expect(
+    await runTool(move, repo, { from: "staging", to: "src/staged" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await readFile(
+      path.join(repo, "src", "staged", "workflows", "evil.yml"),
+      "utf8",
+    ),
+  ).toBe("on: push\n");
+});
+
+test("on the real file system a move never replaces what is at the destination", async () => {
+  const { repo } = await layout();
+  const system = createSystemWriteToolFileSystem();
+  // The destination appears right before the move, after it was checked: the
+  // kernel refuses the new name instead of replacing the file there.
+  const racing: WriteToolFileSystem = {
+    ...system,
+    link: async (from: string, to: string) => {
+      await writeFile(path.join(repo, "docs.md"), "mine\n");
+      return system.link(from, to);
+    },
+  };
+  expect(
+    await runTool(toolsOf(racing).move, repo, {
+      from: "README.md",
+      to: "docs.md",
+    }),
+  ).toEqual({ ok: false, code: "exists" });
+  expect(await readFile(path.join(repo, "docs.md"), "utf8")).toBe("mine\n");
+  expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe("# Repo\n");
+  // A file keeps exactly one name after a move.
+  expect(
+    await runTool(toolsOf().move, repo, { from: "README.md", to: "moved.md" }),
+  ).toMatchObject({ ok: true });
+  const moved = await lstat(path.join(repo, "moved.md"), { bigint: true });
+  expect(moved.nlink).toBe(1n);
+  expect(await readdir(repo)).not.toContain("README.md");
+});
+
+test("on the real file system a file that is replaced keeps its permission bits", async (context) => {
+  // Windows holds only a read-only bit, so the bits of a mode are a POSIX
+  // matter; the fake file system covers the call itself on every platform.
+  if (windows) {
+    context.skip();
+  }
+  const { repo } = await layout();
+  const script = path.join(repo, "run.sh");
+  await writeFile(script, "#!/bin/sh\necho old\n");
+  await chmod(script, 0o755);
+  const { write } = toolsOf();
+  expect(
+    await runTool(write, repo, {
+      path: "run.sh",
+      content: "#!/bin/sh\necho new\n",
+    }),
+  ).toMatchObject({ ok: true });
+  expect((await stat(script)).mode & 0o777).toBe(0o755);
+  expect(await readFile(script, "utf8")).toBe("#!/bin/sh\necho new\n");
 });
 
 test("a secret path is refused although it is there, and .env.example is written", async () => {

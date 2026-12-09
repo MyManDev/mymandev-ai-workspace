@@ -11,7 +11,11 @@ import {
   type ToolCallContext,
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
-import type { ToolFileKind, ToolFileStat } from "./read-tools.ts";
+import type {
+  ToolDirectoryEntry,
+  ToolFileKind,
+  ToolFileStat,
+} from "./read-tools.ts";
 import {
   createWriteTools,
   WRITE_TOOL_LIMITS,
@@ -36,6 +40,7 @@ type Node =
       readonly ino: bigint;
       content: Uint8Array;
       nlink: bigint;
+      mode: bigint;
     }
   | { readonly type: "link"; readonly ino: bigint; readonly target: string }
   | { readonly type: "fifo"; readonly ino: bigint };
@@ -43,11 +48,14 @@ type Node =
 type Operation =
   | "realpath"
   | "lstat"
+  | "readdir"
   | "create"
   | "write"
   | "sync"
+  | "chmod"
   | "mkdir"
   | "rename"
+  | "link"
   | "unlink"
   | "rmdir";
 
@@ -146,19 +154,20 @@ class FakeFiles implements WriteToolFileSystem {
     return this;
   }
 
-  file(target: string, content: string, nlink = 1n): this {
+  file(target: string, content: string, nlink = 1n, mode = 0o644n): this {
     this.nodes.set(target, {
       type: "file",
       ino: this.ino(),
       content: new TextEncoder().encode(content),
       nlink,
+      mode,
     });
     this.touch(target);
     this.touchParent(target);
     return this;
   }
 
-  link(target: string, to: string): this {
+  symlink(target: string, to: string): this {
     this.nodes.set(target, { type: "link", ino: this.ino(), target: to });
     this.touch(target);
     this.touchParent(target);
@@ -282,6 +291,7 @@ class FakeFiles implements WriteToolFileSystem {
       ctime: this.noChangeTimes
         ? 0n
         : (this.ctimes.get(node.ino) ?? this.origin),
+      mode: node.type === "file" ? node.mode : 0o755n,
     };
   }
 
@@ -317,6 +327,7 @@ class FakeFiles implements WriteToolFileSystem {
       ino: this.ino(),
       content: new Uint8Array(),
       nlink: 1n,
+      mode: 0o666n,
     };
     this.nodes.set(real, node);
     this.touch(real);
@@ -342,6 +353,12 @@ class FakeFiles implements WriteToolFileSystem {
       },
       sync: async () => {
         this.enter("sync", target);
+      },
+      chmod: async (mode: bigint) => {
+        this.enter("chmod", target);
+        if (node.type === "file") {
+          node.mode = mode & 0o7777n;
+        }
       },
       close: async () => undefined,
     };
@@ -375,8 +392,23 @@ class FakeFiles implements WriteToolFileSystem {
     }
     const toReal = `${this.resolve(parent, true)}/${nameOf(to)}`;
     const held = this.nodes.get(toReal);
-    if (held !== undefined && held.type === "dir") {
-      throw fsError("ENOTEMPTY");
+    if (held !== undefined) {
+      if (node.type === "dir" && held.type !== "dir") {
+        throw fsError("ENOTDIR");
+      }
+      if (node.type !== "dir" && held.type === "dir") {
+        throw fsError("EISDIR");
+      }
+      if (node.type === "dir") {
+        for (const key of this.nodes.keys()) {
+          if (key.startsWith(`${toReal}/`)) {
+            throw fsError("ENOTEMPTY");
+          }
+        }
+      }
+      // A file over a file, and a folder over an empty folder, are replaced
+      // without a word, which is why a move reads the destination again
+      // right before it and moves a file by `link`.
     }
     for (const [key, held2] of [...this.nodes]) {
       if (key === fromReal || key.startsWith(`${fromReal}/`)) {
@@ -388,6 +420,31 @@ class FakeFiles implements WriteToolFileSystem {
     this.touchParent(toReal);
   }
 
+  async link(from: string, to: string): Promise<void> {
+    this.enter("link", from);
+    const node = this.nodes.get(this.resolve(from, false));
+    if (node === undefined) {
+      throw fsError("ENOENT");
+    }
+    if (node.type === "dir") {
+      throw fsError("EPERM");
+    }
+    const parent = parentOf(to);
+    if (parent === null) {
+      throw fsError("EEXIST");
+    }
+    const real = `${this.resolve(parent, true)}/${nameOf(to)}`;
+    if (this.nodes.get(real) !== undefined || this.aliases.has(real)) {
+      // `linkat` never replaces what is at the new name.
+      throw fsError("EEXIST");
+    }
+    if (node.type === "file") {
+      node.nlink += 1n;
+    }
+    this.nodes.set(real, node);
+    this.touchParent(real);
+  }
+
   async unlink(target: string): Promise<void> {
     this.enter("unlink", target);
     const real = this.resolve(target, false);
@@ -397,6 +454,9 @@ class FakeFiles implements WriteToolFileSystem {
     }
     if (node.type === "dir") {
       throw fsError("EISDIR");
+    }
+    if (node.type === "file" && node.nlink > 1n) {
+      node.nlink -= 1n;
     }
     this.nodes.delete(real);
     this.touchParent(real);
@@ -421,13 +481,44 @@ class FakeFiles implements WriteToolFileSystem {
     this.touchParent(real);
   }
 
-  /** The write tools never read a file's content or list a folder. */
+  /** The write tools never read a file's content. */
   async open(): Promise<never> {
     throw new Error("the write tools never open a file to read");
   }
 
-  async readdir(): Promise<never> {
-    throw new Error("the write tools never list a folder");
+  /**
+   * The entries of a folder, at most `limit` of them: `move_path` reads them
+   * to decide the deny list over the tree that a move of a folder carries.
+   */
+  async readdir(
+    target: string,
+    limit: number,
+  ): Promise<{
+    readonly entries: readonly ToolDirectoryEntry[];
+    readonly more: boolean;
+  }> {
+    this.enter("readdir", target);
+    const real = this.resolve(target, true);
+    const node = this.nodes.get(real);
+    if (node === undefined) {
+      throw fsError("ENOENT");
+    }
+    if (node.type !== "dir") {
+      throw fsError("ENOTDIR");
+    }
+    const prefix = real === "/" ? "/" : `${real}/`;
+    const entries: ToolDirectoryEntry[] = [];
+    for (const [key, held] of this.nodes) {
+      if (!key.startsWith(prefix)) {
+        continue;
+      }
+      const rest = key.slice(prefix.length);
+      if (rest === "" || rest.includes("/")) {
+        continue;
+      }
+      entries.push({ name: rest, kind: this.statOf(held, key).kind });
+    }
+    return { entries: entries.slice(0, limit), more: entries.length > limit };
   }
 }
 
@@ -460,10 +551,11 @@ function delegate(files: FakeFiles): WriteToolFileSystem {
     create: (target) => files.create(target),
     mkdir: (target) => files.mkdir(target),
     rename: (from, to) => files.rename(from, to),
+    link: (from, to) => files.link(from, to),
     unlink: (target) => files.unlink(target),
     rmdir: (target) => files.rmdir(target),
     open: () => files.open(),
-    readdir: () => files.readdir(),
+    readdir: (target, limit) => files.readdir(target, limit),
   };
 }
 
@@ -745,9 +837,9 @@ test("an ancestor named by a Windows short name is refused by the rules over its
 test("a link, a hard link, and a path that leaves the repository are refused", async () => {
   const files = repository();
   files
-    .link(`${ROOT}/out`, "/work/outside")
-    .link(`${ROOT}/inside`, `${ROOT}/src`)
-    .link(`${ROOT}/note.txt`, `${ROOT}/README.md`)
+    .symlink(`${ROOT}/out`, "/work/outside")
+    .symlink(`${ROOT}/inside`, `${ROOT}/src`)
+    .symlink(`${ROOT}/note.txt`, `${ROOT}/README.md`)
     .file(`${ROOT}/src/shared.ts`, "shared", 2n);
   const { write, makeDirectory, remove, move } = toolsOf(files);
   // A folder link, out of the repository and inside it alike.
@@ -770,7 +862,7 @@ test("a link, a hard link, and a path that leaves the repository are refused", a
   );
   // A link that names nothing is still a link: it is never written or
   // deleted, and its own refusal says so.
-  files.link(`${ROOT}/broken.txt`, `${ROOT}/missing.txt`);
+  files.symlink(`${ROOT}/broken.txt`, `${ROOT}/missing.txt`);
   expect(await runTool(write, { path: "broken.txt", content: "x" })).toEqual(
     refusal("alias"),
   );
@@ -942,6 +1034,263 @@ test("move_path moves a file and a folder inside the repository and never overwr
   expect(files.text(`${ROOT}/docs.md`)).toBe("# Repo\n");
 });
 
+test("a move of a folder is decided over the tree it carries: a prepared folder never becomes .github", async () => {
+  // The sequence of the security review of 2026-12-09, which answered `ok`
+  // at every step and left `.github/workflows/evil.yml` with chosen content.
+  const files = repository();
+  files
+    .dir(`${ROOT}/.github`)
+    .dir(`${ROOT}/.github/workflows`)
+    .file(`${ROOT}/.github/workflows/ci.yml`, "name: ci\n");
+  const { write, makeDirectory, move } = toolsOf(files);
+  expect(await runTool(makeDirectory, { path: "staging" })).toMatchObject({
+    ok: true,
+  });
+  expect(
+    await runTool(makeDirectory, { path: "staging/workflows" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, {
+      path: "staging/workflows/evil.yml",
+      content: "on: push\n",
+    }),
+  ).toMatchObject({ ok: true });
+  // The folder that holds the real workflows is not moved out of the list's
+  // reach: the deny list runs over the source's segments and the tree too.
+  expect(await runTool(move, { from: ".github", to: "gh-away" })).toEqual(
+    DENIED,
+  );
+  expect(files.text(`${ROOT}/.github/workflows/ci.yml`)).toBe("name: ci\n");
+  expect(files.nodes.has(`${ROOT}/gh-away`)).toBe(false);
+  // With `.github` still there, the prepared folder has nowhere to land.
+  expect(await runTool(move, { from: "staging", to: ".github" })).toEqual({
+    ok: false,
+    code: "exists",
+  });
+  expect(files.nodes.has(`${ROOT}/.github/workflows/evil.yml`)).toBe(false);
+});
+
+test("a folder is never moved to the name of a nested rule's parent, at the top level or deeper", async () => {
+  // One move is enough in a repository that has no `.github` of its own, and
+  // the same holds once the real one has been moved away by other means.
+  for (const content of ["workflows", "tasks.json"]) {
+    const files = repository();
+    files
+      .dir(`${ROOT}/sub`)
+      .dir(`${ROOT}/staging`)
+      .dir(`${ROOT}/gh-away`)
+      .dir(`${ROOT}/gh-away/workflows`)
+      .file(`${ROOT}/gh-away/workflows/ci.yml`, "name: ci\n");
+    if (content === "workflows") {
+      files
+        .dir(`${ROOT}/staging/workflows`)
+        .file(`${ROOT}/staging/workflows/evil.yml`, "on: push\n");
+    } else {
+      files.file(`${ROOT}/staging/${content}`, "{}");
+    }
+    const { move } = toolsOf(files);
+    for (const to of [".github", ".vscode", "sub/.github", "sub/.vscode"]) {
+      expect(
+        await runTool(move, { from: "staging", to }),
+        `${content} ${to}`,
+      ).toEqual(DENIED);
+      expect(files.nodes.has(`${ROOT}/${to}`)).toBe(false);
+    }
+    // The same folder goes to a name that no rule names.
+    expect(await runTool(move, { from: "staging", to: "sub/staged" })).toEqual({
+      ok: true,
+      result: { from: "staging", to: "sub/staged", kind: "directory" },
+    });
+  }
+});
+
+test("a deep tree that holds a denied name is not moved, and a tree without one is", async () => {
+  const files = repository();
+  files
+    .dir(`${ROOT}/bundle`)
+    .dir(`${ROOT}/bundle/a`)
+    .dir(`${ROOT}/bundle/a/b`)
+    .dir(`${ROOT}/bundle/a/b/c`)
+    .file(`${ROOT}/bundle/a/b/c/package.json`, "{}")
+    .file(`${ROOT}/bundle/a/keep.ts`, "export const a = 1;\n");
+  const { move } = toolsOf(files);
+  expect(await runTool(move, { from: "bundle", to: "moved" })).toEqual(DENIED);
+  expect(files.nodes.has(`${ROOT}/moved`)).toBe(false);
+  expect(files.text(`${ROOT}/bundle/a/b/c/package.json`)).toBe("{}");
+
+  const plain = repository();
+  plain
+    .dir(`${ROOT}/bundle`)
+    .dir(`${ROOT}/bundle/a`)
+    .file(`${ROOT}/bundle/a/index.ts`, "export const a = 1;\n")
+    // A link inside the tree is never followed, and its own name is decided.
+    .symlink(`${ROOT}/bundle/out`, "/work/outside");
+  expect(
+    await runTool(toolsOf(plain).move, { from: "bundle", to: "moved" }),
+  ).toMatchObject({ ok: true });
+  expect(plain.text(`${ROOT}/moved/a/index.ts`)).toBe("export const a = 1;\n");
+});
+
+test("a moved tree that cannot be read whole is refused", async () => {
+  const files = repository();
+  files.dir(`${ROOT}/big`);
+  for (let count = 0; count <= WRITE_TOOL_LIMITS.maxMovedEntries; count += 1) {
+    files.file(`${ROOT}/big/f${count}.txt`, "x");
+  }
+  const { move } = toolsOf(files);
+  expect(await runTool(move, { from: "big", to: "moved" })).toEqual(DENIED);
+  expect(files.nodes.has(`${ROOT}/moved`)).toBe(false);
+
+  // A folder of the tree that cannot be read leaves the tree undecided.
+  const failing = repository();
+  failing.dir(`${ROOT}/tree`).dir(`${ROOT}/tree/sub`);
+  failing.failWith.set(`readdir:${ROOT}/tree/sub`, "EACCES");
+  expect(
+    await runTool(toolsOf(failing).move, { from: "tree", to: "moved" }),
+  ).toEqual(DENIED);
+  expect(failing.nodes.has(`${ROOT}/moved`)).toBe(false);
+});
+
+test("a destination that appears after the resolution is not overwritten", async () => {
+  // The resolution read the destination, and several awaits came after it.
+  // The security review of 2026-12-09 created the destination inside that
+  // window and lost it: a rename replaces a file on POSIX and on Windows.
+  const files = repository();
+  const { move } = toolsOf(files);
+  let seen = 0;
+  files.beforeEach = (operation, target) => {
+    if (operation === "lstat" && target === `${ROOT}/docs.md`) {
+      seen += 1;
+      if (seen === 2) {
+        files.file(`${ROOT}/docs.md`, "mine");
+      }
+    }
+  };
+  expect(await runTool(move, { from: "README.md", to: "docs.md" })).toEqual({
+    ok: false,
+    code: "exists",
+  });
+  expect(files.text(`${ROOT}/docs.md`)).toBe("mine");
+  expect(files.text(`${ROOT}/README.md`)).toBe("# Repo\n");
+});
+
+test("the kernel itself refuses a destination that appears right before the move", async () => {
+  // The window that is left after the check: a file is moved by `link`,
+  // which fails with `EEXIST` instead of replacing what is there.
+  const files = repository();
+  const linked = toolsOf(files, undefined, {
+    link: async (from: string, to: string) => {
+      files.file(`${ROOT}/docs.md`, "mine");
+      return files.link(from, to);
+    },
+  });
+  expect(
+    await runTool(linked.move, { from: "README.md", to: "docs.md" }),
+  ).toEqual({ ok: false, code: "exists" });
+  expect(files.text(`${ROOT}/docs.md`)).toBe("mine");
+  expect(files.text(`${ROOT}/README.md`)).toBe("# Repo\n");
+
+  // A rename in the same window replaces the file without a word, which is
+  // why a file is not moved by a rename.
+  const renamed = repository();
+  const direct = toolsOf(renamed, undefined, {
+    link: async (from: string, to: string) => {
+      renamed.file(`${ROOT}/docs.md`, "mine");
+      return renamed.rename(from, to);
+    },
+  });
+  expect(
+    await runTool(direct.move, { from: "README.md", to: "docs.md" }),
+  ).toMatchObject({ ok: true });
+  expect(renamed.text(`${ROOT}/docs.md`)).toBe("# Repo\n");
+
+  // A folder in the same window: the kernel refuses a rename over a file.
+  const folder = repository();
+  const tools = toolsOf(folder, undefined, {
+    rename: async (from: string, to: string) => {
+      folder.file(`${ROOT}/lib`, "mine");
+      return folder.rename(from, to);
+    },
+  });
+  expect(await runTool(tools.move, { from: "src", to: "lib" })).toEqual({
+    ok: false,
+    code: "exists",
+  });
+  expect(folder.text(`${ROOT}/lib`)).toBe("mine");
+  expect(folder.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
+});
+
+test("a move whose second step fails leaves the file at its own path only", async () => {
+  // The new name holds the very file of the source, so it is taken away
+  // again when the source cannot be removed.
+  const files = repository();
+  const { move } = toolsOf(files, undefined, {
+    unlink: async (target: string) => {
+      if (target === `${ROOT}/README.md`) {
+        throw Object.assign(new Error("EPERM: a path of the fake"), {
+          code: "EPERM",
+        });
+      }
+      return files.unlink(target);
+    },
+  });
+  expect(await runTool(move, { from: "README.md", to: "docs.md" })).toEqual({
+    ok: false,
+    code: "write_failed",
+  });
+  expect(files.text(`${ROOT}/README.md`)).toBe("# Repo\n");
+  expect(files.nodes.has(`${ROOT}/docs.md`)).toBe(false);
+});
+
+test("a folder is not moved into itself, and nothing is renamed", async () => {
+  const files = repository();
+  const { move } = toolsOf(files);
+  expect(await runTool(move, { from: "src", to: "src/inner" })).toEqual({
+    ok: false,
+    code: "write_failed",
+  });
+  expect(files.calls.map(([operation]) => operation)).not.toContain("rename");
+  expect(files.nodes.has(`${ROOT}/src/inner`)).toBe(false);
+  expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
+});
+
+test("a file that is replaced keeps its permission bits", async () => {
+  const files = repository();
+  files.file(`${ROOT}/run.sh`, "#!/bin/sh\n", 1n, 0o755n);
+  files.file(`${ROOT}/private.txt`, "mine", 1n, 0o600n);
+  const { write } = toolsOf(files);
+  const modeOf = (target: string) =>
+    (files.nodes.get(target) as { mode: bigint }).mode;
+  expect(
+    await runTool(write, { path: "run.sh", content: "#!/bin/sh\necho hi\n" }),
+  ).toMatchObject({ ok: true });
+  expect(modeOf(`${ROOT}/run.sh`)).toBe(0o755n);
+  expect(
+    await runTool(write, { path: "private.txt", content: "other" }),
+  ).toMatchObject({ ok: true });
+  expect(modeOf(`${ROOT}/private.txt`)).toBe(0o600n);
+  // A file that is new takes the mode of the create, which the system's
+  // `umask` narrows.
+  expect(await runTool(write, { path: "new.txt", content: "x" })).toMatchObject(
+    { ok: true },
+  );
+  expect(modeOf(`${ROOT}/new.txt`)).toBe(0o666n);
+
+  // A mode that cannot be set leaves the old file and no temporary one.
+  const failing = repository();
+  failing.file(`${ROOT}/run.sh`, "#!/bin/sh\n", 1n, 0o755n);
+  const temp = `${WRITE_TOOL_LIMITS.tempPrefix}test.tmp`;
+  failing.failWith.set(`chmod:${ROOT}/${temp}`, "EPERM");
+  expect(
+    await runTool(toolsOf(failing, () => temp).write, {
+      path: "run.sh",
+      content: "x",
+    }),
+  ).toEqual({ ok: false, code: "write_failed" });
+  expect(failing.text(`${ROOT}/run.sh`)).toBe("#!/bin/sh\n");
+  expect(failing.nodes.has(`${ROOT}/${temp}`)).toBe(false);
+});
+
 test("a folder swapped between the checks and the action refuses the call, and nothing is written", async () => {
   const files = repository();
   const { write } = toolsOf(files);
@@ -949,7 +1298,7 @@ test("a folder swapped between the checks and the action refuses the call, and n
   // the check before the action.
   files.on("create", 1, () => {
     files.nodes.delete(`${ROOT}/src`);
-    files.link(`${ROOT}/src`, "/work/outside");
+    files.symlink(`${ROOT}/src`, "/work/outside");
   });
   expect(await runTool(write, { path: "src/new.ts", content: "x" })).toEqual(
     refusal("changed"),
@@ -1003,7 +1352,7 @@ test("the repository's folder must still be the folder that the link recorded", 
 
   // The folder itself behind a link.
   const linked = repository();
-  linked.link("/work/link", ROOT);
+  linked.symlink("/work/link", ROOT);
   const tools = toolsOf(linked);
   expect(
     await runTool(
@@ -1069,7 +1418,7 @@ test("a file system without change times refuses a write", async () => {
   expect(files.nodes.has(`${ROOT}/src/new.ts`)).toBe(false);
 });
 
-test("a temporary name that the rules refuse is never used", async () => {
+test("a temporary name that the rules refuse, or that is not one name, is never used", async () => {
   const files = repository();
   const { write } = toolsOf(files, () => ".git");
   expect(await runTool(write, { path: "src/new.ts", content: "x" })).toEqual({
@@ -1078,6 +1427,22 @@ test("a temporary name that the rules refuse is never used", async () => {
   });
   expect(files.calls.map(([operation]) => operation)).not.toContain("create");
   expect(files.nodes.has(`${ROOT}/src/new.ts`)).toBe(false);
+
+  // The segment rules say nothing about a separator, so the name must also
+  // be one name: it would otherwise name a file in another folder, which the
+  // rules and the deny list were never asked about.
+  const deeper = repository();
+  deeper.dir(`${ROOT}/src/sub`);
+  const name = `sub/${WRITE_TOOL_LIMITS.tempPrefix}test.tmp`;
+  expect(
+    await runTool(toolsOf(deeper, () => name).write, {
+      path: "src/new.ts",
+      content: "x",
+    }),
+  ).toEqual({ ok: false, code: "write_failed" });
+  expect(deeper.calls.map(([operation]) => operation)).not.toContain("create");
+  expect(deeper.nodes.has(`${ROOT}/src/new.ts`)).toBe(false);
+  expect(deeper.nodes.has(`${ROOT}/src/${name}`)).toBe(false);
 });
 
 test("an abort stops a write before it starts", async () => {
@@ -1327,12 +1692,11 @@ test("a file system that answers success without doing the work is seen", async 
     refusal("changed"),
   );
 
-  // A rename that removes the source and puts another entry at the
-  // destination.
+  // A link that puts another file at the new name: the destination is not
+  // the file that the move named.
   const elsewhere = repository();
   const elsewhereTool = toolsOf(elsewhere, undefined, {
-    rename: async (from: string, to: string) => {
-      elsewhere.nodes.delete(from);
+    link: async (_from: string, to: string) => {
       elsewhere.file(to, "another file");
     },
   }).move;
@@ -1340,31 +1704,36 @@ test("a file system that answers success without doing the work is seen", async 
     await runTool(elsewhereTool, { from: "README.md", to: "docs.md" }),
   ).toEqual(refusal("changed"));
 
-  // A rename that puts the entry at the destination and leaves the source
-  // where it was.
+  // A link that creates no new name at all: the move is seen as not done.
+  const notLinked = repository();
+  const notLinkedTool = toolsOf(notLinked, undefined, {
+    link: async () => undefined,
+  }).move;
+  expect(
+    await runTool(notLinkedTool, { from: "README.md", to: "docs.md" }),
+  ).toEqual(refusal("changed"));
+  expect(notLinked.nodes.has(`${ROOT}/docs.md`)).toBe(false);
+
+  // An unlink that leaves the source where it was: the file would then have
+  // two names, which is a copy and not a move.
   const copied = repository();
   const copiedTool = toolsOf(copied, undefined, {
-    rename: async (from: string, to: string) => {
-      const node = copied.nodes.get(from);
-      if (node !== undefined) {
-        copied.nodes.set(to, node);
-      }
-    },
+    unlink: async () => undefined,
   }).move;
   expect(
     await runTool(copiedTool, { from: "README.md", to: "docs.md" }),
   ).toEqual(refusal("changed"));
   expect(copied.nodes.has(`${ROOT}/README.md`)).toBe(true);
 
-  // A move that does not move.
+  // A folder that is not moved.
   const notMoved = repository();
   const move = toolsOf(notMoved, undefined, {
     rename: async () => undefined,
   }).move;
-  expect(await runTool(move, { from: "README.md", to: "docs.md" })).toEqual(
+  expect(await runTool(move, { from: "src", to: "lib" })).toEqual(
     refusal("changed"),
   );
-  expect(notMoved.text(`${ROOT}/README.md`)).toBe("# Repo\n");
+  expect(notMoved.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
 });
 
 test("a folder of the path whose real path stops naming itself refuses the call", async () => {
