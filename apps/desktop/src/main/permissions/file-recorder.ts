@@ -786,11 +786,21 @@ const DURABLE_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
  * run's context (#366). Every other kind goes to the series of the denials
  * and shell starts.
  */
-const TOOL_CALL_KINDS: ReadonlySet<string> = new Set([
+const TOOL_CALL_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
   "tool_call_allowed",
   "tool_action_started",
   "context_walk",
 ] as const);
+
+/**
+ * Whether a kind goes to the series of the tool calls. The text may be any
+ * text, since an unvalidated record's `kind` is read before it is checked: a
+ * text outside the kinds is simply not in the set, and goes to the denials
+ * and shell starts, as every other kind does.
+ */
+function inToolCallSeries(kind: string): boolean {
+  return (TOOL_CALL_KINDS as ReadonlySet<string>).has(kind);
+}
 
 /** The failures that come from the disk, after which a denial may wait. */
 const DISK_FAILURES: ReadonlySet<EnforcementRecordFailure> = new Set([
@@ -875,7 +885,7 @@ export function createFileEnforcementRecorder(
         typeof entry === "object" && entry !== null
           ? (entry as { kind?: unknown }).kind
           : undefined;
-      return typeof kind === "string" && TOOL_CALL_KINDS.has(kind)
+      return typeof kind === "string" && inToolCallSeries(kind)
         ? toolCalls
         : records;
     } catch {

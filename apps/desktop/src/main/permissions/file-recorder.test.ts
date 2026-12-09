@@ -3105,3 +3105,38 @@ test("flooding the tool calls' series with actions never deletes or changes a fi
   ).toHaveLength(SERIES_LIMITS.maxFiles);
   expect(readTools(50)).toBe(`${PATH_ACTION_LINE}\n`);
 });
+
+test("every kind of record is classified into exactly one series, so a kind added later is routed on purpose", () => {
+  // Both tables are total over the kinds of `EnforcementRecord`: a kind
+  // added to it does not compile here until a record of it and its series
+  // are given, so no kind can reach the denials and shell starts by
+  // default.
+  const samples: Record<EnforcementRecord["kind"], EnforcementRecord> = {
+    denied: DENIAL,
+    shell_start_allowed: START,
+    tool_call_allowed: TOOL_CALL,
+    tool_action_started: PATH_ACTION,
+    context_walk: WALK,
+  };
+  const expected: Record<EnforcementRecord["kind"], "records" | "tool_calls"> =
+    {
+      denied: "records",
+      shell_start_allowed: "records",
+      tool_call_allowed: "tool_calls",
+      tool_action_started: "tool_calls",
+      context_walk: "tool_calls",
+    };
+  for (const kind of Object.keys(samples) as EnforcementRecord["kind"][]) {
+    const { recorder, read, readTools, files } = setup();
+    expect(recorder.record(samples[kind]), kind).toBeUndefined();
+    // One record, one file: the kind went to one series and to no other.
+    const series = expected[kind];
+    expect(files(), kind).toEqual([
+      series === "records"
+        ? enforcementRecordFileName(1)
+        : enforcementToolCallFileName(1),
+    ]);
+    const line = series === "records" ? read(1) : readTools(1);
+    expect(JSON.parse(line.trimEnd()), kind).toHaveProperty("kind", kind);
+  }
+});
