@@ -42,7 +42,11 @@
 // capability (`MUTATING_CAPABILITIES`: `repo.write`, `git.commit`,
 // `git.push`, and `terminal.execute`) to declaring one, with the kind that
 // `MUTATING_SUBJECT_KINDS` gives for its capability, so that a write or a
-// shell tool cannot be added without a record before its action. Once the
+// shell tool cannot be added without a record before its action. The
+// dispatcher holds the same rule again on every call, before the check and
+// before anything runs, and refuses such a tool (`tool_failed`), because
+// `ToolRegistry` is an interface: a dispatcher built with another registry
+// was never held to the registry's rule. Once the
 // call is allowed and its input
 // parsed, and before the repository's folder resolves or the tool runs, one
 // `tool_action_started` record goes to the same recorder, which flushes it
@@ -734,6 +738,19 @@ export function createToolDispatcher(
     if (tool === null) {
       return refuse("unknown_tool");
     }
+    // The same rule as the registry's, checked again on every call, because
+    // `ToolRegistry` is an interface: a dispatcher built with another one,
+    // such as a bare object of a test harness, was never held to it. A tool
+    // of a mutating capability whose subject is not the kind that
+    // `MUTATING_SUBJECT_KINDS` names for that capability is refused here,
+    // before the check, before anything is recorded, and before anything
+    // runs, so that no action can happen without a record before it.
+    if (
+      mutates(tool.capability) &&
+      tool.subject !== MUTATING_SUBJECT_KINDS[tool.capability]
+    ) {
+      return refuse("tool_failed");
+    }
     const { run, check, signal } = context;
     if (signal.aborted) {
       return refuse("aborted");
@@ -826,8 +843,9 @@ export function createToolDispatcher(
       // recorder sees it: the dispatcher never hands raw text to the
       // recorder, and a path that the rules refuse, null included, refuses
       // the call with its reason instead of being recorded as no subject.
+      let text = read.text;
       if (tool.subject === "path") {
-        const named = parseRepositoryPath(read.text);
+        const named = parseRepositoryPath(text);
         if (!named.ok) {
           end();
           return recorded(refuse("path_refused", named.reason), {
@@ -835,12 +853,16 @@ export function createToolDispatcher(
             path,
           });
         }
+        // The value that passed the rules, never the text that went in, so
+        // that the record holds exactly what was checked.
+        text = named.path.text;
       }
-      const subject = recordableSubject(tool.subject, read.text);
+      const subject = recordableSubject(tool.subject, text);
       // A subject that may not be recorded refuses the call: the action
       // never runs unrecorded, and the record never names another subject
-      // than the action's. With the registry's rule above, a call of a
-      // mutating capability can never run with a subject of null.
+      // than the action's. With the rule that this call was held to above,
+      // a call of a mutating capability can never run with a subject of
+      // null, whichever registry the dispatcher was built with.
       if (!subject.ok) {
         end();
         return recordRefused(entry);

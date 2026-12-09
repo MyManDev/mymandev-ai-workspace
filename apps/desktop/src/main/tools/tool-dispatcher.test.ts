@@ -27,6 +27,7 @@ import {
   MAX_TOOL_INPUT_BYTES,
   type Tool,
   type ToolCallContext,
+  type ToolRegistry,
   type ToolRunContext,
   type ToolRunOutcome,
   TOOL_CALL_REFUSALS,
@@ -166,12 +167,17 @@ function setup(
     /** The recorder's `record`; it takes every record by default. */
     record?: (entry: EnforcementRecord) => unknown;
     now?: () => Date;
+    /**
+     * A registry other than `createToolRegistry`'s, for a dispatcher that
+     * was never held to the registry's rules.
+     */
+    registry?: ToolRegistry;
   } = {},
 ) {
   const resolutions: RepositoryId[] = [];
   const records: EnforcementRecord[] = [];
   const dispatcher = createToolDispatcher({
-    registry: createToolRegistry(tools),
+    registry: options.registry ?? createToolRegistry(tools),
     resolveFolder: async (repositoryId) => {
       resolutions.push(repositoryId);
       return options.resolve === undefined
@@ -784,6 +790,74 @@ test("the registry refuses a subject whose kind does not fit the capability: a s
   expect(Object.keys(MUTATING_SUBJECT_KINDS).sort()).toEqual(
     [...MUTATING_CAPABILITIES].sort(),
   );
+});
+
+test("the dispatcher holds the same rule on every call: a registry built by hand cannot put a write through without a fitting subject, and nothing runs and nothing is recorded", async () => {
+  // `ToolRegistry` is an interface, so a bare object satisfies it: a test
+  // harness promoted to production, or a second dispatcher, can hold a tool
+  // that `createToolRegistry` would have refused.
+  const cases = [
+    {
+      label: "no subject at all",
+      probe: probeTool("write_probe", "repo.write"),
+    },
+    {
+      label: "a command subject for a write",
+      probe: actionProbe("write_probe", "command", {
+        capability: "repo.write",
+      }),
+    },
+    {
+      label: "a path subject for a shell",
+      probe: actionProbe("shell_probe", "path", {
+        capability: "terminal.execute",
+      }),
+    },
+  ];
+  for (const { label, probe } of cases) {
+    const name = probe.tool.name;
+    const registry: ToolRegistry = Object.freeze({
+      get: (asked: unknown) => (asked === name ? probe.tool : null),
+      names: () => [name],
+    });
+    const harness = setup([], {
+      registry,
+      decide: allowRepo(probe.tool.capability),
+    });
+    const answer = await harness.dispatcher.call(harness.context, name, {
+      value: "src/a.ts",
+    });
+    expect(answer, label).toEqual({ ok: false, code: "tool_failed" });
+    // Nothing ran at all: the capability was never checked, no folder was
+    // resolved, the tool did not run, and no line was written, not even the
+    // `tool_call_allowed` line of an allowed call.
+    expect(harness.checker.requests, label).toEqual([]);
+    expect(harness.checker.ends, label).toBe(0);
+    expect(harness.resolutions, label).toEqual([]);
+    expect(probe.runs, label).toEqual([]);
+    expect(harness.records, label).toEqual([]);
+  }
+  // A fitting tool of the same bare registry still runs, so the rule refuses
+  // the unfit tool and nothing else.
+  const fitting = actionProbe("write_probe", "path");
+  const registry: ToolRegistry = Object.freeze({
+    get: (asked: unknown) => (asked === "write_probe" ? fitting.tool : null),
+    names: () => ["write_probe"],
+  });
+  const harness = setup([], { registry, decide: allowRepo("repo.write") });
+  const answer = await harness.dispatcher.call(harness.context, "write_probe", {
+    value: "src/a.ts",
+  });
+  expect(answer).toEqual({
+    ok: true,
+    tool: "write_probe",
+    result: { done: true },
+  });
+  expect(fitting.runs).toEqual([{ value: "src/a.ts" }]);
+  expect(harness.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
 });
 
 // Through the real enforcement point.
