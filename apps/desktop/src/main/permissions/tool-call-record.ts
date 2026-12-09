@@ -26,6 +26,13 @@ export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
  * `record_failed` is the record's own failure, so none is ever recorded.
  * A value may be added under the same format version; a reader accepts a
  * value that it does not know.
+ *
+ * `record_refused` is the one result that is not the code of an answer: the
+ * call was refused (`record_failed`) because the record of the action it was
+ * about to take could not be made, so nothing ran (`tool-action-record.ts`).
+ * Its line is what an attempt with a subject that cannot be recorded leaves
+ * on the device; without it such attempts left nothing at all. The line
+ * holds no path, since the input named nothing that may be recorded.
  */
 export const TOOL_CALL_RECORD_RESULTS = Object.freeze([
   "ok",
@@ -40,6 +47,7 @@ export const TOOL_CALL_RECORD_RESULTS = Object.freeze([
   "answer_too_large",
   "answer_has_path",
   "tool_failed",
+  "record_refused",
 ] as const);
 export type ToolCallRecordResult = (typeof TOOL_CALL_RECORD_RESULTS)[number];
 

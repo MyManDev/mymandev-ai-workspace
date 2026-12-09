@@ -70,3 +70,46 @@ export const CAPABILITY_RISK = Object.freeze({
   "git.push": "standard",
   "provider.use": "standard",
 } as const satisfies Record<Capability, CapabilityRisk>);
+
+/**
+ * Whether an allowed action of the capability changes the device (ADR 0015,
+ * and the Project Manager decision of 2026-12-07 that such an action is
+ * recorded on the device before it happens): a write, a commit, a push, and
+ * a shell do, a read does not, and `provider.use` sends a prompt to a
+ * provider from the device and changes nothing on it. A yes or no of each
+ * capability on its own, never a relation to another capability, and no
+ * check reads it: the tool registry reads it to refuse a tool of a mutating
+ * capability that declares no subject for the record written before its
+ * action (`createToolRegistry` in the desktop's `tools/tool-dispatcher.ts`).
+ * A yes or no, not a label, because there is nothing between the two: an
+ * action either changes the device or it does not. A new capability does not
+ * compile until it is classified here, as the risk table holds it.
+ */
+export const CAPABILITY_MUTATES = Object.freeze({
+  "repo.read": false,
+  "repo.write": true,
+  "terminal.execute": true,
+  "git.commit": true,
+  "git.push": true,
+  "provider.use": false,
+} as const satisfies Record<Capability, boolean>);
+
+/**
+ * A capability whose allowed action changes the device, as
+ * `CAPABILITY_MUTATES` marks it: `repo.write`, `git.commit`, `git.push`, or
+ * `terminal.execute`.
+ */
+export type MutatingCapability = {
+  [K in Capability]: (typeof CAPABILITY_MUTATES)[K] extends true ? K : never;
+}[Capability];
+
+/**
+ * The capabilities that `CAPABILITY_MUTATES` marks, derived from that table,
+ * so that the two can never say different things. `Object.keys` loses the
+ * literal types of the table's keys, which the cast gives back.
+ */
+export const MUTATING_CAPABILITIES: ReadonlySet<Capability> = new Set(
+  (Object.keys(CAPABILITY_MUTATES) as Capability[]).filter(
+    (capability) => CAPABILITY_MUTATES[capability],
+  ),
+);

@@ -17,12 +17,16 @@
 //   before it is written, and anything that is not exactly a `DenialRecord`,
 //   a `ShellStartRecord`, a `ToolCallRecord` (tool-call-record.ts; IDs,
 //   closed vocabularies, times, and a tool call's path relative to the
-//   repository), or a `ContextWalkRecord` (context-walk-record.ts; IDs, a
-//   result code, counts within the bounds of the file list, at least one
-//   folder, a flag, and a time) is refused, an unexpected field included.
-//   A tool call's path with a lone surrogate or a Unicode format character
+//   repository), a `ToolActionRecord` (tool-action-record.ts; IDs, closed
+//   vocabularies, a time, the subject of the action: a path relative to
+//   the repository, or at most 1 KiB of a command's text, and whether that
+//   text was cut), or a
+//   `ContextWalkRecord` (context-walk-record.ts; IDs, a result code, counts
+//   within the bounds of the file list, at least one folder, a flag, and a
+//   time) is refused, an unexpected field included. A tool call's path or an
+//   action's subject with a lone surrogate or a Unicode format character
 //   (`\p{Cf}`, the bidi overrides and the BOM included) is refused too; the
-//   dispatcher records such a path as null.
+//   dispatcher records such a path as null, and refuses the action.
 // - Versions (Project Manager decision of 2026-11-26). The version changes
 //   only when a field of an existing kind is added, removed, or changes its
 //   meaning. A new kind is added under the same version, and the lines of
@@ -31,11 +35,13 @@
 //   result codes of a tool call, the denial reasons, the capability names)
 //   under the same version, and a reader accepts a value that it does not
 //   know. So `tool_call_allowed` (#37, Project Manager decision of
-//   2026-11-26) and `context_walk` (#366) are lines of version 1, and the
+//   2026-11-26), `context_walk` (#366), and `tool_action_started` (#36, #37,
+//   Project Manager decision of 2026-12-07) are lines of version 1, and the
 //   lines written before them keep their meaning.
 // - Two series (Project Manager decision of 2026-11-26). The denials and the
 //   shell starts are written to `enforcement-<8 digits>.jsonl`, and the
-//   allowed tool calls and the walks of a run's context (#366) to
+//   allowed tool calls, the actions about to happen, and the walks of a
+//   run's context (#366) to
 //   `enforcement-tool-calls-<8 digits>.jsonl`, in the same folder. Each
 //   series has its own open file, numbering, rotation, size tracking, wait
 //   after failures, and logs, so that tool calls never rotate a denial or a
@@ -50,12 +56,22 @@
 //   and device as the path (`lstat`). A file that was deleted, with its
 //   folder or alone, or renamed and replaced, is dropped, and the record
 //   goes to the folder and the file opened again, which are created anew.
-//   After the flush of a shell start, the file is checked again, and a file
-//   that is no longer in place fails the record (`write_failed`).
-// - Durability. The record of an allowed shell start is flushed to disk
-//   (`fsync`) before `record` returns, and so are the lines written before
-//   it in its file; then the open file of the tool calls is flushed too,
-//   ignoring an error, which never fails the start. A denial, an allowed
+//   After the flush of a shell start or of an action about to happen, the
+//   file is checked again, and a file that is no longer in place fails the
+//   record (`write_failed`).
+// - Durability. The record of an allowed shell start, and of an action that
+//   a tool is about to take, is flushed to disk (`fsync`) before `record`
+//   returns, and so are the lines written before it in its file; then the
+//   open file of the other series is flushed too, ignoring an error, which
+//   never fails the action, and only when a line was written to it since its
+//   last flush, so that an action never pays for a flush of a file with
+//   nothing pending. Each flush is synchronous on the main process. Measured
+//   on one Windows machine, and nowhere else: an action's record costs
+//   1.24 ms against 0.077 ms for a tool call, about sixteen times, and the
+//   second flush that is now left out cost about 0.25 ms, roughly 17 per cent
+//   of what an action cost before. So moving the recorder off the main
+//   process should be considered before the write tools ship.
+//   A denial, an allowed
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
 //   the next shell start, the next rotation of their series, or when their
@@ -72,12 +88,14 @@
 // - Failure. A record that cannot be written, of any kind, makes `record`
 //   throw an `EnforcementRecordError` with a code from a closed list, so that
 //   the enforcement point denies an allowed shell start (`record_failed`),
-//   the tool dispatcher refuses an allowed tool call (`record_failed`), and
+//   the tool dispatcher refuses an allowed tool call and an action about to
+//   happen (`record_failed`), and
 //   the context builder leaves the repository out of a run's context
 //   (`unavailable`). The next record opens the folder again; after two
 //   failures of its series in a row, a denial, a tool call, or a walk within
 //   `ENFORCEMENT_RECORD_RETRY_MS` of the last attempt fails at once with the
-//   last code, but a shell start always tries to write. A newest file that
+//   last code, but a shell start and an action about to happen always try to
+//   write. A newest file that
 //   can never be appended to (a folder, a read-only file, a link, a file of
 //   another owner) is left as it is, and the next numbered file is started.
 //   It never throws anything else, and nothing it does can stop the main
@@ -92,9 +110,11 @@
 //   folder link or junction is refused by its `lstat`, and a file link is
 //   refused by the check that the open file is the file at its path.
 // - Logs. Fixed text with a failure code at most, for each series once when
-//   it starts failing and once when it writes again (a record refused before
-//   its series is known counts for the denials and shell starts): never a
-//   record, an ID, or a path.
+//   it starts failing and once when it writes again: never a record, an ID,
+//   or a path. A record that is refused before it is validated counts for
+//   the series that its own `kind` names, so that a refusal never marks a
+//   healthy series as failing or logs a recovery for one; a value whose kind
+//   cannot be read counts for the denials and shell starts.
 //
 // The single-instance lock (data-folder.ts) keeps every other instance of
 // the application from writing to the same folder.
@@ -117,6 +137,10 @@ import {
   type EnforcementRecord,
   type EnforcementRecorder,
 } from "./enforcement.ts";
+import {
+  MAX_RECORDED_COMMAND_BYTES,
+  TOOL_ACTION_SUBJECT_KINDS,
+} from "./tool-action-record.ts";
 import {
   isRecordablePathText,
   TOOL_CALL_RECORD_RESULTS,
@@ -145,8 +169,10 @@ export interface EnforcementRecordLimits {
  * files are kept, so each series takes at most 10 MiB, and both at most
  * 20 MiB. A line holds at most 8 KiB, so that a tool call's record holds the
  * longest path that a tool takes (`MAX_REPOSITORY_PATH_LENGTH`, 1,024 UTF-16
- * code units, at most 6 bytes each as the line writes them); a denial or a
- * shell start is about 300 bytes.
+ * code units, at most 6 bytes each as the line writes them), and an action's
+ * record the longest command text that it holds
+ * (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most 6 bytes each as the
+ * line writes them); a denial or a shell start is about 300 bytes.
  */
 export const ENFORCEMENT_RECORD_LIMITS: EnforcementRecordLimits = Object.freeze(
   {
@@ -165,8 +191,9 @@ export const ENFORCEMENT_RECORD_FOLDER_MODE = 0o700;
 /**
  * After two failures of its series in a row, a denial, a tool call, or a
  * walk within this many milliseconds of the last attempt fails at once with
- * the last code, without touching the disk; a shell start always tries to
- * write. Default until the Project Manager decides.
+ * the last code, without touching the disk; a shell start and an action
+ * about to happen always try to write. Default until the Project Manager
+ * decides.
  */
 export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 
@@ -177,8 +204,9 @@ export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 const FILE_NAME = /^enforcement-(\d{8})\.jsonl$/u;
 
 /**
- * The name of a record file of the allowed tool calls and the walks of a
- * run's context, a series of its own: its number, exactly 8 digits.
+ * The name of a record file of the allowed tool calls, the actions about to
+ * happen, and the walks of a run's context, a series of its own: its number,
+ * exactly 8 digits.
  */
 const TOOL_CALL_FILE_NAME = /^enforcement-tool-calls-(\d{8})\.jsonl$/u;
 
@@ -247,8 +275,8 @@ export function enforcementRecordFileFlags(
  * Why a record was not written, a closed list:
  *
  * - `record_invalid`: the record is not a denial or a shell start of the
- *   enforcement point, a tool call of the dispatcher, or a walk of the
- *   context builder, or it has another field.
+ *   enforcement point, a tool call or an action about to happen of the
+ *   dispatcher, or a walk of the context builder, or it has another field.
  * - `record_too_large`: its line is longer than `maxRecordBytes`.
  * - `folder_unavailable`: the folder cannot be resolved, created, or
  *   listed.
@@ -455,6 +483,57 @@ const RecordPathSchema = z.string().refine((value) => {
   return parsed.ok && parsed.path.text === value;
 });
 
+/**
+ * A command's text as a record holds it: at most
+ * `MAX_RECORDED_COMMAND_BYTES` of UTF-8, and text that may be recorded
+ * (`isRecordablePathText`: no lone surrogate, no format character). A
+ * command may hold any other character, a line break included, which JSON
+ * escapes.
+ */
+const RecordCommandSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) =>
+      isRecordablePathText(value) &&
+      Buffer.byteLength(value, "utf8") <= MAX_RECORDED_COMMAND_BYTES,
+  );
+
+/**
+ * An action that a tool is about to take (#36, #37, Project Manager decision
+ * of 2026-12-07): its subject must fit the kind that the tool declared, a
+ * path exactly as a tool call's path and a command as `RecordCommandSchema`,
+ * or be null for a call that names no subject. `subjectTruncated` says
+ * whether the subject is only the beginning of the text; only a command's
+ * text is cut, so it must be false for a path subject and for no subject.
+ */
+const ToolActionLineSchema = z
+  .strictObject({
+    kind: z.literal("tool_action_started"),
+    tool: z.string().regex(TOOL_NAME_PATTERN),
+    capability: CapabilitySchema,
+    subjectKind: z.enum(TOOL_ACTION_SUBJECT_KINDS),
+    subject: z.string().nullable(),
+    subjectTruncated: z.boolean(),
+    runId: RunIdSchema,
+    agentId: AgentIdSchema,
+    repositoryId: RepositoryIdSchema,
+    providerConnectionId: ProviderConnectionIdSchema.nullable(),
+    at: UtcTimestampSchema,
+  })
+  .refine((action) => {
+    if (action.subject === null) {
+      return !action.subjectTruncated;
+    }
+    if (action.subjectKind === "path") {
+      return (
+        !action.subjectTruncated &&
+        RecordPathSchema.safeParse(action.subject).success
+      );
+    }
+    return RecordCommandSchema.safeParse(action.subject).success;
+  });
+
 const ToolCallLineSchema = z.strictObject({
   kind: z.literal("tool_call_allowed"),
   tool: z.string().regex(TOOL_NAME_PATTERN),
@@ -507,6 +586,7 @@ const RecordLineSchema = z.discriminatedUnion("kind", [
   DenialLineSchema,
   ShellStartLineSchema,
   ToolCallLineSchema,
+  ToolActionLineSchema,
   ContextWalkLineSchema,
 ]);
 
@@ -592,6 +672,22 @@ export function enforcementRecordLine(
         at: record.at,
       };
       break;
+    case "tool_action_started":
+      fields = {
+        version,
+        kind: record.kind,
+        tool: record.tool,
+        capability: record.capability,
+        subjectKind: record.subjectKind,
+        subject: record.subject,
+        subjectTruncated: record.subjectTruncated,
+        runId: record.runId,
+        agentId: record.agentId,
+        repositoryId: record.repositoryId,
+        providerConnectionId: record.providerConnectionId,
+        at: record.at,
+      };
+      break;
     case "context_walk":
       fields = {
         version,
@@ -648,8 +744,9 @@ interface Retry {
 /**
  * A series of record files, with its own names, its own rotation and size
  * tracking, and its own state of failure: one for the denials and shell
- * starts, and one for the allowed tool calls and the walks of a run's
- * context, so that tool calls never rotate a denial or a shell start away.
+ * starts, and one for the allowed tool calls, the actions about to happen,
+ * and the walks of a run's context, so that tool calls never rotate a denial
+ * or a shell start away.
  */
 interface Series {
   /** The name of its file number `sequence`. */
@@ -662,6 +759,50 @@ interface Series {
   failing: EnforcementRecordFailure | null;
   /** Its failures of the disk in a row, or null after a write. */
   retry: Retry | null;
+  /**
+   * Whether a line was written to its open file since that file was last
+   * flushed. A durable record of the other series flushes this one only
+   * then: a flush of a file with nothing pending costs a synchronous
+   * `fsync` on the main process and changes nothing on disk.
+   */
+  dirty: boolean;
+}
+
+/**
+ * The kinds that are flushed to disk before `record` returns, so that the
+ * action they record happens only once the record is durable: an allowed
+ * shell start of the enforcement point (ADR 0015, P-70), and an action that
+ * a tool is about to take (#36, #37, Project Manager decision of
+ * 2026-12-07). Each of them always tries to write, without the wait after
+ * failures, since its action is refused when the record cannot be written.
+ * The open file of the other series is then flushed as well, ignoring an
+ * error, which never fails the action.
+ */
+const DURABLE_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
+  "shell_start_allowed",
+  "tool_action_started",
+] as const);
+
+/**
+ * The kinds written to the series of the tool calls: an allowed tool call
+ * (#37), an action that a tool is about to take (#36, #37), and a walk of a
+ * run's context (#366). Every other kind goes to the series of the denials
+ * and shell starts.
+ */
+const TOOL_CALL_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
+  "tool_call_allowed",
+  "tool_action_started",
+  "context_walk",
+] as const);
+
+/**
+ * Whether a kind goes to the series of the tool calls. The text may be any
+ * text, since an unvalidated record's `kind` is read before it is checked: a
+ * text outside the kinds is simply not in the set, and goes to the denials
+ * and shell starts, as every other kind does.
+ */
+function inToolCallSeries(kind: string): boolean {
+  return (TOOL_CALL_KINDS as ReadonlySet<string>).has(kind);
 }
 
 /** The failures that come from the disk, after which a denial may wait. */
@@ -697,14 +838,19 @@ export function createFileEnforcementRecorder(
     current: null,
     failing: null,
     retry: null,
+    dirty: false,
   };
-  /** The allowed tool calls and the walks of a run's context. */
+  /**
+   * The allowed tool calls, the actions about to happen, and the walks of a
+   * run's context.
+   */
   const toolCalls: Series = {
     fileName: enforcementToolCallFileName,
     pattern: TOOL_CALL_FILE_NAME,
     current: null,
     failing: null,
     retry: null,
+    dirty: false,
   };
   let closed = false;
 
@@ -726,6 +872,27 @@ export function createFileEnforcementRecorder(
       return now();
     } catch {
       return Number.NaN;
+    }
+  }
+
+  /**
+   * The series that the record's own `kind` names, read before the record is
+   * validated, so that a record refused as invalid marks and logs its own
+   * series and never a healthy one. It never throws: a value that is not an
+   * object, that names no kind, or whose `kind` cannot be read counts for
+   * the denials and shell starts.
+   */
+  function namedSeries(entry: unknown): Series {
+    try {
+      const kind: unknown =
+        typeof entry === "object" && entry !== null
+          ? (entry as { kind?: unknown }).kind
+          : undefined;
+      return typeof kind === "string" && inToolCallSeries(kind)
+        ? toolCalls
+        : records;
+    } catch {
+      return records;
     }
   }
 
@@ -762,6 +929,8 @@ export function createFileEnforcementRecorder(
       }
       closeQuietly(fd);
     }
+    // No open file is left, so nothing of this series is pending.
+    series.dirty = false;
   }
 
   /**
@@ -1029,6 +1198,7 @@ export function createFileEnforcementRecorder(
     series.current = null;
     try {
       step("sync_failed", () => fileSystem.fsyncSync(open.fd));
+      series.dirty = false;
     } finally {
       closeQuietly(open.fd);
     }
@@ -1039,13 +1209,16 @@ export function createFileEnforcementRecorder(
   }
 
   /**
-   * Flushes the open file of the series, ignoring an error: the tool calls
-   * written before a shell start reach the disk with it.
+   * Flushes the open file of the series, ignoring an error: the records
+   * written to the other series before a durable record reach the disk with
+   * it. A series with nothing pending since its last flush is left alone, so
+   * that a durable record pays for one flush and not two.
    */
   function flushQuietly(series: Series): void {
-    if (series.current !== null) {
+    if (series.current !== null && series.dirty) {
       try {
         fileSystem.fsyncSync(series.current.fd);
+        series.dirty = false;
       } catch {
         // Flushed at its next rotation, drop, or close.
       }
@@ -1055,19 +1228,20 @@ export function createFileEnforcementRecorder(
   /** Writes the validated line to its series, or throws. */
   function write(
     series: Series,
+    other: Series,
     validated: NonNullable<ReturnType<typeof enforcementRecordLine>>,
   ): void {
     const bytes = Buffer.from(`${validated.line}\n`, "utf8");
     if (bytes.length > limits.maxRecordBytes) {
       throw new EnforcementRecordError("record_too_large");
     }
-    const shellStart = validated.kind === "shell_start_allowed";
-    // A shell start always tries to write; a denial, a tool call, or a walk
-    // after two failures of its series in a row waits, so that a loop does
-    // not open the folder each time.
+    const durable = DURABLE_KINDS.has(validated.kind);
+    // A shell start and an action about to happen always try to write; a
+    // denial, a tool call, or a walk after two failures of its series in a
+    // row waits, so that a loop does not open the folder each time.
     const { retry } = series;
     if (
-      !shellStart &&
+      !durable &&
       retry !== null &&
       retry.failures >= 2 &&
       clock() < retry.notBefore
@@ -1087,14 +1261,16 @@ export function createFileEnforcementRecorder(
         throw new EnforcementRecordError("write_failed");
       }
       open.size += written;
-      if (shellStart) {
+      series.dirty = true;
+      if (durable) {
         step("sync_failed", () => fileSystem.fsyncSync(open.fd));
+        series.dirty = false;
         // Deleted or replaced between the check and the flush: the record
-        // is not at the path, so the start is not allowed.
+        // is not at the path, so the action is not allowed to happen.
         if (!inPlace(open.fd, open.file)) {
           throw new EnforcementRecordError("write_failed");
         }
-        flushQuietly(toolCalls);
+        flushQuietly(other);
       }
     } catch (error) {
       // The file is dropped: the next record of the series opens the folder
@@ -1118,9 +1294,9 @@ export function createFileEnforcementRecorder(
 
   return Object.freeze({
     record: (entry: EnforcementRecord): undefined => {
-      // A record refused before its series is known counts for the series
-      // of the denials and shell starts.
-      let series = records;
+      // The series follows the kind that the record names, whether or not
+      // the record is valid.
+      let series = namedSeries(entry);
       try {
         if (closed) {
           throw new EnforcementRecordError("recorder_closed");
@@ -1129,14 +1305,12 @@ export function createFileEnforcementRecorder(
         if (validated === null) {
           throw new EnforcementRecordError("record_invalid");
         }
-        // A walk of a run's context goes with the tool calls (#366).
-        if (
-          validated.kind === "tool_call_allowed" ||
-          validated.kind === "context_walk"
-        ) {
-          series = toolCalls;
-        }
-        write(series, validated);
+        // A walk of a run's context goes with the tool calls (#366), and so
+        // does an action that a tool is about to take (#36, #37). The
+        // validated kind is the field that `namedSeries` read, so this is
+        // the same series for every record that is written.
+        series = TOOL_CALL_KINDS.has(validated.kind) ? toolCalls : records;
+        write(series, series === toolCalls ? records : toolCalls, validated);
       } catch (error) {
         const failure =
           error instanceof EnforcementRecordError
