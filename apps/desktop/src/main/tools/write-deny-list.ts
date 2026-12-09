@@ -15,12 +15,43 @@
 // resolves to a denied entry by another spelling (a Windows 8.3 short name
 // such as `GIT~1`) is denied as well (`write-tools.ts`).
 //
+// A move of a folder carries its whole content to a new path, so the write
+// tools ask this module about more than the two paths that the call names:
+// the destination's segments together with every relative path inside the
+// moved folder, and the source's segments with the same paths, so that a
+// move neither brings a path into a denied place nor takes a denied path out
+// of one. A folder whose destination is named like the parent of a `nested`
+// rule is refused on its own (`WRITE_DENY_NESTED_PARENTS` below), because an
+// entry created in the moved folder after the walk would land under that
+// name. The walk is bounded, and a tree that cannot be read whole is refused
+// (`write-tools.ts`, `movedFolderRefusal`).
+//
 // The list is a default until the Project Manager decides otherwise. It errs
 // on the side of refusing, as the secret list does: every rule holds at any
 // depth, so a nested package's `.husky` or `.github/workflows` is denied
 // too, although only the repository's own top-level folder makes GitHub run
 // a workflow. A denied folder is denied with everything under it, so a call
 // can neither write into it nor create, delete, or move it.
+//
+// What the list does not do (independent security review of 2026-12-09): it
+// holds the paths that the Project Manager enumerated on 2026-12-08, which
+// are declarations that another program runs, and not the files that those
+// declarations run. It does not close every way from a write to code that
+// runs, and it must never be described as making `repo.write` unable to
+// stand in for `terminal.execute`. In this repository
+// `.github/workflows/check.yml` runs `npm run check`, so a write to
+// `eslint.config.mjs` or to `scripts/check-text.mjs`, neither of which is on
+// the list, runs chosen code in CI on the next pull request and on a
+// developer's machine at the next `npm run check`. The same holds for
+// `.claude/**`, for lint, test, and build configuration at any depth, for
+// `scripts/**`, `.github/CODEOWNERS`, and `.gitattributes`, and for a
+// `Makefile`, a `Dockerfile`, `docker-compose.yml`, another forge's CI file
+// (`.gitlab-ci.yml`, `.circleci/config.yml`), `conftest.py`,
+// `sitecustomize.py`, `setup.py`, `pyproject.toml`, `Cargo.toml`, and
+// `gradlew`. Reading the diff before a commit or a push is the control that
+// does hold. Whether the list should grow to cover these is the Project
+// Manager's decision and is open; the desktop README holds the question
+// ("Write deny list").
 
 /**
  * The rules of the deny list (Project Manager decision of 2026-12-08; the
@@ -82,6 +113,28 @@ export const WRITE_DENY_RULES = Object.freeze({
     ".devcontainer.json",
   ] as const),
 });
+
+/**
+ * The names of the folders that a `nested` rule names as a parent, derived
+ * from `WRITE_DENY_RULES.nested` and never written out again here, in lower
+ * case: today `.github` and `.vscode`. A folder that a move would put at one
+ * of these names would hold the children that the rules deny, so `move_path`
+ * refuses such a destination for a folder outright (`write-tools.ts`), which
+ * also covers an entry that appears in the moved folder after its tree was
+ * read.
+ */
+export const WRITE_DENY_NESTED_PARENTS: readonly string[] = Object.freeze([
+  ...new Set(WRITE_DENY_RULES.nested.map((rule) => rule.parent)),
+]);
+
+/**
+ * Whether this one segment is the parent of a `nested` rule, compared in
+ * lower case as every rule of this module is.
+ */
+export function isNestedDenyParent(segment: string): boolean {
+  const name = segment.toLowerCase();
+  return WRITE_DENY_NESTED_PARENTS.some((parent) => parent === name);
+}
 
 /**
  * Whether these path segments name a path that is never written: the

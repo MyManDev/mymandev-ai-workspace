@@ -1,6 +1,11 @@
 import { expect, test } from "vitest";
 import { parseRepositoryPath } from "./repository-path.ts";
-import { isDeniedWritePath, WRITE_DENY_RULES } from "./write-deny-list.ts";
+import {
+  isDeniedWritePath,
+  isNestedDenyParent,
+  WRITE_DENY_NESTED_PARENTS,
+  WRITE_DENY_RULES,
+} from "./write-deny-list.ts";
 
 /** The segments of a path, as the lexical rules give them. */
 function segmentsOf(text: string): readonly string[] {
@@ -105,6 +110,23 @@ test("the paths beside the deny list stay writable", () => {
 test("the repository's own folder is not denied by the list, which decides on segments only", () => {
   // The write tools refuse the folder itself on their own: no write names it.
   expect(isDeniedWritePath([])).toBe(false);
+});
+
+test("the parents of the nested rules are derived from the rules themselves", () => {
+  // A folder that a move would put at one of these names would hold the
+  // children that the rules deny, so `move_path` refuses such a destination
+  // for a folder (`write-tools.ts`). The names are never written out twice.
+  expect(WRITE_DENY_NESTED_PARENTS).toEqual([
+    ...new Set(WRITE_DENY_RULES.nested.map((rule) => rule.parent)),
+  ]);
+  expect(WRITE_DENY_NESTED_PARENTS).toEqual([".github", ".vscode"]);
+  expect(Object.isFrozen(WRITE_DENY_NESTED_PARENTS)).toBe(true);
+  for (const name of [".github", ".vscode", ".GitHub", ".VSCODE"]) {
+    expect(isNestedDenyParent(name), name).toBe(true);
+  }
+  for (const name of ["", "github", ".githubs", ".git", "workflows", "src"]) {
+    expect(isNestedDenyParent(name), name).toBe(false);
+  }
 });
 
 test("the rules are frozen data", () => {
