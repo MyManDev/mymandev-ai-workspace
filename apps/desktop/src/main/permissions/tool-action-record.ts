@@ -86,7 +86,27 @@ export const MAX_RECORDED_COMMAND_BYTES = 1024;
  * the enforcement point allowed the call and before the tool runs (#36,
  * #37, Project Manager decision of 2026-12-07). It holds IDs, the tool's
  * name, its capability, what the action acts on, and the time: never a
- * file's content, a command's output, an answer, or an absolute path.
+ * file's content, a command's output, or an answer.
+ *
+ * A `command` subject may hold a secret. It is the text that the agent
+ * typed, recorded as it is up to `MAX_RECORDED_COMMAND_BYTES`, so it may
+ * hold absolute paths, the person's home directory, a token or password
+ * given on a command line or in an environment variable, and content that a
+ * heredoc writes into a file. That is the point of the record: a line that
+ * did not say what was about to run would be worth nothing. What protects it
+ * is the file and not its content: the folder and the files are the owner's
+ * only (0o700 and 0o600), on Windows they inherit the access rules of the
+ * local data folder in the person's own profile under `%LOCALAPPDATA%`,
+ * which no roaming profile copies, and nothing in these files leaves the
+ * device yet. What a `command` subject may hold is an input to the upload
+ * slice of #37, which decides what may travel to the server. A `path`
+ * subject is never absolute: the dispatcher and the recorder both hold it to
+ * the lexical path rules.
+ *
+ * A `path` subject is the path that the call named, as those rules read it,
+ * recorded before the repository's folder resolves and before anything is
+ * opened. A reader must read it as the named target of an action that was
+ * about to be tried, never as the file that changed.
  */
 export interface ToolActionRecord {
   readonly kind: "tool_action_started";
