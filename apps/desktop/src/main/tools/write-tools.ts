@@ -13,10 +13,13 @@
 //
 // Every write is recorded on the device before it happens (Project Manager
 // decision of 2026-12-07): each tool declares `recordSubject` with the kind
-// `path` (`pathSubject` below, the one place that names it), so the
-// dispatcher writes and flushes a `tool_action_started` record before the
-// tool runs and refuses the call when that record cannot be written. The
-// action then runs only once its record is durable.
+// `path` (`pathSubject` below, the one place that names it), which the
+// registry requires of a tool of a mutating capability, so the dispatcher
+// writes and flushes a `tool_action_started` record before the tool runs and
+// refuses the call when that record cannot be written. The action then runs
+// only once its record is durable. The dispatcher holds a `path` subject to
+// the lexical path rules itself, so the subject is the path as the call
+// named it, and the tool parses that path again for its own work.
 //
 // Path safety, in this order, for every path of every call:
 //
@@ -507,11 +510,12 @@ const NANOSECONDS_PER_MILLISECOND = 1_000_000n;
  * The one place that declares what a write tool's action acts on, for the
  * record that the dispatcher writes before the action (`recordSubject` of
  * `defineTool`, Project Manager decision of 2026-12-07): the kind is always
- * `path`, and the subject is the path that the call names, as the call wrote
- * it, which the dispatcher checks against the lexical path rules. For
- * `move_path` it is the destination, the path that the move creates (default
- * until the Project Manager decides: one record holds one path, and the
- * record format has one subject).
+ * `path`, which the registry requires of a tool of a mutating capability,
+ * and the subject is the path that the call names, as the call wrote it: the
+ * dispatcher holds it to the lexical path rules itself and refuses the call
+ * when it does not pass. For `move_path` it is the destination, the path
+ * that the move creates (default until the Project Manager decides: one
+ * record holds one path, and the record format has one subject).
  */
 function pathSubject<Input>(of: (input: Input) => string) {
   return Object.freeze({ kind: "path" as const, of });

@@ -2599,6 +2599,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
   capability: "repo.write",
   subjectKind: "path",
   subject: "src/a.ts",
+  subjectTruncated: false,
   runId: RUN_ID,
   agentId: AGENT_ID,
   repositoryId: REPOSITORY_ID,
@@ -2609,6 +2610,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
 const PATH_ACTION_LINE =
   '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
   '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
+  '"subjectTruncated":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
@@ -2624,7 +2626,7 @@ const COMMAND_ACTION: ToolActionRecord = Object.freeze({
 const COMMAND_ACTION_LINE =
   '{"version":1,"kind":"tool_action_started","tool":"run_command",' +
   '"capability":"terminal.execute","subjectKind":"command",' +
-  '"subject":"npm run check",' +
+  '"subject":"npm run check","subjectTruncated":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
@@ -2641,6 +2643,7 @@ test("an action about to happen is one line of version 1, with its fields in a f
     `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
       '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
       '"capability":"repo.write","subjectKind":"path","subject":null,' +
+      '"subjectTruncated":false,' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`,
   );
@@ -2700,6 +2703,17 @@ test("an action outside its record type is refused, and nothing is written: cont
     ),
     Object.fromEntries(
       Object.entries(PATH_ACTION).filter(([key]) => key !== "subjectKind"),
+    ),
+    // Only a command's text is cut: a path subject and a record without a
+    // subject are never truncated, and the flag is a boolean or nothing.
+    { ...PATH_ACTION, subjectTruncated: true },
+    { ...PATH_ACTION, subject: null, subjectTruncated: true },
+    { ...COMMAND_ACTION, subjectTruncated: "yes" },
+    { ...COMMAND_ACTION, subjectTruncated: null },
+    Object.fromEntries(
+      Object.entries(COMMAND_ACTION).filter(
+        ([key]) => key !== "subjectTruncated",
+      ),
     ),
   ];
   for (const entry of refused) {
@@ -2770,6 +2784,44 @@ test("an action with the longest command text, in the longest form that JSON wri
   );
 });
 
+test("a command's text that was cut says so in its line, and a cut and a whole command of the same text are two lines", () => {
+  const { recorder, readTools } = setup();
+  const short = "a".repeat(MAX_RECORDED_COMMAND_BYTES);
+  const whole = { ...COMMAND_ACTION, subject: short } as ToolActionRecord;
+  const cut = {
+    ...COMMAND_ACTION,
+    subject: short,
+    subjectTruncated: true,
+  } as ToolActionRecord;
+  expect(recorder.record(whole)).toBeUndefined();
+  expect(recorder.record(cut)).toBeUndefined();
+  const lines = readTools(1).trimEnd().split("\n");
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).not.toBe(lines[1]);
+  expect(lines[0]).toContain('"subjectTruncated":false');
+  expect(lines[1]).toContain('"subjectTruncated":true');
+  // The flag comes right after the subject, in the line's fixed order.
+  expect(Object.keys(JSON.parse(lines[1] ?? "") as object)).toEqual([
+    "version",
+    "kind",
+    "tool",
+    "capability",
+    "subjectKind",
+    "subject",
+    "subjectTruncated",
+    "runId",
+    "agentId",
+    "repositoryId",
+    "providerConnectionId",
+    "at",
+  ]);
+  for (const line of lines) {
+    const { version, ...entry } = JSON.parse(line) as Record<string, unknown>;
+    expect(version).toBe(ENFORCEMENT_RECORD_FORMAT_VERSION);
+    expect(enforcementRecordLine(entry)?.line).toBe(line);
+  }
+});
+
 test("an action about to happen is flushed to disk before the record returns, with the lines before it and the other series, unlike a tool call", () => {
   const descriptors = new Map<number, string>();
   const spy = spyFileSystem({
@@ -2797,7 +2849,8 @@ test("an action about to happen is flushed to disk before the record returns, wi
   expect(read(1)).toBe(`${DENIAL_LINE}\n`);
   expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n`);
   // A shell start flushes the other way round: its own file first, then the
-  // file of the tool calls.
+  // file of the tool calls, which has a line pending again.
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
   expect(recorder.record(START)).toBeUndefined();
   expect(
     spy
@@ -2808,6 +2861,46 @@ test("an action about to happen is flushed to disk before the record returns, wi
     "enforcement-00000001.jsonl",
     "enforcement-tool-calls-00000001.jsonl",
   ]);
+});
+
+test("a durable record flushes the other series only when a line is pending in it: nothing was written to it since its last flush", () => {
+  const descriptors = new Map<number, string>();
+  const spy = spyFileSystem({
+    openSync: (file, flags, mode) => {
+      const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
+      descriptors.set(fd, path.basename(file));
+      return fd;
+    },
+  });
+  const { recorder } = setup({
+    fileSystem: spy.fileSystem,
+    platform: "win32",
+  });
+  const flushed = () =>
+    spy.named("fsyncSync").map((call) => descriptors.get(Number(call.args[0])));
+  const tools = "enforcement-tool-calls-00000001.jsonl";
+  const denials = "enforcement-00000001.jsonl";
+  // A denial is pending, so the first action flushes both files.
+  recorder.record(DENIAL);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials]);
+  // Nothing was written to the denials' file since, so the next two actions
+  // flush their own file only.
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials, tools, tools]);
+  // A denial again, and the action after it flushes both.
+  recorder.record(DENIAL);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(flushed()).toEqual([tools, denials, tools, tools, tools, denials]);
+  // A shell start the same way round: the action above left the tool calls'
+  // file flushed, so the start flushes its own file only.
+  expect(recorder.record(START)).toBeUndefined();
+  expect(flushed().slice(6)).toEqual([denials]);
+  // Once a tool call is pending again, the next start flushes both.
+  recorder.record(TOOL_CALL);
+  expect(recorder.record(START)).toBeUndefined();
+  expect(flushed().slice(7)).toEqual([denials, tools]);
 });
 
 test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of the other series' flush does not fail it", () => {
@@ -2907,6 +3000,47 @@ test("an action about to happen always tries to write, as a shell start does, wh
   broken = false;
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
   expect(readTools(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
+});
+
+test("a record refused as invalid counts for the series that its kind names, and never marks a healthy series as failing", () => {
+  const { recorder, logs } = setup();
+  // An action whose path subject the lexical rules refuse: refused, and it
+  // is the tool calls' series that is failing, not the denials'.
+  expect(
+    failureOf(() =>
+      recorder.record({
+        ...PATH_ACTION,
+        subject: "/etc/passwd",
+      } as ToolActionRecord),
+    ),
+  ).toBe("record_invalid");
+  expect(logs).toEqual([recordFailureMessage("record_invalid")]);
+  // A denial writes without a log: its series never failed.
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs).toEqual([recordFailureMessage("record_invalid")]);
+  // The tool calls' series logs its recovery when it writes again.
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(logs).toEqual([
+    recordFailureMessage("record_invalid"),
+    RECORDS_WRITTEN_AGAIN_MESSAGE,
+  ]);
+
+  // A value whose kind cannot be read counts for the denials and shell
+  // starts, whose next record logs the recovery.
+  const unreadable = {
+    get kind(): string {
+      throw new Error("no kind");
+    },
+  };
+  expect(failureOf(() => recorder.record(unreadable as never))).toBe(
+    "record_invalid",
+  );
+  expect(logs).toHaveLength(3);
+  expect(logs[2]).toBe(recordFailureMessage("record_invalid"));
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs[3]).toBe(RECORDS_WRITTEN_AGAIN_MESSAGE);
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(logs).toHaveLength(4);
 });
 
 test("the lines of the earlier kinds stay as they are, and still read, once actions about to happen are recorded", () => {

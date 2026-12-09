@@ -547,12 +547,12 @@ test("the write tools need repo.write, take their own input, and declare a path 
   expect(write.parse({ path: "src/a.ts", content: "a" })).toMatchObject({
     ok: true,
     path: "src/a.ts",
-    subject: "src/a.ts",
+    subject: { ok: true, text: "src/a.ts" },
   });
   expect(move.parse({ from: "src/a.ts", to: "src/b.ts" })).toMatchObject({
     ok: true,
     path: "src/b.ts",
-    subject: "src/b.ts",
+    subject: { ok: true, text: "src/b.ts" },
   });
   for (const input of [
     {},

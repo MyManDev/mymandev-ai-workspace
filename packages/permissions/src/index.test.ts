@@ -7,12 +7,14 @@ test("the package exports exactly the contract", async () => {
   // are not re-exported here.
   const exported = Object.keys(await import("./index.ts")).sort();
   assert.deepEqual(exported, [
+    "CAPABILITY_MUTATES",
     "CAPABILITY_RISK",
     "CAPABILITY_RISKS",
     "CAPABILITY_SCOPE",
     "GRANT_SCOPE_KINDS",
     "GrantFactsSchema",
     "GrantRecordSchema",
+    "MUTATING_CAPABILITIES",
     "PermissionGrantSchema",
     "PermissionRequestSchema",
     "hasGrant",
@@ -26,10 +28,12 @@ test("the capabilities subpath exports exactly the presentation vocabulary and i
   const main = await import("@mymandev/permissions");
   const capabilities = await import("@mymandev/permissions/capabilities");
   assert.deepEqual(Object.keys(capabilities).sort(), [
+    "CAPABILITY_MUTATES",
     "CAPABILITY_RISK",
     "CAPABILITY_RISKS",
     "CAPABILITY_SCOPE",
     "GRANT_SCOPE_KINDS",
+    "MUTATING_CAPABILITIES",
   ]);
   for (const [name, value] of Object.entries(capabilities)) {
     assert.equal(value, main[name as keyof typeof main]);
