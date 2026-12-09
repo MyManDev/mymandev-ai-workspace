@@ -65,10 +65,13 @@
 //   open file of the other series is flushed too, ignoring an error, which
 //   never fails the action, and only when a line was written to it since its
 //   last flush, so that an action never pays for a flush of a file with
-//   nothing pending. Each flush is synchronous on the main process, and one
-//   was measured at about nineteen times the cost of a tool call, so moving
-//   the recorder off the main process should be considered before the write
-//   tools ship. A denial, an allowed
+//   nothing pending. Each flush is synchronous on the main process. Measured
+//   on one Windows machine, and nowhere else: an action's record costs
+//   1.24 ms against 0.077 ms for a tool call, about sixteen times, and the
+//   second flush that is now left out cost about 0.25 ms, roughly 17 per cent
+//   of what an action cost before. So moving the recorder off the main
+//   process should be considered before the write tools ship.
+//   A denial, an allowed
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
 //   the next shell start, the next rotation of their series, or when their

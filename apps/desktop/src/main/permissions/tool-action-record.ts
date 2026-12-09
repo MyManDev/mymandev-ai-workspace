@@ -63,6 +63,20 @@ export type ToolActionSubjectKind = (typeof TOOL_ACTION_SUBJECT_KINDS)[number];
  * the record's `repositoryId` does not already say, and every reader would
  * have to learn a value whose text is empty of information, so the one
  * rule for every action on files is kept instead.
+ *
+ * Which path a commit or a push names is fixed, so that two such tools
+ * never choose differently and a reader always knows what the subject
+ * means: the subject is `.` unless the action covers exactly one path, in
+ * which case it is that path. A commit of one file is that file's path; a
+ * commit of three files, of everything staged, or of the whole working
+ * tree, and a push, which covers whatever the commits hold, are `.`. Without
+ * the rule, "the part of the working tree the action covers" has no value
+ * for an action over several paths.
+ *
+ * The table constrains `recordSubject` only, and says nothing about
+ * `recordPath`: the `tool_call_allowed` record of a call of a mutating
+ * capability may still hold `path: null`, so the action record is the
+ * audit line of what the action named.
  */
 export const MUTATING_SUBJECT_KINDS = Object.freeze({
   "repo.write": "path",
