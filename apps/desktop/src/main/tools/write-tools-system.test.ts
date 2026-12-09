@@ -1,0 +1,608 @@
+// The write tools on the real file system, in a small temporary folder that
+// each test removes. Folder links are junctions on Windows, which need no
+// privilege, and symbolic links elsewhere. A symbolic link to a file needs a
+// privilege on Windows: those cases are skipped there, and the fake file
+// system of `write-tools.test.ts` covers them.
+import { execFile } from "node:child_process";
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { RepositoryId } from "@mymandev/protocol";
+import { afterEach, expect, test } from "vitest";
+import type { RunActionCheck } from "../agents/run-executor.ts";
+import type { HeldRun } from "../permissions/enforcement.ts";
+import {
+  createFileEnforcementRecorder,
+  ENFORCEMENT_RECORD_FOLDER,
+  enforcementToolCallFileName,
+} from "../permissions/file-recorder.ts";
+import type { FileIdentity } from "../repository-links/identity.ts";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+  type Tool,
+  type ToolCallAnswer,
+  type ToolRunOutcome,
+} from "./tool-dispatcher.ts";
+import {
+  createSystemWriteToolFileSystem,
+  createWriteTools,
+  WRITE_TOOL_LIMITS,
+  WRITE_TOOL_NAMES,
+  type WriteToolFileSystem,
+} from "./write-tools.ts";
+
+const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009";
+const RUN: HeldRun = Object.freeze({
+  runId: "0192f0a0-7b3c-7d4e-8f50-000000000001",
+  agentId: "0192f0a0-7b3c-7d4e-8f50-000000000002",
+  hostDeviceId: "0192f0a0-7b3c-7d4e-8f50-000000000004",
+  repositoryId: REPOSITORY_ID,
+  providerConnectionId: null,
+}) as HeldRun;
+
+const windows = process.platform === "win32";
+const bases: string[] = [];
+
+afterEach(async () => {
+  for (const base of bases.splice(0)) {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+/** A repository and a folder beside it, in a new temporary folder. */
+async function layout() {
+  const base = await realpath(
+    await mkdtemp(path.join(tmpdir(), "mymandev-write-tools-")),
+  );
+  bases.push(base);
+  const repo = path.join(base, "repo");
+  const outside = path.join(base, "outside");
+  await mkdir(path.join(repo, ".git", "hooks"), { recursive: true });
+  await mkdir(path.join(repo, "src", "sub"), { recursive: true });
+  await mkdir(path.join(repo, ".githooks"), { recursive: true });
+  await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
+  await mkdir(path.join(repo, ".vscode"), { recursive: true });
+  await mkdir(outside);
+  await writeFile(path.join(repo, ".git", "config"), "[core]\n");
+  await writeFile(path.join(repo, ".env"), "TOKEN=hidden\n");
+  await writeFile(path.join(repo, "README.md"), "# Repo\n");
+  await writeFile(path.join(repo, "package.json"), '{ "name": "repo" }\n');
+  await writeFile(path.join(repo, ".githooks", "pre-commit"), "#!/bin/sh\n");
+  await writeFile(
+    path.join(repo, ".github", "workflows", "ci.yml"),
+    "name: ci\n",
+  );
+  await writeFile(path.join(repo, ".vscode", "tasks.json"), "{}\n");
+  await writeFile(path.join(repo, "src", "a.ts"), "export const a = 1;\n");
+  await writeFile(path.join(outside, "secret.txt"), "outside secret\n");
+  return { base, repo, outside };
+}
+
+/** A link to a folder: a junction on Windows. */
+function folderLink(target: string, at: string): Promise<void> {
+  return symlink(target, at, "junction");
+}
+
+/** A link to a file, or false where the system does not allow one. */
+async function fileLink(target: string, at: string): Promise<boolean> {
+  try {
+    await symlink(target, at, "file");
+    return true;
+  } catch (error) {
+    if (windows && (error as { code?: unknown }).code === "EPERM") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * The 8.3 short name of an entry (`GIT~1` for `.git`), or null where the
+ * volume generates none.
+ */
+function shortName(target: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "cmd.exe",
+      ["/d", "/c", `for %I in ("${target}") do @echo %~sI`],
+      { windowsVerbatimArguments: true },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        const name = path.basename(stdout.trim());
+        resolve(name === "" || name === path.basename(target) ? null : name);
+      },
+    );
+  });
+}
+
+function toolsOf(
+  files: WriteToolFileSystem = createSystemWriteToolFileSystem(),
+  tempName?: () => string,
+) {
+  const tools = createWriteTools({
+    files,
+    ...(tempName === undefined ? {} : { tempName }),
+  });
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  return {
+    tools,
+    write: byName.get(WRITE_TOOL_NAMES.writeFile) as Tool,
+    makeDirectory: byName.get(WRITE_TOOL_NAMES.createDirectory) as Tool,
+    remove: byName.get(WRITE_TOOL_NAMES.deletePath) as Tool,
+    move: byName.get(WRITE_TOOL_NAMES.movePath) as Tool,
+  };
+}
+
+/** The identity of a folder, as a link records it. */
+async function identityOf(folder: string): Promise<FileIdentity> {
+  const stats = await lstat(folder, { bigint: true });
+  return { dev: stats.dev.toString(), ino: stats.ino.toString() };
+}
+
+async function runTool(
+  tool: Tool,
+  folder: string,
+  input: unknown,
+  identity?: FileIdentity,
+): Promise<ToolRunOutcome> {
+  const parsed = tool.parse(input);
+  if (!parsed.ok) {
+    throw new Error("invalid input");
+  }
+  return parsed.run({
+    folder,
+    folderIdentity: identity ?? (await identityOf(folder)),
+    signal: new AbortController().signal,
+  });
+}
+
+function refusal(reason: string) {
+  return { ok: false, code: "path_refused", reason };
+}
+
+const DENIED = { ok: false, code: "path_denied" };
+
+/** The names of a folder that an atomic write left behind, if any. */
+async function temporaryNames(folder: string): Promise<string[]> {
+  const entries = await readdir(folder);
+  return entries.filter((name) =>
+    name.startsWith(WRITE_TOOL_LIMITS.tempPrefix),
+  );
+}
+
+test("writes, replaces, creates, deletes, and moves inside the repository, hidden names included", async () => {
+  const { repo } = await layout();
+  const { write, makeDirectory, remove, move } = toolsOf();
+  expect(
+    await runTool(write, repo, {
+      path: "src/new.ts",
+      content: "const a = 1;\n",
+    }),
+  ).toEqual({
+    ok: true,
+    result: { path: "src/new.ts", bytes: 13, created: true },
+  });
+  expect(await readFile(path.join(repo, "src", "new.ts"), "utf8")).toBe(
+    "const a = 1;\n",
+  );
+  expect(
+    await runTool(write, repo, { path: "src/new.ts", content: "replaced\n" }),
+  ).toEqual({
+    ok: true,
+    result: { path: "src/new.ts", bytes: 9, created: false },
+  });
+  expect(await readFile(path.join(repo, "src", "new.ts"), "utf8")).toBe(
+    "replaced\n",
+  );
+  // A hidden name is written, and a hidden folder is created (Project
+  // Manager decision of 2026-12-07).
+  expect(
+    await runTool(write, repo, { path: ".gitignore", content: "out\n" }),
+  ).toMatchObject({ ok: true, result: { created: true } });
+  expect(await readFile(path.join(repo, ".gitignore"), "utf8")).toBe("out\n");
+  expect(await runTool(makeDirectory, repo, { path: ".config" })).toEqual({
+    ok: true,
+    result: { path: ".config", created: true },
+  });
+  expect((await lstat(path.join(repo, ".config"))).isDirectory()).toBe(true);
+  expect(await runTool(makeDirectory, repo, { path: ".config" })).toEqual({
+    ok: true,
+    result: { path: ".config", created: false },
+  });
+  expect(
+    await runTool(move, repo, { from: "src/new.ts", to: "src/b.ts" }),
+  ).toEqual({
+    ok: true,
+    result: { from: "src/new.ts", to: "src/b.ts", kind: "file" },
+  });
+  expect(await readFile(path.join(repo, "src", "b.ts"), "utf8")).toBe(
+    "replaced\n",
+  );
+  expect(await runTool(remove, repo, { path: "src/b.ts" })).toEqual({
+    ok: true,
+    result: { path: "src/b.ts", kind: "file" },
+  });
+  expect(await runTool(remove, repo, { path: "src/sub" })).toEqual({
+    ok: true,
+    result: { path: "src/sub", kind: "directory" },
+  });
+  // A folder with entries is never deleted, and nothing is overwritten.
+  expect(await runTool(remove, repo, { path: "src" })).toEqual({
+    ok: false,
+    code: "not_empty",
+  });
+  expect(
+    await runTool(move, repo, { from: "src/a.ts", to: "README.md" }),
+  ).toEqual({ ok: false, code: "exists" });
+  expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe("# Repo\n");
+  // No temporary file is left behind anywhere.
+  expect(await temporaryNames(repo)).toEqual([]);
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
+});
+
+test("on the real file system every path of the write deny list is refused, and the file on disk does not change", async () => {
+  const { repo } = await layout();
+  const { write, makeDirectory, remove, move } = toolsOf();
+  const denied = [
+    ".git/hooks/pre-commit",
+    ".githooks/pre-commit",
+    ".githooks/new-hook",
+    ".husky/pre-commit",
+    ".vscode/tasks.json",
+    ".vscode/launch.json",
+    ".devcontainer/devcontainer.json",
+    ".devcontainer.json",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    ".github/actions/setup/action.yml",
+    "package.json",
+    "src/package.json",
+  ];
+  for (const target of denied) {
+    const outcomes = [
+      await runTool(write, repo, { path: target, content: "x\n" }),
+      await runTool(makeDirectory, repo, { path: target }),
+      await runTool(remove, repo, { path: target }),
+      await runTool(move, repo, { from: "README.md", to: target }),
+      await runTool(move, repo, { from: target, to: "taken.txt" }),
+    ];
+    for (const outcome of outcomes) {
+      // `.git` is refused by the name rules, the rest by the deny list.
+      expect(outcome, target).toEqual(
+        target.startsWith(".git/") ? refusal("git") : DENIED,
+      );
+    }
+  }
+  // Every file of the list is unchanged, and `.npmrc` is refused as a secret
+  // path by the name rules, which run first.
+  expect(await readFile(path.join(repo, "package.json"), "utf8")).toBe(
+    '{ "name": "repo" }\n',
+  );
+  expect(
+    await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
+  ).toBe("#!/bin/sh\n");
+  expect(
+    await readFile(path.join(repo, ".github", "workflows", "ci.yml"), "utf8"),
+  ).toBe("name: ci\n");
+  expect(await readFile(path.join(repo, ".vscode", "tasks.json"), "utf8")).toBe(
+    "{}\n",
+  );
+  expect(
+    await runTool(write, repo, { path: ".npmrc", content: "x\n" }),
+  ).toEqual(refusal("secret_path"));
+  // The paths beside the list are written.
+  expect(
+    await runTool(write, repo, {
+      path: ".github/dependabot.yml",
+      content: "version: 2\n",
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, repo, {
+      path: ".vscode/settings.json",
+      content: "{}\n",
+    }),
+  ).toMatchObject({ ok: true });
+});
+
+test("a secret path is refused although it is there, and .env.example is written", async () => {
+  const { repo } = await layout();
+  const { write, remove } = toolsOf();
+  await writeFile(path.join(repo, "id_rsa"), "KEY\n");
+  for (const target of [".env", "id_rsa", "src/credentials.json"]) {
+    expect(
+      await runTool(write, repo, { path: target, content: "x\n" }),
+      target,
+    ).toEqual(refusal("secret_path"));
+    expect(await runTool(remove, repo, { path: target }), target).toEqual(
+      refusal("secret_path"),
+    );
+  }
+  expect(await readFile(path.join(repo, ".env"), "utf8")).toBe(
+    "TOKEN=hidden\n",
+  );
+  expect(await readFile(path.join(repo, "id_rsa"), "utf8")).toBe("KEY\n");
+  expect(
+    await runTool(write, repo, { path: ".env.example", content: "TOKEN=\n" }),
+  ).toMatchObject({ ok: true });
+  expect(await readFile(path.join(repo, ".env.example"), "utf8")).toBe(
+    "TOKEN=\n",
+  );
+});
+
+test("a real link and a real hard link are refused, and nothing outside the repository is written", async () => {
+  const { repo, outside } = await layout();
+  await folderLink(outside, path.join(repo, "out"));
+  await folderLink(path.join(repo, "src"), path.join(repo, "inside"));
+  await link(path.join(repo, "README.md"), path.join(repo, "hard.md"));
+  const { write, makeDirectory, remove, move } = toolsOf();
+  // A folder link, out of the repository and inside it alike.
+  for (const target of ["out/new.txt", "inside/new.txt"]) {
+    expect(
+      await runTool(write, repo, { path: target, content: "x\n" }),
+      target,
+    ).toEqual(refusal("changed"));
+  }
+  expect(await runTool(makeDirectory, repo, { path: "out" })).toEqual(
+    refusal("alias"),
+  );
+  expect(await runTool(remove, repo, { path: "out" })).toEqual(
+    refusal("alias"),
+  );
+  expect(await runTool(move, repo, { from: "out", to: "moved" })).toEqual(
+    refusal("alias"),
+  );
+  // A file with a second hard link, whose other name may lie outside.
+  for (const target of ["README.md", "hard.md"]) {
+    expect(
+      await runTool(write, repo, { path: target, content: "x\n" }),
+      target,
+    ).toEqual(refusal("hard_link"));
+    expect(await runTool(remove, repo, { path: target }), target).toEqual(
+      refusal("hard_link"),
+    );
+  }
+  // A link to a file, where the system allows one without a privilege.
+  if (
+    await fileLink(path.join(outside, "secret.txt"), path.join(repo, "s.txt"))
+  ) {
+    expect(
+      await runTool(write, repo, { path: "s.txt", content: "x\n" }),
+    ).toEqual(refusal("alias"));
+    expect(await runTool(remove, repo, { path: "s.txt" })).toEqual(
+      refusal("alias"),
+    );
+  }
+  expect(await readFile(path.join(outside, "secret.txt"), "utf8")).toBe(
+    "outside secret\n",
+  );
+  expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe("# Repo\n");
+  expect(await readdir(outside)).toEqual(["secret.txt"]);
+});
+
+test("on Windows, an 8.3 short name of a denied ancestor is refused by the rules over its real path", async (context) => {
+  if (!windows) {
+    context.skip("only Windows gives an entry an 8.3 short name");
+    return;
+  }
+  const { repo } = await layout();
+  const gitShort = await shortName(path.join(repo, ".git"));
+  const hooksShort = await shortName(path.join(repo, ".githooks"));
+  if (gitShort === null || hooksShort === null) {
+    context.skip("8.3 short names are turned off on this volume");
+    return;
+  }
+  expect(gitShort).not.toBe(".git");
+  const { write, makeDirectory } = toolsOf();
+  // The name rules compare one exact lower-cased segment, so `GIT~1` passes
+  // them. What refuses it is the canonical path of the deepest existing
+  // ancestor, over whose segments the name rules and the deny list run
+  // again: otherwise this would be a writable `.git`.
+  expect(
+    await runTool(write, repo, {
+      path: `${gitShort}/hooks/pre-commit`,
+      content: "x\n",
+    }),
+  ).toEqual(refusal("git"));
+  expect(
+    await runTool(makeDirectory, repo, { path: `${gitShort}/hooks/new` }),
+  ).toEqual(refusal("git"));
+  expect(
+    await runTool(write, repo, {
+      path: `${hooksShort}/pre-commit`,
+      content: "x\n",
+    }),
+  ).toEqual(DENIED);
+  expect(
+    await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
+  ).toBe("#!/bin/sh\n");
+  expect(await readdir(path.join(repo, ".git", "hooks"))).toEqual([]);
+});
+
+test("a write is all or nothing on the real file system: the file holds its old content until the rename", async () => {
+  const { repo } = await layout();
+  const temp = `${WRITE_TOOL_LIMITS.tempPrefix}seen.tmp`;
+  const seen: string[] = [];
+  const files = createSystemWriteToolFileSystem();
+  const watched: WriteToolFileSystem = {
+    ...files,
+    rename: async (from: string, to: string) => {
+      // Right before the rename: the file still holds its old content, and
+      // the whole new content is in the temporary file beside it.
+      seen.push(await readFile(path.join(repo, "src", "a.ts"), "utf8"));
+      seen.push(await readFile(path.join(repo, "src", temp), "utf8"));
+      return files.rename(from, to);
+    },
+  };
+  const { write } = toolsOf(watched, () => temp);
+  expect(
+    await runTool(write, repo, { path: "src/a.ts", content: "new\n" }),
+  ).toMatchObject({ ok: true, result: { created: false } });
+  expect(seen).toEqual(["export const a = 1;\n", "new\n"]);
+  expect(await readFile(path.join(repo, "src", "a.ts"), "utf8")).toBe("new\n");
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
+
+  // A rename that fails leaves the old file and no temporary file.
+  const failing: WriteToolFileSystem = {
+    ...files,
+    rename: async () => {
+      throw Object.assign(new Error("EPERM: refused"), { code: "EPERM" });
+    },
+  };
+  expect(
+    await runTool(toolsOf(failing, () => temp).write, repo, {
+      path: "src/a.ts",
+      content: "lost\n",
+    }),
+  ).toEqual({ ok: false, code: "write_failed" });
+  expect(await readFile(path.join(repo, "src", "a.ts"), "utf8")).toBe("new\n");
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
+});
+
+test("through the dispatcher, the action is recorded and flushed before the file is written, and no answer or record holds the folder", async () => {
+  const { base, repo } = await layout();
+  const recordRoot = await realpath(
+    await mkdtemp(path.join(tmpdir(), "mymandev-write-records-")),
+  );
+  bases.push(recordRoot);
+  const recordFolder = path.join(recordRoot, ENFORCEMENT_RECORD_FOLDER);
+  const recordFile = path.join(recordFolder, enforcementToolCallFileName(1));
+  const recorder = createFileEnforcementRecorder({
+    folder: () => recordFolder,
+    platform: process.platform,
+    log: () => undefined,
+  });
+  // What the record file holds, and whether the file is there, at the moment
+  // the write creates its temporary file.
+  const atAction: { records: string; written: boolean }[] = [];
+  const system = createSystemWriteToolFileSystem();
+  const files: WriteToolFileSystem = {
+    ...system,
+    create: async (target: string) => {
+      atAction.push({
+        records: await readFile(recordFile, "utf8").catch(() => ""),
+        written: await lstat(path.join(repo, "src", "new.ts"))
+          .then(() => true)
+          .catch(() => false),
+      });
+      return system.create(target);
+    },
+  };
+  const dispatcher = createToolDispatcher({
+    registry: createToolRegistry(createWriteTools({ files })),
+    resolveFolder: async (repositoryId: RepositoryId) => ({
+      ok: true,
+      repositoryId,
+      folder: repo,
+      identity: await identityOf(repo),
+    }),
+    recorder,
+    now: () => new Date(),
+  });
+  const context = {
+    run: RUN,
+    check: (): RunActionCheck => ({
+      allowed: true,
+      request: {
+        agentId: RUN.agentId,
+        capability: "repo.write",
+        repositoryId: RUN.repositoryId as RepositoryId,
+      },
+      end: () => undefined,
+    }),
+    signal: new AbortController().signal,
+  };
+  const answers: ToolCallAnswer[] = [];
+  answers.push(
+    await dispatcher.call(context, WRITE_TOOL_NAMES.writeFile, {
+      path: "src/new.ts",
+      content: "const a = 1;\n",
+    }),
+  );
+  answers.push(
+    await dispatcher.call(context, WRITE_TOOL_NAMES.writeFile, {
+      path: ".githooks/pre-commit",
+      content: "#!/bin/sh\nid\n",
+    }),
+  );
+  answers.push(
+    await dispatcher.call(context, WRITE_TOOL_NAMES.movePath, {
+      from: "src/new.ts",
+      to: "src/moved.ts",
+    }),
+  );
+  recorder.close();
+  expect(answers.map((answer) => (answer.ok ? "ok" : answer.code))).toEqual([
+    "ok",
+    "path_denied",
+    "ok",
+  ]);
+
+  // The action's record was on disk before the file was created.
+  expect(atAction).toHaveLength(1);
+  const first = atAction[0] as { records: string; written: boolean };
+  expect(first.written).toBe(false);
+  expect(
+    JSON.parse(first.records.trimEnd().split("\n")[0] ?? "{}"),
+  ).toMatchObject({
+    version: 1,
+    kind: "tool_action_started",
+    tool: "write_file",
+    capability: "repo.write",
+    subjectKind: "path",
+    subject: "src/new.ts",
+  });
+
+  // The whole series: an action and its call for each tool call, with the
+  // denied write recorded as `path_denied` and nothing written.
+  const written = await readFile(recordFile, "utf8");
+  const records = written
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(
+    records.map((entry) => [entry.kind, entry.tool, entry.result ?? null]),
+  ).toEqual([
+    ["tool_action_started", "write_file", null],
+    ["tool_call_allowed", "write_file", "ok"],
+    ["tool_action_started", "write_file", null],
+    ["tool_call_allowed", "write_file", "path_denied"],
+    ["tool_action_started", "move_path", null],
+    ["tool_call_allowed", "move_path", "ok"],
+  ]);
+  expect(records[4]).toMatchObject({ subject: "src/moved.ts" });
+  expect(
+    await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
+  ).toBe("#!/bin/sh\n");
+  expect(await readFile(path.join(repo, "src", "moved.ts"), "utf8")).toBe(
+    "const a = 1;\n",
+  );
+
+  // No answer and no record holds the folder of the repository or a file's
+  // content.
+  const answerText = JSON.stringify(answers).toLowerCase();
+  const recordText = written.toLowerCase();
+  for (const form of [base, base.replaceAll("\\", "/"), tmpdir()]) {
+    const needle = JSON.stringify(form.toLowerCase()).slice(1, -1);
+    expect(answerText).not.toContain(needle);
+    expect(recordText).not.toContain(needle);
+  }
+  expect(answerText).not.toContain("const a");
+  expect(recordText).not.toContain("const a");
+  expect(recordText).not.toContain("#!/bin/sh");
+});
