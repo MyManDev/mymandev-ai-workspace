@@ -25,7 +25,9 @@ export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
  * `unknown_tool` and `denied` come before or at the check, and
  * `record_failed` is the record's own failure, so none is ever recorded.
  * A value may be added under the same format version; a reader accepts a
- * value that it does not know.
+ * value that it does not know. `git_failed` came with the Git tools (#36):
+ * the record holds the result only, never the reason of `GIT_TOOL_REFUSALS`
+ * that the answer carries.
  *
  * `record_refused` is the one result that is not the code of an answer: the
  * call was refused (`record_failed`) because the record of the action it was
@@ -44,6 +46,7 @@ export const TOOL_CALL_RECORD_RESULTS = Object.freeze([
   "not_a_file",
   "not_a_directory",
   "read_failed",
+  "git_failed",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",

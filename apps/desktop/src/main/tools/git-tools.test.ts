@@ -1,0 +1,917 @@
+// The Git tools with a Git runner that answers a script, so that every
+// refusal and every argument of every command is covered without a real
+// repository. `git-tools-system.test.ts` runs the same tools on real
+// repositories with the real `git`.
+import path from "node:path";
+import { expect, test } from "vitest";
+import type { FileIdentity } from "../repository-links/identity.ts";
+import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
+import { GIT_TOOL_REFUSALS } from "./git-refusals.ts";
+import {
+  createGitTools,
+  GIT_TOOL_LIMITS,
+  GIT_TOOL_NAMES,
+  NO_HOOKS_FOLDER,
+  type GitToolFileSystem,
+} from "./git-tools.ts";
+import type { ToolFileStat } from "./read-tools.ts";
+import {
+  createToolRegistry,
+  type Tool,
+  type ToolRunContext,
+  type ToolRunOutcome,
+} from "./tool-dispatcher.ts";
+
+const FOLDER = "/repo";
+const IDENTITY: FileIdentity = Object.freeze({ dev: "7", ino: "11" });
+const SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+
+interface GitCall {
+  readonly cwd: string;
+  readonly args: readonly string[];
+  readonly limits: GitLimits;
+}
+
+function ok(stdout = ""): GitOutcome {
+  return { ok: true, stdout };
+}
+
+function exited(exitCode: number, stderr = ""): GitOutcome {
+  return { ok: false, failure: "exit", exitCode, stderr };
+}
+
+function broke(failure: "timeout" | "too-large" | "git-missing"): GitOutcome {
+  return { ok: false, failure, exitCode: null, stderr: "" };
+}
+
+/** A runner that answers the first matching reply, `ok("")` otherwise. */
+function runnerDouble() {
+  const calls: GitCall[] = [];
+  const replies: {
+    readonly holds: string;
+    readonly reply: (call: GitCall) => GitOutcome;
+  }[] = [];
+  const runner: GitRunner = Object.freeze({
+    run: (
+      cwd: string,
+      args: readonly string[],
+      limits: GitLimits,
+    ): Promise<GitOutcome> => {
+      const call: GitCall = { cwd, args: [...args], limits };
+      calls.push(call);
+      for (const entry of replies) {
+        if (args.includes(entry.holds)) {
+          return Promise.resolve(entry.reply(call));
+        }
+      }
+      return Promise.resolve(ok());
+    },
+  });
+  return {
+    runner,
+    calls,
+    /** Answers every command whose arguments hold `holds`. */
+    answer(holds: string, reply: GitOutcome | ((call: GitCall) => GitOutcome)) {
+      replies.push({
+        holds,
+        reply: typeof reply === "function" ? reply : () => reply,
+      });
+    },
+    /** The one command whose arguments hold `holds`. */
+    call(holds: string): GitCall {
+      const found = calls.filter((entry) => entry.args.includes(holds));
+      expect(found).toHaveLength(1);
+      return found[0] as GitCall;
+    },
+  };
+}
+
+function statOf(over: Partial<ToolFileStat> = {}): ToolFileStat {
+  return Object.freeze({
+    kind: "file",
+    dev: 7n,
+    ino: 99n,
+    nlink: 1n,
+    size: 10n,
+    ctime: 1n,
+    ...over,
+  });
+}
+
+const FOLDER_STAT = statOf({ kind: "directory", ino: 11n });
+
+/**
+ * A file system in which the repository's folder has the recorded identity
+ * and every named path has the stat it is given; an unnamed path is missing.
+ */
+function filesDouble(stats: Readonly<Record<string, ToolFileStat>> = {}) {
+  const files: GitToolFileSystem = Object.freeze({
+    realpath: (target: string) => Promise.resolve(target),
+    lstat: (target: string) => {
+      if (target === FOLDER) {
+        return Promise.resolve(FOLDER_STAT);
+      }
+      const stat = stats[target];
+      if (stat === undefined) {
+        const error: NodeJS.ErrnoException = new Error("missing");
+        error.code = "ENOENT";
+        return Promise.reject(error);
+      }
+      return Promise.resolve(stat);
+    },
+  });
+  return files;
+}
+
+interface Harness {
+  readonly tools: ReadonlyMap<string, Tool>;
+  readonly read: ReturnType<typeof runnerDouble>;
+  readonly push: ReturnType<typeof runnerDouble>;
+  readonly context: ToolRunContext;
+}
+
+function setup(
+  stats: Readonly<Record<string, ToolFileStat>> = {},
+  identity: FileIdentity = IDENTITY,
+): Harness {
+  const read = runnerDouble();
+  const push = runnerDouble();
+  const tools = createGitTools({
+    runner: read.runner,
+    pushRunner: push.runner,
+    files: filesDouble(stats),
+    pathApi: path.posix,
+  });
+  return {
+    tools: new Map(tools.map((tool) => [tool.name, tool])),
+    read,
+    push,
+    context: {
+      folder: FOLDER,
+      folderIdentity: identity,
+      signal: new AbortController().signal,
+    },
+  };
+}
+
+async function call(
+  harness: Harness,
+  name: string,
+  input: unknown = {},
+): Promise<ToolRunOutcome> {
+  const tool = harness.tools.get(name) as Tool;
+  const parsed = tool.parse(input);
+  if (!parsed.ok) {
+    throw new Error("invalid input");
+  }
+  return parsed.run(harness.context);
+}
+
+/** Whether an input parses at all, which the dispatcher checks first. */
+function parses(harness: Harness, name: string, input: unknown): boolean {
+  return (harness.tools.get(name) as Tool).parse(input).ok;
+}
+
+/** The porcelain v2 output of a status with these records. */
+function porcelain(
+  records: readonly string[],
+  headers: readonly string[] = [
+    `branch.oid ${SHA}`,
+    "branch.head main",
+    "branch.upstream origin/main",
+    "branch.ab +1 -0",
+  ],
+): string {
+  return [...headers.map((header) => `# ${header}`), ...records]
+    .map((record) => `${record}\0`)
+    .join("");
+}
+
+/** A changed record of porcelain v2: `1 <XY> ... <path>`. */
+function changed(code: string, file: string): string {
+  return `1 ${code} N... 100644 100644 100644 ${SHA} ${OTHER_SHA} ${file}`;
+}
+
+test("the four tools name one capability each, and only a commit and a push are recorded before they act", () => {
+  const harness = setup();
+  const tools = [...harness.tools.values()];
+  expect(tools.map((tool) => tool.name)).toEqual([
+    "git_status",
+    "git_diff",
+    "git_commit",
+    "git_push",
+  ]);
+  expect(
+    tools.map((tool) => [tool.name, tool.capability, tool.subject]),
+  ).toEqual([
+    ["git_status", "repo.read", null],
+    ["git_diff", "repo.read", null],
+    ["git_commit", "git.commit", "path"],
+    ["git_push", "git.push", "path"],
+  ]);
+  // The registry holds a tool of a mutating capability to a fitting subject.
+  expect(() => createToolRegistry(tools)).not.toThrow();
+  expect(GIT_TOOL_NAMES).toEqual({
+    status: "git_status",
+    diff: "git_diff",
+    commit: "git_commit",
+    push: "git_push",
+  });
+  expect(Object.isFrozen(GIT_TOOL_REFUSALS)).toBe(true);
+});
+
+test("the Git refusal codes are a closed list", () => {
+  expect(GIT_TOOL_REFUSALS).toEqual([
+    "git_unavailable",
+    "not_a_repository",
+    "untrusted",
+    "timeout",
+    "no_identity",
+    "nothing_staged",
+    "not_tracked",
+    "detached_head",
+    "no_upstream",
+    "behind_upstream",
+    "push_rejected",
+    "failed",
+  ]);
+  expect(Object.isFrozen(GIT_TOOL_REFUSALS)).toBe(true);
+});
+
+test("a commit's recorded subject is the one path it covers, and `.` for anything else; a push's is always `.`", () => {
+  const harness = setup();
+  const commit = harness.tools.get("git_commit") as Tool;
+  const subject = (input: unknown) => {
+    const parsed = commit.parse(input);
+    return parsed.ok ? parsed.subject : null;
+  };
+  expect(subject({ message: "m" })).toEqual({ ok: true, text: "." });
+  expect(subject({ message: "m", paths: ["src/a.ts"] })).toEqual({
+    ok: true,
+    text: "src/a.ts",
+  });
+  expect(subject({ message: "m", paths: ["a.ts", "b.ts"] })).toEqual({
+    ok: true,
+    text: ".",
+  });
+  const push = harness.tools.get("git_push") as Tool;
+  const parsedPush = push.parse({});
+  expect(parsedPush.ok && parsedPush.subject).toEqual({ ok: true, text: "." });
+});
+
+test("a message that breaks the rules, and an unknown field, do not parse", () => {
+  const harness = setup();
+  expect(parses(harness, "git_commit", { message: "feat: add" })).toBe(true);
+  expect(parses(harness, "git_commit", { message: "" })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "   \n " })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\u0000b" })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\rb" })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\u001bb" })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\u007fb" })).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\ud800b" })).toBe(false);
+  // A line feed, and a message that starts with a dash, are ordinary text.
+  expect(parses(harness, "git_commit", { message: "a\nb" })).toBe(true);
+  expect(parses(harness, "git_commit", { message: "--amend" })).toBe(true);
+  // A Persian zero-width non-joiner is text, not a refusal (#36 open
+  // question: only a recorded subject refuses one).
+  expect(parses(harness, "git_commit", { message: "a‌b" })).toBe(true);
+  expect(
+    parses(harness, "git_commit", {
+      message: "x".repeat(GIT_TOOL_LIMITS.maxMessageLength),
+    }),
+  ).toBe(true);
+  expect(
+    parses(harness, "git_commit", {
+      message: "x".repeat(GIT_TOOL_LIMITS.maxMessageLength + 1),
+    }),
+  ).toBe(false);
+  expect(parses(harness, "git_commit", { message: "m", paths: [] })).toBe(
+    false,
+  );
+  expect(
+    parses(harness, "git_commit", {
+      message: "m",
+      paths: Array.from(
+        { length: GIT_TOOL_LIMITS.maxCommitPaths + 1 },
+        (_value, index) => `f${String(index)}.ts`,
+      ),
+    }),
+  ).toBe(false);
+  expect(parses(harness, "git_commit", { message: "m", extra: 1 })).toBe(false);
+  expect(parses(harness, "git_status", {})).toBe(true);
+  expect(parses(harness, "git_status", { path: "." })).toBe(false);
+  expect(parses(harness, "git_push", { force: true })).toBe(false);
+  expect(parses(harness, "git_diff", { staged: "yes" })).toBe(false);
+});
+
+test("git_status answers the branch, the counts, and the changed paths, and leaves out a path that no tool could name", async () => {
+  const harness = setup();
+  harness.read.answer(
+    "status",
+    ok(
+      porcelain([
+        changed("M.", "src/a.ts"),
+        changed(".M", ".env"),
+        changed("M.", ".git/config"),
+        `2 R. N... 100644 100644 100644 ${SHA} ${OTHER_SHA} R100 new.ts`,
+        "old.ts",
+        "? untracked.txt",
+        "! ignored.txt",
+        `u UU N... 100644 100644 100644 100644 ${SHA} ${SHA} ${SHA} both.ts`,
+      ]),
+    ),
+  );
+  const outcome = await call(harness, "git_status");
+  expect(outcome).toEqual({
+    ok: true,
+    result: {
+      branch: "main",
+      detached: false,
+      commit: SHA,
+      upstream: "origin/main",
+      ahead: 1,
+      behind: 0,
+      summary: { staged: 3, unstaged: 1, untracked: 1, conflicted: 1 },
+      changes: [
+        { path: "src/a.ts", index: "M", worktree: ".", renamedFrom: null },
+        { path: "new.ts", index: "R", worktree: ".", renamedFrom: "old.ts" },
+        { path: "untracked.txt", index: "?", worktree: "?", renamedFrom: null },
+        { path: "both.ts", index: "U", worktree: "U", renamedFrom: null },
+      ],
+      // `.env` and `.git/config`; an ignored path is not a change.
+      omitted: 2,
+      truncated: false,
+    },
+  });
+  // The status is read with the filter drivers of the repository turned off,
+  // in the repository's own folder.
+  const status = harness.read.call("status");
+  expect(status.cwd).toBe(FOLDER);
+  expect(status.args).toContain("--porcelain=v2");
+  expect(status.args).toContain("--ignore-submodules=all");
+});
+
+test("git_status counts the changes it leaves out at the bound and says that it is truncated", async () => {
+  const harness = setup();
+  const many = Array.from(
+    { length: GIT_TOOL_LIMITS.maxChanges + 2 },
+    (_value, index) => changed("M.", `f${String(index)}.ts`),
+  );
+  harness.read.answer("status", ok(porcelain(many)));
+  const outcome = await call(harness, "git_status");
+  expect(outcome.ok).toBe(true);
+  const result = (outcome as { result: { changes: unknown[] } }).result;
+  expect(result.changes).toHaveLength(GIT_TOOL_LIMITS.maxChanges);
+  expect(outcome).toMatchObject({
+    result: { omitted: 0, truncated: true },
+  });
+});
+
+test("a detached HEAD and a branch without an upstream are answered as such", async () => {
+  const harness = setup();
+  harness.read.answer(
+    "status",
+    ok(porcelain([], [`branch.oid ${SHA}`, "branch.head (detached)"])),
+  );
+  expect(await call(harness, "git_status")).toMatchObject({
+    result: { branch: null, detached: true, upstream: null, behind: null },
+  });
+});
+
+test("a repository folder that is not the folder the link recorded refuses every Git tool, and nothing runs", async () => {
+  for (const name of Object.values(GIT_TOOL_NAMES)) {
+    const harness = setup({}, { dev: "7", ino: "12" });
+    const input = name === "git_commit" ? { message: "m" } : {};
+    expect(await call(harness, name, input)).toEqual({
+      ok: false,
+      code: "path_refused",
+      reason: "changed",
+    });
+    expect(harness.read.calls).toHaveLength(0);
+    expect(harness.push.calls).toHaveLength(0);
+  }
+});
+
+test("git_diff runs with every program of a diff turned off, and shows the working tree against the index by default", async () => {
+  const harness = setup({ "/repo/src/a.ts": statOf() });
+  harness.read.answer("--name-only", ok("src/a.ts\0"));
+  harness.read.answer("-U3", (callArgs) =>
+    callArgs.args.includes("--name-only") ? ok("src/a.ts\0") : ok("patch\n"),
+  );
+  const outcome = await call(harness, "git_diff");
+  expect(outcome).toEqual({
+    ok: true,
+    result: {
+      path: null,
+      staged: false,
+      patch: "patch\n",
+      files: 1,
+      omitted: 0,
+      truncated: false,
+    },
+  });
+  const patch = harness.read.calls.at(-1) as GitCall;
+  expect(patch.args).toContain("--no-ext-diff");
+  expect(patch.args).toContain("--no-textconv");
+  expect(patch.args).toContain("--ignore-submodules=all");
+  expect(patch.args).toContain("--literal-pathspecs");
+  expect(patch.args).not.toContain("--staged");
+  // The paths come after `--`, never as an option.
+  expect(patch.args.slice(patch.args.indexOf("--"))).toEqual([
+    "--",
+    "src/a.ts",
+  ]);
+  expect(patch.limits.maxBytes).toBe(GIT_TOOL_LIMITS.maxDiffBytes);
+});
+
+test("git_diff shows the staged changes when asked, and narrows to one path", async () => {
+  const harness = setup({ "/repo/src/a.ts": statOf() });
+  harness.read.answer("--name-only", ok("src/a.ts\0"));
+  harness.read.answer("-U3", (callArgs) =>
+    callArgs.args.includes("--name-only") ? ok("src/a.ts\0") : ok("staged\n"),
+  );
+  expect(
+    await call(harness, "git_diff", { staged: true, path: "src/a.ts" }),
+  ).toMatchObject({
+    ok: true,
+    result: { path: "src/a.ts", staged: true, patch: "staged\n" },
+  });
+  for (const entry of harness.read.calls.filter((one) =>
+    one.args.includes("diff"),
+  )) {
+    expect(entry.args).toContain("--staged");
+  }
+});
+
+test("git_diff refuses a path that the lexical rules refuse, with the rules' reason, and runs nothing", async () => {
+  const harness = setup();
+  expect(await call(harness, "git_diff", { path: ".git/config" })).toEqual({
+    ok: false,
+    code: "path_refused",
+    reason: "git",
+  });
+  expect(await call(harness, "git_diff", { path: "../outside" })).toEqual({
+    ok: false,
+    code: "path_refused",
+    reason: "dot_dot",
+  });
+  expect(await call(harness, "git_diff", { path: ".env" })).toEqual({
+    ok: false,
+    code: "path_refused",
+    reason: "secret_path",
+  });
+  expect(harness.read.calls).toHaveLength(0);
+});
+
+test("git_diff leaves out a secret path, a hard link, a file on another device, and a link, and counts them", async () => {
+  const harness = setup({
+    "/repo/src/a.ts": statOf(),
+    "/repo/linked.ts": statOf({ nlink: 2n }),
+    "/repo/mounted.ts": statOf({ dev: 8n }),
+    "/repo/pointer.ts": statOf({ kind: "link" }),
+    "/repo/gone.ts": statOf(),
+  });
+  harness.read.answer(
+    "--name-only",
+    ok(".env\0src/a.ts\0linked.ts\0mounted.ts\0pointer.ts\0deleted.ts\0"),
+  );
+  const outcome = await call(harness, "git_diff");
+  expect(outcome).toMatchObject({
+    ok: true,
+    // A deleted path has no file left to check, so it stays.
+    result: { files: 2, omitted: 4, truncated: false },
+  });
+  const patch = harness.read.calls.at(-1) as GitCall;
+  expect(patch.args.slice(patch.args.indexOf("--"))).toEqual([
+    "--",
+    "src/a.ts",
+    "deleted.ts",
+  ]);
+});
+
+test("git_diff answers nothing to show without running a patch command", async () => {
+  const harness = setup();
+  harness.read.answer("--name-only", ok(""));
+  expect(await call(harness, "git_diff")).toMatchObject({
+    ok: true,
+    result: { patch: "", files: 0, omitted: 0, truncated: false },
+  });
+  expect(
+    harness.read.calls.filter((one) => one.args.includes("diff")),
+  ).toHaveLength(1);
+});
+
+test("a diff larger than the bound is refused with the size code, since the command was killed", async () => {
+  const harness = setup({ "/repo/src/a.ts": statOf() });
+  harness.read.answer("--name-only", ok("src/a.ts\0"));
+  harness.read.answer("-U3", (callArgs) =>
+    callArgs.args.includes("--name-only")
+      ? ok("src/a.ts\0")
+      : broke("too-large"),
+  );
+  expect(await call(harness, "git_diff")).toEqual({
+    ok: false,
+    code: "answer_too_large",
+  });
+});
+
+test("a diff over more paths than the bound covers the first of them and says that it is truncated", async () => {
+  const stats: Record<string, ToolFileStat> = {};
+  const names: string[] = [];
+  for (let index = 0; index < GIT_TOOL_LIMITS.maxDiffPaths + 3; index += 1) {
+    const name = `f${String(index)}.ts`;
+    names.push(name);
+    stats[`/repo/${name}`] = statOf();
+  }
+  const harness = setup(stats);
+  harness.read.answer("--name-only", ok(names.map((n) => `${n}\0`).join("")));
+  expect(await call(harness, "git_diff")).toMatchObject({
+    ok: true,
+    result: {
+      files: GIT_TOOL_LIMITS.maxDiffPaths,
+      omitted: 0,
+      truncated: true,
+    },
+  });
+});
+
+test("git_commit refuses a repository without a configured identity and never sets one", async () => {
+  for (const missing of ["user.name", "user.email"]) {
+    const harness = setup();
+    harness.read.answer("--get", (callArgs) =>
+      callArgs.args.includes(missing) ? exited(1) : ok("set\0"),
+    );
+    expect(await call(harness, "git_commit", { message: "feat: x" })).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_identity",
+    });
+    // Nothing was committed, and no identity was passed to Git.
+    expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
+      false,
+    );
+    for (const one of harness.read.calls) {
+      expect(one.args.join(" ")).not.toContain("user.name=");
+      expect(one.args.join(" ")).not.toContain("user.email=");
+    }
+  }
+});
+
+/** Answers an identity and a status with one staged path. */
+function readyToCommit(harness: Harness, records = [changed("M.", "a.ts")]) {
+  harness.read.answer("--get", ok("set\0"));
+  harness.read.answer("status", ok(porcelain(records)));
+  harness.read.answer("--verify", ok(`${SHA}\n`));
+  harness.read.answer("symbolic-ref", ok("main\n"));
+}
+
+test("git_commit commits what is staged with the hooks off, never amends, never signs, and never names an author", async () => {
+  const harness = setup();
+  readyToCommit(harness);
+  expect(await call(harness, "git_commit", { message: "feat: add a" })).toEqual(
+    {
+      ok: true,
+      result: { commit: SHA, branch: "main", paths: null },
+    },
+  );
+  const commit = harness.read.call("commit");
+  expect(commit.cwd).toBe(FOLDER);
+  expect(commit.args).toEqual([
+    "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    "commit",
+    "--no-verify",
+    "--no-gpg-sign",
+    "--cleanup=whitespace",
+    "-m",
+    "feat: add a",
+  ]);
+  const everything = harness.read.calls.flatMap((one) => one.args);
+  expect(everything).not.toContain("--amend");
+  expect(everything).not.toContain("--author");
+  expect(everything).not.toContain("add");
+  expect(everything).not.toContain("-S");
+  expect(everything).not.toContain("--gpg-sign");
+});
+
+test("git_commit commits the named paths after `--`, without touching the index", async () => {
+  const harness = setup();
+  readyToCommit(harness, [changed(".M", "src/a.ts"), changed(".M", "b.ts")]);
+  expect(
+    await call(harness, "git_commit", {
+      message: "fix: two",
+      paths: ["src/a.ts", "b.ts"],
+    }),
+  ).toEqual({
+    ok: true,
+    result: { commit: SHA, branch: "main", paths: ["src/a.ts", "b.ts"] },
+  });
+  const commit = harness.read.call("commit");
+  expect(commit.args).toContain("--only");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual([
+    "--",
+    "src/a.ts",
+    "b.ts",
+  ]);
+});
+
+test("git_commit refuses when nothing is staged, and when no named path changed, and stages nothing", async () => {
+  const empty = setup();
+  readyToCommit(empty, []);
+  expect(await call(empty, "git_commit", { message: "chore: none" })).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "nothing_staged",
+  });
+  expect(empty.read.calls.some((one) => one.args.includes("commit"))).toBe(
+    false,
+  );
+
+  const unstaged = setup();
+  readyToCommit(unstaged, [changed(".M", "a.ts")]);
+  expect(
+    await call(unstaged, "git_commit", { message: "chore: unstaged" }),
+  ).toMatchObject({ ok: false, reason: "nothing_staged" });
+
+  const other = setup();
+  readyToCommit(other, [changed("M.", "a.ts")]);
+  expect(
+    await call(other, "git_commit", { message: "chore: x", paths: ["b.ts"] }),
+  ).toMatchObject({ ok: false, reason: "nothing_staged" });
+});
+
+test("git_commit refuses a named path that Git does not track yet", async () => {
+  const harness = setup();
+  readyToCommit(harness, ["? fresh.ts"]);
+  expect(
+    await call(harness, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+  expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
+    false,
+  );
+});
+
+test("git_commit refuses a named path that the lexical rules refuse before anything runs", async () => {
+  const harness = setup();
+  readyToCommit(harness);
+  expect(
+    await call(harness, "git_commit", {
+      message: "chore: x",
+      paths: ["src/a.ts", "../outside.ts"],
+    }),
+  ).toEqual({ ok: false, code: "path_refused", reason: "dot_dot" });
+  expect(harness.read.calls).toHaveLength(0);
+});
+
+test("git_commit may commit a path that the write tools refuse, because a commit writes no file", async () => {
+  const harness = setup();
+  readyToCommit(harness, [changed(".M", ".github/workflows/ci.yml")]);
+  expect(
+    await call(harness, "git_commit", {
+      message: "ci: update",
+      paths: [".github/workflows/ci.yml"],
+    }),
+  ).toMatchObject({ ok: true, result: { commit: SHA } });
+});
+
+test("git_push goes only to the branch's configured upstream, with no force of any kind", async () => {
+  const harness = setup();
+  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("origin\0")
+      : ok("refs/heads/main\0"),
+  );
+  harness.read.answer("status", ok(porcelain([])));
+  harness.push.answer(
+    "push",
+    ok(`To remote\n\trefs/heads/main:refs/heads/main\tok\nDone\n`),
+  );
+  expect(await call(harness, "git_push")).toEqual({
+    ok: true,
+    result: {
+      branch: "main",
+      remote: "origin",
+      ref: "refs/heads/main",
+      result: "pushed",
+    },
+  });
+  const push = harness.push.call("push");
+  expect(push.cwd).toBe(FOLDER);
+  expect(push.args).toEqual([
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    "push",
+    "--porcelain",
+    "--no-verify",
+    "--no-signed",
+    "--no-follow-tags",
+    "--recurse-submodules=no",
+    "origin",
+    "refs/heads/main:refs/heads/main",
+  ]);
+  for (const forbidden of [
+    "--force",
+    "--force-with-lease",
+    "--delete",
+    "--all",
+    "--mirror",
+    "--tags",
+    "-f",
+  ]) {
+    expect(push.args).not.toContain(forbidden);
+  }
+  // The push runs on its own runner; the read runner never pushes.
+  expect(harness.read.calls.some((one) => one.args.includes("push"))).toBe(
+    false,
+  );
+});
+
+test("git_push answers that the upstream was already up to date", async () => {
+  const harness = setup();
+  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("origin\0")
+      : ok("refs/heads/main\0"),
+  );
+  harness.push.answer(
+    "push",
+    ok("To remote\n=\trefs/heads/main:refs/heads/main\tup to date\nDone\n"),
+  );
+  expect(await call(harness, "git_push")).toMatchObject({
+    result: { result: "up_to_date" },
+  });
+});
+
+test("git_push refuses a detached HEAD, a branch with no upstream, and a remote that is not a name", async () => {
+  const detached = setup();
+  detached.read.answer("symbolic-ref", exited(1));
+  expect(await call(detached, "git_push")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "detached_head",
+  });
+  expect(detached.push.calls).toHaveLength(0);
+
+  for (const missing of ["branch.main.remote", "branch.main.merge"]) {
+    const harness = setup();
+    harness.read.answer("symbolic-ref", ok("main\n"));
+    harness.read.answer("--get", (callArgs) =>
+      callArgs.args.includes(missing) ? exited(1) : ok("origin\0"),
+    );
+    expect(await call(harness, "git_push")).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(harness.push.calls).toHaveLength(0);
+  }
+
+  const odd = setup();
+  odd.read.answer("symbolic-ref", ok("main\n"));
+  odd.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("--upload-pack=touch x\0")
+      : ok("refs/heads/main\0"),
+  );
+  expect(await call(odd, "git_push")).toMatchObject({ reason: "no_upstream" });
+  expect(odd.push.calls).toHaveLength(0);
+});
+
+test("git_push refuses a branch that is behind its upstream instead of bringing it up to date", async () => {
+  const harness = setup();
+  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("origin\0")
+      : ok("refs/heads/main\0"),
+  );
+  harness.read.answer(
+    "status",
+    ok(
+      porcelain(
+        [],
+        [
+          `branch.oid ${SHA}`,
+          "branch.head main",
+          "branch.upstream origin/main",
+          "branch.ab +1 -2",
+        ],
+      ),
+    ),
+  );
+  expect(await call(harness, "git_push")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "behind_upstream",
+  });
+  expect(harness.push.calls).toHaveLength(0);
+  // Nothing was fetched, merged, rebased, or checked out.
+  const everything = [...harness.read.calls, ...harness.push.calls].flatMap(
+    (one) => one.args,
+  );
+  for (const forbidden of ["fetch", "pull", "merge", "rebase", "checkout"]) {
+    expect(everything).not.toContain(forbidden);
+  }
+});
+
+test("a remote that refuses the update is a rejection, whether Git says so in its output or on exit", async () => {
+  const ready = (harness: Harness) => {
+    harness.read.answer("symbolic-ref", ok("main\n"));
+    harness.read.answer("--get", (callArgs) =>
+      callArgs.args.includes("branch.main.remote")
+        ? ok("origin\0")
+        : ok("refs/heads/main\0"),
+    );
+  };
+  const flagged = setup();
+  ready(flagged);
+  flagged.push.answer(
+    "push",
+    ok("To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n"),
+  );
+  expect(await call(flagged, "git_push")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "push_rejected",
+  });
+
+  const exitedPush = setup();
+  ready(exitedPush);
+  exitedPush.push.answer(
+    "push",
+    exited(1, "! [rejected] main -> main (non-fast-forward)\n"),
+  );
+  expect(await call(exitedPush, "git_push")).toMatchObject({
+    reason: "push_rejected",
+  });
+
+  const broken = setup();
+  ready(broken);
+  broken.push.answer("push", exited(128, "fatal: could not read from remote"));
+  expect(await call(broken, "git_push")).toMatchObject({ reason: "failed" });
+});
+
+test("every failure of Git maps to a fixed code, and none of Git's text is answered", async () => {
+  const cases: readonly [GitOutcome, string][] = [
+    [broke("git-missing"), "git_unavailable"],
+    [broke("timeout"), "timeout"],
+    [
+      exited(128, "fatal: detected dubious ownership in repository"),
+      "untrusted",
+    ],
+    [
+      exited(128, "fatal: not a git repository (or any parent up to /)"),
+      "not_a_repository",
+    ],
+    [exited(1, "fatal: something else"), "failed"],
+    [{ ok: false, failure: "spawn", exitCode: null, stderr: "" }, "failed"],
+  ];
+  for (const [outcome, reason] of cases) {
+    const harness = setup();
+    harness.read.answer("status", outcome);
+    const answer = await call(harness, "git_status");
+    expect(answer).toEqual({ ok: false, code: "git_failed", reason });
+    expect(GIT_TOOL_REFUSALS).toContain(reason);
+    expect(JSON.stringify(answer)).not.toContain("fatal");
+  }
+});
+
+test("a filter driver that cannot be turned off stops the command", async () => {
+  const harness = setup();
+  harness.read.answer("--get-regexp", ok("filter.a=b.clean\0"));
+  expect(await call(harness, "git_status")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "failed",
+  });
+  expect(harness.read.calls.some((one) => one.args.includes("status"))).toBe(
+    false,
+  );
+});
+
+test("an aborted run answers `aborted` and runs nothing more", async () => {
+  const harness = setup();
+  const controller = new AbortController();
+  const context: ToolRunContext = {
+    ...harness.context,
+    signal: controller.signal,
+  };
+  harness.read.answer("status", () => {
+    controller.abort();
+    return ok(porcelain([]));
+  });
+  const tool = harness.tools.get("git_status") as Tool;
+  const parsed = tool.parse({});
+  expect(parsed.ok).toBe(true);
+  if (!parsed.ok) {
+    return;
+  }
+  expect(await parsed.run(context)).toEqual({ ok: false, code: "aborted" });
+});

@@ -1,0 +1,603 @@
+// The Git tools on real repositories with the real `git`, in temporary
+// folders that the test removes: a commit that lands with the repository's
+// own identity while no hook runs, a push that arrives at a local bare
+// remote, a push that is refused without an upstream, a push that cannot
+// force anything, a repository without an identity, and the bound of a
+// diff. The unit test (`git-tools.test.ts`) covers the arguments and every
+// refusal with a Git runner that answers a script.
+//
+// The identity and the address of every repository here are made up
+// (`example.invalid`, which can never be a real domain).
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, test } from "vitest";
+import {
+  buildGitEnvironment,
+  buildGitPushEnvironment,
+  createGitRunner,
+  findGitExecutable,
+  GIT_PUSH_GLOBAL_ARGS,
+} from "../git-process.ts";
+import type { FileIdentity } from "../repository-links/identity.ts";
+import { isExecutableFile } from "../repository-system.ts";
+import { createGitTools, GIT_TOOL_LIMITS } from "./git-tools.ts";
+import { createSystemReadToolFileSystem } from "./read-tools.ts";
+import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
+
+const TIMEOUT = 120_000;
+/** The identity that every test repository configures. Nobody's own. */
+const NAME = "Repository Tester";
+const EMAIL = "repository-tester@example.invalid";
+/** The hooks that a commit or a push would run, each leaving a marker. */
+const HOOKS = Object.freeze([
+  "pre-commit",
+  "prepare-commit-msg",
+  "commit-msg",
+  "post-commit",
+  "pre-push",
+]);
+
+const bases: string[] = [];
+
+afterEach(async () => {
+  for (const base of bases.splice(0)) {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+/** A new temporary folder with an empty Git home beside the repositories. */
+async function layout(): Promise<{
+  readonly base: string;
+  readonly home: string;
+}> {
+  // The real path, so that it matches what Git prints (macOS links /var to
+  // /private/var, Windows may give a short 8.3 name).
+  const base = realpathSync.native(
+    await mkdtemp(path.join(tmpdir(), "mymandev-git-tools-")),
+  );
+  bases.push(base);
+  const home = path.join(base, "home");
+  await mkdir(home);
+  await writeFile(path.join(home, ".gitconfig"), "");
+  return { base, home };
+}
+
+/** The environment of the setup commands: no user configuration. */
+function setupEnvironment(home: string): Record<string, string> {
+  const environment: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^GIT_/i.test(name)) {
+      environment[name] = value;
+    }
+  }
+  return {
+    ...environment,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: path.join(home, ".gitconfig"),
+  };
+}
+
+/** The environment the tools are built from, with the empty home. */
+function toolEnvironment(home: string): Record<string, string | undefined> {
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: home,
+  };
+}
+
+function git(cwd: string, home: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    env: setupEnvironment(home),
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/** The Git tools built on the real `git`, with the test's empty Git home. */
+function toolsFor(home: string): ReadonlyMap<string, Tool> {
+  const source = toolEnvironment(home);
+  const locateGit = () =>
+    findGitExecutable(source, process.platform, path, isExecutableFile);
+  const tools = createGitTools({
+    runner: createGitRunner({
+      execFile,
+      environment: buildGitEnvironment(source, process.platform),
+      locateGit,
+    }),
+    pushRunner: createGitRunner({
+      execFile,
+      environment: buildGitPushEnvironment(source, process.platform),
+      globalArgs: GIT_PUSH_GLOBAL_ARGS,
+      locateGit,
+    }),
+    files: createSystemReadToolFileSystem(),
+  });
+  return new Map(tools.map((tool) => [tool.name, tool]));
+}
+
+async function identityOf(folder: string): Promise<FileIdentity> {
+  const stats = await lstat(folder, { bigint: true });
+  return { dev: stats.dev.toString(), ino: stats.ino.toString() };
+}
+
+async function run(
+  tools: ReadonlyMap<string, Tool>,
+  name: string,
+  folder: string,
+  input: unknown = {},
+): Promise<ToolRunOutcome> {
+  const tool = tools.get(name) as Tool;
+  const parsed = tool.parse(input);
+  if (!parsed.ok) {
+    throw new Error(`the input of ${name} did not parse`);
+  }
+  return parsed.run({
+    folder,
+    folderIdentity: await identityOf(folder),
+    signal: new AbortController().signal,
+  });
+}
+
+/** Writes the hooks that leave a marker in `.git` when Git runs them. */
+async function writeHooks(repo: string): Promise<void> {
+  const folder = path.join(repo, ".git", "hooks");
+  await mkdir(folder, { recursive: true });
+  for (const hook of HOOKS) {
+    const file = path.join(folder, hook);
+    await writeFile(file, `#!/bin/sh\necho ran > .git/${hook}-ran\nexit 0\n`);
+    await chmod(file, 0o755);
+  }
+}
+
+/** Removes the markers, so that a setup commit does not count as a tool's. */
+async function clearMarkers(repo: string): Promise<void> {
+  for (const hook of HOOKS) {
+    await rm(path.join(repo, ".git", `${hook}-ran`), { force: true });
+  }
+}
+
+function hooksThatRan(repo: string): string[] {
+  return HOOKS.filter((hook) =>
+    existsSync(path.join(repo, ".git", `${hook}-ran`)),
+  );
+}
+
+/** A repository with the test's identity, one commit, and the hooks. */
+async function repository(
+  base: string,
+  home: string,
+  name: string,
+): Promise<string> {
+  const repo = path.join(base, name);
+  await mkdir(repo);
+  git(repo, home, "init", "--quiet", "--initial-branch=main");
+  git(repo, home, "config", "user.name", NAME);
+  git(repo, home, "config", "user.email", EMAIL);
+  git(repo, home, "config", "commit.gpgsign", "false");
+  // The tools also read the system configuration, which on Windows turns on
+  // line ending conversion.
+  git(repo, home, "config", "core.autocrlf", "false");
+  await writeFile(path.join(repo, "README.md"), "# Repo\n");
+  git(repo, home, "add", "--all");
+  git(repo, home, "commit", "--quiet", "-m", "chore: first");
+  await writeHooks(repo);
+  return repo;
+}
+
+function head(repo: string, home: string): string {
+  return git(repo, home, "rev-parse", "HEAD").trim();
+}
+
+test(
+  "a commit lands with the repository's own identity, with the message, and no hook runs",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const before = head(repo, home);
+
+    await writeFile(path.join(repo, "a.txt"), "a\n");
+    git(repo, home, "add", "a.txt");
+    const outcome = await run(tools, "git_commit", repo, {
+      message: "feat: add a\n\nA body line.",
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: { branch: "main", paths: null },
+    });
+    const id = (outcome as { result: { commit: string } }).result.commit;
+    expect(id).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(id).toBe(head(repo, home));
+    expect(id).not.toBe(before);
+    // The author and the committer are the repository's configured identity.
+    expect(
+      git(repo, home, "log", "-1", "--format=%an%n%ae%n%cn%n%ce%n%B").trim(),
+    ).toBe(`${NAME}\n${EMAIL}\n${NAME}\n${EMAIL}\nfeat: add a\n\nA body line.`);
+    // No hook ran, and the commit is not signed.
+    expect(hooksThatRan(repo)).toEqual([]);
+    expect(git(repo, home, "log", "-1", "--format=%G?").trim()).toBe("N");
+    // No answer holds the temporary folder.
+    expect(JSON.stringify(outcome)).not.toContain("mymandev-git-tools-");
+
+    // The control: the same hooks do run for a plain commit, so this test
+    // would see a regression.
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    git(repo, home, "add", "b.txt");
+    git(repo, home, "commit", "--quiet", "-m", "chore: plain");
+    expect(hooksThatRan(repo)).toEqual([
+      "pre-commit",
+      "prepare-commit-msg",
+      "commit-msg",
+      "post-commit",
+    ]);
+  },
+);
+
+test(
+  "a commit of named paths takes their working-tree content and leaves the index alone; an untracked path is refused",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, "wanted.txt"), "first\n");
+    await writeFile(path.join(repo, "other.txt"), "first\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: two files");
+    // That setup commit ran the hooks, which shows that they work here.
+    expect(hooksThatRan(repo)).toEqual([
+      "pre-commit",
+      "prepare-commit-msg",
+      "commit-msg",
+      "post-commit",
+    ]);
+    await clearMarkers(repo);
+
+    // A new file is not tracked, so a commit that stages nothing cannot
+    // include it by name.
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+
+    // Both tracked files change; only the other one is staged.
+    await writeFile(path.join(repo, "wanted.txt"), "wanted\n");
+    await writeFile(path.join(repo, "other.txt"), "other\n");
+    git(repo, home, "add", "other.txt");
+
+    const outcome = await run(tools, "git_commit", repo, {
+      message: "feat: only the wanted file",
+      paths: ["wanted.txt"],
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: { paths: ["wanted.txt"] },
+    });
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("wanted.txt");
+    // The other file is still staged and uncommitted: the index was not
+    // touched, and nothing was staged.
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe(
+      "other.txt",
+    );
+    expect(hooksThatRan(repo)).toEqual([]);
+  },
+);
+
+test(
+  "a repository that configures no identity is refused, and nothing is committed",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, "a.txt"), "a\n");
+    git(repo, home, "add", "a.txt");
+    const before = head(repo, home);
+
+    for (const key of ["user.email", "user.name"]) {
+      git(repo, home, "config", "--unset", key);
+      expect(
+        await run(tools, "git_commit", repo, { message: "feat: x" }),
+      ).toEqual({ ok: false, code: "git_failed", reason: "no_identity" });
+      expect(head(repo, home)).toBe(before);
+    }
+    // Still nothing invented: the configuration holds no identity.
+    expect(() => git(repo, home, "config", "--get", "user.name")).toThrow();
+  },
+);
+
+test(
+  "a commit with nothing staged is refused, and nothing is staged by the tools",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const before = head(repo, home);
+    await writeFile(path.join(repo, "untracked.txt"), "new\n");
+
+    expect(
+      await run(tools, "git_commit", repo, { message: "chore: nothing" }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(
+      git(repo, home, "status", "--porcelain").includes("?? untracked.txt"),
+    ).toBe(true);
+  },
+);
+
+test(
+  "git_status and git_diff answer the real repository, and a diff larger than the bound is refused",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, "README.md"), "# Repo\nchanged\n");
+    await writeFile(path.join(repo, ".env"), "TOKEN=secret-value\n");
+    await writeFile(path.join(repo, "new.txt"), "new\n");
+
+    const status = await run(tools, "git_status", repo);
+    expect(status).toMatchObject({
+      ok: true,
+      result: {
+        branch: "main",
+        detached: false,
+        upstream: null,
+        changes: [
+          { path: "README.md", index: ".", worktree: "M", renamedFrom: null },
+          { path: "new.txt", index: "?", worktree: "?", renamedFrom: null },
+        ],
+        // `.env` is a secret path: counted, never named.
+        omitted: 1,
+        truncated: false,
+      },
+    });
+    expect(JSON.stringify(status)).not.toContain(".env");
+    expect(JSON.stringify(status)).not.toContain(base);
+
+    const diff = await run(tools, "git_diff", repo);
+    expect(diff).toMatchObject({ ok: true, result: { staged: false } });
+    const patch = (diff as { result: { patch: string } }).result.patch;
+    expect(patch).toContain("+changed");
+    expect(patch).toContain("a/README.md");
+    // The content of a secret path never reaches a diff.
+    expect(patch).not.toContain("secret-value");
+    expect(patch).not.toContain(base);
+
+    // A staged diff shows the index against HEAD.
+    git(repo, home, "add", "README.md");
+    expect(await run(tools, "git_diff", repo, { staged: true })).toMatchObject({
+      ok: true,
+      result: { staged: true, files: 1 },
+    });
+    expect(await run(tools, "git_diff", repo)).toMatchObject({
+      ok: true,
+      result: { patch: "", files: 0 },
+    });
+
+    // A diff larger than the bound is refused, not shortened: Git is killed
+    // while it writes the patch.
+    const long = `${"x".repeat(60)}\n`.repeat(
+      Math.ceil((GIT_TOOL_LIMITS.maxDiffBytes * 2) / 61),
+    );
+    await writeFile(path.join(repo, "big.txt"), long);
+    git(repo, home, "add", "big.txt");
+    expect(await run(tools, "git_diff", repo, { staged: true })).toEqual({
+      ok: false,
+      code: "answer_too_large",
+    });
+    // The narrow diff of another path still answers.
+    expect(
+      await run(tools, "git_diff", repo, {
+        staged: true,
+        path: "README.md",
+      }),
+    ).toMatchObject({ ok: true, result: { path: "README.md" } });
+  },
+);
+
+/** A bare repository beside the project, and the project's upstream. */
+async function withRemote(
+  base: string,
+  home: string,
+): Promise<{ readonly repo: string; readonly remote: string }> {
+  const repo = await repository(base, home, "project");
+  const remote = path.join(base, "remote.git");
+  await mkdir(remote);
+  git(remote, home, "init", "--bare", "--quiet", "--initial-branch=main");
+  git(repo, home, "remote", "add", "origin", remote);
+  return { repo, remote };
+}
+
+/** The commit that a bare repository has on `main`, or null. */
+function remoteHead(remote: string, home: string): string | null {
+  try {
+    return git(remote, home, "rev-parse", "refs/heads/main").trim();
+  } catch {
+    return null;
+  }
+}
+
+test(
+  "a push without a configured upstream is refused, and one with it arrives at the remote",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote } = await withRemote(base, home);
+    const tools = toolsFor(home);
+
+    // A remote alone is no upstream: the branch configures none.
+    expect(await run(tools, "git_push", repo)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(remoteHead(remote, home)).toBeNull();
+
+    git(repo, home, "config", "branch.main.remote", "origin");
+    git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+    const outcome = await run(tools, "git_push", repo);
+    expect(outcome).toEqual({
+      ok: true,
+      result: {
+        branch: "main",
+        remote: "origin",
+        ref: "refs/heads/main",
+        result: "pushed",
+      },
+    });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
+    // No hook ran, and no answer holds the remote's address.
+    expect(hooksThatRan(repo)).toEqual([]);
+    expect(JSON.stringify(outcome)).not.toContain(base);
+
+    // A second push of the same commit says that it was up to date.
+    expect(await run(tools, "git_push", repo)).toMatchObject({
+      ok: true,
+      result: { result: "up_to_date" },
+    });
+  },
+);
+
+test(
+  "a push cannot force: a branch behind its upstream is refused, and a non-fast-forward push is rejected with the remote unchanged",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote } = await withRemote(base, home);
+    const tools = toolsFor(home);
+    git(repo, home, "config", "branch.main.remote", "origin");
+    git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+    expect(await run(tools, "git_push", repo)).toMatchObject({ ok: true });
+
+    // Somebody else moves the remote on.
+    const other = path.join(base, "other");
+    git(base, home, "clone", "--quiet", remote, other);
+    git(other, home, "config", "user.name", NAME);
+    git(other, home, "config", "user.email", EMAIL);
+    await writeFile(path.join(other, "theirs.txt"), "theirs\n");
+    git(other, home, "add", "theirs.txt");
+    git(other, home, "commit", "--quiet", "-m", "feat: theirs");
+    git(other, home, "push", "--quiet", "origin", "main");
+    const moved = remoteHead(remote, home);
+    expect(moved).not.toBeNull();
+
+    // This repository commits on top of the old tip. Its remote-tracking ref
+    // is stale, so the push is tried and the remote rejects it.
+    await writeFile(path.join(repo, "mine.txt"), "mine\n");
+    git(repo, home, "add", "mine.txt");
+    await run(tools, "git_commit", repo, { message: "feat: mine" });
+    expect(await run(tools, "git_push", repo)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "push_rejected",
+    });
+    expect(remoteHead(remote, home)).toBe(moved);
+
+    // Once this repository knows that it is behind, the push is refused
+    // before it runs, and nothing is merged or rebased.
+    git(repo, home, "fetch", "--quiet", "origin");
+    expect(await run(tools, "git_push", repo)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "behind_upstream",
+    });
+    expect(remoteHead(remote, home)).toBe(moved);
+    expect(hooksThatRan(repo)).toEqual([]);
+    // The working tree still holds this repository's own commit only.
+    expect(git(repo, home, "log", "-1", "--format=%s").trim()).toBe(
+      "feat: mine",
+    );
+    expect(existsSync(path.join(repo, "theirs.txt"))).toBe(false);
+  },
+);
+
+test(
+  "a Git tool refuses a folder that is no longer the folder the link recorded",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const tool = tools.get("git_status") as Tool;
+    const parsed = tool.parse({});
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(
+      await parsed.run({
+        folder: repo,
+        folderIdentity: { dev: "1", ino: "2" },
+        signal: new AbortController().signal,
+      }),
+    ).toEqual({ ok: false, code: "path_refused", reason: "changed" });
+  },
+);
+
+test(
+  "a folder that is not a repository is refused with its own code",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const plain = path.join(base, "plain");
+    await mkdir(plain);
+    await writeFile(path.join(plain, "a.txt"), "a\n");
+    const tools = toolsFor(home);
+    expect(await run(tools, "git_status", plain)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "not_a_repository",
+    });
+  },
+);
+
+test(
+  "the commit message reaches Git as a message, also when it looks like an option",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, "a.txt"), "a\n");
+    git(repo, home, "add", "a.txt");
+    const message = '--amend --author="Someone Else <nobody@example.invalid>"';
+    expect(await run(tools, "git_commit", repo, { message })).toMatchObject({
+      ok: true,
+    });
+    expect(git(repo, home, "log", "-1", "--format=%B").trim()).toBe(message);
+    expect(git(repo, home, "log", "-1", "--format=%an").trim()).toBe(NAME);
+    // The first commit is still there: nothing was amended.
+    expect(git(repo, home, "rev-list", "--count", "HEAD").trim()).toBe("2");
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(
+      "# Repo\n",
+    );
+  },
+);
