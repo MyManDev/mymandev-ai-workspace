@@ -889,6 +889,16 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
     // Both ends of the move: the paths that it would create, and the paths
     // that it would take away, so that a move neither brings a path into a
     // denied place nor carries a denied path out of one.
+    //
+    // The destination's own half refuses nothing today that the two checks
+    // before it do not: a rule that matches inside the moved folder matches
+    // under either end, the destination's own segments were decided when the
+    // destination was resolved, and the one rule that can match across the
+    // join is a `nested` rule whose parent is the destination's name, which
+    // the check above refuses outright. Removing it alone therefore fails no
+    // test. It stands because it states the rule that this slice means, and
+    // it is what holds if the name above, or the set of nested parents,
+    // changes.
     const prefixes = [
       [...destination, to.name],
       [...source, from.name],

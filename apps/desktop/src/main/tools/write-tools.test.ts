@@ -1725,6 +1725,23 @@ test("a file system that answers success without doing the work is seen", async 
   ).toEqual(refusal("changed"));
   expect(copied.nodes.has(`${ROOT}/README.md`)).toBe(true);
 
+  // A second name made for the destination in the window between the
+  // unlink of the source and the check, as another process can: the file
+  // reached its path, but it does not have exactly one name there, so the
+  // move is not answered as done.
+  const shared = repository();
+  const sharedTool = toolsOf(shared, undefined, {
+    unlink: async (target: string) => {
+      await shared.unlink(target);
+      await shared.link(`${ROOT}/docs.md`, `${ROOT}/copy.md`);
+    },
+  }).move;
+  expect(
+    await runTool(sharedTool, { from: "README.md", to: "docs.md" }),
+  ).toEqual(refusal("changed"));
+  expect(shared.text(`${ROOT}/docs.md`)).toBe("# Repo\n");
+  expect(shared.text(`${ROOT}/copy.md`)).toBe("# Repo\n");
+
   // A folder that is not moved.
   const notMoved = repository();
   const move = toolsOf(notMoved, undefined, {
