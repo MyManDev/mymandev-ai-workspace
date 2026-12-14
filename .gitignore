@@ -13,6 +13,10 @@ coverage/
 *.log
 .eslintcache
 
+# Temporary files of the desktop's write tools, which only a crash between
+# the create and the rename leaves behind (WRITE_TOOL_LIMITS.tempPrefix)
+.mymandev-write-*.tmp
+
 # Local environment files
 .env
 .env.*

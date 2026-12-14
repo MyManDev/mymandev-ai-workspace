@@ -25,7 +25,12 @@ jobs:
           - windows-latest
           - macos-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The macOS runner is the slowest of the three and has the fewest cores,
+    # so it decides this limit. It is there to end a job that hangs, not to
+    # cap how long the checks may take: a job that reaches it is cancelled
+    # and its log cannot be downloaded afterwards, which leaves nothing to
+    # read. Raise it when the checks grow rather than let a run be lost.
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
