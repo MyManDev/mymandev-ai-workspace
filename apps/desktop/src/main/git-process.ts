@@ -1,7 +1,9 @@
 // Runs the system `git` for repository inspection (ADR 0016): through
 // `execFile`, never a shell, with a fixed executable path, a minimal
-// environment, a timeout, and an output limit. Only read-only commands are
-// run; git-inspector.ts chooses them.
+// environment, a timeout, and an output limit. git-inspector.ts chooses the
+// read-only commands of the inspection; the Git tools of an agent's run
+// (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
+// and run with the same protections.
 import path, { type PlatformPath } from "node:path";
 
 /**
@@ -92,6 +94,31 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
 ]);
 
 /**
+ * The options in front of a command that must reach a remote: the push of
+ * the Git tools (#36, Project Manager decision of 2026-12-07: a push goes to
+ * the branch's upstream with the person's existing Git credentials). A push
+ * is the one command that needs a transport, so the protocol settings of
+ * `GIT_GLOBAL_ARGS`, which allow none, are replaced by the policy `user`,
+ * which allows the transports a person may use, with `ext` still refused: an
+ * `ext::` URL names a command for Git to run, which would be
+ * `terminal.execute` under another name. The file system monitor stays off.
+ * `buildGitPushEnvironment` must be used with these, because
+ * `GIT_ALLOW_PROTOCOL` overrides every protocol setting of the
+ * configuration.
+ */
+export const GIT_PUSH_GLOBAL_ARGS = Object.freeze([
+  "--no-pager",
+  "-c",
+  "core.fsmonitor=",
+  "-c",
+  "core.useBuiltinFSMonitor=false",
+  "-c",
+  "protocol.allow=user",
+  "-c",
+  "protocol.ext.allow=never",
+]);
+
+/**
  * The oldest Git that the inspection runs: `GIT_OPTIONAL_LOCKS`, which keeps
  * `git status` from writing the index, exists since Git 2.15.
  */
@@ -169,6 +196,27 @@ export function buildGitEnvironment(
     }
   }
   return Object.freeze({ ...environment, ...FIXED_GIT_VARIABLES });
+}
+
+/**
+ * The environment of a command that must reach a remote: the environment of
+ * every other command without `GIT_ALLOW_PROTOCOL`. That variable, set to
+ * anything, behaves as if `protocol.allow` were `never` and only the
+ * protocols it lists were allowed, and it overrides every protocol setting of
+ * the configuration, so a push with it set to the empty string can reach no
+ * remote at all. Left out, the protocol policy of `GIT_PUSH_GLOBAL_ARGS`
+ * decides. Everything else is kept, `GIT_TERMINAL_PROMPT=0` among it, so Git
+ * never asks for a credential at a terminal.
+ */
+export function buildGitPushEnvironment(
+  source: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+): Readonly<Record<string, string>> {
+  const environment: Record<string, string> = {
+    ...buildGitEnvironment(source, platform),
+  };
+  delete environment["GIT_ALLOW_PROTOCOL"];
+  return Object.freeze(environment);
 }
 
 /**
@@ -308,6 +356,12 @@ export interface GitRunnerOptions {
   readonly environment: Readonly<Record<string, string>>;
   /** The absolute path of Git, or undefined when there is none. */
   readonly locateGit: () => Promise<string | undefined>;
+  /**
+   * The options in front of every command of this runner,
+   * `GIT_GLOBAL_ARGS` by default. A runner for a push is built with
+   * `GIT_PUSH_GLOBAL_ARGS` and `buildGitPushEnvironment`.
+   */
+  readonly globalArgs?: readonly string[];
 }
 
 const decoder = new TextDecoder("utf-8");
@@ -343,13 +397,15 @@ type LocatedGit =
   | { readonly ok: false; readonly outcome: GitFailureOutcome };
 
 /**
- * Runs Git commands. Every command gets `GIT_GLOBAL_ARGS` first, runs
+ * Runs Git commands. Every command gets the runner's global options
+ * (`GIT_GLOBAL_ARGS` by default) first, runs
  * without a shell and without a console window, and is killed after its
  * timeout or when its output exceeds the limit. Output is decoded as UTF-8.
  * Before the first command, `git version` must report `MIN_GIT_VERSION` or
  * later; `git version` reads no repository.
  */
 export function createGitRunner(options: GitRunnerOptions): GitRunner {
+  const globalArgs = options.globalArgs ?? GIT_GLOBAL_ARGS;
   let located: Promise<LocatedGit> | undefined;
 
   const locate = (cwd: string, signal?: AbortSignal): Promise<LocatedGit> => {
@@ -401,7 +457,7 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
       try {
         options.execFile(
           git,
-          [...GIT_GLOBAL_ARGS, ...args],
+          [...globalArgs, ...args],
           {
             cwd,
             env: options.environment,

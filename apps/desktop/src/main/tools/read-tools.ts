@@ -291,24 +291,27 @@ function folderRefusal(stat: ToolFileStat, dev: bigint): Failure | null {
 }
 
 /**
- * Resolves a path that passed the lexical rules under the repository's
- * folder:
- *
- * - The folder that the resolution named, and its real path, must each be
- *   a folder, not a link, with the identity that the link recorded
- *   (`changed`), so a folder swapped after the resolution moves nothing.
- * - A real path outside the folder's real path is refused (`outside`), and
- *   so is one that is not exactly the path under it (`alias`).
- * - Every folder from the real folder down to the path's parent is read
- *   with `lstat` and recorded: each must be a folder (`changed`) on the
- *   repository's device (`other_device`).
+ * The repository's own folder, checked before anything under it is touched:
+ * the folder that the resolution named, and its real path, must each be a
+ * folder, not a link, with the identity (device and file number) that the
+ * repository link recorded and the resolution read again (`changed`), so
+ * that a folder swapped after the resolution moves nothing. It answers the
+ * real path of the folder and the device that every path under it must lie
+ * on. The Git tools (`git-tools.ts`) hold the repository's folder to the
+ * same check before they run a Git command in it.
  */
-async function resolveInside(
-  files: ReadToolFileSystem,
-  pathApi: PlatformPath,
+export async function resolveRepositoryRoot(
+  files: Pick<ReadToolFileSystem, "realpath" | "lstat">,
   context: ToolRunContext,
-  target: RepositoryPath,
-): Promise<Resolved | Failure> {
+): Promise<
+  | {
+      readonly root: string;
+      readonly dev: bigint;
+      /** The `lstat` of the real folder that was checked. */
+      readonly stat: ToolFileStat;
+    }
+  | Failure
+> {
   const recorded = recordedIdentity(context.folderIdentity);
   if (recorded === null) {
     return failed("path_refused", "changed");
@@ -331,6 +334,31 @@ async function resolveInside(
   if (!isRecorded(rootStat)) {
     return failed("path_refused", "changed");
   }
+  return { root, dev: recorded.dev, stat: rootStat };
+}
+
+/**
+ * Resolves a path that passed the lexical rules under the repository's
+ * folder:
+ *
+ * - The repository's folder passes `resolveRepositoryRoot`.
+ * - A real path outside the folder's real path is refused (`outside`), and
+ *   so is one that is not exactly the path under it (`alias`).
+ * - Every folder from the real folder down to the path's parent is read
+ *   with `lstat` and recorded: each must be a folder (`changed`) on the
+ *   repository's device (`other_device`).
+ */
+async function resolveInside(
+  files: ReadToolFileSystem,
+  pathApi: PlatformPath,
+  context: ToolRunContext,
+  target: RepositoryPath,
+): Promise<Resolved | Failure> {
+  const checked = await resolveRepositoryRoot(files, context);
+  if (!("root" in checked)) {
+    return checked;
+  }
+  const { root, dev, stat: rootStat } = checked;
   const lexical =
     target.segments.length === 0
       ? root
@@ -357,13 +385,13 @@ async function resolveInside(
     } catch (error) {
       return failed(isMissing(error) ? "not_found" : "read_failed");
     }
-    const refusal = folderRefusal(stat, recorded.dev);
+    const refusal = folderRefusal(stat, dev);
     if (refusal !== null) {
       return refusal;
     }
     folders.push({ path: current, stat });
   }
-  return { real, dev: recorded.dev, folders };
+  return { real, dev, folders };
 }
 
 /**

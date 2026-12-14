@@ -4,10 +4,12 @@ import {
   absolutePathEntries,
   BLOCKED_PROTOCOLS,
   buildGitEnvironment,
+  buildGitPushEnvironment,
   createGitRunner,
   findGitExecutable,
   FIXED_GIT_VARIABLES,
   GIT_GLOBAL_ARGS,
+  GIT_PUSH_GLOBAL_ARGS,
   isSupportedGitVersion,
   parseGitVersion,
   readVariable,
@@ -173,6 +175,52 @@ test("every command turns off the file system monitors and every transport by na
     "ext",
   ]);
   expect(Object.isFrozen(GIT_GLOBAL_ARGS)).toBe(true);
+});
+
+test("a push allows the transports a person may use, with ext still refused, and nothing else differs", () => {
+  const settings = GIT_PUSH_GLOBAL_ARGS.filter(
+    (arg, index) => GIT_PUSH_GLOBAL_ARGS[index - 1] === "-c",
+  );
+  expect(GIT_PUSH_GLOBAL_ARGS[0]).toBe("--no-pager");
+  expect(GIT_PUSH_GLOBAL_ARGS.length).toBe(1 + settings.length * 2);
+  expect(settings).toEqual([
+    "core.fsmonitor=",
+    "core.useBuiltinFSMonitor=false",
+    // An `ext::` URL names a command for Git to run, which would be
+    // `terminal.execute` under another name.
+    "protocol.allow=user",
+    "protocol.ext.allow=never",
+  ]);
+  expect(Object.isFrozen(GIT_PUSH_GLOBAL_ARGS)).toBe(true);
+
+  // The environment of a push is the environment of every other command
+  // without `GIT_ALLOW_PROTOCOL`, which would override every protocol
+  // setting of the configuration and allow nothing.
+  const source = { PATH: "/usr/bin", HOME: "/home/one" };
+  const read = buildGitEnvironment(source, "linux");
+  const push = buildGitPushEnvironment(source, "linux");
+  expect(read["GIT_ALLOW_PROTOCOL"]).toBe("");
+  expect(Object.hasOwn(push, "GIT_ALLOW_PROTOCOL")).toBe(false);
+  expect(push).toEqual(
+    Object.fromEntries(
+      Object.entries(read).filter(([name]) => name !== "GIT_ALLOW_PROTOCOL"),
+    ),
+  );
+  // Git still never asks for a credential at a terminal.
+  expect(push["GIT_TERMINAL_PROMPT"]).toBe("0");
+  expect(Object.isFrozen(push)).toBe(true);
+});
+
+test("a runner runs the global options it was built with", async () => {
+  const fake = fakeExecFile(() => [null, "", ""]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    globalArgs: GIT_PUSH_GLOBAL_ARGS,
+    locateGit: () => Promise.resolve("/usr/bin/git"),
+  });
+  await runner.run("/repo", ["push"], LIMITS);
+  expect(fake.commands()[0]?.args).toEqual([...GIT_PUSH_GLOBAL_ARGS, "push"]);
 });
 
 interface ExecCall {
