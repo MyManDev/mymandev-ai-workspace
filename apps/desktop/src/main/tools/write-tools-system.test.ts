@@ -76,6 +76,9 @@ async function layout() {
   await mkdir(path.join(repo, ".githooks"), { recursive: true });
   await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
   await mkdir(path.join(repo, ".vscode"), { recursive: true });
+  // The paths that the Project Manager added to the deny list on 2026-12-14.
+  await mkdir(path.join(repo, ".claude"), { recursive: true });
+  await mkdir(path.join(repo, "scripts"), { recursive: true });
   await mkdir(outside);
   await writeFile(path.join(repo, ".git", "config"), "[core]\n");
   await writeFile(path.join(repo, ".env"), "TOKEN=hidden\n");
@@ -87,6 +90,14 @@ async function layout() {
     "name: ci\n",
   );
   await writeFile(path.join(repo, ".vscode", "tasks.json"), "{}\n");
+  await writeFile(path.join(repo, ".claude", "settings.json"), "{}\n");
+  await writeFile(
+    path.join(repo, "scripts", "check-text.mjs"),
+    "export const checked = true;\n",
+  );
+  await writeFile(path.join(repo, "eslint.config.mjs"), "export default [];\n");
+  await writeFile(path.join(repo, "Makefile"), "check:\n\ttrue\n");
+  await writeFile(path.join(repo, ".github", "CODEOWNERS"), "# owners\n");
   await writeFile(path.join(repo, "src", "a.ts"), "export const a = 1;\n");
   await writeFile(path.join(outside, "secret.txt"), "outside secret\n");
   return { base, repo, outside };
@@ -274,6 +285,22 @@ test("on the real file system every path of the write deny list is refused, and 
     ".github/actions/setup/action.yml",
     "package.json",
     "src/package.json",
+    // The paths of the Project Manager's decision of 2026-12-14.
+    ".claude/settings.json",
+    ".claude/new.json",
+    ".github/CODEOWNERS",
+    "scripts/check-text.mjs",
+    "scripts/new.mjs",
+    "src/scripts/build.mjs",
+    ".circleci/config.yml",
+    "Makefile",
+    "Dockerfile",
+    ".gitlab-ci.yml",
+    "eslint.config.mjs",
+    "vitest.config.ts",
+    "vite.config.ts",
+    ".mocharc.json",
+    "docker-compose.yml",
   ];
   for (const target of denied) {
     const outcomes = [
@@ -305,6 +332,21 @@ test("on the real file system every path of the write deny list is refused, and 
     "{}\n",
   );
   expect(
+    await readFile(path.join(repo, ".claude", "settings.json"), "utf8"),
+  ).toBe("{}\n");
+  expect(
+    await readFile(path.join(repo, "scripts", "check-text.mjs"), "utf8"),
+  ).toBe("export const checked = true;\n");
+  expect(await readFile(path.join(repo, "eslint.config.mjs"), "utf8")).toBe(
+    "export default [];\n",
+  );
+  expect(await readFile(path.join(repo, "Makefile"), "utf8")).toBe(
+    "check:\n\ttrue\n",
+  );
+  expect(await readFile(path.join(repo, ".github", "CODEOWNERS"), "utf8")).toBe(
+    "# owners\n",
+  );
+  expect(
     await runTool(write, repo, { path: ".npmrc", content: "x\n" }),
   ).toEqual(refusal("secret_path"));
   // The paths beside the list are written.
@@ -318,6 +360,16 @@ test("on the real file system every path of the write deny list is refused, and 
     await runTool(write, repo, {
       path: ".vscode/settings.json",
       content: "{}\n",
+    }),
+  ).toMatchObject({ ok: true });
+  // A file whose name only begins or ends like a denied one is written.
+  expect(
+    await runTool(write, repo, { path: "tsconfig.json", content: "{}\n" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, repo, {
+      path: "Dockerfile.dev",
+      content: "FROM scratch\n",
     }),
   ).toMatchObject({ ok: true });
 });

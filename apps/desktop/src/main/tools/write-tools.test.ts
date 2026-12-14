@@ -756,6 +756,22 @@ test("every path of the write deny list is refused, for each tool, and stays rea
     ".github/actions/setup/action.yml",
     "package.json",
     "apps/package.json",
+    // The paths of the Project Manager's decision of 2026-12-14.
+    ".claude/settings.json",
+    "apps/.claude/settings.json",
+    ".github/CODEOWNERS",
+    "scripts/check-text.mjs",
+    "scripts/new.mjs",
+    ".circleci/config.yml",
+    "Makefile",
+    "Dockerfile",
+    ".gitlab-ci.yml",
+    "eslint.config.mjs",
+    "vitest.config.ts",
+    "vite.config.ts",
+    ".mocharc.json",
+    "docker-compose.yml",
+    "apps/eslint.config.mjs",
   ];
   for (const target of denied) {
     expect(
@@ -795,6 +811,19 @@ test("every path of the write deny list is refused, for each tool, and stays rea
   ).toMatchObject({ ok: true });
   expect(
     await runTool(write, { path: ".github/dependabot.yml", content: "v: 2\n" }),
+  ).toMatchObject({ ok: true });
+  // A file whose name only begins or ends like a denied one is written.
+  expect(
+    await runTool(write, { path: "tsconfig.json", content: "{}\n" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, { path: "Dockerfile.dev", content: "FROM a\n" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await runTool(write, {
+      path: "eslint.configuration.md",
+      content: "# notes\n",
+    }),
   ).toMatchObject({ ok: true });
 });
 

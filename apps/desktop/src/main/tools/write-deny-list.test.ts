@@ -50,6 +50,29 @@ test("every path of the Project Manager's deny list is denied, with everything u
     // The files that can run code when dependencies are installed.
     "package.json",
     ".npmrc",
+    // The paths that the Project Manager added on 2026-12-14, because this
+    // repository's own checks and its CI run them.
+    ".claude",
+    ".claude/settings.json",
+    ".claude/agents/reviewer.md",
+    ".github/CODEOWNERS",
+    "scripts",
+    "scripts/check-text.mjs",
+    "scripts/nested/build.mjs",
+    ".circleci",
+    ".circleci/config.yml",
+    "Makefile",
+    "Dockerfile",
+    ".gitlab-ci.yml",
+    // The glob rules, each held as the text that a segment begins with.
+    "eslint.config.mjs",
+    "eslint.config.ts",
+    "vitest.config.ts",
+    "vite.config.js",
+    ".mocharc",
+    ".mocharc.json",
+    "docker-compose.yml",
+    "docker-compose.override.yaml",
   ];
   for (const path of paths) {
     expect(denied(path), path).toBe(true);
@@ -73,6 +96,31 @@ test("a denied name is denied at any depth and in any case", () => {
     ".GitHub/Workflows/ci.yml",
     "PACKAGE.JSON",
     "apps/Desktop/Package.Json",
+    // The paths of 2026-12-14, at depth and in another case.
+    "apps/desktop/.claude/settings.json",
+    "packages/protocol/scripts/build.mjs",
+    "apps/api/Makefile",
+    "apps/api/Dockerfile",
+    "tools/.circleci/config.yml",
+    "apps/web/.gitlab-ci.yml",
+    "apps/desktop/eslint.config.mjs",
+    "packages/database/vitest.config.ts",
+    "apps/web/vite.config.ts",
+    "apps/api/.mocharc.json",
+    "apps/api/docker-compose.yml",
+    "apps/web/.github/CODEOWNERS",
+    ".CLAUDE/settings.json",
+    "Scripts/Check-Text.mjs",
+    "MAKEFILE",
+    "DOCKERFILE",
+    ".CircleCI/config.yml",
+    ".GitLab-CI.yml",
+    "ESLint.Config.MJS",
+    "Vitest.Config.TS",
+    "Vite.Config.TS",
+    ".MochaRC.json",
+    "Docker-Compose.YML",
+    ".GitHub/Codeowners",
   ];
   for (const path of paths) {
     expect(denied(path), path).toBe(true);
@@ -101,6 +149,27 @@ test("the paths beside the deny list stay writable", () => {
     "tasks.json",
     "launch.json",
     "devcontainer.json",
+    // An ordinary file whose name only begins or ends like a denied one: the
+    // whole-name rules compare a whole segment, and a prefix that ends with
+    // a dot stops at that dot.
+    "eslint.configuration.md",
+    "vite.configuration-notes.md",
+    "vitest.config-notes.md",
+    "docs/my-makefile.md",
+    "docs/dockerfile.md",
+    "Dockerfile.dev",
+    "src/scripts.ts",
+    "src/script/run.ts",
+    "docs/claude.md",
+    ".claude.md",
+    "docs/gitlab-ci.yml",
+    "src/compose/docker.ts",
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+    // The build configuration that the decision of 2026-12-14 left out, and
+    // that the README states as still open.
+    "tsconfig.json",
+    "apps/desktop/tsconfig.json",
   ];
   for (const path of paths) {
     expect(denied(path), path).toBe(false);
@@ -133,6 +202,7 @@ test("the rules are frozen data", () => {
   expect(Object.isFrozen(WRITE_DENY_RULES)).toBe(true);
   expect(Object.isFrozen(WRITE_DENY_RULES.folders)).toBe(true);
   expect(Object.isFrozen(WRITE_DENY_RULES.names)).toBe(true);
+  expect(Object.isFrozen(WRITE_DENY_RULES.prefixes)).toBe(true);
   expect(Object.isFrozen(WRITE_DENY_RULES.nested)).toBe(true);
   for (const rule of WRITE_DENY_RULES.nested) {
     expect(Object.isFrozen(rule)).toBe(true);
@@ -142,9 +212,18 @@ test("the rules are frozen data", () => {
   const names = [
     ...WRITE_DENY_RULES.folders,
     ...WRITE_DENY_RULES.names,
+    ...WRITE_DENY_RULES.prefixes,
     ...WRITE_DENY_RULES.nested.flatMap((rule) => [rule.parent, ...rule.names]),
   ];
   for (const name of names) {
     expect(name, name).toBe(name.toLowerCase());
+  }
+  // A prefix is a glob with its `*` cut off, never a whole name that the
+  // `names` rules already hold, and never empty, which would deny every
+  // path.
+  for (const prefix of WRITE_DENY_RULES.prefixes) {
+    expect(prefix, prefix).not.toBe("");
+    expect(prefix, prefix).not.toContain("*");
+    expect(prefix, prefix).not.toContain("/");
   }
 });

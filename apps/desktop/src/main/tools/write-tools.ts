@@ -4,11 +4,11 @@
 // repository, which the dispatcher (`tool-dispatcher.ts`) checks before the
 // tool runs; no capability is inferred from another, and a `repo.write`
 // grant is not a `terminal.execute` grant. It does not keep an agent away
-// from code that runs, either: the deny list below holds the declarations
-// that the Project Manager enumerated, not the files that those declarations
-// run (`write-deny-list.ts`, "What the list does not do"), so what stands
+// from code that runs, either: the deny list below holds the paths that the
+// Project Manager enumerated, and it cannot be complete
+// (`write-deny-list.ts`, "What the list does not do"), so what stands
 // between a write and chosen code running in CI or on a developer's machine
-// is the person who reads the diff before a commit or a push:
+// is the person who reads the change before a commit or a push:
 //
 // - `write_file` (`{ path, content }`): creates or replaces one text file.
 // - `create_directory` (`{ path }`): creates one folder, whose parent exists.
