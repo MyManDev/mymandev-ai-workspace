@@ -229,10 +229,15 @@ test("the refusal codes are a closed list", () => {
     "invalid_input",
     "repository_unavailable",
     "path_refused",
+    "path_denied",
     "not_found",
     "not_a_file",
     "not_a_directory",
+    "not_empty",
+    "exists",
     "read_failed",
+    "write_failed",
+    "content_too_large",
     "answer_too_large",
     "answer_has_path",
     "tool_failed",
@@ -1409,7 +1414,7 @@ test("a path with a lone surrogate or a Unicode format character is recorded as 
 
 // An action that is about to happen (#36, #37, Project Manager decision of
 // 2026-12-07): recorded before the tool runs, for a tool that declares a
-// subject. No write or shell tool exists yet.
+// subject. The write tools of #36 declare one; no shell tool exists yet.
 
 /**
  * A test tool that declares a subject, as a write or a shell tool will: its

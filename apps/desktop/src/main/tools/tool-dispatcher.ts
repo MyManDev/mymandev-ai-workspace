@@ -66,8 +66,8 @@
 // is recorded once it has its answer, as above. An abort after the record
 // leaves the record of an action that did not happen, followed in the same
 // file by the record of its call with the result `aborted`, so that a reader
-// sees that nothing happened. No write or shell tool exists yet; this is
-// what they will use.
+// sees that nothing happened. The four write tools of #36 use this, each
+// with the kind `path`; no shell tool exists yet.
 //
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,
@@ -137,9 +137,23 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   folder on this device (`reason`: one of `REPOSITORY_FOLDER_FAILURES`).
  * - `path_refused`: the path is refused (`reason`: one of
  *   `REPOSITORY_PATH_REFUSALS`).
+ * - `path_denied`: the path may never be written: it is on the write tools'
+ *   deny list (`WRITE_DENY_RULES`, Project Manager decision of 2026-12-08),
+ *   or it is the repository's top-level folder itself. The path rules
+ *   (`path_refused`) decide the rest; this code says that the path stays
+ *   readable but is not written.
  * - `not_found`: nothing is at the path.
  * - `not_a_file` and `not_a_directory`: the path names another kind.
+ * - `not_empty`: the folder to delete holds entries (default until the
+ *   Project Manager decides: `delete_path` deletes an empty folder only).
+ * - `exists`: something is already at the path that a move would create
+ *   (default until the Project Manager decides: `move_path` never
+ *   overwrites).
  * - `read_failed`: the file system failed.
+ * - `write_failed`: the file system failed while the tool wrote, created,
+ *   deleted, or moved.
+ * - `content_too_large`: the content to write is longer than
+ *   `WRITE_TOOL_LIMITS.maxContentBytes`.
  * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`.
  * - `answer_has_path`: the answer holds the repository's folder (default
  *   until the Project Manager decides: also when the folder is in a file's
@@ -155,10 +169,15 @@ export const TOOL_CALL_REFUSALS = Object.freeze([
   "invalid_input",
   "repository_unavailable",
   "path_refused",
+  "path_denied",
   "not_found",
   "not_a_file",
   "not_a_directory",
+  "not_empty",
+  "exists",
   "read_failed",
+  "write_failed",
+  "content_too_large",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",
@@ -172,20 +191,32 @@ const RECORD_RESULTS: ReadonlySet<string> = new Set(TOOL_CALL_RECORD_RESULTS);
 export type ToolRunRefusal = Extract<
   ToolCallRefusal,
   | "aborted"
+  | "invalid_input"
   | "path_refused"
+  | "path_denied"
   | "not_found"
   | "not_a_file"
   | "not_a_directory"
+  | "not_empty"
+  | "exists"
   | "read_failed"
+  | "write_failed"
+  | "content_too_large"
 >;
 
 const TOOL_RUN_REFUSALS: ReadonlySet<string> = new Set<ToolRunRefusal>([
   "aborted",
+  "invalid_input",
   "path_refused",
+  "path_denied",
   "not_found",
   "not_a_file",
   "not_a_directory",
+  "not_empty",
+  "exists",
   "read_failed",
+  "write_failed",
+  "content_too_large",
 ]);
 
 /** What a call answers. */

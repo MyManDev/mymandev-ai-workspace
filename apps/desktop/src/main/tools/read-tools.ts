@@ -83,6 +83,16 @@
 //
 // No answer holds an absolute path: an answer names the path that the tool
 // got and the names in a folder, never the folder of the repository.
+//
+// The checks on the file system that do not read a file are exported for the
+// write tools (`write-tools.ts`, second slice of #36), which make the same
+// ones: the recorded identity of the repository's folder, a folder on a
+// checked path (`folderRefusal`), the folders still in place
+// (`foldersInPlace`), the settled change times (`settledAt` with
+// `READ_TOOL_SETTLING`), and the small helpers around an error of the file
+// system. The write tools resolve a path of their own, because a file that
+// does not exist yet has no real path, and they never read a file's content
+// here.
 import fs, { constants as fsConstants } from "node:fs";
 import path, { type PlatformPath } from "node:path";
 import * as z from "zod";
@@ -161,6 +171,14 @@ export interface ToolFileStat {
    * has none.
    */
   readonly ctime: bigint;
+  /**
+   * The permission bits of the entry (`mode & 0o7777`), or undefined where
+   * they were not read: `statOf` reads them from the system's stat, while a
+   * fake file system of a test need not give them. `write_file` keeps the
+   * bits of the file that it replaces (`write-tools.ts`); no check reads
+   * them.
+   */
+  readonly mode?: bigint;
 }
 
 /** A file that the read tools opened, read-only. */
@@ -218,7 +236,7 @@ function failed(
 const ABORTED = failed("aborted");
 
 /** The code of an error of the file system, or undefined. */
-function errorCode(error: unknown): unknown {
+export function errorCode(error: unknown): unknown {
   try {
     return typeof error === "object" && error !== null
       ? (error as { code?: unknown }).code
@@ -229,17 +247,17 @@ function errorCode(error: unknown): unknown {
 }
 
 /** Whether an error of the file system says that nothing is at the path. */
-function isMissing(error: unknown): boolean {
+export function isMissing(error: unknown): boolean {
   const code = errorCode(error);
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-function sameEntry(a: ToolFileStat, b: ToolFileStat): boolean {
+export function sameEntry(a: ToolFileStat, b: ToolFileStat): boolean {
   return a.kind === b.kind && a.dev === b.dev && a.ino === b.ino;
 }
 
 /** A folder on a checked path, and its `lstat` when it was checked. */
-interface CheckedFolder {
+export interface CheckedFolder {
   readonly path: string;
   readonly stat: ToolFileStat;
 }
@@ -260,7 +278,7 @@ interface Resolved {
 const DECIMAL = /^(?:0|[1-9][0-9]{0,39})$/;
 
 /** The recorded identity of the repository's folder as numbers, or null. */
-function recordedIdentity(
+export function recordedIdentity(
   identity: unknown,
 ): { readonly dev: bigint; readonly ino: bigint } | null {
   if (typeof identity !== "object" || identity === null) {
@@ -279,7 +297,7 @@ function recordedIdentity(
 }
 
 /** Why a folder on a checked path is refused, or null. */
-function folderRefusal(stat: ToolFileStat, dev: bigint): Failure | null {
+export function folderRefusal(stat: ToolFileStat, dev: bigint): Failure | null {
   if (stat.kind !== "directory") {
     // The real path named a folder here: a link now is a swap.
     return failed("path_refused", "changed");
@@ -371,7 +389,7 @@ async function resolveInside(
  * everything the same entry, but a change time moved (`moved`, the call
  * starts again); or a swap (`changed`).
  */
-type PlaceCheck = "same" | "moved" | "changed";
+export type PlaceCheck = "same" | "moved" | "changed";
 
 /**
  * Checks every recorded folder, in order from the repository's folder down:
@@ -379,7 +397,7 @@ type PlaceCheck = "same" | "moved" | "changed";
  * otherwise); with `changeTimes`, also with its change time (`moved`
  * otherwise).
  */
-async function foldersInPlace(
+export async function foldersInPlace(
   files: ReadToolFileSystem,
   folders: readonly CheckedFolder[],
   changeTimes: boolean,
@@ -439,7 +457,7 @@ const NANOSECONDS_PER_MILLISECOND = 1_000_000n;
 const NANOSECONDS_PER_SECOND = 1_000_000_000n;
 
 /** A call to start again once the change times are settled. */
-interface Unsettled {
+export interface Unsettled {
   readonly unsettled: true;
   /** How long to wait first, in milliseconds. */
   readonly waitMs: number;
@@ -464,7 +482,7 @@ const MOVED: Unsettled = Object.freeze({ unsettled: true, waitMs: 0 });
  * anew with the clock, and calls under it settle once that new change
  * time is older than the margin.
  */
-function settledAt(
+export function settledAt(
   stats: readonly ToolFileStat[],
   started: bigint,
 ): Failure | Unsettled | null {
@@ -497,7 +515,10 @@ function settledAt(
 }
 
 /** Waits `ms`, or less once the signal aborts. */
-function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+export function sleepUnlessAborted(
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
       resolve();
@@ -887,7 +908,8 @@ function kindOf(entry: {
   return entry.isDirectory() ? "directory" : "other";
 }
 
-function statOf(stats: fs.BigIntStats): ToolFileStat {
+/** A `ToolFileStat` of the bigint stats of `node:fs`. */
+export function statOf(stats: fs.BigIntStats): ToolFileStat {
   return Object.freeze({
     kind: kindOf(stats),
     dev: stats.dev,
@@ -895,6 +917,7 @@ function statOf(stats: fs.BigIntStats): ToolFileStat {
     nlink: stats.nlink,
     size: stats.size,
     ctime: stats.ctimeNs,
+    mode: stats.mode & 0o7777n,
   });
 }
 
