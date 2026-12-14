@@ -359,6 +359,12 @@ test(
     const { base, home } = await layout();
     const repo = await repository(base, home, "project");
     const tools = toolsFor(home);
+    // A secret file that the repository tracks: a person may have committed
+    // it, and a diff must still never show its content.
+    await writeFile(path.join(repo, ".env"), "TOKEN=old-value\n");
+    git(repo, home, "add", "--force", ".env");
+    git(repo, home, "commit", "--quiet", "-m", "chore: env");
+    await clearMarkers(repo);
     await writeFile(path.join(repo, "README.md"), "# Repo\nchanged\n");
     await writeFile(path.join(repo, ".env"), "TOKEN=secret-value\n");
     await writeFile(path.join(repo, "new.txt"), "new\n");
@@ -383,12 +389,18 @@ test(
     expect(JSON.stringify(status)).not.toContain(base);
 
     const diff = await run(tools, "git_diff", repo);
-    expect(diff).toMatchObject({ ok: true, result: { staged: false } });
+    expect(diff).toMatchObject({
+      ok: true,
+      // `.env` changed too and is left out of the patch, counted only.
+      result: { staged: false, files: 1, omitted: 1 },
+    });
     const patch = (diff as { result: { patch: string } }).result.patch;
     expect(patch).toContain("+changed");
     expect(patch).toContain("a/README.md");
     // The content of a secret path never reaches a diff.
     expect(patch).not.toContain("secret-value");
+    expect(patch).not.toContain("old-value");
+    expect(patch).not.toContain(".env");
     expect(patch).not.toContain(base);
 
     // A staged diff shows the index against HEAD.

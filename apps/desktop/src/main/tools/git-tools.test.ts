@@ -415,7 +415,12 @@ test("git_diff runs with every program of a diff turned off, and shows the worki
   expect(patch.args).toContain("--no-ext-diff");
   expect(patch.args).toContain("--no-textconv");
   expect(patch.args).toContain("--ignore-submodules=all");
-  expect(patch.args).toContain("--literal-pathspecs");
+  // Every command of a diff takes its pathspecs literally.
+  for (const entry of harness.read.calls.filter((one) =>
+    one.args.includes("diff"),
+  )) {
+    expect(entry.args).toContain("--literal-pathspecs");
+  }
   expect(patch.args).not.toContain("--staged");
   // The paths come after `--`, never as an option.
   expect(patch.args.slice(patch.args.indexOf("--"))).toEqual([
@@ -677,6 +682,18 @@ test("git_commit may commit a path that the write tools refuse, because a commit
       paths: [".github/workflows/ci.yml"],
     }),
   ).toMatchObject({ ok: true, result: { commit: SHA } });
+});
+
+test("a commit whose ID Git does not write as an ID is a failure", async () => {
+  const harness = setup();
+  // Registered first, so that it answers before the ready-made reply.
+  harness.read.answer("--verify", ok("not-a-commit-id\n"));
+  readyToCommit(harness);
+  expect(await call(harness, "git_commit", { message: "feat: x" })).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "failed",
+  });
 });
 
 test("git_push goes only to the branch's configured upstream, with no force of any kind", async () => {
