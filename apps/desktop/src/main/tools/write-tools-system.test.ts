@@ -2,7 +2,10 @@
 // each test removes. Folder links are junctions on Windows, which need no
 // privilege, and symbolic links elsewhere. A symbolic link to a file needs a
 // privilege on Windows: those cases are skipped there, and the fake file
-// system of `write-tools.test.ts` covers them.
+// system of `write-tools.test.ts` covers them. The clock of the change-time
+// checks runs ahead of the file system's, so no call waits for a change time
+// to settle (`NO_WAITING`); the first test keeps the real clock and the real
+// wait.
 import { execFile } from "node:child_process";
 import {
   chmod,
@@ -143,22 +146,67 @@ function shortName(target: string): Promise<string | null> {
   });
 }
 
+/**
+ * How far the clock of `NO_WAITING` runs ahead of the one that stamps the
+ * change times, in milliseconds: more than the largest margin a call can
+ * wait for (`coarseMarginMs + marginMs` of `READ_TOOL_SETTLING`).
+ */
+const AHEAD_MS = 60_000;
+
+/**
+ * A clock that runs ahead of the change times and a wait that is over at
+ * once: every folder a test just created reads as settled, so a call does
+ * the whole action without waiting for the file system's clock. The file
+ * system stays the real one, which is what these tests are for: the paths,
+ * the deny list, the links, the hard links, the 8.3 short names, the
+ * atomicity of a write, and the records. The waiting itself is proved on
+ * the real clock by the first test, which uses `waitingToolsOf`.
+ *
+ * Without this, a write on a file system that stamps a change time on a
+ * whole second waits `coarseMarginMs` for each folder it has just touched,
+ * three times over, which on the slowest runner of the checks (macOS) is
+ * minutes over the file.
+ */
+const NO_WAITING = Object.freeze({
+  now: () => Date.now() + AHEAD_MS,
+  sleep: () => Promise.resolve(),
+});
+
+/** The tools by name, for `toolsOf` and `waitingToolsOf`. */
+function byName(tools: readonly Tool[]) {
+  const named = new Map(tools.map((tool) => [tool.name, tool]));
+  return {
+    tools,
+    write: named.get(WRITE_TOOL_NAMES.writeFile) as Tool,
+    makeDirectory: named.get(WRITE_TOOL_NAMES.createDirectory) as Tool,
+    remove: named.get(WRITE_TOOL_NAMES.deletePath) as Tool,
+    move: named.get(WRITE_TOOL_NAMES.movePath) as Tool,
+  };
+}
+
+/** The tools on the real file system, waiting for no change time. */
 function toolsOf(
   files: WriteToolFileSystem = createSystemWriteToolFileSystem(),
   tempName?: () => string,
 ) {
-  const tools = createWriteTools({
-    files,
-    ...(tempName === undefined ? {} : { tempName }),
-  });
-  const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  return {
-    tools,
-    write: byName.get(WRITE_TOOL_NAMES.writeFile) as Tool,
-    makeDirectory: byName.get(WRITE_TOOL_NAMES.createDirectory) as Tool,
-    remove: byName.get(WRITE_TOOL_NAMES.deletePath) as Tool,
-    move: byName.get(WRITE_TOOL_NAMES.movePath) as Tool,
-  };
+  return byName(
+    createWriteTools({
+      files,
+      ...NO_WAITING,
+      ...(tempName === undefined ? {} : { tempName }),
+    }),
+  );
+}
+
+/**
+ * The tools on the real file system with the real clock and the real wait:
+ * a call really waits until the change times of the folders it touches are
+ * settled.
+ */
+function waitingToolsOf(
+  files: WriteToolFileSystem = createSystemWriteToolFileSystem(),
+) {
+  return byName(createWriteTools({ files }));
 }
 
 /** The identity of a folder, as a link records it. */
@@ -198,9 +246,12 @@ async function temporaryNames(folder: string): Promise<string[]> {
   );
 }
 
+// This one test runs on the real clock and really waits for the change
+// times to settle, so the waiting itself stays covered on a real file
+// system; the tests after it use `toolsOf`, whose clock waits for nothing.
 test("writes, replaces, creates, deletes, and moves inside the repository, hidden names included", async () => {
   const { repo } = await layout();
-  const { write, makeDirectory, remove, move } = toolsOf();
+  const { write, makeDirectory, remove, move } = waitingToolsOf();
   expect(
     await runTool(write, repo, {
       path: "src/new.ts",
@@ -661,7 +712,7 @@ test("through the dispatcher, the action is recorded and flushed before the file
     },
   };
   const dispatcher = createToolDispatcher({
-    registry: createToolRegistry(createWriteTools({ files })),
+    registry: createToolRegistry(createWriteTools({ files, ...NO_WAITING })),
     resolveFolder: async (repositoryId: RepositoryId) => ({
       ok: true,
       repositoryId,
