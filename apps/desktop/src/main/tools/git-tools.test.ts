@@ -275,7 +275,7 @@ test("a message that breaks the rules, and an unknown field, do not parse", () =
   expect(parses(harness, "git_commit", { message: "--amend" })).toBe(true);
   // A Persian zero-width non-joiner is text, not a refusal (#36 open
   // question: only a recorded subject refuses one).
-  expect(parses(harness, "git_commit", { message: "a‌b" })).toBe(true);
+  expect(parses(harness, "git_commit", { message: "a\u200cb" })).toBe(true);
   expect(
     parses(harness, "git_commit", {
       message: "x".repeat(GIT_TOOL_LIMITS.maxMessageLength),
