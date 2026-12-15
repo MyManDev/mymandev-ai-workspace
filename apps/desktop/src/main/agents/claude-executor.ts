@@ -584,7 +584,7 @@ export function claudeSystemPrompt(
         ]),
     ...(has(WRITE_TOOL_NAMES.writeFile)
       ? [
-          "A write is refused for the paths that run code: anything under .git, .githooks, .husky, .devcontainer, .claude, scripts, or .circleci, the workflows and actions of .github, and names such as package.json, Makefile, Dockerfile, and a build or lint configuration. The file stays as it is; say so in your answer instead of working around it.",
+          "A write is refused for the paths that run code: anything under .git, .githooks, .husky, .devcontainer, .claude, scripts, or .circleci, the workflows and actions of .github, and names such as package.json, Makefile, Dockerfile, and some of the build or lint configuration. The file stays as it is; say so in your answer instead of working around it.",
         ]
       : []),
     ...(has(GIT_TOOL_NAMES.commit)
