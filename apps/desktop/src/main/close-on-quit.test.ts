@@ -239,6 +239,8 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
   enforcement: "the enforcement point keeps nothing and has no close",
   readToolFiles:
     "the read tools' file system opens a file or folder only for one call and has no close",
+  writeToolFiles:
+    "the write tools' file system opens or creates a file only for one call and has no close",
   toolDispatcher:
     "the tool dispatcher keeps nothing between calls and has no close",
   runContextBuilder:

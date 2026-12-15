@@ -115,12 +115,15 @@ import {
 import { createProjectRepositoryService } from "./repository-links/service.ts";
 import { createSystemRepositoryLinkStore } from "./repository-links/system.ts";
 import {
+  createSystemGitPushRunner,
+  createSystemGitRunner,
   createSystemRepositoryService,
   FOLDER_DIALOG_OPTIONS,
   selectedFolder,
 } from "./repository-system.ts";
 import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
+import { createGitTools } from "./tools/git-tools.ts";
 import {
   createReadTools,
   createSystemReadToolFileSystem,
@@ -130,6 +133,10 @@ import {
   createToolDispatcher,
   createToolRegistry,
 } from "./tools/tool-dispatcher.ts";
+import {
+  createSystemWriteToolFileSystem,
+  createWriteTools,
+} from "./tools/write-tools.ts";
 import { createMainWindowOptions } from "./window.ts";
 import { createWorkspaceService } from "./workspace/service.ts";
 import { registerWorkspaceIdIpc } from "./workspace-id-ipc.ts";
@@ -560,17 +567,32 @@ function start(): void {
     closables.add(devSwitch);
   }
 
-  // The tools of a run (#36, first slice: the read tools `list_directory` and
-  // `read_file`) and the context of a run (#34), for the Claude executor
-  // below. Both read the repository's folder through the same file system
-  // functions of `node:fs`, resolve a repository to its folder through the
+  // The tools of a run (#36: the read tools `list_directory` and
+  // `read_file`, the four write tools, and the four Git tools, wired into
+  // the one registry on 2026-12-15) and the context of a run (#34), for the
+  // Claude executor below. They read the repository's folder through the
+  // file system functions of `node:fs`, the write tools through the one
+  // that can also write, resolve a repository to its folder through the
   // repository links above for each call, and record to the enforcement
-  // point's own recorder with the wall clock: every allowed tool call, and
-  // every walk of a context's file list (#37, #366). They hold nothing that
-  // closes. `enforcement-wiring.test.ts` guards this wiring.
+  // point's own recorder with the wall clock: every allowed tool call, the
+  // action of a write or a commit before it is taken, and every walk of a
+  // context's file list (#37, #366). The Git tools get two runners of the
+  // same `git`: the one of every other command of the desktop, whose
+  // environment allows no protocol at all, and the one of the push alone,
+  // which allows a transport (`createSystemGitPushRunner`). They hold
+  // nothing that closes. `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
+  const writeToolFiles = createSystemWriteToolFileSystem();
   const toolDispatcher = createToolDispatcher({
-    registry: createToolRegistry(createReadTools({ files: readToolFiles })),
+    registry: createToolRegistry([
+      ...createReadTools({ files: readToolFiles }),
+      ...createWriteTools({ files: writeToolFiles }),
+      ...createGitTools({
+        runner: createSystemGitRunner(),
+        pushRunner: createSystemGitPushRunner(),
+        files: readToolFiles,
+      }),
+    ]),
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
     recorder: enforcementRecorder,
     now: () => new Date(),
@@ -596,11 +618,14 @@ function start(): void {
 
   // The executor of the runs of a Claude connection (#30): it builds the
   // run's context, reads the credential, calls Claude through the official
-  // SDK, runs the read tools through the dispatcher, and posts the final
+  // SDK, runs the tools through the dispatcher, and posts the final
   // answer as the agent's chat message through the account service. Every
   // request to Claude is checked with `provider.use`, and every request that
   // carries repository content with `repo.read`, through the supervisor's
-  // `check`. The SDK's requests go through the `fetch` of an in-memory
+  // `check`. Which tools a request offers is decided the same way: before
+  // each request the executor asks that `check` once for each of
+  // `repo.write`, `git.commit`, and `git.push`, and offers the tools of a
+  // capability only while it is granted (decided on 2026-12-15). The SDK's requests go through the `fetch` of an in-memory
   // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
   // Electron at the first request, once the application is ready), never
   // the default session's, so that no cookie, cache, or HTTP

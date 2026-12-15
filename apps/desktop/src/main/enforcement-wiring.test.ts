@@ -218,12 +218,24 @@ function uses(name: string): number {
   return ENTRY.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0;
 }
 
-test("the dispatcher runs the read tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
+test("the dispatcher runs the read, write, and Git tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
   const dispatcher = lines(
     callArguments("toolDispatcher", "createToolDispatcher"),
   );
+  // One registry of all ten tools (#36, wired on 2026-12-15): the read
+  // tools, the four write tools on the file system that can write, and the
+  // four Git tools with the two runners, the second of which is the only
+  // one that allows a transport, for the push.
   expect(dispatcher).toEqual([
-    "registry: createToolRegistry(createReadTools({ files: readToolFiles })),",
+    "registry: createToolRegistry([",
+    "...createReadTools({ files: readToolFiles }),",
+    "...createWriteTools({ files: writeToolFiles }),",
+    "...createGitTools({",
+    "runner: createSystemGitRunner(),",
+    "pushRunner: createSystemGitPushRunner(),",
+    "files: readToolFiles,",
+    "}),",
+    "]),",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
     "recorder: enforcementRecorder,",
     "now: () => new Date(),",
@@ -241,8 +253,19 @@ test("the dispatcher runs the read tools and the builder lists files with the wa
   expect(ENTRY).toMatch(
     /\n {2}const readToolFiles = createSystemReadToolFileSystem\(\);\n/,
   );
+  expect(ENTRY).toMatch(
+    /\n {2}const writeToolFiles = createSystemWriteToolFileSystem\(\);\n/,
+  );
   expect(ENTRY.match(/\bcreateSystemReadToolFileSystem\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateSystemWriteToolFileSystem\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateReadTools\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateWriteTools\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateGitTools\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateToolRegistry\(/g)).toHaveLength(1);
+  // The push runner is created once, for the Git tools alone: every other
+  // command of the desktop runs with the runner that allows no protocol.
+  expect(ENTRY.match(/\bcreateSystemGitPushRunner\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateSystemGitRunner\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateRepositoryWalkLister\(/g)).toHaveLength(1);
   expect(imports("createToolDispatcher", "./tools/tool-dispatcher.ts")).toBe(
     true,
@@ -254,6 +277,15 @@ test("the dispatcher runs the read tools and the builder lists files with the wa
   expect(
     imports("createSystemReadToolFileSystem", "./tools/read-tools.ts"),
   ).toBe(true);
+  expect(imports("createWriteTools", "./tools/write-tools.ts")).toBe(true);
+  expect(
+    imports("createSystemWriteToolFileSystem", "./tools/write-tools.ts"),
+  ).toBe(true);
+  expect(imports("createGitTools", "./tools/git-tools.ts")).toBe(true);
+  expect(imports("createSystemGitRunner", "./repository-system.ts")).toBe(true);
+  expect(imports("createSystemGitPushRunner", "./repository-system.ts")).toBe(
+    true,
+  );
   expect(
     imports("createRepositoryWalkLister", "./tools/repository-files.ts"),
   ).toBe(true);
@@ -361,6 +393,7 @@ test("the supervisor and its executor's parts come after every service that they
   }
   for (const part of [
     "const readToolFiles = ",
+    "const writeToolFiles = ",
     "const toolDispatcher = ",
     "const runContextBuilder = ",
     "const claudeCredentials = ",
