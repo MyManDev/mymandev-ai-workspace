@@ -524,7 +524,7 @@ Open decisions (#75). The six recommendations and the decisions of 2026-11-14 do
 
 ## Run creation
 
-These rules follow the Project Manager's decisions of 2026-11-14 and 2026-11-25 on #35 ([ADR 0007](../../docs/architecture/decisions/0007-agent-run-lifecycle-v0.md), updates of 2026-11-14). Storing the run and serving the route belong to the database and API parts; the desktop requests a run from the project chat since #35 (see the [desktop's README](../../apps/desktop/README.md#run-request-from-the-chat)).
+These rules follow the Project Manager's decisions of 2026-11-14 and 2026-11-25 on #35 ([ADR 0007](../../docs/architecture/decisions/0007-agent-run-lifecycle-v0.md), updates of 2026-11-14). Storing the run and serving the route belong to the database and API parts; the desktop requests a run from the project chat since #35 (see the [desktop's documentation](../../apps/desktop/docs/projects-and-chat.md#run-request-from-the-chat)).
 
 Decided by the Project Manager on 2026-11-14 (#35):
 
