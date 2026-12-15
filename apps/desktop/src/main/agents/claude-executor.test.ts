@@ -270,8 +270,32 @@ function harness(options: HarnessOptions = {}) {
       };
     },
   });
+  // One mutating tool, so that a call of a tool whose capability the run
+  // does not hold goes through the real dispatcher as well. It declares the
+  // `path` subject that the registry requires of a mutating capability.
+  const writeFile = defineTool({
+    name: "write_file",
+    capability: "repo.write",
+    input: z.object({ path: z.string(), content: z.string() }).strict(),
+    recordPath: (input) => input.path,
+    recordSubject: {
+      kind: "path" as const,
+      of: (input: { path: string; content: string }) => input.path,
+    },
+    run: async (input) => {
+      toolRuns.push({ name: "write_file", path: input.path });
+      return {
+        ok: true,
+        result: {
+          path: input.path,
+          bytes: input.content.length,
+          created: true,
+        },
+      };
+    },
+  });
   const dispatcher = createToolDispatcher({
-    registry: createToolRegistry([listDirectory, readFile]),
+    registry: createToolRegistry([listDirectory, readFile, writeFile]),
     resolveFolder: async (repositoryId) => ({
       ok: true,
       repositoryId,
@@ -882,6 +906,45 @@ test("a tool call that the enforcement point denies runs nothing and is answered
       content: JSON.stringify({ refused: "denied", reason: "no_grant" }),
     },
   ]);
+});
+
+test("a call of a mutating tool whose capability the run does not hold is denied by the dispatcher and the tool does not run", async () => {
+  const h = harness({
+    // No repo.write: write_file is offered on no request, and the call that
+    // the model makes anyway reaches the dispatcher, which checks the
+    // tool's own capability again.
+    without: ["repo.write"],
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [
+              toolUse("toolu_1", "write_file", {
+                path: "src/main.ts",
+                content: "export {}",
+              }),
+            ],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(toolNames(h.requests[0])).not.toContain("write_file");
+  // The write never ran, and nothing of it was recorded: a denial is the
+  // enforcement point's own record, not the dispatcher's.
+  expect(h.toolRuns).toEqual([]);
+  expect(h.records).toEqual([]);
+  expect(h.requests[1]?.messages[2]?.content).toEqual([
+    {
+      type: "tool_result",
+      tool_use_id: "toolu_1",
+      is_error: true,
+      content: JSON.stringify({ refused: "denied", reason: "no_grant" }),
+    },
+  ]);
+  // Twice for the offering of the two requests, and once for the call.
+  expect(capabilities(h).filter((name) => name === "repo.write")).toHaveLength(
+    3,
+  );
 });
 
 test("a denial of the recheck of repo.read without a tool result that holds content leaves the file list out of that request and every later one, with the thinking blocks, and the run goes on", async () => {
