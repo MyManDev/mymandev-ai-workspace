@@ -29,6 +29,7 @@ import {
   createGitRunner,
   findGitExecutable,
   GIT_PUSH_GLOBAL_ARGS,
+  parseGitVersion,
 } from "../git-process.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { isExecutableFile } from "../repository-system.ts";
@@ -328,6 +329,28 @@ test(
     }
     // Still nothing invented: the configuration holds no identity.
     expect(() => git(repo, home, "config", "--get", "user.name")).toThrow();
+
+    // A repository that configures `author.*` and `committer.*` instead of
+    // `user.*` does have the identity Git would write, so the commit is not
+    // refused and lands under exactly that identity. Those keys exist since
+    // Git 2.31; an older Git reads `user.*` only, and would refuse.
+    const version = parseGitVersion(git(repo, home, "version"));
+    const readsAuthorKeys =
+      version !== undefined &&
+      (version[0] > 2 || (version[0] === 2 && version[1] >= 31));
+    if (readsAuthorKeys) {
+      git(repo, home, "config", "author.name", NAME);
+      git(repo, home, "config", "author.email", EMAIL);
+      git(repo, home, "config", "committer.name", NAME);
+      git(repo, home, "config", "committer.email", EMAIL);
+      expect(
+        await run(tools, "git_commit", repo, { message: "feat: identity" }),
+      ).toMatchObject({ ok: true });
+      expect(head(repo, home)).not.toBe(before);
+      expect(
+        git(repo, home, "log", "-1", "--format=%an%n%ae%n%cn%n%ce").trim(),
+      ).toBe(`${NAME}\n${EMAIL}\n${NAME}\n${EMAIL}`);
+    }
   },
 );
 
@@ -473,6 +496,17 @@ test(
     });
     expect(remoteHead(remote, home)).toBeNull();
 
+    // A branch whose remote is no remote of this repository is no upstream
+    // either: `git push <name>` takes anything it can make a destination of.
+    git(repo, home, "config", "branch.main.remote", "nowhere");
+    git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+    expect(await run(tools, "git_push", repo)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(remoteHead(remote, home)).toBeNull();
+
     git(repo, home, "config", "branch.main.remote", "origin");
     git(repo, home, "config", "branch.main.merge", "refs/heads/main");
     const outcome = await run(tools, "git_push", repo);
@@ -520,6 +554,12 @@ test(
     git(other, home, "push", "--quiet", "origin", "main");
     const moved = remoteHead(remote, home);
     expect(moved).not.toBeNull();
+
+    // The repository turns Git's advice hints off, so no "rejected" is left
+    // in the text on standard error: the rejection is read from the `!` flag
+    // that `--porcelain` writes on standard output.
+    git(repo, home, "config", "advice.pushNonFastForward", "false");
+    git(repo, home, "config", "advice.pushUpdateRejected", "false");
 
     // This repository commits on top of the old tip. Its remote-tracking ref
     // is stale, so the push is tried and the remote rejects it.
@@ -611,5 +651,182 @@ test(
     expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(
       "# Repo\n",
     );
+  },
+);
+
+test(
+  "a commit of named paths can never sweep in a path that no tool may name",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    // A secret file that the repository tracks, and a folder of its own.
+    await writeFile(path.join(repo, ".env"), "TOKEN=old-value\n");
+    await mkdir(path.join(repo, "src"));
+    await writeFile(path.join(repo, "src", "a.ts"), "export const a = 1;\n");
+    await writeFile(path.join(repo, "src", "b.ts"), "export const b = 1;\n");
+    git(repo, home, "add", "--force", ".env", "src");
+    git(repo, home, "commit", "--quiet", "-m", "chore: env and src");
+    await clearMarkers(repo);
+    const before = head(repo, home);
+
+    // Everything changes in the working tree, and nothing is staged.
+    await writeFile(path.join(repo, "README.md"), "# Repo\nchanged\n");
+    await writeFile(path.join(repo, ".env"), "TOKEN=secret-value\n");
+    await writeFile(path.join(repo, "src", "a.ts"), "export const a = 2;\n");
+
+    // The secret path cannot be named at all.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "chore: env",
+        paths: [".env"],
+      }),
+    ).toEqual({ ok: false, code: "path_refused", reason: "secret_path" });
+    // `.` is the repository's root, which Git would expand over every
+    // tracked change, the modified `.env` with it.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "chore: all",
+        paths: ["README.md", "."],
+      }),
+    ).toEqual({ ok: false, code: "path_refused", reason: "dot_segment" });
+    // A folder is a pathspec that Git expands over everything under it.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "chore: src",
+        paths: ["README.md", "src"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+    expect(head(repo, home)).toBe(before);
+
+    // What the tools document is unchanged: the one named path commits, and
+    // covers that path only.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "docs: readme",
+        paths: ["README.md"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["README.md"] } });
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("README.md");
+    // The secret file changed in the working tree and nowhere else.
+    expect(git(repo, home, "show", "HEAD:.env")).toBe("TOKEN=old-value\n");
+    expect(git(repo, home, "status", "--porcelain")).toContain(" M .env");
+    expect(hooksThatRan(repo)).toEqual([]);
+
+    // The control: Git itself does expand a folder's pathspec, which is what
+    // the rule above exists for, so this test would see a regression.
+    git(
+      repo,
+      home,
+      "commit",
+      "--quiet",
+      "--only",
+      "-m",
+      "chore: plain",
+      "--",
+      "src",
+    );
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("src/a.ts");
+  },
+);
+
+test(
+  "a commit runs no filter driver of the repository, although a plain commit of the same paths runs one",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const marker = path.join(repo, ".git", "clean-ran");
+    // A clean filter that leaves a marker and passes the content through.
+    // `.gitattributes`, which chooses the driver, is a file an agent may
+    // write: it is deliberately not on the write deny list.
+    git(repo, home, "config", "filter.zz.clean", "tee .git/clean-ran");
+    await writeFile(path.join(repo, ".gitattributes"), "README.md filter=zz\n");
+    git(repo, home, "add", ".gitattributes");
+    git(repo, home, "commit", "--quiet", "-m", "chore: attributes");
+    await clearMarkers(repo);
+    await rm(marker, { force: true });
+
+    // `git commit --only` re-stages the working-tree content, which is when
+    // a clean filter would run.
+    await writeFile(path.join(repo, "README.md"), "# Repo\nfiltered\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "docs: readme",
+        paths: ["README.md"],
+      }),
+    ).toMatchObject({ ok: true });
+    expect(existsSync(marker)).toBe(false);
+    expect(git(repo, home, "show", "HEAD:README.md")).toBe(
+      "# Repo\nfiltered\n",
+    );
+
+    // The control: the same commit by hand does run the driver, so this test
+    // would see a regression.
+    await writeFile(path.join(repo, "README.md"), "# Repo\nagain\n");
+    git(
+      repo,
+      home,
+      "commit",
+      "--quiet",
+      "--only",
+      "-m",
+      "chore: plain",
+      "--",
+      "README.md",
+    );
+    expect(existsSync(marker)).toBe(true);
+  },
+);
+
+test(
+  "a Git tool refuses a folder whose own repository is gone while a folder above it is one",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const outer = await repository(base, home, "outer");
+    const inner = path.join(outer, "inner");
+    await mkdir(inner);
+    git(inner, home, "init", "--quiet", "--initial-branch=main");
+    git(inner, home, "config", "user.name", NAME);
+    git(inner, home, "config", "user.email", EMAIL);
+    git(inner, home, "config", "core.autocrlf", "false");
+    await writeFile(path.join(inner, "own.txt"), "own\n");
+    git(inner, home, "add", "own.txt");
+    git(inner, home, "commit", "--quiet", "-m", "chore: inner");
+    const tools = toolsFor(home);
+    // While the folder is its own repository, it answers for itself.
+    expect(await run(tools, "git_status", inner)).toMatchObject({
+      ok: true,
+      result: { branch: "main" },
+    });
+
+    // Its `.git` disappears after the folder was checked: the folder is
+    // still the same folder, so its recorded identity still holds, and Git
+    // would now discover the repository of the folder above it.
+    await rm(path.join(inner, ".git"), { recursive: true, force: true });
+    const outerHead = head(outer, home);
+    for (const [name, input] of [
+      ["git_status", {}],
+      ["git_diff", {}],
+      ["git_commit", { message: "feat: x" }],
+      ["git_push", {}],
+    ] as const) {
+      expect(await run(tools, name, inner, input)).toEqual({
+        ok: false,
+        code: "git_failed",
+        reason: "not_a_repository",
+      });
+    }
+    expect(head(outer, home)).toBe(outerHead);
+    // The control: Git does find the folder above, which is what the check
+    // exists for.
+    expect(git(inner, home, "rev-parse", "--show-cdup").trim()).toBe("../");
   },
 );

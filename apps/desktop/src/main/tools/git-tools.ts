@@ -12,9 +12,15 @@
 // - A commit uses the person's own Git identity in that repository, and the
 //   agent cannot change it. No command of these tools ever sets `user.name`
 //   or `user.email`, with `-c`, with an environment variable, or with
-//   `--author`; a repository that configures neither is refused
+//   `--author`; a repository that configures no identity is refused
 //   (`no_identity`) instead of letting Git invent one from the machine's
-//   user and host name.
+//   user and host name. The identity that is checked is the one Git would
+//   really use, which it writes with `git var GIT_AUTHOR_IDENT` and
+//   `GIT_COMMITTER_IDENT`: those read `author.*` and `committer.*` as well
+//   as `user.*`, and they fail rather than answer an identity that Git
+//   guessed from the machine, so neither a repository that configures only
+//   `author.*` is refused for nothing nor one that configures it commits
+//   under an identity that was never checked.
 // - Hooks are off, because a hook runs code, which would need
 //   `terminal.execute`. Both switches are used, and they are not equivalent:
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
@@ -41,6 +47,13 @@
 //   that the link recorded, or the call is refused (`path_refused`,
 //   `changed`). Git then runs in that real path, with `cwd` and nothing
 //   else; no `-C`, no `--git-dir`, and no `--work-tree` is ever passed.
+//   Because Git discovers a repository by walking up from `cwd`, the folder
+//   must also be the top level of the working tree that Git finds there
+//   (`rev-parse --show-cdup` writes nothing), or the call is refused
+//   (`not_a_repository`): were the folder's own `.git` to disappear between
+//   the check and the command, Git would otherwise use an ancestor folder's
+//   repository, and a status would list its paths or a commit would land in
+//   it.
 // - Never through a shell, and never with agent text in an option. Every
 //   command is an argument array (`execFile` with `shell: false`,
 //   `git-process.ts`), a path argument comes after `--` and passed
@@ -57,12 +70,28 @@
 //   refused, which is the only difference.
 // - With every configured program that a command would otherwise run turned
 //   off: the file system monitor (`git-process.ts`), the filter drivers of
-//   the repository (`filterOverrideArgs`, as the inspection does), an
-//   external diff driver (`--no-ext-diff`) and a textconv filter
-//   (`--no-textconv`), submodules (`--ignore-submodules=all`, so no second
-//   Git runs with another repository's configuration), and the hooks. A push
-//   still runs the programs that a push needs, the person's credential
-//   helper and their `ssh`.
+//   the repository (`filterOverrideArgs`, as the inspection does), for every
+//   command of every tool, the commit included, because `git commit --only`
+//   re-stages the working-tree content and runs a driver's `clean` or
+//   `process` program for it, and `.gitattributes`, which chooses the
+//   driver, is a file an agent may write; an external diff driver
+//   (`--no-ext-diff`) and a textconv filter (`--no-textconv`), submodules
+//   (`--ignore-submodules=all`, so no second Git runs with another
+//   repository's configuration), and the hooks.
+// - A push is the one command that trusts the repository's configuration.
+//   It needs a transport, so the programs that Git starts for it are the
+//   ones that repository's configuration names: `core.sshCommand` or
+//   `remote.<remote>.sshCommand` as the transport, `core.askpass` and
+//   `credential.helper` for a credential, and `remote.<remote>.pushurl` or
+//   `url.<base>.pushInsteadOf` as the destination, which may be a
+//   configuration that came with a clone rather than one the person wrote.
+//   The three read commands trust none of it: they allow no transport at
+//   all. An agent cannot write `.git/config`, so none of it is reachable by
+//   an agent today. PENDING DECISION (Project Manager, raised by the
+//   security review): whether a push is refused when the repository-local
+//   scope sets any of those keys, at the cost of refusing a per-repository
+//   deploy key, which is a common and legitimate setup. Nothing is changed
+//   until that is decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
 //
 // What an answer holds: plain JSON data with no absolute path and no
 // credential. Git's own text is never passed on. The one place where bytes
@@ -200,8 +229,23 @@ const ABORTED = failed("aborted");
  */
 const UNTRUSTED = /dubious ownership/i;
 const NOT_A_REPOSITORY = /not a git repository/i;
-/** A remote that refused an update, which Git reports as "rejected". */
+/**
+ * A remote that refused an update, as Git's advice hints say it. Those hints
+ * can be turned off in the repository's configuration
+ * (`advice.pushNonFastForward`, `advice.pushUpdateRejected`), so this is only
+ * the fallback of `hasRejectedRef`, which reads the flag that `--porcelain`
+ * always writes.
+ */
 const REJECTED = /\brejected\b/i;
+
+/**
+ * Whether the porcelain output of a push holds a ref that was rejected: `!`
+ * is the flag of such a ref, and a tab follows every flag. Git writes these
+ * lines whether the push succeeds or fails, so they are read on both paths.
+ */
+function hasRejectedRef(stdout: string): boolean {
+  return stdout.split("\n").some((line) => line.startsWith("!\t"));
+}
 
 /** The code that a failed Git command answers. */
 function outcomeFailure(outcome: GitFailureOutcome): Failure {
@@ -256,11 +300,39 @@ const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** A remote's name, as a push may name it on the command line. */
 const REMOTE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 
-/** A full ref name, as `branch.<name>.merge` holds it. */
-const FULL_REF = /^refs\/[A-Za-z0-9._\-/]{1,240}$/;
+/**
+ * A full ref under `refs/heads/`, which is the only kind a push of these
+ * tools names: as `branch.<name>.merge` holds it, and as the push builds it
+ * from the current branch. A ref outside `refs/heads/` is not a branch, so
+ * `refs/tags/v1`, which would move a tag, is no upstream here.
+ */
+const BRANCH_REF = /^refs\/heads\/[A-Za-z0-9@._\-/]{1,230}$/;
 
-/** A branch name that may be written into a full ref. */
-const BRANCH_NAME = /^[A-Za-z0-9._\-/]{1,240}$/;
+/**
+ * Whether the text is a full ref of a branch that Git would also accept.
+ * `BRANCH_REF` holds the shape; the spellings below are the ones Git
+ * refuses late, in the transport or in the remote, where this push would
+ * already have run: a `..` anywhere, a component that begins or ends with a
+ * dot, one that ends with `.lock`, an `@{` sequence, a component that is
+ * the single character `@`, and an empty component (`//` or a trailing
+ * slash).
+ */
+function isBranchRef(ref: string): boolean {
+  if (!BRANCH_REF.test(ref) || ref.includes("..") || ref.includes("@{")) {
+    return false;
+  }
+  return ref
+    .slice("refs/heads/".length)
+    .split("/")
+    .every(
+      (part) =>
+        part !== "" &&
+        part !== "@" &&
+        !part.startsWith(".") &&
+        !part.endsWith(".") &&
+        !part.endsWith(".lock"),
+    );
+}
 
 /**
  * Whether the text holds a control character other than the line feed: NUL,
@@ -282,23 +354,48 @@ function hasForbiddenControl(text: string): boolean {
 }
 
 /**
+ * The characters that reorder text: the bidi embeddings and overrides
+ * (U+202A to U+202E), the bidi isolates (U+2066 to U+2069), and the two
+ * marks (U+200E, U+200F). A commit message is the one text an agent writes
+ * that reaches `git log`, a pull request, and the forge without passing
+ * `displayText`, so one of these would show a human reviewer another text
+ * than the one the commit holds — and reading the change is the control that
+ * is relied on elsewhere. The joiners U+200C and U+200D are **not** here:
+ * Persian and Hindi need them (Project Manager decision of 2026-12-14).
+ */
+const REORDERING_CHARACTERS = /[\u202a-\u202e\u2066-\u2069\u200e\u200f]/u;
+
+/**
+ * Whether the text holds a character a reader can see: anything that is
+ * neither whitespace nor a Unicode format character. `trim()` alone does
+ * not say this, because U+200B and the other zero-width characters are not
+ * whitespace, so a message of nothing but them would pass it.
+ */
+function hasVisibleCharacter(text: string): boolean {
+  return text.replace(/[\s\p{Cf}]/gu, "") !== "";
+}
+
+/**
  * A commit message (defaults until the Project Manager decides): text of at
  * most `maxMessageLength` UTF-16 code units that is well-formed (no lone
  * surrogate, which UTF-8 cannot hold), holds no control character but the
- * line feed, and is not only whitespace. A message that these rules refuse
- * is an invalid input (`invalid_input`), as any other input that does not
- * parse. A Unicode format character is **not** refused: a message in Persian
- * with U+200C is ordinary text, and a message is not recorded on the device,
- * unlike an action's subject.
+ * line feed, holds no character that reorders text
+ * (`REORDERING_CHARACTERS`), and holds at least one character a reader can
+ * see. A message that these rules refuse is an invalid input
+ * (`invalid_input`), as any other input that does not parse. A zero-width
+ * joiner or non-joiner is **not** refused: a message in Persian with U+200C
+ * is ordinary text, and a message is not recorded on the device, unlike an
+ * action's subject.
  */
 const CommitMessageSchema = z
   .string()
   .max(GIT_TOOL_LIMITS.maxMessageLength)
   .refine(
     (value) =>
-      value.trim() !== "" &&
+      hasVisibleCharacter(value) &&
       value.isWellFormed() &&
-      !hasForbiddenControl(value),
+      !hasForbiddenControl(value) &&
+      !REORDERING_CHARACTERS.test(value),
   );
 
 const StatusInputSchema = z.strictObject({});
@@ -398,7 +495,18 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
 
   /**
    * The repository's folder for this call, held to the identity that the
-   * link recorded, and the device that its files lie on.
+   * link recorded, the device that its files lie on, and Git's own view: the
+   * folder must be the top level of the working tree that Git finds when it
+   * starts there.
+   *
+   * The identity check reads the folder alone, so a `.git` that disappears
+   * between the check and the command would leave Git to discover an
+   * ancestor folder's repository instead, and a status would list that
+   * repository's paths, or a commit would land in it. `rev-parse
+   * --show-cdup` writes what Git walked up from `cwd` to reach the top
+   * level: nothing when the folder is the top level itself, and a relative
+   * path when Git found a repository above it, which is refused
+   * (`not_a_repository`), as a folder that is no repository at all is.
    */
   async function repositoryFolder(
     context: ToolRunContext,
@@ -406,6 +514,18 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     const checked = await resolveRepositoryRoot(files, context);
     if (!("root" in checked)) {
       return checked;
+    }
+    const cdup = await git(
+      checked.root,
+      ["rev-parse", "--show-cdup"],
+      GIT_TOOL_GIT_LIMITS.query,
+      context,
+    );
+    if (!cdup.ok) {
+      return outcomeFailure(cdup);
+    }
+    if (cdup.stdout.trim() !== "") {
+      return gitFailed("not_a_repository");
     }
     return { root: checked.root, dev: checked.dev };
   }
@@ -500,6 +620,63 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     }
     const value = outcome.stdout.split("\0")[0] ?? "";
     return value.trim() === "" ? null : value;
+  }
+
+  /**
+   * Null when the repository has the identity that a commit would be made
+   * under, and a refusal otherwise. Both idents are asked for, because Git
+   * takes the author from `author.*` or `user.*` and the committer from
+   * `committer.*` or `user.*`, and a commit needs both; `git var` answers
+   * the one Git would really write and fails instead of answering one it
+   * guessed from the machine's user and host name. Neither identity is
+   * answered to the agent or recorded: only whether Git has one.
+   */
+  async function identityIsSet(
+    cwd: string,
+    context: ToolRunContext,
+  ): Promise<Failure | null> {
+    for (const ident of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
+      const outcome = await git(
+        cwd,
+        ["var", ident],
+        GIT_TOOL_GIT_LIMITS.query,
+        context,
+      );
+      if (!outcome.ok) {
+        // `git var` exits non-zero when there is no identity to write.
+        return outcome.failure === "exit"
+          ? gitFailed("no_identity")
+          : outcomeFailure(outcome);
+      }
+      if (outcome.stdout.trim() === "") {
+        return gitFailed("no_identity");
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The commit that `HEAD` names, or null when it names none: a branch with
+   * no commit yet, or an answer that is not a commit ID.
+   */
+  async function headCommit(
+    cwd: string,
+    context: ToolRunContext,
+  ): Promise<string | null | Failure> {
+    const outcome = await git(
+      cwd,
+      ["rev-parse", "--verify", "HEAD"],
+      GIT_TOOL_GIT_LIMITS.query,
+      context,
+    );
+    if (!outcome.ok) {
+      // `rev-parse --verify HEAD` exits non-zero on a branch without a
+      // commit, which is a repository where the first commit is still to be
+      // made, not a failure.
+      return outcome.failure === "exit" ? null : outcomeFailure(outcome);
+    }
+    const id = outcome.stdout.trim();
+    return COMMIT_ID.test(id) ? id : null;
   }
 
   // ---------------------------------------------------------------- status
@@ -736,6 +913,13 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         if (!parsed.ok) {
           return failed("path_refused", parsed.reason);
         }
+        // A commit names files, never the whole repository: `.` passes the
+        // lexical rules as the root, and `git commit --only -- .` would
+        // commit every tracked change, a secret file that the rules refuse
+        // to name among them.
+        if (parsed.path.segments.length === 0) {
+          return failed("path_refused", "dot_segment");
+        }
         paths.push(parsed.path.text);
       }
     }
@@ -745,17 +929,14 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     }
     const root = folder.root;
 
-    // The person's own identity in this repository, as Git resolves it. The
-    // agent never sets one: a repository with none is refused, so that Git
-    // cannot invent one from the machine's user and host name.
-    for (const key of ["user.name", "user.email"]) {
-      const value = await configValue(root, key, context);
-      if (typeof value === "object" && value !== null) {
-        return value;
-      }
-      if (value === null) {
-        return gitFailed("no_identity");
-      }
+    // The person's own identity in this repository, as Git resolves it: the
+    // identity Git would really write, which `git var` answers from
+    // `author.*` and `committer.*` as well as `user.*`, and which it refuses
+    // to answer at all when it would have to invent one from the machine's
+    // user and host name. The agent never sets one.
+    const identity = await identityIsSet(root, context);
+    if (identity !== null) {
+      return identity;
     }
     if (context.signal.aborted) {
       return ABORTED;
@@ -773,17 +954,26 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         return gitFailed("nothing_staged");
       }
     } else {
+      // Every named path must be the exact path of a change that the status
+      // lists, and each is checked on its own. Git expands a pathspec that
+      // names a folder, so `["README.md", "src"]` would commit everything
+      // under `src`, and a path that matches nothing at all is no reason to
+      // commit the others: one such path refuses the whole commit, so a
+      // commit can never reach a path that these tools may not name, a
+      // tracked `.env` among them.
       const wanted = new Set(paths);
-      let changed = false;
+      const matched = new Set<string>();
       for (const entry of read.entries) {
         if (entry.kind === "ignored") {
           continue;
         }
         const entryPath = entryPaths(entry);
-        if (
-          !wanted.has(entryPath.path) &&
-          !(entryPath.renamedFrom !== null && wanted.has(entryPath.renamedFrom))
-        ) {
+        const hit = wanted.has(entryPath.path)
+          ? entryPath.path
+          : entryPath.renamedFrom !== null && wanted.has(entryPath.renamedFrom)
+            ? entryPath.renamedFrom
+            : null;
+        if (hit === null) {
           continue;
         }
         // A commit of named paths takes their working-tree content without
@@ -791,9 +981,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         if (entry.kind === "untracked") {
           return gitFailed("not_tracked");
         }
-        changed = true;
+        matched.add(hit);
       }
-      if (!changed) {
+      if (paths.some((value) => !matched.has(value))) {
         return gitFailed("nothing_staged");
       }
     }
@@ -801,17 +991,40 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return ABORTED;
     }
 
+    // `git commit --only` re-stages the working-tree content of the named
+    // paths, which runs a filter driver's `clean` or `process` program, and
+    // `.gitattributes`, which chooses the driver, is a file an agent may
+    // write. Every command of these tools turns the drivers off, this one
+    // included.
+    const overrides = await filterOverrides(root, context);
+    if (!overrides.ok) {
+      return overrides;
+    }
+    // What `HEAD` was before the commit, so that the commit can be told from
+    // the exit status of a command that was killed after it had written the
+    // commit.
+    const before = await headCommit(root, context);
+    if (typeof before === "object" && before !== null) {
+      return before;
+    }
+
     const outcome = await git(
       root,
       [
         "--literal-pathspecs",
         ...hooksOff(root),
+        ...overrides.args,
         "commit",
         // `--no-verify` alone leaves `prepare-commit-msg` and `post-commit`
         // running; `core.hooksPath` above turns off every hook. Both are
         // passed, because neither covers the other.
         "--no-verify",
         "--no-gpg-sign",
+        // Nothing is read from what a commit writes: the new ID is read with
+        // `rev-parse`. Without this, Git writes a summary of the commit,
+        // and a large one would pass the output bound of the command, which
+        // kills Git after the commit and the ref are already written.
+        "--quiet",
         // The documented default of `-m`, passed so that `commit.cleanup`
         // cannot change what the message becomes. It strips trailing
         // whitespace and keeps a line that begins with `#`.
@@ -824,23 +1037,20 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       GIT_TOOL_GIT_LIMITS.commit,
       context,
     );
-    if (!outcome.ok) {
-      return outcomeFailure(outcome);
-    }
 
-    const head = await git(
-      root,
-      ["rev-parse", "--verify", "HEAD"],
-      GIT_TOOL_GIT_LIMITS.query,
-      context,
-    );
-    if (!head.ok) {
-      return outcomeFailure(head);
+    // Whether the commit was made is read from `HEAD`, not from the exit
+    // status: a command that is killed by the timeout or the output bound
+    // can have written the commit object and moved the ref already, and
+    // answering a failure for a commit that is in the log would have the
+    // agent commit it again.
+    const after = await headCommit(root, context);
+    if (typeof after === "object" && after !== null) {
+      return after;
     }
-    const id = head.stdout.trim();
-    if (!COMMIT_ID.test(id)) {
-      return gitFailed("failed");
+    if (after === null || (!outcome.ok && after === before)) {
+      return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
+    const id = after;
     const branch = await currentBranch(root, context);
     if (typeof branch === "object" && branch !== null) {
       return branch;
@@ -894,7 +1104,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (branch === null) {
       return gitFailed("detached_head");
     }
-    if (!BRANCH_NAME.test(branch)) {
+    // The ref that the push names for the local side is built from this
+    // name, so the name must make a branch ref that Git accepts.
+    const localRef = `refs/heads/${branch}`;
+    if (!isBranchRef(localRef)) {
       return gitFailed("failed");
     }
 
@@ -912,9 +1125,20 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (remote === null || merge === null) {
       return gitFailed("no_upstream");
     }
-    if (!REMOTE_NAME.test(remote) || !FULL_REF.test(merge)) {
-      // A remote named like an option, or a ref that is not a full ref: the
-      // push does not run rather than guess what Git would make of it.
+    if (!REMOTE_NAME.test(remote) || !isBranchRef(merge)) {
+      // A remote named like an option, or a ref that is not a branch ref:
+      // the push does not run rather than guess what Git would make of it.
+      return gitFailed("no_upstream");
+    }
+    // The name must be a remote that the repository configures, so that a
+    // push can never be read as a URL or as a ref: `git push <name>` takes
+    // anything it can make a destination of. The URL itself is read only to
+    // see that it is set, and is never answered.
+    const url = await configValue(root, `remote.${remote}.url`, context);
+    if (typeof url === "object" && url !== null) {
+      return url;
+    }
+    if (url === null) {
       return gitFailed("no_upstream");
     }
     if (context.signal.aborted) {
@@ -948,26 +1172,31 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         "--no-follow-tags",
         "--recurse-submodules=no",
         remote,
-        `refs/heads/${branch}:${merge}`,
+        `${localRef}:${merge}`,
       ],
       GIT_TOOL_GIT_LIMITS.push,
       context.signal,
     );
     if (!outcome.ok) {
-      // A remote that refused the update: Git exits non-zero and writes the
-      // porcelain lines to standard output, which a failed outcome does not
-      // keep, so this one word of Git's text decides, as "dubious ownership"
-      // and "not a git repository" do. No text is passed on.
-      return outcome.failure === "exit" && REJECTED.test(outcome.stderr)
+      // A remote that refused the update: Git writes the porcelain lines of
+      // every ref it tried to standard output, the `!` flag of a rejected one
+      // among them, and only then exits non-zero, so the flag decides here as
+      // it does for a push that exits zero. Git's advice hints, which repeat
+      // the word "rejected" on standard error, are read only as a fallback:
+      // `advice.pushNonFastForward=false` of the repository turns them off,
+      // while the flag is always written. No text is passed on.
+      return outcome.failure === "exit" &&
+        (hasRejectedRef(outcome.stdout) || REJECTED.test(outcome.stderr))
         ? gitFailed("push_rejected")
         : outcomeFailure(outcome);
     }
-    const lines = outcome.stdout.split("\n");
-    if (lines.some((line) => line.startsWith("!\t"))) {
+    if (hasRejectedRef(outcome.stdout)) {
       return gitFailed("push_rejected");
     }
     // `=` is the flag of a ref that was already up to date.
-    const upToDate = lines.some((line) => line.startsWith("=\t"));
+    const upToDate = outcome.stdout
+      .split("\n")
+      .some((line) => line.startsWith("=\t"));
     return {
       ok: true,
       result: {

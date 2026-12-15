@@ -37,12 +37,15 @@ function ok(stdout = ""): GitOutcome {
   return { ok: true, stdout };
 }
 
-function exited(exitCode: number, stderr = ""): GitOutcome {
-  return { ok: false, failure: "exit", exitCode, stderr };
+function exited(exitCode: number, stderr = "", stdout = ""): GitOutcome {
+  return { ok: false, failure: "exit", exitCode, stdout, stderr };
 }
 
-function broke(failure: "timeout" | "too-large" | "git-missing"): GitOutcome {
-  return { ok: false, failure, exitCode: null, stderr: "" };
+function broke(
+  failure: "timeout" | "too-large" | "git-missing",
+  stdout = "",
+): GitOutcome {
+  return { ok: false, failure, exitCode: null, stdout, stderr: "" };
 }
 
 /** A runner that answers the first matching reply, `ok("")` otherwise. */
@@ -273,9 +276,36 @@ test("a message that breaks the rules, and an unknown field, do not parse", () =
   // A line feed, and a message that starts with a dash, are ordinary text.
   expect(parses(harness, "git_commit", { message: "a\nb" })).toBe(true);
   expect(parses(harness, "git_commit", { message: "--amend" })).toBe(true);
-  // A Persian zero-width non-joiner is text, not a refusal (#36 open
-  // question: only a recorded subject refuses one).
+  // A Persian zero-width non-joiner and a Hindi zero-width joiner are text,
+  // not a refusal (Project Manager decision of 2026-12-14).
   expect(parses(harness, "git_commit", { message: "a\u200cb" })).toBe(true);
+  expect(parses(harness, "git_commit", { message: "a\u200db" })).toBe(true);
+  // A character that reorders text is refused: a message is the one text an
+  // agent writes that a human reviewer reads without `displayText`.
+  for (const reordering of [
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+    "\u200e",
+    "\u200f",
+  ]) {
+    expect(
+      parses(harness, "git_commit", { message: `fix: a${reordering}b` }),
+    ).toBe(false);
+  }
+  // A message that a reader would see nothing of is refused, which `trim()`
+  // alone does not catch: a zero-width character is no whitespace.
+  expect(parses(harness, "git_commit", { message: "\u200b" })).toBe(false);
+  expect(
+    parses(harness, "git_commit", { message: " \u200c\u200d\ufeff\n" }),
+  ).toBe(false);
+  expect(parses(harness, "git_commit", { message: "\u200ba" })).toBe(true);
   expect(
     parses(harness, "git_commit", {
       message: "x".repeat(GIT_TOOL_LIMITS.maxMessageLength),
@@ -541,12 +571,18 @@ test("a diff over more paths than the bound covers the first of them and says th
   });
 });
 
-test("git_commit refuses a repository without a configured identity and never sets one", async () => {
-  for (const missing of ["user.name", "user.email"]) {
+test("git_commit refuses a repository without the identity Git would use, and never sets one", async () => {
+  // `git var` answers the identity Git would really write, from `author.*`
+  // and `committer.*` as well as `user.*`, and exits non-zero rather than
+  // answer one it guessed from the machine's user and host name.
+  for (const missing of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
     const harness = setup();
-    harness.read.answer("--get", (callArgs) =>
-      callArgs.args.includes(missing) ? exited(1) : ok("set\0"),
+    harness.read.answer("var", (callArgs) =>
+      callArgs.args.includes(missing)
+        ? exited(128, "fatal: unable to auto-detect email address")
+        : ok(IDENT),
     );
+    harness.read.answer("--get", ok("set\0"));
     expect(await call(harness, "git_commit", { message: "feat: x" })).toEqual({
       ok: false,
       code: "git_failed",
@@ -563,8 +599,12 @@ test("git_commit refuses a repository without a configured identity and never se
   }
 });
 
+/** The identity that `git var` writes in a test repository. Nobody's own. */
+const IDENT = "Repository Tester <repository-tester@example.invalid> 1 +0000\n";
+
 /** Answers an identity and a status with one staged path. */
 function readyToCommit(harness: Harness, records = [changed("M.", "a.ts")]) {
+  harness.read.answer("var", ok(IDENT));
   harness.read.answer("--get", ok("set\0"));
   harness.read.answer("status", ok(porcelain(records)));
   harness.read.answer("--verify", ok(`${SHA}\n`));
@@ -589,6 +629,7 @@ test("git_commit commits what is staged with the hooks off, never amends, never 
     "commit",
     "--no-verify",
     "--no-gpg-sign",
+    "--quiet",
     "--cleanup=whitespace",
     "-m",
     "feat: add a",
@@ -888,7 +929,10 @@ test("every failure of Git maps to a fixed code, and none of Git's text is answe
       "not_a_repository",
     ],
     [exited(1, "fatal: something else"), "failed"],
-    [{ ok: false, failure: "spawn", exitCode: null, stderr: "" }, "failed"],
+    [
+      { ok: false, failure: "spawn", exitCode: null, stdout: "", stderr: "" },
+      "failed",
+    ],
   ];
   for (const [outcome, reason] of cases) {
     const harness = setup();
@@ -931,4 +975,285 @@ test("an aborted run answers `aborted` and runs nothing more", async () => {
     return;
   }
   expect(await parsed.run(context)).toEqual({ ok: false, code: "aborted" });
+});
+
+test("git_commit refuses unless every named path is itself a change, so no pathspec sweeps another path in", async () => {
+  // A secret path cannot be named at all, which is where the rule starts.
+  const secret = setup();
+  readyToCommit(secret, [changed(".M", ".env")]);
+  expect(
+    await call(secret, "git_commit", {
+      message: "chore: env",
+      paths: [".env"],
+    }),
+  ).toEqual({ ok: false, code: "path_refused", reason: "secret_path" });
+  expect(secret.read.calls).toHaveLength(0);
+
+  // `.` passes the lexical rules as the repository's root, and Git would
+  // commit every tracked change with it, the modified `.env` included.
+  const root = setup();
+  readyToCommit(root, [changed(".M", "README.md"), changed(".M", ".env")]);
+  expect(
+    await call(root, "git_commit", {
+      message: "chore: all",
+      paths: ["README.md", "."],
+    }),
+  ).toEqual({ ok: false, code: "path_refused", reason: "dot_segment" });
+  expect(root.read.calls).toHaveLength(0);
+
+  // A folder is a pathspec that Git expands over everything under it, so a
+  // path that is no change of its own refuses the commit.
+  const folder = setup();
+  readyToCommit(folder, [
+    changed(".M", "README.md"),
+    changed(".M", "src/a.ts"),
+  ]);
+  expect(
+    await call(folder, "git_commit", {
+      message: "chore: src",
+      paths: ["README.md", "src"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+  expect(folder.read.calls.some((one) => one.args.includes("commit"))).toBe(
+    false,
+  );
+
+  // The same for a path that names nothing at all beside one that changed.
+  const unknown = setup();
+  readyToCommit(unknown, [changed(".M", "README.md")]);
+  expect(
+    await call(unknown, "git_commit", {
+      message: "chore: two",
+      paths: ["README.md", "gone.ts"],
+    }),
+  ).toMatchObject({ ok: false, reason: "nothing_staged" });
+  expect(unknown.read.calls.some((one) => one.args.includes("commit"))).toBe(
+    false,
+  );
+
+  // What the documentation promises is unchanged: one named path that
+  // changed commits, beside a change that nothing named.
+  const one = setup();
+  readyToCommit(one, [changed(".M", "README.md"), changed(".M", ".env")]);
+  expect(
+    await call(one, "git_commit", {
+      message: "docs: readme",
+      paths: ["README.md"],
+    }),
+  ).toMatchObject({ ok: true, result: { paths: ["README.md"] } });
+  const commit = one.read.call("commit");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual([
+    "--",
+    "README.md",
+  ]);
+
+  // Several paths that each changed commit, and a rename may be named by
+  // either of its two paths.
+  const several = setup();
+  readyToCommit(several, [
+    changed(".M", "a.ts"),
+    changed(".M", "b.ts"),
+    `2 R. N... 100644 100644 100644 ${SHA} ${OTHER_SHA} R100 new.ts`,
+    "old.ts",
+  ]);
+  expect(
+    await call(several, "git_commit", {
+      message: "chore: three",
+      paths: ["a.ts", "b.ts", "old.ts"],
+    }),
+  ).toMatchObject({ ok: true, result: { paths: ["a.ts", "b.ts", "old.ts"] } });
+});
+
+test("git_commit turns the filter drivers of the repository off, as every other command does", async () => {
+  // `git commit --only` re-stages the working-tree content, which runs a
+  // driver's `clean` or `process` program, and `.gitattributes` chooses the
+  // driver.
+  const harness = setup();
+  readyToCommit(harness, [changed(".M", "a.ts")]);
+  harness.read.answer(
+    "--get-regexp",
+    ok("filter.zz.clean\0filter.zz.smudge\0"),
+  );
+  expect(
+    await call(harness, "git_commit", { message: "fix: a", paths: ["a.ts"] }),
+  ).toMatchObject({ ok: true });
+  const commit = harness.read.call("commit");
+  const before = commit.args.slice(0, commit.args.indexOf("commit"));
+  for (const setting of [
+    "filter.zz.clean=",
+    "filter.zz.smudge=",
+    "filter.zz.process=",
+    "filter.zz.required=false",
+  ]) {
+    expect(before).toContain(setting);
+  }
+});
+
+test("a commit that Git wrote before it was killed is answered as made, and one that moved nothing is the failure", async () => {
+  // The output bound kills Git after the commit object and the ref are
+  // written, so whether the commit was made is read from `HEAD`.
+  const made = setup();
+  let reads = 0;
+  made.read.answer("--verify", () => {
+    reads += 1;
+    return ok(reads === 1 ? `${OTHER_SHA}\n` : `${SHA}\n`);
+  });
+  made.read.answer("commit", broke("too-large"));
+  readyToCommit(made);
+  expect(await call(made, "git_commit", { message: "feat: big" })).toEqual({
+    ok: true,
+    result: { commit: SHA, branch: "main", paths: null },
+  });
+
+  // A commit that failed with `HEAD` where it was is the failure it is.
+  const nothing = setup();
+  nothing.read.answer("commit", broke("too-large"));
+  readyToCommit(nothing);
+  expect(await call(nothing, "git_commit", { message: "feat: big" })).toEqual({
+    ok: false,
+    code: "answer_too_large",
+  });
+
+  const refused = setup();
+  refused.read.answer("commit", exited(1, "fatal: something else"));
+  readyToCommit(refused);
+  expect(
+    await call(refused, "git_commit", { message: "feat: x" }),
+  ).toMatchObject({ ok: false, code: "git_failed", reason: "failed" });
+});
+
+/** Answers a branch with a configured upstream and a remote that exists. */
+function readyToPush(
+  harness: Harness,
+  values: Readonly<Record<string, GitOutcome>> = {},
+) {
+  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("--get", (callArgs) => {
+    for (const [key, reply] of Object.entries(values)) {
+      if (callArgs.args.includes(key)) {
+        return reply;
+      }
+    }
+    if (callArgs.args.includes("branch.main.remote")) {
+      return ok("origin\0");
+    }
+    if (callArgs.args.includes("remote.origin.url")) {
+      return ok("https://example.invalid/project.git\0");
+    }
+    return ok("refs/heads/main\0");
+  });
+}
+
+test("a push that the remote refused is a rejection although the repository turned Git's advice hints off", async () => {
+  // `--porcelain` writes the `!` flag of a rejected ref to standard output
+  // and Git exits non-zero; `advice.pushNonFastForward=false` of the
+  // repository leaves no "rejected" in the text on standard error.
+  const harness = setup();
+  readyToPush(harness);
+  harness.push.answer(
+    "push",
+    exited(
+      1,
+      "error: failed to push some refs to 'remote'\n",
+      "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n",
+    ),
+  );
+  expect(await call(harness, "git_push")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "push_rejected",
+  });
+});
+
+test("git_push refuses a remote that the repository does not configure", async () => {
+  const harness = setup();
+  readyToPush(harness, { "remote.origin.url": exited(1) });
+  expect(await call(harness, "git_push")).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "no_upstream",
+  });
+  expect(harness.push.calls).toHaveLength(0);
+  // The URL of a remote is never answered, also when it is set.
+  const set = setup();
+  readyToPush(set);
+  set.push.answer("push", ok("To remote\n\tdone\n"));
+  expect(JSON.stringify(await call(set, "git_push"))).not.toContain(
+    "example.invalid",
+  );
+});
+
+test("git_push takes only a full branch ref as the upstream, in a spelling Git accepts", async () => {
+  for (const refused of [
+    "refs/tags/v1",
+    "refs/remotes/origin/main",
+    "main",
+    "refs/heads/",
+    "refs/heads/a//b",
+    "refs/heads/a/",
+    "refs/heads/a..b",
+    "refs/heads/..",
+    "refs/heads/.hidden",
+    "refs/heads/trailing.",
+    "refs/heads/sub/.hidden",
+    "refs/heads/x.lock",
+    "refs/heads/sub/x.lock",
+    "refs/heads/@",
+    "refs/heads/a@{1}",
+  ]) {
+    const harness = setup();
+    readyToPush(harness, { "branch.main.merge": ok(`${refused}\0`) });
+    expect(await call(harness, "git_push")).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(harness.push.calls).toHaveLength(0);
+  }
+  for (const accepted of [
+    "refs/heads/main",
+    "refs/heads/feature/git-tools",
+    "refs/heads/v1.2",
+    "refs/heads/release_2",
+    "refs/heads/a@b",
+  ]) {
+    const harness = setup();
+    readyToPush(harness, { "branch.main.merge": ok(`${accepted}\0`) });
+    harness.push.answer("push", ok("To remote\n\tdone\n"));
+    expect(await call(harness, "git_push")).toMatchObject({
+      ok: true,
+      result: { ref: accepted },
+    });
+    expect(harness.push.call("push").args.at(-1)).toBe(
+      `refs/heads/main:${accepted}`,
+    );
+  }
+});
+
+test("every Git tool refuses a folder whose repository Git finds above it", async () => {
+  // The folder's own `.git` can disappear after the folder was checked, and
+  // Git would then discover an ancestor folder's repository.
+  for (const name of Object.values(GIT_TOOL_NAMES)) {
+    const harness = setup();
+    harness.read.answer("--show-cdup", ok("../\n"));
+    const input = name === "git_commit" ? { message: "feat: x" } : {};
+    expect(await call(harness, name, input)).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "not_a_repository",
+    });
+    for (const command of ["status", "diff", "commit", "push"]) {
+      expect(
+        [...harness.read.calls, ...harness.push.calls].some((one) =>
+          one.args.includes(command),
+        ),
+      ).toBe(false);
+    }
+  }
+  // The folder that is the top level itself passes: `--show-cdup` writes an
+  // empty line there.
+  const top = setup();
+  top.read.answer("--show-cdup", ok("\n"));
+  top.read.answer("status", ok(porcelain([])));
+  expect(await call(top, "git_status")).toMatchObject({ ok: true });
 });

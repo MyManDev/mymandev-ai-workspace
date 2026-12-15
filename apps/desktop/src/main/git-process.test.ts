@@ -357,6 +357,7 @@ test("the runner reports a missing Git without starting a process, and looks aga
     ok: false,
     failure: "git-missing",
     exitCode: null,
+    stdout: "",
     stderr: "",
   });
   expect(fake.calls).toEqual([]);
@@ -384,6 +385,7 @@ test("a Git older than 2.15, or of unknown version, runs no command, and is chec
     ok: false,
     failure: "git-unsupported",
     exitCode: null,
+    stdout: "",
     stderr: "",
   });
   version = "not git\n";
@@ -440,9 +442,38 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       ok: false,
       failure,
       exitCode,
+      stdout: "",
       stderr: "fatal: not a git repository",
     });
   }
+});
+
+test("a command that exits non-zero keeps what it wrote on standard output", async () => {
+  // `git push --porcelain` writes the flag of every ref it tried, a rejected
+  // one included, and only then exits non-zero, so the Git tools read a
+  // rejection from that flag instead of from Git's advice hints, which the
+  // repository's configuration can turn off.
+  const fake = fakeExecFile(() => [
+    execError({ code: 1 }),
+    Buffer.from(
+      "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n",
+      "utf8",
+    ),
+    Buffer.from("error: failed to push some refs\n", "utf8"),
+  ]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+
+  expect(await runner.run("/repo", ["push"], LIMITS)).toEqual({
+    ok: false,
+    failure: "exit",
+    exitCode: 1,
+    stdout: "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n",
+    stderr: "error: failed to push some refs\n",
+  });
 });
 
 test("an aborted signal starts no process, and a throwing execFile is a spawn failure", async () => {
