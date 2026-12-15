@@ -859,34 +859,58 @@ test(
     git(repo, home, "add", "a.txt");
     const before = head(repo, home);
 
-    // The control, with the very environment the tools run Git in: Git takes
-    // an identity from outside the configuration and answers it, so a commit
-    // would land under an identity that the repository never configured.
-    // The `EMAIL` variable is one such source and is available on every
-    // machine; the machine's own user and host name is another, wherever the
-    // host name carries a domain, as it does on the Linux and macOS runners.
-    // `user.useConfigOnly=true`, which these tools pass to the check and to
-    // the commit, is what refuses both.
+    // What the tool does needs nothing of the machine; the two controls do,
+    // so each is asked of the machine first. No identity variable is added
+    // to make an identity work: `EMAIL` alone is one of the sources that
+    // `user.useConfigOnly=true` shuts off, and giving Git a name as well
+    // would stop testing what Git takes on its own.
     const machine = buildGitEnvironment(
       toolEnvironment(home),
       process.platform,
     );
     const outside = { ...machine, EMAIL: "guessed@example.invalid" };
-    expect(gitWith(repo, outside, "var", "GIT_AUTHOR_IDENT")).toContain(
-      "guessed@example.invalid",
-    );
-    expect(() =>
-      gitWith(
-        repo,
-        outside,
-        "-c",
-        "user.useConfigOnly=true",
-        "var",
-        "GIT_AUTHOR_IDENT",
-      ),
-    ).toThrow();
+    const answers = (
+      environment: Readonly<Record<string, string>>,
+    ): boolean => {
+      try {
+        gitWith(repo, environment, "var", "GIT_AUTHOR_IDENT");
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
-    // The tool refuses, and nothing was committed.
+    // The control of the option itself, with the very environment the tools
+    // run Git in: where Git builds an identity from outside the
+    // configuration, `user.useConfigOnly=true` refuses the same command.
+    if (answers(outside)) {
+      expect(gitWith(repo, outside, "var", "GIT_AUTHOR_IDENT")).toContain(
+        "guessed@example.invalid",
+      );
+      expect(() =>
+        gitWith(
+          repo,
+          outside,
+          "-c",
+          "user.useConfigOnly=true",
+          "var",
+          "GIT_AUTHOR_IDENT",
+        ),
+      ).toThrow();
+    } else {
+      // `EMAIL` gives Git an address but no name, and an empty Git home
+      // leaves it without one on some machines (the Ubuntu runner, whose
+      // account has no full name), so there is nothing here to control. The
+      // platform-independent proof that the option is passed is the unit
+      // test that holds it in the exact argument arrays of both checks and
+      // of the commit (`git-tools.test.ts`).
+      console.info(
+        `skipped: Git builds no identity from outside the configuration on ${process.platform} here, so the control of user.useConfigOnly=true has nothing to show`,
+      );
+    }
+
+    // The tool refuses, and nothing was committed. This holds on every
+    // machine, whatever Git could or could not have built.
     expect(
       await run(tools, "git_commit", repo, { message: "feat: x" }),
     ).toEqual({ ok: false, code: "git_failed", reason: "no_identity" });
@@ -895,17 +919,11 @@ test(
       "a.txt",
     );
 
-    // Where the machine can invent an identity with no variable at all, a
-    // plain commit in the tools' own environment does land under it, which
-    // is the hole that `user.useConfigOnly=true` closes. A machine whose
-    // host name carries no domain cannot, and there is nothing to show.
-    let invents = true;
-    try {
-      gitWith(repo, machine, "var", "GIT_AUTHOR_IDENT");
-    } catch {
-      invents = false;
-    }
-    if (invents) {
+    // The end-to-end control: where the machine can invent an identity with
+    // no variable at all, from its user and a host name that carries a
+    // domain, a plain commit in the tools' own environment does land under
+    // it, which is the hole that the option closes.
+    if (answers(machine)) {
       gitWith(
         repo,
         machine,
@@ -918,6 +936,10 @@ test(
       expect(head(repo, home)).not.toBe(before);
       expect(git(repo, home, "log", "-1", "--format=%ae").trim()).not.toBe(
         EMAIL,
+      );
+    } else {
+      console.info(
+        `skipped: Git invents no identity of its own on ${process.platform} here (a host name with no domain, or an account with no name), so there is no commit to show landing`,
       );
     }
     // The repository configures no identity through any of it.
