@@ -626,6 +626,8 @@ test("git_commit commits what is staged with the hooks off, never amends, never 
     "--literal-pathspecs",
     "-c",
     `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    "-c",
+    "user.useConfigOnly=true",
     "commit",
     "--no-verify",
     "--no-gpg-sign",
@@ -1256,4 +1258,37 @@ test("every Git tool refuses a folder whose repository Git finds above it", asyn
   top.read.answer("--show-cdup", ok("\n"));
   top.read.answer("status", ok(porcelain([])));
   expect(await call(top, "git_status")).toMatchObject({ ok: true });
+});
+
+test("git_commit forbids Git to invent an identity, in the check and in the commit itself", async () => {
+  // Without `user.useConfigOnly=true` Git invents `user@host` from the
+  // machine wherever the host name carries a domain, and `git var` answers
+  // that instead of failing, so a repository that configures no identity
+  // would be committed to under an identity that was never checked.
+  const harness = setup();
+  readyToCommit(harness);
+  expect(
+    await call(harness, "git_commit", { message: "feat: x" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    harness.read.calls
+      .filter((one) => one.args.includes("var"))
+      .map((one) => one.args),
+  ).toEqual([
+    ["-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT"],
+    ["-c", "user.useConfigOnly=true", "var", "GIT_COMMITTER_IDENT"],
+  ]);
+  const commit = harness.read.call("commit");
+  expect(commit.args.slice(0, commit.args.indexOf("commit"))).toEqual([
+    "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    "-c",
+    "user.useConfigOnly=true",
+  ]);
+  // Nothing of it sets an identity, here or anywhere else.
+  for (const one of harness.read.calls) {
+    expect(one.args.join(" ")).not.toContain("user.name=");
+    expect(one.args.join(" ")).not.toContain("user.email=");
+  }
 });

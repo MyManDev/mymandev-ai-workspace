@@ -113,6 +113,21 @@ function git(cwd: string, home: string, ...args: string[]): string {
   });
 }
 
+/** Runs Git by hand with a chosen environment, for a control. */
+function gitWith(
+  cwd: string,
+  environment: Readonly<Record<string, string>>,
+  ...args: string[]
+): string {
+  return execFileSync("git", args, {
+    cwd,
+    env: environment,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
 /** The Git tools built on the real `git`, with the test's empty Git home. */
 function toolsFor(home: string): ReadonlyMap<string, Tool> {
   const source = toolEnvironment(home);
@@ -828,5 +843,85 @@ test(
     // The control: Git does find the folder above, which is what the check
     // exists for.
     expect(git(inner, home, "rev-parse", "--show-cdup").trim()).toBe("../");
+  },
+);
+
+test(
+  "a commit is refused where Git could take an identity that the repository never configured",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    git(repo, home, "config", "--unset", "user.name");
+    git(repo, home, "config", "--unset", "user.email");
+    await writeFile(path.join(repo, "a.txt"), "a\n");
+    git(repo, home, "add", "a.txt");
+    const before = head(repo, home);
+
+    // The control, with the very environment the tools run Git in: Git takes
+    // an identity from outside the configuration and answers it, so a commit
+    // would land under an identity that the repository never configured.
+    // The `EMAIL` variable is one such source and is available on every
+    // machine; the machine's own user and host name is another, wherever the
+    // host name carries a domain, as it does on the Linux and macOS runners.
+    // `user.useConfigOnly=true`, which these tools pass to the check and to
+    // the commit, is what refuses both.
+    const machine = buildGitEnvironment(
+      toolEnvironment(home),
+      process.platform,
+    );
+    const outside = { ...machine, EMAIL: "guessed@example.invalid" };
+    expect(gitWith(repo, outside, "var", "GIT_AUTHOR_IDENT")).toContain(
+      "guessed@example.invalid",
+    );
+    expect(() =>
+      gitWith(
+        repo,
+        outside,
+        "-c",
+        "user.useConfigOnly=true",
+        "var",
+        "GIT_AUTHOR_IDENT",
+      ),
+    ).toThrow();
+
+    // The tool refuses, and nothing was committed.
+    expect(
+      await run(tools, "git_commit", repo, { message: "feat: x" }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "no_identity" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe(
+      "a.txt",
+    );
+
+    // Where the machine can invent an identity with no variable at all, a
+    // plain commit in the tools' own environment does land under it, which
+    // is the hole that `user.useConfigOnly=true` closes. A machine whose
+    // host name carries no domain cannot, and there is nothing to show.
+    let invents = true;
+    try {
+      gitWith(repo, machine, "var", "GIT_AUTHOR_IDENT");
+    } catch {
+      invents = false;
+    }
+    if (invents) {
+      gitWith(
+        repo,
+        machine,
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "-m",
+        "chore: invented",
+      );
+      expect(head(repo, home)).not.toBe(before);
+      expect(git(repo, home, "log", "-1", "--format=%ae").trim()).not.toBe(
+        EMAIL,
+      );
+    }
+    // The repository configures no identity through any of it.
+    expect(() => git(repo, home, "config", "--get", "user.email")).toThrow();
+    expect(() => git(repo, home, "config", "--get", "author.email")).toThrow();
   },
 );

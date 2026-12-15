@@ -17,10 +17,14 @@
 //   user and host name. The identity that is checked is the one Git would
 //   really use, which it writes with `git var GIT_AUTHOR_IDENT` and
 //   `GIT_COMMITTER_IDENT`: those read `author.*` and `committer.*` as well
-//   as `user.*`, and they fail rather than answer an identity that Git
-//   guessed from the machine, so neither a repository that configures only
-//   `author.*` is refused for nothing nor one that configures it commits
-//   under an identity that was never checked.
+//   as `user.*`, so neither a repository that configures only `author.*` is
+//   refused for nothing nor one that configures it commits under an identity
+//   that was never checked. Both of those commands, and the commit itself,
+//   are passed `user.useConfigOnly=true` (`CONFIGURED_IDENTITY_ONLY`):
+//   without it Git invents `user@host` from the machine wherever the host
+//   name carries a domain, which `git var` then answers instead of failing,
+//   and the commit would land under an identity that the repository never
+//   configured.
 // - Hooks are off, because a hook runs code, which would need
 //   `terminal.execute`. Both switches are used, and they are not equivalent:
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
@@ -627,8 +631,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * under, and a refusal otherwise. Both idents are asked for, because Git
    * takes the author from `author.*` or `user.*` and the committer from
    * `committer.*` or `user.*`, and a commit needs both; `git var` answers
-   * the one Git would really write and fails instead of answering one it
-   * guessed from the machine's user and host name. Neither identity is
+   * the one Git would really write, and with `user.useConfigOnly=true` it
+   * fails instead of answering one it invented from the machine's user and
+   * host name or took from the `EMAIL` variable. Neither identity is
    * answered to the agent or recorded: only whether Git has one.
    */
   async function identityIsSet(
@@ -638,7 +643,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     for (const ident of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
       const outcome = await git(
         cwd,
-        ["var", ident],
+        [...CONFIGURED_IDENTITY_ONLY, "var", ident],
         GIT_TOOL_GIT_LIMITS.query,
         context,
       );
@@ -893,6 +898,22 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
 
   // ---------------------------------------------------------------- commit
 
+  /**
+   * The option that forbids Git to invent an identity: without it Git takes
+   * `user@host` from the machine, and the `EMAIL` variable, when the
+   * configuration sets none, and `git var` then answers that invented
+   * identity rather than failing, wherever the host name carries a domain. It
+   * is passed to the check and to the commit itself, so that a repository
+   * without an identity is refused on every machine (Project Manager decision
+   * of 2026-12-07: a commit uses the person's own Git identity in that
+   * repository). It forbids nothing that the configuration sets, `author.*`
+   * and `committer.*` included.
+   */
+  const CONFIGURED_IDENTITY_ONLY = Object.freeze([
+    "-c",
+    "user.useConfigOnly=true",
+  ]);
+
   /** The options that turn every hook off for one command. */
   function hooksOff(root: string): readonly string[] {
     return [
@@ -1013,6 +1034,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       [
         "--literal-pathspecs",
         ...hooksOff(root),
+        ...CONFIGURED_IDENTITY_ONLY,
         ...overrides.args,
         "commit",
         // `--no-verify` alone leaves `prepare-commit-msg` and `post-commit`
