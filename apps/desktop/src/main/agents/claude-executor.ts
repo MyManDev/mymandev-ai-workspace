@@ -442,7 +442,7 @@ const WRITE_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
 const COMMIT_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
   tool(
     GIT_TOOL_NAMES.commit,
-    "Commits with the person's own Git identity in this repository. Nothing is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists. Answers { commit, branch, paths }.",
+    "Commits with the person's own Git identity in this repository. Nothing is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists and that Git already tracks. A path that Git does not track yet is refused (not_tracked), because nothing is staged: a file you created has to be staged by the person. Answers { commit, branch, paths }.",
     {
       message: field(
         "string",
@@ -450,7 +450,7 @@ const COMMIT_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
       ),
       paths: field(
         "array",
-        "The paths to commit, at most 64, each a change that git_status lists; without them exactly what is staged is committed.",
+        "The paths to commit, at most 64, each a change that git_status lists and that Git already tracks; without them exactly what is staged is committed.",
         Object.freeze({ type: "string" }),
       ),
     },
@@ -576,11 +576,11 @@ export function claudeSystemPrompt(
     "Your final answer is posted to the project's chat as your message, as plain text that may use Markdown. Keep it under 12,000 characters.",
     names.length === 0
       ? "You have no tools for this request: you cannot read or change the project's repository, run commands, or reach the network."
-      : `Your tools for this request are ${names.join(", ")}, and nothing else: you work on the project's repository only through them, and you cannot run commands or reach the network. Every call is checked again when you make it, and the person may take a permission away between requests, so a tool can answer as refused or go away.`,
+      : `Your tools for this request are ${names.join(", ")}, and nothing else: you work on the project's repository only through them, and you cannot run commands${has(GIT_TOOL_NAMES.push) ? ", and the network is reached only through git_push" : " or reach the network"}. Every call is checked again when you make it, and the person may take a permission away between requests, so a tool can answer as refused or go away.`,
     ...(names.length === 0
       ? []
       : [
-          "Paths are relative to the repository's top-level folder, in POSIX form, with '.' for the folder itself. Hidden names, the .git folder, and the files that commonly hold a credential are refused.",
+          "Paths are relative to the repository's top-level folder, in POSIX form, with '.' for the folder itself. The .git folder and the files that commonly hold a credential are refused.",
         ]),
     ...(has(WRITE_TOOL_NAMES.writeFile)
       ? [
@@ -589,7 +589,7 @@ export function claudeSystemPrompt(
       : []),
     ...(has(GIT_TOOL_NAMES.commit)
       ? [
-          "A commit is made with the person's own Git identity and stages nothing: commit the paths you changed by naming them, or what is already staged.",
+          "A commit is made with the person's own Git identity and stages nothing: commit the paths you changed by naming them, or what is already staged; a path that Git does not track yet is refused, so a file you created has to be staged by the person. Never put a co-author, a generated-by note, or any other mention of an AI in a commit message.",
         ]
       : []),
     ...(has(GIT_TOOL_NAMES.push)
@@ -1045,7 +1045,11 @@ export function createClaudeExecutor(
       // run whose context holds no repository asks nothing. The checks
       // before a call are unchanged: the dispatcher checks the tool's own
       // capability again when the tool is called, and the records of the
-      // calls are its own.
+      // calls are its own. It holds for the three capabilities above and
+      // not for `repo.read`: the four tools of `repo.read` stay declared
+      // for the rest of a run whose recheck of it denied the capability,
+      // because the history holds their calls, while the dispatcher refuses
+      // every one of those calls on its own check (the recheck above).
       if (repository.included) {
         offered = offeredTools(execution, repository.repositoryId);
       }
