@@ -1,7 +1,9 @@
 // Runs the system `git` for repository inspection (ADR 0016): through
 // `execFile`, never a shell, with a fixed executable path, a minimal
-// environment, a timeout, and an output limit. Only read-only commands are
-// run; git-inspector.ts chooses them.
+// environment, a timeout, and an output limit. git-inspector.ts chooses the
+// read-only commands of the inspection; the Git tools of an agent's run
+// (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
+// and run with the same protections.
 import path, { type PlatformPath } from "node:path";
 
 /**
@@ -92,6 +94,52 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
 ]);
 
 /**
+ * The options in front of a command that must reach a remote: the push of
+ * the Git tools (#36, Project Manager decision of 2026-12-07: a push goes to
+ * the branch's upstream with the person's existing Git credentials). A push
+ * is the one command that needs a transport, so the protocol settings of
+ * `GIT_GLOBAL_ARGS`, which allow none, are replaced by the policy `user`,
+ * which allows the transports a person may use, with `ext` still refused: an
+ * `ext::` URL names a command for Git to run, which would be
+ * `terminal.execute` under another name. The file system monitor stays off.
+ * `buildGitPushEnvironment` must be used with these, because
+ * `GIT_ALLOW_PROTOCOL` overrides every protocol setting of the
+ * configuration.
+ *
+ * What a push trusts, exactly: the configuration of that repository. With a
+ * transport allowed, the programs that Git starts for a push are the ones
+ * that repository's own configuration names, not the person's by any other
+ * definition: `core.sshCommand` and `remote.<remote>.sshCommand` name the
+ * transport program, `core.askpass` and `credential.helper` name the
+ * programs that answer for a credential, and `remote.<remote>.pushurl` and
+ * `url.<base>.pushInsteadOf` move the destination. A repository that was
+ * cloned with such a configuration, or that a person set up that way, is
+ * taken as it stands. An agent cannot write `.git/config` (`.git` is
+ * refused for reading and for writing at every depth), so none of this is
+ * reachable by an agent today; it is what the push trusts, and the read
+ * commands trust none of it, because they allow no transport at all.
+ *
+ * PENDING DECISION (Project Manager, raised by the security review of the
+ * Git tools): whether to refuse a push when the repository-local scope sets
+ * `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
+ * `credential.helper`, `remote.<remote>.pushurl`, or any
+ * `url.*.pushInsteadOf`. The cost is that a per-repository deploy key, a
+ * common and legitimate setup, would be refused with them. Nothing of the
+ * behaviour is changed until that is decided.
+ */
+export const GIT_PUSH_GLOBAL_ARGS = Object.freeze([
+  "--no-pager",
+  "-c",
+  "core.fsmonitor=",
+  "-c",
+  "core.useBuiltinFSMonitor=false",
+  "-c",
+  "protocol.allow=user",
+  "-c",
+  "protocol.ext.allow=never",
+]);
+
+/**
  * The oldest Git that the inspection runs: `GIT_OPTIONAL_LOCKS`, which keeps
  * `git status` from writing the index, exists since Git 2.15.
  */
@@ -169,6 +217,27 @@ export function buildGitEnvironment(
     }
   }
   return Object.freeze({ ...environment, ...FIXED_GIT_VARIABLES });
+}
+
+/**
+ * The environment of a command that must reach a remote: the environment of
+ * every other command without `GIT_ALLOW_PROTOCOL`. That variable, set to
+ * anything, behaves as if `protocol.allow` were `never` and only the
+ * protocols it lists were allowed, and it overrides every protocol setting of
+ * the configuration, so a push with it set to the empty string can reach no
+ * remote at all. Left out, the protocol policy of `GIT_PUSH_GLOBAL_ARGS`
+ * decides. Everything else is kept, `GIT_TERMINAL_PROMPT=0` among it, so Git
+ * never asks for a credential at a terminal.
+ */
+export function buildGitPushEnvironment(
+  source: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+): Readonly<Record<string, string>> {
+  const environment: Record<string, string> = {
+    ...buildGitEnvironment(source, platform),
+  };
+  delete environment["GIT_ALLOW_PROTOCOL"];
+  return Object.freeze(environment);
 }
 
 /**
@@ -286,6 +355,15 @@ export type GitOutcome =
       readonly ok: false;
       readonly failure: GitFailure;
       readonly exitCode: number | null;
+      /**
+       * What the command wrote before it failed, empty when it wrote
+       * nothing or never started. A command that exits non-zero can still
+       * have written its machine-readable output: `git push --porcelain`
+       * writes the flag of every ref it tried, the `!` of a rejected one
+       * among them, and only then exits non-zero. Read to recognize a
+       * refusal; never sent to the renderer.
+       */
+      readonly stdout: string;
       /** Read by the inspector to recognize a refusal; never sent to the renderer. */
       readonly stderr: string;
     };
@@ -308,6 +386,12 @@ export interface GitRunnerOptions {
   readonly environment: Readonly<Record<string, string>>;
   /** The absolute path of Git, or undefined when there is none. */
   readonly locateGit: () => Promise<string | undefined>;
+  /**
+   * The options in front of every command of this runner,
+   * `GIT_GLOBAL_ARGS` by default. A runner for a push is built with
+   * `GIT_PUSH_GLOBAL_ARGS` and `buildGitPushEnvironment`.
+   */
+  readonly globalArgs?: readonly string[];
 }
 
 const decoder = new TextDecoder("utf-8");
@@ -343,13 +427,15 @@ type LocatedGit =
   | { readonly ok: false; readonly outcome: GitFailureOutcome };
 
 /**
- * Runs Git commands. Every command gets `GIT_GLOBAL_ARGS` first, runs
+ * Runs Git commands. Every command gets the runner's global options
+ * (`GIT_GLOBAL_ARGS` by default) first, runs
  * without a shell and without a console window, and is killed after its
  * timeout or when its output exceeds the limit. Output is decoded as UTF-8.
  * Before the first command, `git version` must report `MIN_GIT_VERSION` or
  * later; `git version` reads no repository.
  */
 export function createGitRunner(options: GitRunnerOptions): GitRunner {
+  const globalArgs = options.globalArgs ?? GIT_GLOBAL_ARGS;
   let located: Promise<LocatedGit> | undefined;
 
   const locate = (cwd: string, signal?: AbortSignal): Promise<LocatedGit> => {
@@ -401,7 +487,7 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
       try {
         options.execFile(
           git,
-          [...GIT_GLOBAL_ARGS, ...args],
+          [...globalArgs, ...args],
           {
             cwd,
             env: options.environment,
@@ -426,6 +512,7 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
                 failure === "exit" && typeof error.code === "number"
                   ? error.code
                   : null,
+              stdout: decode(stdout),
               stderr: decode(stderr),
             });
           },
@@ -441,5 +528,5 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
 }
 
 function failed(failure: GitFailure): GitFailureOutcome {
-  return { ok: false, failure, exitCode: null, stderr: "" };
+  return { ok: false, failure, exitCode: null, stdout: "", stderr: "" };
 }

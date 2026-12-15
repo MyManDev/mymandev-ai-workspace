@@ -27,8 +27,10 @@ export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
  * A value may be added under the same format version; a reader accepts a
  * value that it does not know: the refusals of the write tools
  * (`path_denied`, `not_empty`, `exists`, `write_failed`,
- * `content_too_large`, #36, second slice) were added this way, and the
- * lines written before them stay readable.
+ * `content_too_large`, #36, second slice) and of the Git tools
+ * (`git_failed`) were added this way, and the lines written before them stay
+ * readable. For a Git tool the record holds the result only, never the
+ * reason of `GIT_TOOL_REFUSALS` that the answer carries.
  *
  * `record_refused` is the one result that is not the code of an answer: the
  * call was refused (`record_failed`) because the record of the action it was
@@ -52,6 +54,7 @@ export const TOOL_CALL_RECORD_RESULTS = Object.freeze([
   "read_failed",
   "write_failed",
   "content_too_large",
+  "git_failed",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",

@@ -9,8 +9,10 @@ import path from "node:path";
 import { createGitInspector } from "./git-inspector.ts";
 import {
   buildGitEnvironment,
+  buildGitPushEnvironment,
   createGitRunner,
   findGitExecutable,
+  GIT_PUSH_GLOBAL_ARGS,
   type GitRunner,
 } from "./git-process.ts";
 import {
@@ -54,6 +56,24 @@ export function createSystemGitRunner(
   return createGitRunner({
     execFile,
     environment: buildGitEnvironment(environment, process.platform),
+    locateGit: () =>
+      findGitExecutable(environment, process.platform, path, isExecutableFile),
+  });
+}
+
+/**
+ * The Git runner of a push (#36): the same `git` and the same minimal
+ * environment, with the one difference a push needs, a transport
+ * (`GIT_PUSH_GLOBAL_ARGS` and `buildGitPushEnvironment`). Only the push tool
+ * uses it.
+ */
+export function createSystemGitPushRunner(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): GitRunner {
+  return createGitRunner({
+    execFile,
+    environment: buildGitPushEnvironment(environment, process.platform),
+    globalArgs: GIT_PUSH_GLOBAL_ARGS,
     locateGit: () =>
       findGitExecutable(environment, process.platform, path, isExecutableFile),
   });

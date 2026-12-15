@@ -4,10 +4,12 @@ import {
   absolutePathEntries,
   BLOCKED_PROTOCOLS,
   buildGitEnvironment,
+  buildGitPushEnvironment,
   createGitRunner,
   findGitExecutable,
   FIXED_GIT_VARIABLES,
   GIT_GLOBAL_ARGS,
+  GIT_PUSH_GLOBAL_ARGS,
   isSupportedGitVersion,
   parseGitVersion,
   readVariable,
@@ -175,6 +177,52 @@ test("every command turns off the file system monitors and every transport by na
   expect(Object.isFrozen(GIT_GLOBAL_ARGS)).toBe(true);
 });
 
+test("a push allows the transports a person may use, with ext still refused, and nothing else differs", () => {
+  const settings = GIT_PUSH_GLOBAL_ARGS.filter(
+    (arg, index) => GIT_PUSH_GLOBAL_ARGS[index - 1] === "-c",
+  );
+  expect(GIT_PUSH_GLOBAL_ARGS[0]).toBe("--no-pager");
+  expect(GIT_PUSH_GLOBAL_ARGS.length).toBe(1 + settings.length * 2);
+  expect(settings).toEqual([
+    "core.fsmonitor=",
+    "core.useBuiltinFSMonitor=false",
+    // An `ext::` URL names a command for Git to run, which would be
+    // `terminal.execute` under another name.
+    "protocol.allow=user",
+    "protocol.ext.allow=never",
+  ]);
+  expect(Object.isFrozen(GIT_PUSH_GLOBAL_ARGS)).toBe(true);
+
+  // The environment of a push is the environment of every other command
+  // without `GIT_ALLOW_PROTOCOL`, which would override every protocol
+  // setting of the configuration and allow nothing.
+  const source = { PATH: "/usr/bin", HOME: "/home/one" };
+  const read = buildGitEnvironment(source, "linux");
+  const push = buildGitPushEnvironment(source, "linux");
+  expect(read["GIT_ALLOW_PROTOCOL"]).toBe("");
+  expect(Object.hasOwn(push, "GIT_ALLOW_PROTOCOL")).toBe(false);
+  expect(push).toEqual(
+    Object.fromEntries(
+      Object.entries(read).filter(([name]) => name !== "GIT_ALLOW_PROTOCOL"),
+    ),
+  );
+  // Git still never asks for a credential at a terminal.
+  expect(push["GIT_TERMINAL_PROMPT"]).toBe("0");
+  expect(Object.isFrozen(push)).toBe(true);
+});
+
+test("a runner runs the global options it was built with", async () => {
+  const fake = fakeExecFile(() => [null, "", ""]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    globalArgs: GIT_PUSH_GLOBAL_ARGS,
+    locateGit: () => Promise.resolve("/usr/bin/git"),
+  });
+  await runner.run("/repo", ["push"], LIMITS);
+  expect(fake.commands()[0]?.args).toEqual([...GIT_PUSH_GLOBAL_ARGS, "push"]);
+});
+
 interface ExecCall {
   readonly file: string;
   readonly args: readonly string[];
@@ -309,6 +357,7 @@ test("the runner reports a missing Git without starting a process, and looks aga
     ok: false,
     failure: "git-missing",
     exitCode: null,
+    stdout: "",
     stderr: "",
   });
   expect(fake.calls).toEqual([]);
@@ -336,6 +385,7 @@ test("a Git older than 2.15, or of unknown version, runs no command, and is chec
     ok: false,
     failure: "git-unsupported",
     exitCode: null,
+    stdout: "",
     stderr: "",
   });
   version = "not git\n";
@@ -392,9 +442,38 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       ok: false,
       failure,
       exitCode,
+      stdout: "",
       stderr: "fatal: not a git repository",
     });
   }
+});
+
+test("a command that exits non-zero keeps what it wrote on standard output", async () => {
+  // `git push --porcelain` writes the flag of every ref it tried, a rejected
+  // one included, and only then exits non-zero, so the Git tools read a
+  // rejection from that flag instead of from Git's advice hints, which the
+  // repository's configuration can turn off.
+  const fake = fakeExecFile(() => [
+    execError({ code: 1 }),
+    Buffer.from(
+      "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n",
+      "utf8",
+    ),
+    Buffer.from("error: failed to push some refs\n", "utf8"),
+  ]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+
+  expect(await runner.run("/repo", ["push"], LIMITS)).toEqual({
+    ok: false,
+    failure: "exit",
+    exitCode: 1,
+    stdout: "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n",
+    stderr: "error: failed to push some refs\n",
+  });
 });
 
 test("an aborted signal starts no process, and a throwing execFile is a spawn failure", async () => {

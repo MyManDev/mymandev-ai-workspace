@@ -104,6 +104,7 @@ import type {
   RepositoryFolderFailure,
   RepositoryFolderResolution,
 } from "../repository-links/service.ts";
+import type { GitToolRefusal } from "./git-refusals.ts";
 import {
   parseRepositoryPath,
   type RepositoryPathRefusal,
@@ -154,7 +155,10 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   deleted, or moved.
  * - `content_too_large`: the content to write is longer than
  *   `WRITE_TOOL_LIMITS.maxContentBytes`.
- * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`.
+ * - `git_failed`: a Git tool refused (`reason`: one of `GIT_TOOL_REFUSALS`).
+ *   Git's own text is never passed on.
+ * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`, or
+ *   a tool's own bound on what one answer may hold.
  * - `answer_has_path`: the answer holds the repository's folder (default
  *   until the Project Manager decides: also when the folder is in a file's
  *   content).
@@ -178,6 +182,7 @@ export const TOOL_CALL_REFUSALS = Object.freeze([
   "read_failed",
   "write_failed",
   "content_too_large",
+  "git_failed",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",
@@ -187,7 +192,12 @@ export type ToolCallRefusal = (typeof TOOL_CALL_REFUSALS)[number];
 
 const RECORD_RESULTS: ReadonlySet<string> = new Set(TOOL_CALL_RECORD_RESULTS);
 
-/** The refusals that a tool itself may answer. */
+/**
+ * The refusals that a tool itself may answer. A tool may answer
+ * `answer_too_large` for its own bound, which a Git tool uses when Git wrote
+ * more output than the tool takes and the command was killed, so that there
+ * is nothing left to shorten.
+ */
 export type ToolRunRefusal = Extract<
   ToolCallRefusal,
   | "aborted"
@@ -202,6 +212,8 @@ export type ToolRunRefusal = Extract<
   | "read_failed"
   | "write_failed"
   | "content_too_large"
+  | "git_failed"
+  | "answer_too_large"
 >;
 
 const TOOL_RUN_REFUSALS: ReadonlySet<string> = new Set<ToolRunRefusal>([
@@ -217,6 +229,8 @@ const TOOL_RUN_REFUSALS: ReadonlySet<string> = new Set<ToolRunRefusal>([
   "read_failed",
   "write_failed",
   "content_too_large",
+  "git_failed",
+  "answer_too_large",
 ]);
 
 /** What a call answers. */
@@ -228,7 +242,8 @@ export type ToolCallAnswer =
       readonly reason?:
         | EnforcementDenialReason
         | RepositoryFolderFailure
-        | RepositoryPathRefusal;
+        | RepositoryPathRefusal
+        | GitToolRefusal;
     };
 
 /** What a tool's run answers: JSON data, or a refusal of its own. */
@@ -237,7 +252,7 @@ export type ToolRunOutcome =
   | {
       readonly ok: false;
       readonly code: ToolRunRefusal;
-      readonly reason?: RepositoryPathRefusal;
+      readonly reason?: RepositoryPathRefusal | GitToolRefusal;
     };
 
 /** What a tool's run gets. */
@@ -506,7 +521,10 @@ export interface ToolDispatcher {
 function refuse(
   code: ToolCallRefusal,
   reason?:
-    EnforcementDenialReason | RepositoryFolderFailure | RepositoryPathRefusal,
+    | EnforcementDenialReason
+    | RepositoryFolderFailure
+    | RepositoryPathRefusal
+    | GitToolRefusal,
 ): ToolCallAnswer {
   return Object.freeze(
     reason === undefined ? { ok: false, code } : { ok: false, code, reason },

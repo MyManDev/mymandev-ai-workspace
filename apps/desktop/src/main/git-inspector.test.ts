@@ -32,6 +32,7 @@ const exit = (exitCode: number, stderr = ""): GitOutcome => ({
   ok: false,
   failure: "exit",
   exitCode,
+  stdout: "",
   stderr,
 });
 const failure = (
@@ -42,7 +43,13 @@ const failure = (
     | "too-large"
     | "aborted"
     | "spawn",
-): GitOutcome => ({ ok: false, failure: kind, exitCode: null, stderr: "" });
+): GitOutcome => ({
+  ok: false,
+  failure: kind,
+  exitCode: null,
+  stdout: "",
+  stderr: "",
+});
 
 /** A runner that answers by the Git subcommand after the -c options. */
 function fakeRunner(answers: Record<string, GitOutcome | GitOutcome[]>) {
