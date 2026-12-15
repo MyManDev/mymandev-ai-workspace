@@ -57,6 +57,16 @@ export type RunActionCheck =
     }
   | { readonly allowed: false; readonly reason: EnforcementDenialReason };
 
+/**
+ * The decision of one offering, as `RunExecution.offer` answers it: the same
+ * decision as a check's, with nothing held and nothing recorded, so there is
+ * no `end`. Its allowed request says what was decided, never what may be
+ * acted on: the action's own `check` is what allows it.
+ */
+export type RunActionOffer =
+  | { readonly allowed: true; readonly request: PermissionRequest }
+  | { readonly allowed: false; readonly reason: EnforcementDenialReason };
+
 /** What an executor gets for one run. Every value is frozen. */
 export interface RunExecution {
   /**
@@ -91,6 +101,19 @@ export interface RunExecution {
    * denies with `check_failed`. Never throws.
    */
   readonly check: (request: unknown) => RunActionCheck;
+  /**
+   * Decides one request of the run's agent with the enforcement point
+   * without acting on it: whether the capability is granted at all, which a
+   * provider adapter asks to decide which tools to offer a model (#36,
+   * Project Manager decision of 2026-12-15). It decides exactly as `check`
+   * does, from the same inputs, but nothing is held, so there is no `end`,
+   * and nothing is recorded, because nothing was tried. Never call it
+   * before an action or a process start, and never act on the request it
+   * answers: the action's own `check` is what allows it. Every offering
+   * after the abort, and every one without an enforcement point, denies
+   * with `check_failed`. Never throws.
+   */
+  readonly offer: (request: unknown) => RunActionOffer;
 }
 
 /**

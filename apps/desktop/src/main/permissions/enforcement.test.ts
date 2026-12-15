@@ -418,6 +418,109 @@ test("recheck decides like check and records its denials, but never records a sh
   ]);
 });
 
+test("an offering decides like a check and records nothing: no denial and no shell start", () => {
+  const harness = setup({ records: [grant("repo.write")] });
+  const decision = harness.enforcement.offer(RUN, request("repo.write"));
+  expect(decision).toEqual({
+    allowed: true,
+    request: {
+      agentId: AGENT_ID,
+      capability: "repo.write",
+      repositoryId: REPOSITORY_ID,
+    },
+  });
+  expect(Object.isFrozen(decision)).toBe(true);
+  expect(harness.records).toEqual([]);
+  expect(harness.calls.clock).toBe(1);
+  expect(harness.calls.store).toBe(1);
+
+  // Each denial that a check records is decided the same way here and
+  // recorded not at all (Project Manager decision of 2026-12-15): a probe of
+  // what to offer leaves no line that an attempted action's own denial
+  // could be confused with.
+  const cases: [() => void, EnforcementDenialReason][] = [
+    [() => (harness.state.records = []), "no_grant"],
+    [() => (harness.state.usable = false), "store_unusable"],
+    [
+      () => {
+        harness.state.usable = true;
+        harness.state.records = [grant("repo.write")];
+        harness.state.session = signedIn({ signInExpiresAt: iso(NOW) });
+      },
+      "sign_in_invalid",
+    ],
+    [
+      () => {
+        harness.state.session = signedIn();
+        harness.state.device = OTHER_DEVICE_ID;
+      },
+      "not_this_device",
+    ],
+    [
+      () => {
+        harness.state.device = DEVICE_ID;
+        harness.state.clock = () => new Date(Number.NaN);
+      },
+      "clock_invalid",
+    ],
+  ];
+  for (const [change, reason] of cases) {
+    change();
+    expect(harness.enforcement.offer(RUN, request("repo.write"))).toEqual({
+      allowed: false,
+      reason,
+    });
+    expect(harness.records).toEqual([]);
+  }
+  harness.state.clock = null;
+
+  // The malformed inputs of a check deny here as well, and leave no line.
+  expect(harness.enforcement.offer(RUN, { capability: PATH })).toEqual({
+    allowed: false,
+    reason: "request_invalid",
+  });
+  expect(
+    harness.enforcement.offer(run({ repositoryId: null }), {
+      agentId: AGENT_ID,
+      capability: "repo.write",
+      repositoryId: REPOSITORY_ID,
+    }),
+  ).toEqual({ allowed: false, reason: "no_scope" });
+  expect(harness.records).toEqual([]);
+
+  // An allowed terminal.execute records no shell start either, so an
+  // offering is never denied with record_failed.
+  const shell = setup({ records: [grant("terminal.execute")] });
+  shell.state.recorderThrows = true;
+  expect(
+    shell.enforcement.offer(RUN, request("terminal.execute")).allowed,
+  ).toBe(true);
+  shell.state.recorderThrows = false;
+  expect(shell.records).toEqual([]);
+});
+
+test("a denied call still records its denial, where the offering of the same request records none", () => {
+  for (const capability of ["repo.write", "git.commit", "git.push"] as const) {
+    const harness = setup();
+    // The offering of a capability that no grant gives: decided, not
+    // recorded.
+    expect(harness.enforcement.offer(RUN, request(capability))).toEqual({
+      allowed: false,
+      reason: "no_grant",
+    });
+    expect(harness.records, capability).toEqual([]);
+    // The call that the tool makes anyway is the action's own check, and it
+    // records exactly the line it recorded before the offering existed.
+    expect(harness.enforcement.check(RUN, request(capability))).toEqual({
+      allowed: false,
+      reason: "no_grant",
+    });
+    expect(harness.records, capability).toEqual([
+      denial("no_grant", capability),
+    ]);
+  }
+});
+
 test("denies a malformed run, without its IDs in the record", () => {
   const harness = setup({ records: [grant("repo.read")] });
   const malformed: unknown[] = [

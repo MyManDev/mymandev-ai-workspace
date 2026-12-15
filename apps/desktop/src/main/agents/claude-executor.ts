@@ -27,11 +27,12 @@
 //    goes on. When the context holds the list, Claude gets the tools of
 //    `repo.read` (the two read tools of #360, `git_status`, and
 //    `git_diff`), and, for each of `repo.write`, `git.commit`, and
-//    `git.push` that a check of that capability allows for this request,
-//    the tools of that capability as well (the Project Manager's decision
-//    of 2026-12-15 on #36: a tool is offered only while its capability is
-//    granted, so the prompt says what is true and no turn is spent on a
-//    tool that may not be used). The system prompt of a request names the
+//    `git.push` that the enforcement point's offering allows for this
+//    request, the tools of that capability as well (the Project Manager's
+//    decision of 2026-12-15 on #36: a tool is offered only while its
+//    capability is granted, so the prompt says what is true and no turn is
+//    spent on a tool that may not be used; an offering decides as a check
+//    decides and records nothing). The system prompt of a request names the
 //    tools of that request and the rules of the tools it holds
 //    (`claudeSystemPrompt`). Every tool call goes through the tool
 //    dispatcher, which checks the tool's own capability again and records
@@ -483,14 +484,18 @@ type OfferedCapability = (typeof OFFERED_BY_CAPABILITY)[number][0];
 
 /**
  * Whether the run's agent holds `capability` on the run's repository now,
- * asked of the enforcement point through the run's own `check`, the same
- * check that a tool call and `recheckRepositoryRead` ask. Nothing acts on
- * the allowed action, which only says what to offer, so it ends at once. It
- * never throws: a denial, a check that throws or answers no decision, and
- * an allowed decision for another capability or repository all answer
- * false. The enforcement point records a denial, as it records every
- * denial, so the caller asks once per capability per request and only for
- * a run whose context holds a repository (`offeredTools`).
+ * asked of the enforcement point through the run's own `offer`, which
+ * decides exactly as the `check` of a tool call and `recheckRepositoryRead`
+ * decides and records nothing, because nothing is tried here: an offering is
+ * a probe of what to put in the request, and a `denied` record of it could
+ * not be told from the record of an attempted write, commit, or push
+ * (Project Manager decision of 2026-12-15 on #36, #37). Nothing is held, so
+ * there is nothing to end, and nothing acts on the answered request: a tool
+ * call is allowed by its own check alone. It never throws: a denial, an
+ * offering that throws or answers no decision, and an allowed decision for
+ * another capability or repository all answer false. The caller asks once
+ * per capability per request and only for a run whose context holds a
+ * repository (`offeredTools`).
  */
 function holdsCapability(
   execution: RunExecution,
@@ -503,7 +508,7 @@ function holdsCapability(
     if (run.repositoryId === null || run.repositoryId !== repositoryId) {
       return false;
     }
-    decision = execution.check({
+    decision = execution.offer({
       agentId: run.agentId,
       capability,
       repositoryId: run.repositoryId,
@@ -518,12 +523,7 @@ function holdsCapability(
   } catch {
     return false;
   }
-  try {
-    decision.end();
-  } catch {
-    // The supervisor's `end` never throws; the answer stands either way.
-  }
-  // Act only on the request that was checked, and only when it is this
+  // Read only the request that was decided, and only when it is this
   // capability on the run's repository.
   const checked = decision.request;
   return (
@@ -538,10 +538,10 @@ function holdsCapability(
 /**
  * The tools of one request (the Project Manager's decision of 2026-12-15 on
  * #36): the tools of `repo.read`, which go with the file list, and the tools
- * of each further capability that a check allows for this request. Each
- * capability is asked on its own, so a denial of one leaves the tools of
- * the others offered, and asked exactly once, so that one request records
- * at most one denial of each.
+ * of each further capability that the offering allows for this request.
+ * Each capability is asked on its own, so a denial of one leaves the tools
+ * of the others offered, and asked exactly once per request. An offering
+ * records nothing (`holdsCapability`), so asking leaves no line behind.
  */
 function offeredTools(
   execution: RunExecution,
@@ -1041,11 +1041,14 @@ export function createClaudeExecutor(
       // needs is granted, so that the model is told what is true of this
       // request and spends no turn on a tool that it may not use. Each of
       // `repo.write`, `git.commit`, and `git.push` is asked once for the
-      // request, so one request records at most one denial of each, and a
-      // run whose context holds no repository asks nothing. The checks
+      // request, through the enforcement point's offering, which decides as
+      // a check decides and records nothing, so that a probe of what to
+      // offer leaves no `denied` line of its own (decision of 2026-12-15);
+      // a run whose context holds no repository asks nothing. The checks
       // before a call are unchanged: the dispatcher checks the tool's own
-      // capability again when the tool is called, and the records of the
-      // calls are its own. It holds for the three capabilities above and
+      // capability again when the tool is called, that denial is recorded
+      // as it always was, and the records of the calls are its own. It
+      // holds for the three capabilities above and
       // not for `repo.read`: the four tools of `repo.read` stay declared
       // for the rest of a run whose recheck of it denied the capability,
       // because the history holds their calls, while the dispatcher refuses

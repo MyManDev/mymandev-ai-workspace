@@ -56,6 +56,7 @@ import type { RunContext, RunContextResult } from "./run-context.ts";
 import {
   RUN_EXECUTOR_REASON_PATTERN,
   type RunActionCheck,
+  type RunActionOffer,
   type RunExecution,
   type RunExecutionOutcome,
 } from "./run-executor.ts";
@@ -188,6 +189,8 @@ interface HarnessOptions {
 function harness(options: HarnessOptions = {}) {
   const controller = new AbortController();
   const checks: Record<string, unknown>[] = [];
+  /** Every request that was decided, with the entry point that asked. */
+  const asked: { capability: string; purpose: "check" | "offer" }[] = [];
   const ends: string[] = [];
   const counts = new Map<string, number>();
   const requests: Anthropic.MessageCreateParamsNonStreaming[] = [];
@@ -199,29 +202,55 @@ function harness(options: HarnessOptions = {}) {
   const events: string[] = [];
   let builds = 0;
 
-  const check = (request: unknown): RunActionCheck => {
+  /**
+   * The decision of one request, as the enforcement point makes it for a
+   * check and for an offering alike: both are asked and counted, and the
+   * fake notes which entry point asked (`asked`). An offering holds
+   * nothing, so only `check` answers an `end`, and the real enforcement
+   * point records nothing for an offering (`enforcement.test.ts`).
+   */
+  const decide = (
+    request: unknown,
+    purpose: "check" | "offer",
+  ): RunActionOffer => {
     const value = { ...(request as Record<string, unknown>) };
     checks.push(value);
     const capability = String(value.capability);
     const count = (counts.get(capability) ?? 0) + 1;
     counts.set(capability, count);
-    events.push(`check ${capability}`);
+    asked.push({ capability, purpose });
+    events.push(`${purpose} ${capability}`);
     const denial =
       options.deny?.(value, count) ??
       (options.without?.includes(capability) === true ? "no_grant" : null);
     if (denial !== null) {
       return { allowed: false, reason: denial };
     }
-    const allowed = options.allowOther?.(value) ?? (value as PermissionRequest);
     return {
       allowed: true,
-      request: allowed,
+      request: options.allowOther?.(value) ?? (value as PermissionRequest),
+    };
+  };
+
+  const check = (request: unknown): RunActionCheck => {
+    const decision = decide(request, "check");
+    if (!decision.allowed) {
+      return decision;
+    }
+    const capability = String(
+      (request as Record<string, unknown>)["capability"],
+    );
+    return {
+      allowed: true,
+      request: decision.request,
       end: () => {
         ends.push(capability);
         events.push(`end ${capability}`);
       },
     };
   };
+
+  const offer = (request: unknown): RunActionOffer => decide(request, "offer");
 
   const listDirectory = defineTool({
     name: "list_directory",
@@ -362,11 +391,13 @@ function harness(options: HarnessOptions = {}) {
     providerKind: options.providerKind ?? "claude",
     signal: controller.signal,
     check,
+    offer,
   });
 
   return {
     controller,
     checks,
+    asked,
     ends,
     requests,
     keys,
@@ -941,10 +972,53 @@ test("a call of a mutating tool whose capability the run does not hold is denied
       content: JSON.stringify({ refused: "denied", reason: "no_grant" }),
     },
   ]);
-  // Twice for the offering of the two requests, and once for the call.
-  expect(capabilities(h).filter((name) => name === "repo.write")).toHaveLength(
-    3,
-  );
+  // Three decisions of repo.write: the offering of each of the two
+  // requests, which records nothing, and the call's own check, which is the
+  // one the enforcement point records (decision of 2026-12-15).
+  expect(h.asked.filter((one) => one.capability === "repo.write")).toEqual([
+    { capability: "repo.write", purpose: "offer" },
+    { capability: "repo.write", purpose: "check" },
+    { capability: "repo.write", purpose: "offer" },
+  ]);
+});
+
+test("the offering of each capability goes through the enforcement point's offering, which records nothing, and a tool call through its check", async () => {
+  const h = harness({
+    reply: (index) =>
+      index === 0
+        ? answer(
+            [toolUse("toolu_1", "read_file", { path: "src/main.ts" })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  // Every capability of a tool that is offered is asked as an offering, and
+  // never as a check; the recheck of the list, the call's own check, and
+  // provider.use are checks, because each of them holds an action.
+  expect(
+    h.asked
+      .filter((one) => one.purpose === "offer")
+      .map((one) => one.capability),
+  ).toEqual([
+    "repo.write",
+    "git.commit",
+    "git.push",
+    "repo.write",
+    "git.commit",
+    "git.push",
+  ]);
+  expect(
+    h.asked
+      .filter((one) => one.purpose === "check")
+      .map((one) => one.capability),
+  ).toEqual([
+    "repo.read",
+    "provider.use",
+    "repo.read",
+    "repo.read",
+    "provider.use",
+  ]);
 });
 
 test("a denial of the recheck of repo.read without a tool result that holds content leaves the file list out of that request and every later one, with the thinking blocks, and the run goes on", async () => {
@@ -1826,15 +1900,10 @@ test("each error of the SDK fails the run with its code and ends the held provid
     });
     const outcome = await h.start();
     expect(outcome, reason).toEqual({ outcome: "failed", reason });
-    // Every allowed action ended: the recheck of the list, the three
-    // capabilities of the offered tools, and the request itself.
-    expect(h.ends, reason).toEqual([
-      "repo.read",
-      "repo.write",
-      "git.commit",
-      "git.push",
-      "provider.use",
-    ]);
+    // Every allowed action ended: the recheck of the list and the request
+    // itself. The offerings of the three further capabilities hold nothing
+    // and so end nothing (decision of 2026-12-15).
+    expect(h.ends, reason).toEqual(["repo.read", "provider.use"]);
     expect(h.posts, reason).toEqual([]);
     expect(JSON.stringify(outcome)).not.toContain(API_KEY);
   }
@@ -1949,13 +2018,9 @@ test("an abort during a request aborts it through the SDK and settles with abort
     reason: "aborted",
   });
   expect(seen === null ? false : (seen as AbortSignal).aborted).toBe(true);
-  expect(h.ends).toEqual([
-    "repo.read",
-    "repo.write",
-    "git.commit",
-    "git.push",
-    "provider.use",
-  ]);
+  // The offerings of the tools hold nothing, so only the recheck of the
+  // list and the request itself were held and ended.
+  expect(h.ends).toEqual(["repo.read", "provider.use"]);
   expect(h.posts).toEqual([]);
 });
 
