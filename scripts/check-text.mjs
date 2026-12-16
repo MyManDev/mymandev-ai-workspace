@@ -1,15 +1,19 @@
 // Fails when a text file in the repository contains characters that are invisible
 // or reorder text in editors and diffs: bidirectional controls, zero-width and
 // other format characters, control characters other than tab, line feed and
-// carriage return, and the Unicode line and paragraph separators. Prettier,
-// ESLint and tsc do not report them. Run with: npm run text:check
+// carriage return, and the Unicode line and paragraph separators. It also fails
+// when a file that starts with a byte order mark on purpose has lost it.
+// Prettier, ESLint and tsc do not report any of this.
+// Run with: npm run text:check
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import process from "node:process";
 import { TextDecoder } from "node:util";
 
 // Files that start with a UTF-8 byte order mark on purpose. A byte order mark
-// anywhere else, or at the start of another file, is reported.
+// anywhere else, or at the start of another file, is reported, and so is one of
+// these files whose mark is missing: a tool that rewrites a file can drop the
+// mark without saying so, which no other check here would report.
 const BYTE_ORDER_MARK_FILES = new Set([
   ".github/CODEOWNERS",
   ".github/ISSUE_TEMPLATE/task.yml",
@@ -64,6 +68,10 @@ for (const path of new Set(listed.stdout.split("\0").filter(Boolean))) {
     continue;
   }
 
+  if (BYTE_ORDER_MARK_FILES.has(path) && !text.startsWith("\ufeff")) {
+    problems.push(`${path}: the byte order mark this file starts with is gone`);
+  }
+
   for (const match of text.matchAll(FORBIDDEN)) {
     const character = match[0];
     const index = match.index;
@@ -88,11 +96,13 @@ for (const path of new Set(listed.stdout.split("\0").filter(Boolean))) {
 
 if (problems.length > 0) {
   process.stderr.write(
-    `Invisible, bidirectional or control characters found:\n${problems.join("\n")}\n` +
-      "Remove them, or write them as escapes such as \\u202e.\n",
+    `Text problems found:\n${problems.join("\n")}\n` +
+      "Remove an invisible, bidirectional or control character, or write it as " +
+      "an escape such as \\u202e. Put back a byte order mark that is gone.\n",
   );
   process.exit(1);
 }
 process.stdout.write(
-  `Checked ${checked} text files: no invisible or bidirectional characters.\n`,
+  `Checked ${checked} text files: no invisible or bidirectional characters, ` +
+    `and every byte order mark in place.\n`,
 );
