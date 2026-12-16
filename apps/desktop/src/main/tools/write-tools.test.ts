@@ -13,6 +13,7 @@ import {
 } from "./tool-dispatcher.ts";
 import type {
   ToolDirectoryEntry,
+  ToolFileHandle,
   ToolFileKind,
   ToolFileStat,
 } from "./read-tools.ts";
@@ -49,6 +50,8 @@ type Operation =
   | "realpath"
   | "lstat"
   | "readdir"
+  | "open"
+  | "read"
   | "create"
   | "write"
   | "sync"
@@ -108,8 +111,16 @@ class FakeFiles implements WriteToolFileSystem {
   readonly failWith = new Map<string, string>();
   /** The device of a real path; 1 for every other. */
   readonly devs = new Map<string, bigint>();
-  /** Overrides what an open file's `fstat` gives. */
+  /** Overrides what an open file's `fstat` gives, for a created file. */
   handleStat: ((stat: ToolFileStat) => ToolFileStat) | null = null;
+  /** Overrides what an open file's `fstat` gives, for a file opened to read. */
+  openStat: ((stat: ToolFileStat) => ToolFileStat) | null = null;
+  /**
+   * What the real path of a file opened to read answers: the path where the
+   * system can name an open file (Linux), null for a system that cannot
+   * (Windows, macOS), which is the fake's default.
+   */
+  openedPath: string | null = null;
   /** Overrides how many bytes a write writes. */
   writeCount: ((wanted: number) => number) | null = null;
   private readonly ctimes = new Map<bigint, bigint>();
@@ -481,9 +492,38 @@ class FakeFiles implements WriteToolFileSystem {
     this.touchParent(real);
   }
 
-  /** The write tools never read a file's content. */
-  async open(): Promise<never> {
-    throw new Error("the write tools never open a file to read");
+  /**
+   * Opens a file to read only, as `edit_file` reads the file that it
+   * changes: a link at the last name is never followed (`O_NOFOLLOW`), and
+   * the handle reads the content that the file holds while it is open.
+   */
+  async open(target: string): Promise<ToolFileHandle> {
+    this.enter("open", target);
+    const real = this.resolve(target, false);
+    const node = this.nodes.get(real);
+    if (node === undefined) {
+      throw fsError("ENOENT");
+    }
+    if (node.type === "link") {
+      throw fsError("ELOOP");
+    }
+    if (node.type !== "file") {
+      throw fsError("EISDIR");
+    }
+    return {
+      stat: async () => {
+        const stat = this.statOf(node, real);
+        return this.openStat === null ? stat : this.openStat(stat);
+      },
+      realPath: async () => this.openedPath ?? undefined,
+      read: async (buffer: Uint8Array, position: number) => {
+        this.enter("read", target);
+        const taken = node.content.subarray(position, position + buffer.length);
+        buffer.set(taken);
+        return taken.length;
+      },
+      close: async () => undefined,
+    };
   }
 
   /**
@@ -554,7 +594,7 @@ function delegate(files: FakeFiles): WriteToolFileSystem {
     link: (from, to) => files.link(from, to),
     unlink: (target) => files.unlink(target),
     rmdir: (target) => files.rmdir(target),
-    open: () => files.open(),
+    open: (target) => files.open(target),
     readdir: (target, limit) => files.readdir(target, limit),
   };
 }
@@ -582,6 +622,7 @@ function toolsOf(
   return {
     tools,
     write: byName.get(WRITE_TOOL_NAMES.writeFile) as Tool,
+    edit: byName.get(WRITE_TOOL_NAMES.editFile) as Tool,
     makeDirectory: byName.get(WRITE_TOOL_NAMES.createDirectory) as Tool,
     remove: byName.get(WRITE_TOOL_NAMES.deletePath) as Tool,
     move: byName.get(WRITE_TOOL_NAMES.movePath) as Tool,
@@ -629,11 +670,12 @@ test("the write tools need repo.write, take their own input, and declare a path 
     tools.map((tool) => [tool.name, tool.capability, tool.subject]),
   ).toEqual([
     ["write_file", "repo.write", "path"],
+    ["edit_file", "repo.write", "path"],
     ["create_directory", "repo.write", "path"],
     ["delete_path", "repo.write", "path"],
     ["move_path", "repo.write", "path"],
   ]);
-  const { write, makeDirectory, remove, move } = toolsOf(files);
+  const { write, edit, makeDirectory, remove, move } = toolsOf(files);
   // The subject of the record before the action is the path that the call
   // names, and for a move the destination.
   expect(write.parse({ path: "src/a.ts", content: "a" })).toMatchObject({
@@ -641,6 +683,25 @@ test("the write tools need repo.write, take their own input, and declare a path 
     path: "src/a.ts",
     subject: { ok: true, text: "src/a.ts" },
   });
+  // An edit names the path and two texts; its subject is the path alone,
+  // neither the text it replaces nor the text it puts there.
+  expect(
+    edit.parse({ path: "src/a.ts", old_text: "a", new_text: "b" }),
+  ).toMatchObject({
+    ok: true,
+    path: "src/a.ts",
+    subject: { ok: true, text: "src/a.ts" },
+  });
+  for (const input of [
+    { path: "a" },
+    { path: "a", old_text: "a" },
+    { path: "a", new_text: "b" },
+    { path: "a", old_text: 1, new_text: "b" },
+    { path: "a", old_text: "a", new_text: "b", extra: 1 },
+    { path: "a", content: "a" },
+  ]) {
+    expect(edit.parse(input).ok, JSON.stringify(input)).toBe(false);
+  }
   expect(move.parse({ from: "src/a.ts", to: "src/b.ts" })).toMatchObject({
     ok: true,
     path: "src/b.ts",
@@ -726,6 +787,236 @@ test("a write is all or nothing: the old content stands until the rename, and a 
   expect(failing.nodes.has(`${ROOT}/src/${temp}`)).toBe(false);
 });
 
+test("edit_file replaces the one place where old_text stands, in a file larger than the content a write takes, and deletes with an empty new_text", async () => {
+  const files = repository();
+  const { write, edit } = toolsOf(files);
+  expect(
+    await runTool(edit, {
+      path: "src/index.ts",
+      old_text: "const a = 1;",
+      new_text: "const a = 2;",
+    }),
+  ).toEqual({ ok: true, result: { path: "src/index.ts", bytes: 20 } });
+  expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 2;\n");
+
+  // A file that `write_file` cannot write at all, which is what the tool is
+  // for: its content is larger than the write tools' content bound, and
+  // smaller than the read tools' own ceiling, which bounds an edit.
+  const big = `${"x".repeat(WRITE_TOOL_LIMITS.maxContentBytes)}\nmarker\n`;
+  files.file(`${ROOT}/src/big.ts`, big);
+  expect(await runTool(write, { path: "src/big.ts", content: big })).toEqual({
+    ok: false,
+    code: "content_too_large",
+  });
+  expect(
+    await runTool(edit, {
+      path: "src/big.ts",
+      old_text: "marker",
+      new_text: "found",
+    }),
+  ).toEqual({
+    ok: true,
+    result: { path: "src/big.ts", bytes: big.length - 1 },
+  });
+  expect(files.text(`${ROOT}/src/big.ts`)).toBe(big.replace("marker", "found"));
+
+  // An empty `new_text` deletes the text that `old_text` names.
+  expect(
+    await runTool(edit, {
+      path: "README.md",
+      old_text: "# Repo\n",
+      new_text: "",
+    }),
+  ).toEqual({ ok: true, result: { path: "README.md", bytes: 0 } });
+  expect(files.text(`${ROOT}/README.md`)).toBe("");
+
+  // Nothing is left behind: the temporary file is renamed, never kept.
+  expect(
+    [...files.nodes.keys()].filter((key) =>
+      key.includes(WRITE_TOOL_LIMITS.tempPrefix),
+    ),
+  ).toEqual([]);
+});
+
+test("edit_file refuses old_text that stands nowhere and old_text that stands in more than one place, and the file is left as it is", async () => {
+  const files = repository();
+  const { edit } = toolsOf(files);
+  files.file(`${ROOT}/src/twice.ts`, "const a = 1;\nconst a = 1;\n");
+  const before = files.text(`${ROOT}/src/twice.ts`);
+
+  expect(
+    await runTool(edit, {
+      path: "src/index.ts",
+      old_text: "const b = 2;",
+      new_text: "const b = 3;",
+    }),
+  ).toEqual({ ok: false, code: "text_not_found" });
+  expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
+
+  expect(
+    await runTool(edit, {
+      path: "src/twice.ts",
+      old_text: "const a = 1;",
+      new_text: "const a = 2;",
+    }),
+  ).toEqual({ ok: false, code: "text_not_unique" });
+  expect(files.text(`${ROOT}/src/twice.ts`)).toBe(before);
+
+  // Two places that overlap are two places: `aa` stands twice in `aaa`.
+  files.file(`${ROOT}/src/aaa.ts`, "aaa");
+  expect(
+    await runTool(edit, { path: "src/aaa.ts", old_text: "aa", new_text: "b" }),
+  ).toEqual({ ok: false, code: "text_not_unique" });
+  expect(files.text(`${ROOT}/src/aaa.ts`)).toBe("aaa");
+
+  // Nothing was written at all: no temporary file was even created.
+  expect(files.calls.map(([operation]) => operation)).not.toContain("create");
+});
+
+test("edit_file names a file that is there, holds text, and is not longer than the read tools' ceiling", async () => {
+  const files = repository();
+  const { edit } = toolsOf(files);
+  const text = { old_text: "a", new_text: "b" };
+  // Nothing is there, and an edit never creates a file.
+  expect(await runTool(edit, { path: "src/missing.ts", ...text })).toEqual({
+    ok: false,
+    code: "not_found",
+  });
+  expect(files.nodes.has(`${ROOT}/src/missing.ts`)).toBe(false);
+  // A folder, and a file that holds no text, hold no text to replace.
+  expect(await runTool(edit, { path: "src", ...text })).toEqual({
+    ok: false,
+    code: "not_a_file",
+  });
+  files.file(`${ROOT}/src/binary.bin`, "a\u0000b");
+  expect(await runTool(edit, { path: "src/binary.bin", ...text })).toEqual({
+    ok: false,
+    code: "not_a_file",
+  });
+  expect(files.text(`${ROOT}/src/binary.bin`)).toBe("a\u0000b");
+
+  // One byte over the ceiling is refused, and the file is not read whole.
+  const limit = WRITE_TOOL_LIMITS.maxEditedBytes;
+  files.file(`${ROOT}/src/huge.txt`, "z".repeat(limit + 1));
+  expect(
+    await runTool(edit, { path: "src/huge.txt", old_text: "z", new_text: "y" }),
+  ).toEqual({ ok: false, code: "content_too_large" });
+  expect(files.text(`${ROOT}/src/huge.txt`)?.length).toBe(limit + 1);
+
+  // A file at the ceiling is edited, and an edit that would grow it past the
+  // ceiling is refused: the tool never leaves a file that `read_file` could
+  // not read back.
+  files.file(`${ROOT}/src/full.txt`, `${"y".repeat(limit - 1)}z`);
+  expect(
+    await runTool(edit, {
+      path: "src/full.txt",
+      old_text: "z",
+      new_text: "zz",
+    }),
+  ).toEqual({ ok: false, code: "content_too_large" });
+  expect(
+    await runTool(edit, { path: "src/full.txt", old_text: "z", new_text: "" }),
+  ).toEqual({ ok: true, result: { path: "src/full.txt", bytes: limit - 1 } });
+});
+
+test("an edit whose old_text is empty, or whose text holds a lone surrogate, is refused and reads nothing", async () => {
+  const files = repository();
+  const { edit } = toolsOf(files);
+  for (const input of [
+    { path: "src/index.ts", old_text: "", new_text: "a" },
+    { path: "src/index.ts", old_text: "\ud800", new_text: "a" },
+    { path: "src/index.ts", old_text: "a", new_text: "\udc00" },
+  ]) {
+    expect(await runTool(edit, input), JSON.stringify(input)).toEqual({
+      ok: false,
+      code: "invalid_input",
+    });
+  }
+  expect(files.calls).toEqual([]);
+  expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
+});
+
+test("edit_file refuses a link and a hard link at the path, and a path that leaves the repository", async () => {
+  const files = repository();
+  files
+    .symlink(`${ROOT}/src/link.ts`, "/work/outside/secret.txt")
+    .file(`${ROOT}/src/shared.ts`, "shared\n", 2n);
+  const { edit } = toolsOf(files);
+  const text = { old_text: "s", new_text: "S" };
+  // A link at the leaf is never followed, created, or replaced.
+  expect(await runTool(edit, { path: "src/link.ts", ...text })).toEqual(
+    refusal("alias"),
+  );
+  expect(files.text("/work/outside/secret.txt")).toBe("outside secret");
+  // A file with another name, which may lie outside the repository.
+  expect(await runTool(edit, { path: "src/shared.ts", ...text })).toEqual(
+    refusal("hard_link"),
+  );
+  expect(files.text(`${ROOT}/src/shared.ts`)).toBe("shared\n");
+  // A folder of the path that is a link.
+  files.symlink(`${ROOT}/away`, "/work/outside");
+  expect(await runTool(edit, { path: "away/secret.txt", ...text })).toEqual(
+    refusal("changed"),
+  );
+  expect(
+    await runTool(edit, { path: "../outside/secret.txt", ...text }),
+  ).toEqual(refusal("dot_dot"));
+  expect(files.text("/work/outside/secret.txt")).toBe("outside secret");
+});
+
+test("a file that changes or is deleted between the read and the rename is neither overwritten with an edit of what it held before nor put back", async () => {
+  const files = repository();
+  const { edit } = toolsOf(files);
+  // Somebody else writes the file in place after the edit read it and
+  // before the rename, which the change time of the file itself shows.
+  files.on("create", 1, () => {
+    const node = files.nodes.get(`${ROOT}/src/index.ts`);
+    if (node !== undefined && node.type === "file") {
+      node.content = new TextEncoder().encode("export const a = 9;\n");
+      files.now += 1_000;
+      files.touch(`${ROOT}/src/index.ts`);
+    }
+  });
+  expect(
+    await runTool(edit, {
+      path: "src/index.ts",
+      old_text: "a = 1",
+      new_text: "a = 2",
+    }),
+  ).toEqual(refusal("changed"));
+  // The other write stands, and no temporary file is left behind.
+  expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 9;\n");
+  expect(
+    [...files.nodes.keys()].filter((key) =>
+      key.includes(WRITE_TOOL_LIMITS.tempPrefix),
+    ),
+  ).toEqual([]);
+
+  // The same for a file that is gone when the rename would happen: the edit
+  // refuses and never puts the file back, because a rename would create it
+  // again with the content that the file held before it was deleted.
+  const removed = repository();
+  const second = toolsOf(removed);
+  removed.on("create", 1, () => {
+    removed.nodes.delete(`${ROOT}/src/index.ts`);
+    removed.now += 1_000;
+    removed.touch(`${ROOT}/src`);
+  });
+  expect(
+    await runTool(second.edit, {
+      path: "src/index.ts",
+      old_text: "a = 1",
+      new_text: "a = 2",
+    }),
+  ).toEqual(refusal("changed"));
+  expect(removed.nodes.has(`${ROOT}/src/index.ts`)).toBe(false);
+  expect(
+    [...removed.nodes.keys()].filter((key) =>
+      key.includes(WRITE_TOOL_LIMITS.tempPrefix),
+    ),
+  ).toEqual([]);
+});
+
 test("every path of the write deny list is refused, for each tool, and stays readable", async () => {
   const files = repository();
   files
@@ -742,7 +1033,7 @@ test("every path of the write deny list is refused, for each tool, and stays rea
     .file(`${ROOT}/package.json`, "{}")
     .dir(`${ROOT}/apps`)
     .file(`${ROOT}/apps/package.json`, "{}");
-  const { write, makeDirectory, remove, move } = toolsOf(files);
+  const { write, edit, makeDirectory, remove, move } = toolsOf(files);
   const denied = [
     ".githooks/pre-commit",
     ".githooks/new-hook",
@@ -776,6 +1067,10 @@ test("every path of the write deny list is refused, for each tool, and stays rea
   for (const target of denied) {
     expect(
       await runTool(write, { path: target, content: "x" }),
+      target,
+    ).toEqual(DENIED);
+    expect(
+      await runTool(edit, { path: target, old_text: "x", new_text: "y" }),
       target,
     ).toEqual(DENIED);
     expect(await runTool(makeDirectory, { path: target }), target).toEqual(
@@ -913,10 +1208,14 @@ test("a link, a hard link, and a path that leaves the repository are refused", a
 
 test("a secret path and the repository's own folder are refused", async () => {
   const files = repository();
-  const { write, makeDirectory, remove, move } = toolsOf(files);
+  const { write, edit, makeDirectory, remove, move } = toolsOf(files);
   for (const target of [".env", ".env.local", "src/id_rsa", "config/.npmrc"]) {
     expect(
       await runTool(write, { path: target, content: "x" }),
+      target,
+    ).toEqual(refusal("secret_path"));
+    expect(
+      await runTool(edit, { path: target, old_text: "T", new_text: "t" }),
       target,
     ).toEqual(refusal("secret_path"));
     expect(await runTool(remove, { path: target }), target).toEqual(
@@ -930,6 +1229,9 @@ test("a secret path and the repository's own folder are refused", async () => {
   ).toMatchObject({ ok: true });
   // The repository's folder itself is no write target.
   expect(await runTool(write, { path: ".", content: "x" })).toEqual(DENIED);
+  expect(
+    await runTool(edit, { path: ".", old_text: "x", new_text: "y" }),
+  ).toEqual(DENIED);
   expect(await runTool(makeDirectory, { path: "." })).toEqual(DENIED);
   expect(await runTool(remove, { path: "." })).toEqual(DENIED);
   expect(await runTool(move, { from: ".", to: "moved" })).toEqual(DENIED);
@@ -1832,6 +2134,7 @@ const RUN: HeldRun = Object.freeze({
 function dispatch(
   files: FakeFiles,
   record?: (entry: EnforcementRecord) => unknown,
+  denied?: "no_grant",
 ) {
   const tools = createWriteTools({
     files,
@@ -1856,11 +2159,9 @@ function dispatch(
     now: () => new Date(files.now),
   });
   const check = (request: unknown): RunActionCheck =>
-    ({
-      allowed: true,
-      request,
-      end: () => undefined,
-    }) as RunActionCheck;
+    (denied === undefined
+      ? { allowed: true, request, end: () => undefined }
+      : { allowed: false, reason: denied }) as RunActionCheck;
   const context: ToolCallContext = {
     run: RUN,
     check,
@@ -1930,6 +2231,10 @@ test("a write whose record cannot be written does not happen", async () => {
 
   // The same for each of the other three tools.
   for (const [name, input] of [
+    [
+      WRITE_TOOL_NAMES.editFile,
+      { path: "README.md", old_text: "# Repo", new_text: "# Changed" },
+    ],
     [WRITE_TOOL_NAMES.createDirectory, { path: "src/sub" }],
     [WRITE_TOOL_NAMES.deletePath, { path: "README.md" }],
     [WRITE_TOOL_NAMES.movePath, { from: "README.md", to: "docs.md" }],
@@ -1973,4 +2278,89 @@ test("a refused write is recorded with its result, and no answer holds the repos
     content: "a\n",
   });
   expect(JSON.stringify(answer)).not.toContain(ROOT);
+});
+
+test("an edit is recorded before the file is written, no record holds a piece of its text, and a run without repo.write never reaches the tool", async () => {
+  const files = repository();
+  const whenRecorded: (string | null)[] = [];
+  const { call, records } = dispatch(files, () => {
+    // What the file holds while each record is written.
+    whenRecorded.push(files.text(`${ROOT}/src/index.ts`));
+    return undefined;
+  });
+  expect(
+    await call(WRITE_TOOL_NAMES.editFile, {
+      path: "src/index.ts",
+      old_text: "const a = 1;",
+      new_text: "const a = 2;",
+    }),
+  ).toMatchObject({
+    ok: true,
+    tool: "edit_file",
+    result: { path: "src/index.ts", bytes: 20 },
+  });
+  expect(records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(records[0]).toMatchObject({
+    kind: "tool_action_started",
+    tool: "edit_file",
+    capability: "repo.write",
+    subjectKind: "path",
+    subject: "src/index.ts",
+  });
+  expect(records[1]).toMatchObject({
+    kind: "tool_call_allowed",
+    tool: "edit_file",
+    capability: "repo.write",
+    path: "src/index.ts",
+    result: "ok",
+  });
+  // The file still held its old content when the action was recorded, and
+  // held the new one when its call was recorded.
+  expect(whenRecorded).toEqual([
+    "export const a = 1;\n",
+    "export const a = 2;\n",
+  ]);
+
+  // A refused edit is recorded with its result, and no record of either call
+  // holds the file's content, the text that was replaced, or the text that
+  // was to go there.
+  const twice = repository();
+  twice.file(`${ROOT}/src/twice.ts`, "needle_one\nneedle_one\n");
+  const refused = dispatch(twice);
+  expect(
+    await refused.call(WRITE_TOOL_NAMES.editFile, {
+      path: "src/twice.ts",
+      old_text: "needle_one",
+      new_text: "needle_two",
+    }),
+  ).toEqual({ ok: false, code: "text_not_unique" });
+  expect(refused.records[1]).toMatchObject({
+    tool: "edit_file",
+    path: "src/twice.ts",
+    result: "text_not_unique",
+  });
+  expect(twice.text(`${ROOT}/src/twice.ts`)).toBe("needle_one\nneedle_one\n");
+  const written = JSON.stringify([...records, ...refused.records]);
+  for (const piece of ["needle", "const a", "export"]) {
+    expect(written, piece).not.toContain(piece);
+  }
+
+  // Without `repo.write` the dispatcher denies the call before anything
+  // runs: the file system is never touched, and a denial is the enforcement
+  // point's own record, not the dispatcher's.
+  const guarded = repository();
+  const denied = dispatch(guarded, undefined, "no_grant");
+  expect(
+    await denied.call(WRITE_TOOL_NAMES.editFile, {
+      path: "src/index.ts",
+      old_text: "const a = 1;",
+      new_text: "const a = 2;",
+    }),
+  ).toEqual({ ok: false, code: "denied", reason: "no_grant" });
+  expect(guarded.calls).toEqual([]);
+  expect(guarded.text(`${ROOT}/src/index.ts`)).toBe("export const a = 1;\n");
+  expect(denied.records).toEqual([]);
 });

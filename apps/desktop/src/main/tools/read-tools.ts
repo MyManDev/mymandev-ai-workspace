@@ -567,14 +567,39 @@ function shown(name: string): boolean {
   return segmentRefusal(name) === null;
 }
 
-/** Text without NUL that is valid UTF-8, or null for binary content. */
-function textOf(bytes: Uint8Array, truncated: boolean): string | null {
+/**
+ * Text without NUL that is valid UTF-8, or null for binary content. With
+ * `truncated`, a character that the read stopped inside is left out, which a
+ * read of a whole file never has. `edit_file` of `write-tools.ts` reads a
+ * file's text with this, so that a write tool and a read tool agree on what
+ * text is and on what a file's bytes mean.
+ *
+ * With `keepByteOrderMark`, a leading byte order mark (`EF BB BF`) is
+ * decoded as the character it is (U+FEFF) instead of being taken off the
+ * text (`TextDecoder`'s `ignoreBOM`, which means "do not strip it"). A read
+ * only shows its text, so `read_file` takes the mark off as it always has;
+ * an edit writes the text back, so it must keep every byte that it did not
+ * mean to change, and it passes the flag. The repository's own
+ * `scripts/check-text.mjs` decodes with the same flag, for the same reason:
+ * its `BYTE_ORDER_MARK_FILES` names the files of this repository that carry
+ * a mark on purpose, and `README.md`, `CLAUDE.md`, `CONTRIBUTING.md` and the
+ * process documents among them are on no write deny list, so an agent with
+ * `repo.write` may edit them.
+ */
+export function textOf(
+  bytes: Uint8Array,
+  truncated: boolean,
+  keepByteOrderMark = false,
+): string | null {
   if (bytes.includes(0)) {
     return null;
   }
   try {
     // A read that stops inside a character leaves it out.
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, {
+    return new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: keepByteOrderMark,
+    }).decode(bytes, {
       stream: truncated,
     });
   } catch {

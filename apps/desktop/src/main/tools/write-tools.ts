@@ -1,6 +1,6 @@
 // The write tools of an agent's run (#36, second slice; Project Manager
 // decision of 2026-11-25: read tools first, then write and Git, then the
-// shell). Four tools, each needing exactly `repo.write` on the run's
+// shell). Five tools, each needing exactly `repo.write` on the run's
 // repository, which the dispatcher (`tool-dispatcher.ts`) checks before the
 // tool runs; no capability is inferred from another, and a `repo.write`
 // grant is not a `terminal.execute` grant. It does not keep an agent away
@@ -11,6 +11,20 @@
 // is the person who reads the change before a commit or a push:
 //
 // - `write_file` (`{ path, content }`): creates or replaces one text file.
+// - `edit_file` (`{ path, old_text, new_text }`): replaces one piece of text
+//   in one text file that is already there (Project Manager decision of
+//   2026-12-14). `write_file` refuses a content over 32 KiB, so a larger
+//   file could not be changed at all; an edit reads the file up to the read
+//   tools' own ceiling instead (`maxEditedBytes` below) and writes it back
+//   the same way that `write_file` writes. `old_text` must stand in the file
+//   exactly once: nowhere refuses the call (`text_not_found`), more than
+//   once refuses it as well (`text_not_unique`), and in both the file is
+//   left as it is. `new_text` may be empty, which deletes the text, while an
+//   empty `old_text` is refused (`invalid_input`), since empty text stands
+//   everywhere. Every byte that the call did not name is written back as it
+//   was, a leading byte order mark included: an edit keeps it as the
+//   character it is, where `read_file`, which only shows its text, takes it
+//   off (`textOf` of `read-tools.ts`).
 // - `create_directory` (`{ path }`): creates one folder, whose parent exists.
 // - `delete_path` (`{ path }`): deletes one file or one empty folder.
 // - `move_path` (`{ from, to }`): moves one file or folder inside the
@@ -26,7 +40,11 @@
 // refuses the call when that record cannot be written. The action then runs
 // only once its record is durable. The dispatcher holds a `path` subject to
 // the lexical path rules itself, so the subject is the path as the call
-// named it, and the tool parses that path again for its own work.
+// named it, and the tool parses that path again for its own work. A record
+// holds that path and nothing else of the call: never the content that
+// `write_file` writes, and never the `old_text` or the `new_text` of an
+// edit, which would put a piece of a file on the device in a line that is
+// kept to say what was about to happen.
 //
 // Path safety, in this order, for every path of every call:
 //
@@ -76,7 +94,23 @@
 //     the identity of the file it created with the `lstat` of the leaf, so
 //     the path names that very file; `create_directory` and `move_path`
 //     check the leaf the same way, and `delete_path` checks that nothing is
-//     at the leaf.
+//     at the leaf. `edit_file` checks one thing more, right before the
+//     rename: the leaf must still be the very file whose content it read,
+//     with the same identity, change time, and size, and it must still be
+//     there at all, so that a file which changed between the read and the
+//     rename is not overwritten with an edit of what it held before, and a
+//     file that was deleted in that window is not created again
+//     (`changed`). What that check gives is what a change time gives, and
+//     no more: on POSIX a write by another process moves the `ctime`, so
+//     the check sees it; on Windows the NTFS change time can stay stale
+//     while another process holds the file open and has not flushed, so a
+//     write of the same size by such a writer can pass all three
+//     comparisons inside the few milliseconds that the temporary file takes
+//     and be overwritten. There is no cheap stronger check (a byte-by-byte
+//     re-read would be another read of the whole file and would still race),
+//     and a process of the same user can write the person's files itself
+//     (the TOCTOU note below), so this is an accepted documented limit, not
+//     a guarantee.
 //
 // A move of a folder is decided over the whole tree that it carries, not
 // only over the two paths that the call names (independent security review
@@ -89,13 +123,14 @@
 // read; a larger tree, and a folder of it that cannot be read, is refused
 // (`path_denied`), because a tree that was not read whole cannot be decided.
 //
-// A write is atomic: `write_file` creates a temporary file in the leaf's own
-// folder, writes the content, flushes it to disk, closes it, and renames it
-// over the leaf, so a reader of the file sees either the whole old content
-// or the whole new content, never a half-written file. The temporary file is
-// created with `O_CREAT | O_EXCL | O_WRONLY`, and `O_NOFOLLOW` where the
-// system has it, so it is never an existing entry and never a link, and it
-// is removed again when anything fails before the rename. Its own name is
+// A write is atomic: `write_file`, and `edit_file` with it, creates a
+// temporary file in the leaf's own folder, writes the content, flushes it to
+// disk, closes it, and renames it over the leaf, so a reader of the file
+// sees either the whole old content or the whole new content, never a
+// half-written file. The temporary file is created with
+// `O_CREAT | O_EXCL | O_WRONLY`, and `O_NOFOLLOW` where the system has it,
+// so it is never an existing entry and never a link, and it is removed
+// again when anything fails before the rename. Its own name is
 // checked against the name rules and the deny list, as a tool's path is, and
 // it must be one name (`basename`), so that it can never name a file in
 // another folder than the leaf's own. A file that is replaced keeps its
@@ -114,7 +149,12 @@
 // 2026-11-26, evening, and of 2026-11-27).
 //
 // An answer never holds an absolute path and never holds a file's content:
-// it names the path that the call named, and what happened to it.
+// it names the path that the call named, and what happened to it. Only
+// `edit_file` reads a file at all, and it reads the open file itself, as
+// `read_file` does: the file must be the very entry that the resolution
+// checked, on the repository's device, with one hard link, and where the
+// system can name an open file (Linux) that name must be the checked path.
+// What it read goes nowhere but into the content it writes back.
 import { randomBytes } from "node:crypto";
 import fs, { constants as fsConstants } from "node:fs";
 import path, { type PlatformPath } from "node:path";
@@ -135,6 +175,8 @@ import {
   settledAt,
   sleepUnlessAborted,
   statOf,
+  textOf,
+  type ToolFileHandle,
   type ToolFileStat,
   type Unsettled,
 } from "./read-tools.ts";
@@ -172,6 +214,18 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
  *   own for an input that is too large is a question for the Project
  *   Manager, which the desktop README holds, because a new refusal code is
  *   also a new value of the recorded results of a call.
+ * - `maxEditedBytes`: the largest file that `edit_file` reads, and the
+ *   largest file that it leaves behind, in bytes. It is the read tools'
+ *   `READ_TOOL_LIMITS.maxFileBytes` (128 KiB), the ceiling of what
+ *   `read_file` answers, and not `maxContentBytes` above: a file that
+ *   `write_file` cannot replace is the whole reason that an edit exists
+ *   (Project Manager decision of 2026-12-14). A file that is longer is
+ *   refused (`content_too_large`) without being read whole, and so is an
+ *   edit whose result would be longer, so the tool never writes a file that
+ *   `read_file` could not read back. The dispatcher's
+ *   `MAX_TOOL_INPUT_BYTES` (64 KiB of the call's whole input as JSON text)
+ *   bounds `old_text` and `new_text` together on top of this, as it bounds
+ *   a content.
  * - `maxMovedEntries`: how many entries of a moved folder's tree
  *   `move_path` reads to decide the deny list over them, the read tools'
  *   `READ_TOOL_LIMITS.maxDirectoryEntries`; a tree with more entries, and
@@ -185,6 +239,7 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
  */
 export const WRITE_TOOL_LIMITS = Object.freeze({
   maxContentBytes: 32 * 1024,
+  maxEditedBytes: READ_TOOL_LIMITS.maxFileBytes,
   maxMovedEntries: READ_TOOL_LIMITS.maxDirectoryEntries,
   tempPrefix: ".mymandev-write-",
 });
@@ -192,6 +247,7 @@ export const WRITE_TOOL_LIMITS = Object.freeze({
 /** The names of the write tools (defaults until the Project Manager decides). */
 export const WRITE_TOOL_NAMES = Object.freeze({
   writeFile: "write_file",
+  editFile: "edit_file",
   createDirectory: "create_directory",
   deletePath: "delete_path",
   movePath: "move_path",
@@ -533,10 +589,43 @@ function contentBytes(content: string): Uint8Array | Failure {
     : new Uint8Array(bytes);
 }
 
+/**
+ * The bytes of the text that an edit leaves in the file, or a refusal. The
+ * text is well formed: it is what the file held, which was decoded from the
+ * file's own UTF-8, with a `new_text` that was checked before the file was
+ * read.
+ */
+function editedBytes(content: string): Uint8Array | Failure {
+  const bytes = Buffer.from(content, "utf8");
+  return bytes.length > WRITE_TOOL_LIMITS.maxEditedBytes
+    ? failed("content_too_large")
+    : new Uint8Array(bytes);
+}
+
+/**
+ * Where `old` stands in `text` when it stands there exactly once: the index
+ * of that one place, or a refusal that says which of the two other cases it
+ * is (`text_not_found`, `text_not_unique`). Two places that overlap, as
+ * `aa` does twice in `aaa`, are two places: an edit that could be meant in
+ * more than one way is refused rather than guessed at.
+ */
+function onlyOccurrence(text: string, old: string): number | Failure {
+  const first = text.indexOf(old);
+  if (first < 0) {
+    return failed("text_not_found");
+  }
+  return text.indexOf(old, first + 1) < 0 ? first : failed("text_not_unique");
+}
+
 const PathInputSchema = z.strictObject({ path: z.string() });
 const WriteFileInputSchema = z.strictObject({
   path: z.string(),
   content: z.string(),
+});
+const EditFileInputSchema = z.strictObject({
+  path: z.string(),
+  old_text: z.string(),
+  new_text: z.string(),
 });
 const MoveInputSchema = z.strictObject({ from: z.string(), to: z.string() });
 
@@ -580,8 +669,8 @@ function recordedPath(text: string): string | null {
 }
 
 /**
- * The write tools: `write_file`, `create_directory`, `delete_path`, and
- * `move_path`, each needing `repo.write`.
+ * The write tools: `write_file`, `edit_file`, `create_directory`,
+ * `delete_path`, and `move_path`, each needing `repo.write`.
  */
 export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
   const files = options.files;
@@ -662,12 +751,18 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * Writes `bytes` to the leaf of `target`: a temporary file in the leaf's
    * own folder, flushed and closed, then renamed over the leaf. Nothing is
    * left behind when it fails before the rename.
+   *
+   * `replaced` is the file that an edit read, as its open file gave it: with
+   * it, the leaf must still be that very file, unchanged, when the rename
+   * happens (`destinationOfWrite`). `write_file` passes none, because it
+   * replaces whatever regular file the path names.
    */
   async function writeAtomically(
     root: Root,
     target: WriteTarget,
     bytes: Uint8Array,
     context: ToolRunContext,
+    replaced?: ToolFileStat,
   ): Promise<ToolRunOutcome> {
     const name = tempName();
     // The temporary file's own name passes the rules that a tool's path
@@ -760,7 +855,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       ) {
         return CHANGED;
       }
-      const destination = await destinationOfWrite(root, target);
+      const destination = await destinationOfWrite(root, target, replaced);
       if (destination !== null) {
         return destination;
       }
@@ -811,10 +906,22 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * replaces: a regular file with one link on the repository's device, whose
    * real path is itself, or nothing. A refusal, or null when the rename may
    * happen.
+   *
+   * With `replaced`, the file that an edit read, the leaf must also still be
+   * that very file as the edit read it: the same entry, with the same change
+   * time and the same size, and it must still be there at all. An edit
+   * writes the file's own content back with one piece of it replaced, so a
+   * file that changed in the meantime is not overwritten with an edit of
+   * what it held before, and a file that was deleted in that window is not
+   * created again (`changed`). It is a change-time check and gives what one
+   * gives: on Windows an unflushed concurrent writer can leave the NTFS
+   * change time stale and so defeat it (the rules at the top of this
+   * module, step 9).
    */
   async function destinationOfWrite(
     root: Root,
     target: WriteTarget,
+    replaced?: ToolFileStat,
   ): Promise<Failure | null> {
     let stat: ToolFileStat | null;
     try {
@@ -826,7 +933,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       stat = null;
     }
     if (stat === null) {
-      return null;
+      return replaced === undefined ? null : CHANGED;
     }
     if (stat.kind === "link") {
       return failed("path_refused", "alias");
@@ -839,6 +946,14 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
     }
     if (stat.nlink !== 1n) {
       return failed("path_refused", "hard_link");
+    }
+    if (
+      replaced !== undefined &&
+      (!sameEntry(stat, replaced) ||
+        stat.ctime !== replaced.ctime ||
+        stat.size !== replaced.size)
+    ) {
+      return CHANGED;
     }
     try {
       return (await files.realpath(target.leaf)) === target.leaf
@@ -1007,6 +1122,106 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
     return null;
   }
 
+  /**
+   * The text of the file at the leaf, and the file as its own open handle
+   * gave it, for an edit: the file is opened read-only and read from the
+   * open file itself, with the checks that `read_file` makes around an open
+   * (`read-tools.ts`), so that what is read is the entry that the resolution
+   * checked and not another one that took its name. At most
+   * `WRITE_TOOL_LIMITS.maxEditedBytes` are read; a longer file is refused
+   * (`content_too_large`), and a file that holds no text is refused
+   * (`not_a_file`), since there is no text in it to replace.
+   */
+  async function readLeaf(
+    root: Root,
+    target: WriteTarget,
+    context: ToolRunContext,
+  ): Promise<{ readonly text: string; readonly stat: ToolFileStat } | Failure> {
+    const existing = target.existing;
+    if (existing === null) {
+      return failed("not_found");
+    }
+    let handle: ToolFileHandle;
+    try {
+      handle = await files.open(target.leaf);
+    } catch (error) {
+      // `O_NOFOLLOW` refuses a link that took the file's place.
+      if (errorCode(error) === "ELOOP") {
+        return CHANGED;
+      }
+      return failed(isMissing(error) ? "not_found" : "read_failed");
+    }
+    try {
+      let opened: ToolFileStat;
+      try {
+        opened = await handle.stat();
+      } catch {
+        return failed("read_failed");
+      }
+      if (opened.dev !== root.dev) {
+        return failed("path_refused", "other_device");
+      }
+      if (opened.kind !== "file" || !sameEntry(opened, existing)) {
+        return CHANGED;
+      }
+      if (opened.nlink !== 1n) {
+        return failed("path_refused", "hard_link");
+      }
+      // Where the system names the open file itself (Linux), that name must
+      // be the path that was checked.
+      let openedPath: string | undefined;
+      try {
+        openedPath = await handle.realPath();
+      } catch {
+        return CHANGED;
+      }
+      if (openedPath !== undefined && openedPath !== target.leaf) {
+        return CHANGED;
+      }
+      const limit = WRITE_TOOL_LIMITS.maxEditedBytes;
+      // One byte more than the ceiling tells whether the file is longer,
+      // without reading the whole of a file that may not be edited at all.
+      const buffer = new Uint8Array(limit + 1);
+      let filled = 0;
+      while (filled < buffer.length) {
+        if (context.signal.aborted) {
+          return ABORTED;
+        }
+        let count: number;
+        try {
+          count = await handle.read(buffer.subarray(filled), filled);
+        } catch {
+          return failed("read_failed");
+        }
+        if (
+          !Number.isSafeInteger(count) ||
+          count < 0 ||
+          count > buffer.length - filled
+        ) {
+          return failed("read_failed");
+        }
+        if (count === 0) {
+          break;
+        }
+        filled += count;
+      }
+      if (filled > limit) {
+        return failed("content_too_large");
+      }
+      // A leading byte order mark is kept as the character it is: an edit
+      // writes the text back, so taking the three bytes off would delete
+      // them from the file, which no call asked for. A read only shows its
+      // text, so `read_file` still takes it off (`textOf`).
+      const text = textOf(buffer.subarray(0, filled), false, true);
+      // The file as the open file gave it, not as the path gave it: its
+      // change time and its size are the ones that go with the content that
+      // was just read, which is what the rename checks against.
+      return text === null ? failed("not_a_file") : { text, stat: opened };
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
   function writeFile(
     input: { path: string; content: string },
     context: ToolRunContext,
@@ -1031,6 +1246,77 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         return CHANGED;
       }
       return writeAtomically(root, target, bytes, context);
+    });
+  }
+
+  function editFile(
+    input: { path: string; old_text: string; new_text: string },
+    context: ToolRunContext,
+  ): Promise<ToolRunOutcome> {
+    // Empty text stands everywhere in every file, so it names no one place
+    // to replace; a lone surrogate has no UTF-8 form, and the text of a file
+    // never holds one, so neither could ever be found in a file.
+    if (
+      input.old_text === "" ||
+      !input.old_text.isWellFormed() ||
+      !input.new_text.isWellFormed()
+    ) {
+      return Promise.resolve(failed("invalid_input"));
+    }
+    return settled(context, async (started) => {
+      const ready = await prepare(context, input.path, started);
+      if (!("target" in ready)) {
+        return ready;
+      }
+      const { root, target } = ready;
+      // An edit changes a file that is there; it never creates one.
+      if (target.existing === null) {
+        return failed("not_found");
+      }
+      if (target.existing.kind !== "file") {
+        return failed("not_a_file");
+      }
+      if (context.signal.aborted) {
+        return ABORTED;
+      }
+      if (!(await foldersHold(files, target.folders))) {
+        return CHANGED;
+      }
+      const read = await readLeaf(root, target, context);
+      if (!("text" in read)) {
+        return read;
+      }
+      const at = onlyOccurrence(read.text, input.old_text);
+      if (typeof at !== "number") {
+        // Nowhere, or in more than one place: nothing is written at all.
+        return at;
+      }
+      const bytes = editedBytes(
+        read.text.slice(0, at) +
+          input.new_text +
+          read.text.slice(at + input.old_text.length),
+      );
+      if (!(bytes instanceof Uint8Array)) {
+        return bytes;
+      }
+      if (context.signal.aborted) {
+        return ABORTED;
+      }
+      if (!(await foldersHold(files, target.folders))) {
+        return CHANGED;
+      }
+      const written = await writeAtomically(
+        root,
+        target,
+        bytes,
+        context,
+        read.stat,
+      );
+      // The answer says what the file now holds, never its content: the
+      // path as the call named it and the file's new size in bytes.
+      return written.ok
+        ? { ok: true, result: { path: target.text, bytes: bytes.length } }
+        : written;
     });
   }
 
@@ -1246,6 +1532,19 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         (input) => input.path,
       ),
       run: writeFile,
+    }),
+    defineTool({
+      name: WRITE_TOOL_NAMES.editFile,
+      capability: "repo.write",
+      input: EditFileInputSchema,
+      recordPath: (input) => recordedPath(input.path),
+      // The path alone: neither `old_text` nor `new_text` is ever recorded.
+      recordSubject: pathSubject<{
+        path: string;
+        old_text: string;
+        new_text: string;
+      }>((input) => input.path),
+      run: editFile,
     }),
     defineTool({
       name: WRITE_TOOL_NAMES.createDirectory,

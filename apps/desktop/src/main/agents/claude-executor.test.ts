@@ -454,6 +454,7 @@ const READ_TOOL_NAMES_OFFERED = [
 /** The tools of `repo.write`. */
 const WRITE_TOOL_NAMES_OFFERED = [
   "write_file",
+  "edit_file",
   "create_directory",
   "delete_path",
   "move_path",
@@ -771,6 +772,10 @@ test("the system prompt of a request says what the run may do, names the tools o
   // write, a commit, and a push do, and what they refuse.
   expect(prompt).not.toMatch(/cannot change files/);
   expect(prompt).toContain("A write is refused for the paths that run code");
+  // The rule of an edit: exactly one place, or nothing changes.
+  expect(prompt).toContain(
+    "old_text must stand in it exactly once, or the call is refused and nothing changes",
+  );
   expect(prompt).toContain(
     "with the person's own Git identity and stages nothing",
   );

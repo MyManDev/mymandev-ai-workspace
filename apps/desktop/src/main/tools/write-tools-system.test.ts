@@ -26,7 +26,11 @@ import path from "node:path";
 import type { RepositoryId } from "@mymandev/protocol";
 import { afterEach, expect, test } from "vitest";
 import type { RunActionCheck } from "../agents/run-executor.ts";
-import type { HeldRun } from "../permissions/enforcement.ts";
+import type {
+  EnforcementRecord,
+  EnforcementRecorder,
+  HeldRun,
+} from "../permissions/enforcement.ts";
 import {
   createFileEnforcementRecorder,
   ENFORCEMENT_RECORD_FOLDER,
@@ -178,6 +182,7 @@ function byName(tools: readonly Tool[]) {
   return {
     tools,
     write: named.get(WRITE_TOOL_NAMES.writeFile) as Tool,
+    edit: named.get(WRITE_TOOL_NAMES.editFile) as Tool,
     makeDirectory: named.get(WRITE_TOOL_NAMES.createDirectory) as Tool,
     remove: named.get(WRITE_TOOL_NAMES.deletePath) as Tool,
     move: named.get(WRITE_TOOL_NAMES.movePath) as Tool,
@@ -321,7 +326,7 @@ test("writes, replaces, creates, deletes, and moves inside the repository, hidde
 
 test("on the real file system every path of the write deny list is refused, and the file on disk does not change", async () => {
   const { repo } = await layout();
-  const { write, makeDirectory, remove, move } = toolsOf();
+  const { write, edit, makeDirectory, remove, move } = toolsOf();
   const denied = [
     ".git/hooks/pre-commit",
     ".githooks/pre-commit",
@@ -399,6 +404,31 @@ test("on the real file system every path of the write deny list is refused, and 
   );
   expect(
     await runTool(write, repo, { path: ".npmrc", content: "x\n" }),
+  ).toEqual(refusal("secret_path"));
+  // An edit of a denied path, and of one under `.git`, is refused by the
+  // same rules, before the file is read at all; the whole list is covered
+  // for each of the five tools by the fake file system of
+  // `write-tools.test.ts`.
+  for (const target of [
+    ".git/hooks/pre-commit",
+    ".github/workflows/ci.yml",
+    "scripts/check-text.mjs",
+  ]) {
+    expect(
+      await runTool(edit, repo, {
+        path: target,
+        old_text: "e",
+        new_text: "E",
+      }),
+      target,
+    ).toEqual(target.startsWith(".git/") ? refusal("git") : DENIED);
+  }
+  expect(
+    await runTool(edit, repo, {
+      path: ".npmrc",
+      old_text: "e",
+      new_text: "E",
+    }),
   ).toEqual(refusal("secret_path"));
   // The paths beside the list are written.
   expect(
@@ -558,11 +588,19 @@ test("a real link and a real hard link are refused, and nothing outside the repo
   await folderLink(outside, path.join(repo, "out"));
   await folderLink(path.join(repo, "src"), path.join(repo, "inside"));
   await link(path.join(repo, "README.md"), path.join(repo, "hard.md"));
-  const { write, makeDirectory, remove, move } = toolsOf();
+  const { write, edit, makeDirectory, remove, move } = toolsOf();
   // A folder link, out of the repository and inside it alike.
   for (const target of ["out/new.txt", "inside/new.txt"]) {
     expect(
       await runTool(write, repo, { path: target, content: "x\n" }),
+      target,
+    ).toEqual(refusal("changed"));
+    expect(
+      await runTool(edit, repo, {
+        path: target,
+        old_text: "outside",
+        new_text: "changed",
+      }),
       target,
     ).toEqual(refusal("changed"));
   }
@@ -581,6 +619,14 @@ test("a real link and a real hard link are refused, and nothing outside the repo
       await runTool(write, repo, { path: target, content: "x\n" }),
       target,
     ).toEqual(refusal("hard_link"));
+    expect(
+      await runTool(edit, repo, {
+        path: target,
+        old_text: "Repo",
+        new_text: "Changed",
+      }),
+      target,
+    ).toEqual(refusal("hard_link"));
     expect(await runTool(remove, repo, { path: target }), target).toEqual(
       refusal("hard_link"),
     );
@@ -591,6 +637,13 @@ test("a real link and a real hard link are refused, and nothing outside the repo
   ) {
     expect(
       await runTool(write, repo, { path: "s.txt", content: "x\n" }),
+    ).toEqual(refusal("alias"));
+    expect(
+      await runTool(edit, repo, {
+        path: "s.txt",
+        old_text: "outside",
+        new_text: "changed",
+      }),
     ).toEqual(refusal("alias"));
     expect(await runTool(remove, repo, { path: "s.txt" })).toEqual(
       refusal("alias"),
@@ -616,7 +669,7 @@ test("on Windows, an 8.3 short name of a denied ancestor is refused by the rules
     return;
   }
   expect(gitShort).not.toBe(".git");
-  const { write, makeDirectory } = toolsOf();
+  const { write, edit, makeDirectory } = toolsOf();
   // The name rules compare one exact lower-cased segment, so `GIT~1` passes
   // them. What refuses it is the canonical path of the deepest existing
   // ancestor, over whose segments the name rules and the deny list run
@@ -630,12 +683,31 @@ test("on Windows, an 8.3 short name of a denied ancestor is refused by the rules
   expect(
     await runTool(makeDirectory, repo, { path: `${gitShort}/hooks/new` }),
   ).toEqual(refusal("git"));
+  // An edit is held to the same rules over the same real path: a file that
+  // `.git` holds is not editable by a short name of `.git` either.
+  expect(
+    await runTool(edit, repo, {
+      path: `${gitShort}/config`,
+      old_text: "core",
+      new_text: "COREX",
+    }),
+  ).toEqual(refusal("git"));
   expect(
     await runTool(write, repo, {
       path: `${hooksShort}/pre-commit`,
       content: "x\n",
     }),
   ).toEqual(DENIED);
+  expect(
+    await runTool(edit, repo, {
+      path: `${hooksShort}/pre-commit`,
+      old_text: "sh",
+      new_text: "bash",
+    }),
+  ).toEqual(DENIED);
+  expect(await readFile(path.join(repo, ".git", "config"), "utf8")).toBe(
+    "[core]\n",
+  );
   expect(
     await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
   ).toBe("#!/bin/sh\n");
@@ -813,4 +885,314 @@ test("through the dispatcher, the action is recorded and flushed before the file
   expect(answerText).not.toContain("const a");
   expect(recordText).not.toContain("const a");
   expect(recordText).not.toContain("#!/bin/sh");
+});
+
+test("edit_file on the real file system replaces one place of a file larger than a write's content bound, and deletes text with an empty new_text", async () => {
+  const { repo } = await layout();
+  const { write, edit } = toolsOf();
+  // A file that `write_file` cannot write at all, which is what an edit is
+  // for: larger than the write tools' content bound, and smaller than the
+  // read tools' ceiling, which is what bounds an edit.
+  const big = `${"x".repeat(WRITE_TOOL_LIMITS.maxContentBytes)}\nmarker\n`;
+  await writeFile(path.join(repo, "src", "big.ts"), big);
+  expect(
+    await runTool(write, repo, { path: "src/big.ts", content: big }),
+  ).toEqual({ ok: false, code: "content_too_large" });
+  expect(
+    await runTool(edit, repo, {
+      path: "src/big.ts",
+      old_text: "marker",
+      new_text: "found",
+    }),
+  ).toEqual({
+    ok: true,
+    result: { path: "src/big.ts", bytes: big.length - 1 },
+  });
+  expect(await readFile(path.join(repo, "src", "big.ts"), "utf8")).toBe(
+    big.replace("marker", "found"),
+  );
+
+  // An empty `new_text` deletes the text that `old_text` names.
+  expect(
+    await runTool(edit, repo, {
+      path: "src/a.ts",
+      old_text: "export ",
+      new_text: "",
+    }),
+  ).toEqual({ ok: true, result: { path: "src/a.ts", bytes: 13 } });
+  expect(await readFile(path.join(repo, "src", "a.ts"), "utf8")).toBe(
+    "const a = 1;\n",
+  );
+
+  // No temporary file is left behind anywhere.
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
+  expect(await temporaryNames(repo)).toEqual([]);
+});
+
+test("on the real file system an edit is refused when old_text stands nowhere or in more than one place, and for a path that holds nothing, a folder, or a file over the read tools' ceiling", async () => {
+  const { repo } = await layout();
+  const { edit } = toolsOf();
+  // Nowhere, and in more than one place: both refuse, and the file on disk
+  // does not change.
+  await writeFile(
+    path.join(repo, "src", "twice.ts"),
+    "const a = 1;\nconst a = 1;\n",
+  );
+  expect(
+    await runTool(edit, repo, {
+      path: "src/twice.ts",
+      old_text: "const b = 2;",
+      new_text: "const b = 3;",
+    }),
+  ).toEqual({ ok: false, code: "text_not_found" });
+  expect(
+    await runTool(edit, repo, {
+      path: "src/twice.ts",
+      old_text: "const a = 1;",
+      new_text: "const a = 2;",
+    }),
+  ).toEqual({ ok: false, code: "text_not_unique" });
+  expect(await readFile(path.join(repo, "src", "twice.ts"), "utf8")).toBe(
+    "const a = 1;\nconst a = 1;\n",
+  );
+
+  // Nothing to edit, another kind, and a file over the read tools' ceiling.
+  expect(
+    await runTool(edit, repo, {
+      path: "src/missing.ts",
+      old_text: "a",
+      new_text: "b",
+    }),
+  ).toEqual({ ok: false, code: "not_found" });
+  expect(
+    await runTool(edit, repo, { path: "src", old_text: "a", new_text: "b" }),
+  ).toEqual({ ok: false, code: "not_a_file" });
+  const huge = "z".repeat(WRITE_TOOL_LIMITS.maxEditedBytes + 1);
+  await writeFile(path.join(repo, "src", "huge.txt"), huge);
+  expect(
+    await runTool(edit, repo, {
+      path: "src/huge.txt",
+      old_text: "z",
+      new_text: "y",
+    }),
+  ).toEqual({ ok: false, code: "content_too_large" });
+  expect((await stat(path.join(repo, "src", "huge.txt"))).size).toBe(
+    huge.length,
+  );
+
+  // No temporary file is left behind anywhere.
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
+  expect(await temporaryNames(repo)).toEqual([]);
+});
+
+test("an edit keeps a file's byte order mark, byte for byte, and counts it in the answer", async () => {
+  const { repo } = await layout();
+  const { edit } = toolsOf();
+  // A mark that this repository's own files carry on purpose
+  // (`BYTE_ORDER_MARK_FILES` of `scripts/check-text.mjs`: `README.md`,
+  // `CLAUDE.md`, `CONTRIBUTING.md`, and the process documents), none of
+  // which is on the write deny list. A read takes the mark off its answer,
+  // but an edit writes the text back, so taking it off would delete the
+  // three bytes from the file.
+  const mark = Buffer.from([0xef, 0xbb, 0xbf]);
+  const before = Buffer.concat([
+    mark,
+    Buffer.from("# Title\n\nthe old line\n", "utf8"),
+  ]);
+  const after = Buffer.concat([
+    mark,
+    Buffer.from("# Title\n\nthe new line\n", "utf8"),
+  ]);
+  expect(before).toHaveLength(25);
+  const marked = path.join(repo, "notes.md");
+  await writeFile(marked, before);
+  // The answer's `bytes` is the file's whole new size, the mark included:
+  // the text itself is 22 bytes.
+  expect(
+    await runTool(edit, repo, {
+      path: "notes.md",
+      old_text: "the old line",
+      new_text: "the new line",
+    }),
+  ).toEqual({ ok: true, result: { path: "notes.md", bytes: 25 } });
+  const written = await readFile(marked);
+  expect([...written.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+  expect(written.equals(after)).toBe(true);
+  expect((await stat(marked)).size).toBe(25);
+
+  // The mark is a character of the text like any other: an edit that names
+  // it replaces it, and the file then has none.
+  expect(
+    await runTool(edit, repo, {
+      path: "notes.md",
+      old_text: "\ufeff# Title",
+      new_text: "# Title",
+    }),
+  ).toEqual({ ok: true, result: { path: "notes.md", bytes: 22 } });
+  expect(await readFile(marked, "utf8")).toBe("# Title\n\nthe new line\n");
+  expect([...(await readFile(marked)).subarray(0, 3)]).toEqual([
+    0x23, 0x20, 0x54,
+  ]);
+});
+
+test("through the dispatcher, an edit is recorded and flushed before the file is touched, no record holds its text, an action that cannot be recorded does not happen, and a denied capability never reaches the tool", async () => {
+  const { base, repo } = await layout();
+  const recordRoot = await realpath(
+    await mkdtemp(path.join(tmpdir(), "mymandev-edit-records-")),
+  );
+  bases.push(recordRoot);
+  const recordFolder = path.join(recordRoot, ENFORCEMENT_RECORD_FOLDER);
+  const recordFile = path.join(recordFolder, enforcementToolCallFileName(1));
+  const recorder = createFileEnforcementRecorder({
+    folder: () => recordFolder,
+    platform: process.platform,
+    log: () => undefined,
+  });
+  const edited = path.join(repo, "src", "edited.ts");
+  await writeFile(edited, "const needle_one = 1;\n");
+
+  // What the record file holds, and what the file still holds, at the
+  // moment the edit creates its temporary file.
+  const atAction: { records: string; content: string }[] = [];
+  const system = createSystemWriteToolFileSystem();
+  const files: WriteToolFileSystem = {
+    ...system,
+    create: async (target: string) => {
+      atAction.push({
+        records: await readFile(recordFile, "utf8").catch(() => ""),
+        content: await readFile(edited, "utf8"),
+      });
+      return system.create(target);
+    },
+  };
+  const dispatcherWith = (writer: EnforcementRecorder) =>
+    createToolDispatcher({
+      registry: createToolRegistry(createWriteTools({ files, ...NO_WAITING })),
+      resolveFolder: async (repositoryId: RepositoryId) => ({
+        ok: true,
+        repositoryId,
+        folder: repo,
+        identity: await identityOf(repo),
+      }),
+      recorder: writer,
+      now: () => new Date(),
+    });
+  const allowed = {
+    run: RUN,
+    check: (): RunActionCheck => ({
+      allowed: true,
+      request: {
+        agentId: RUN.agentId,
+        capability: "repo.write",
+        repositoryId: RUN.repositoryId as RepositoryId,
+      },
+      end: () => undefined,
+    }),
+    signal: new AbortController().signal,
+  };
+  const input = {
+    path: "src/edited.ts",
+    old_text: "needle_one",
+    new_text: "needle_two",
+  };
+
+  expect(
+    await dispatcherWith(recorder).call(
+      allowed,
+      WRITE_TOOL_NAMES.editFile,
+      input,
+    ),
+  ).toMatchObject({
+    ok: true,
+    tool: "edit_file",
+    result: { path: "src/edited.ts", bytes: 22 },
+  });
+  recorder.close();
+  expect(await readFile(edited, "utf8")).toBe("const needle_two = 1;\n");
+
+  // The action's record was on disk, flushed, before the file was touched,
+  // and the file still held its old content then.
+  expect(atAction).toHaveLength(1);
+  const first = atAction[0] as { records: string; content: string };
+  expect(first.content).toBe("const needle_one = 1;\n");
+  expect(
+    JSON.parse(first.records.trimEnd().split("\n")[0] ?? "{}"),
+  ).toMatchObject({
+    version: 1,
+    kind: "tool_action_started",
+    tool: "edit_file",
+    capability: "repo.write",
+    subjectKind: "path",
+    subject: "src/edited.ts",
+  });
+
+  // The whole series: the action and its call, with the path and no text of
+  // the edit in either line.
+  const written = await readFile(recordFile, "utf8");
+  const records = written
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(
+    records.map((entry) => [entry.kind, entry.tool, entry.result ?? null]),
+  ).toEqual([
+    ["tool_action_started", "edit_file", null],
+    ["tool_call_allowed", "edit_file", "ok"],
+  ]);
+  expect(records[1]).toMatchObject({ path: "src/edited.ts" });
+  for (const piece of ["needle", "const "]) {
+    expect(written, piece).not.toContain(piece);
+  }
+  // No answer and no record names the folder of the repository either.
+  for (const form of [base, base.replaceAll("\\", "/"), tmpdir()]) {
+    expect(written.toLowerCase()).not.toContain(
+      JSON.stringify(form.toLowerCase()).slice(1, -1),
+    );
+  }
+
+  // An action whose record cannot be written does not happen: the tool
+  // never runs, nothing is created, and the file keeps what it holds.
+  const refusing = dispatcherWith({
+    record: (entry: EnforcementRecord) => {
+      if (entry.kind === "tool_action_started") {
+        throw new Error("the record cannot be written");
+      }
+      return undefined;
+    },
+  });
+  expect(
+    await refusing.call(allowed, WRITE_TOOL_NAMES.editFile, {
+      ...input,
+      old_text: "needle_two",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(atAction).toHaveLength(1);
+  expect(await readFile(edited, "utf8")).toBe("const needle_two = 1;\n");
+
+  // Without `repo.write` the dispatcher denies the call before the tool
+  // runs, and records nothing: a denial is the enforcement point's own line.
+  const lines: EnforcementRecord[] = [];
+  const denied = dispatcherWith({
+    record: (entry: EnforcementRecord) => {
+      lines.push(entry);
+      return undefined;
+    },
+  });
+  expect(
+    await denied.call(
+      {
+        ...allowed,
+        check: (): RunActionCheck => ({
+          allowed: false,
+          reason: "no_grant",
+        }),
+      },
+      WRITE_TOOL_NAMES.editFile,
+      { ...input, old_text: "needle_two" },
+    ),
+  ).toEqual({ ok: false, code: "denied", reason: "no_grant" });
+  expect(lines).toEqual([]);
+  expect(atAction).toHaveLength(1);
+  expect(await readFile(edited, "utf8")).toBe("const needle_two = 1;\n");
+  expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
 });
