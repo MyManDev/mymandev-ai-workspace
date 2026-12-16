@@ -42,6 +42,19 @@
 //   never passed. Nothing reads, writes, or stores a credential, and no
 //   credential helper is added or removed: Git finds the person's own.
 //
+// The Project Manager's decision of 2026-12-16: a commit that names paths
+// may name a path that Git does not track yet, so that an agent holding
+// `repo.write` and `git.commit` can commit a file it has just written
+// without a person staging it, and without a staging tool of its own. Such
+// a path is held to the lexical path rules, to the write deny list, and to
+// the file system (a regular file of this repository, reached through no
+// link), and it then gets an index entry of its name alone
+// (`--intent-to-add`), which is what `git commit --only` needs to take its
+// content; the entry is removed again when no commit was made. Nothing else
+// about a commit changes: no content is staged, the identity stays the
+// repository's own, the hooks stay off, and `--only` still decides what the
+// commit covers, so no change that the call did not name can reach it.
+//
 // How a command is run, for all four:
 //
 // - In the repository's own folder only. The folder that the repository link
@@ -108,11 +121,13 @@
 // recognized by pattern, as the inspection recognizes them: a repository
 // that Git calls another user's, and a folder that is no repository.
 //
-// What these tools do not do: they never stage (`git add` is never run),
-// never amend, never commit as another author, never sign a commit or a
-// push, never fetch, pull, merge, rebase, or check anything out, never
-// change a ref other than through the commit and the push above, and never
-// write a configuration value.
+// What these tools do not do: they stage no content (the one `git add` they
+// run is `--intent-to-add` over the new files that a commit names, which
+// records their names and nothing of what is in them), never amend, never
+// commit as another author, never sign a commit or a push, never fetch,
+// pull, merge, rebase, or check anything out, never change a ref other than
+// through the commit and the push above, and never write a configuration
+// value.
 import path, { type PlatformPath } from "node:path";
 import * as z from "zod";
 import { REPOSITORY_LIMITS } from "../../shared/ipc-contract.ts";
@@ -137,11 +152,13 @@ import {
 } from "../git-status.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
+  isMissing,
   resolveRepositoryRoot,
   type ReadToolFileSystem,
   type ToolFileStat,
 } from "./read-tools.ts";
-import { parseRepositoryPath } from "./repository-path.ts";
+import { parseRepositoryPath, type RepositoryPath } from "./repository-path.ts";
+import { isDeniedWritePath } from "./write-deny-list.ts";
 import {
   defineTool,
   type Tool,
@@ -419,9 +436,12 @@ const DiffInputSchema = z.strictObject({
 /**
  * `git_commit`: a message, and optionally the paths to commit. Without
  * paths, exactly what is staged is committed. With paths, the working-tree
- * content of those paths is committed and the index is left as it is
- * (`--only`), which is the one way these tools reach a change that nothing
- * staged; `git add` is never run.
+ * content of those paths is committed, and what is staged for any other path
+ * stays staged and uncommitted (`--only`), which is the one way these tools
+ * reach a change that nothing staged. A named path may be a file that Git
+ * does not track yet (Project Manager decision of 2026-12-16), which is the
+ * only thing these tools add to the index, and only its name
+ * (`--intent-to-add`); no content is ever staged.
  */
 const CommitInputSchema = z.strictObject({
   message: CommitMessageSchema,
@@ -922,12 +942,117 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     ];
   }
 
+  /**
+   * Whether a named path that Git does not track yet may go into a commit,
+   * read from the file system after the lexical rules and the write deny
+   * list passed over it: null when it may, a refusal when it may not. It is
+   * the leaf of a path under the repository's real folder, so the real path
+   * of the folder above it must be that folder itself, which refuses every
+   * link, junction, and other spelling on the way (`alias`), and the file
+   * itself must be a regular file with one name, on the repository's own
+   * device, and reached by the name it has (`other_device`, `hard_link`,
+   * `alias`), as the read tools and the write tools hold every path. A path
+   * that is gone, or that is a folder, is `nothing_staged`, as a named path
+   * with no change of its own is.
+   */
+  async function newFileRefusal(
+    root: string,
+    dev: bigint,
+    target: RepositoryPath,
+  ): Promise<Failure | null> {
+    const leaf = pathApi.join(root, ...target.segments);
+    const above = pathApi.dirname(leaf);
+    let real: string;
+    try {
+      real = await files.realpath(above);
+    } catch (error) {
+      return isMissing(error)
+        ? gitFailed("nothing_staged")
+        : failed("read_failed");
+    }
+    if (real !== above) {
+      return failed("path_refused", "alias");
+    }
+    let stat: ToolFileStat;
+    try {
+      stat = await files.lstat(leaf);
+    } catch (error) {
+      return isMissing(error)
+        ? gitFailed("nothing_staged")
+        : failed("read_failed");
+    }
+    if (stat.kind === "link") {
+      return failed("path_refused", "alias");
+    }
+    if (stat.dev !== dev) {
+      return failed("path_refused", "other_device");
+    }
+    if (stat.kind !== "file") {
+      return gitFailed("nothing_staged");
+    }
+    if (stat.nlink !== 1n) {
+      return failed("path_refused", "hard_link");
+    }
+    try {
+      if ((await files.realpath(leaf)) !== leaf) {
+        // The file's own name in another case, or by a short name.
+        return failed("path_refused", "alias");
+      }
+    } catch (error) {
+      return isMissing(error)
+        ? gitFailed("nothing_staged")
+        : failed("read_failed");
+    }
+    return null;
+  }
+
+  /**
+   * The same call with a signal of its own, for the two commands that put the
+   * index back after a commit that was not made: the run's own signal may
+   * have aborted while the commit ran, and the runner answers `aborted`
+   * without running anything then, which would leave the index holding what
+   * this call put in it. Neither command changes what the call answers.
+   */
+  function settled(context: ToolRunContext): ToolRunContext {
+    return { ...context, signal: new AbortController().signal };
+  }
+
+  /**
+   * Removes the index entries that `--intent-to-add` wrote for the new files
+   * of a commit that was not made, so that a refused or failed commit leaves
+   * the index as it was. It names exactly those paths, and removes an entry
+   * whether or not Git holds one, which is the state those names were in
+   * before: an untracked path is a path with no entry in the index. Nothing
+   * is answered from it, since what the call answers is the commit's own
+   * refusal.
+   */
+  async function removeIntent(
+    root: string,
+    fresh: readonly RepositoryPath[],
+    context: ToolRunContext,
+  ): Promise<void> {
+    await git(
+      root,
+      [
+        "--literal-pathspecs",
+        "update-index",
+        "--force-remove",
+        "--",
+        ...fresh.map((target) => target.text),
+      ],
+      GIT_TOOL_GIT_LIMITS.commit,
+      settled(context),
+    );
+  }
+
   async function commit(
     input: CommitInput,
     context: ToolRunContext,
   ): Promise<ToolRunOutcome> {
     const named = input.paths ?? null;
     const paths: string[] = [];
+    /** The named paths as the lexical rules read them, in the same order. */
+    const targets: RepositoryPath[] = [];
     if (named !== null) {
       for (const value of named) {
         const parsed = parseRepositoryPath(value);
@@ -942,6 +1067,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
           return failed("path_refused", "dot_segment");
         }
         paths.push(parsed.path.text);
+        targets.push(parsed.path);
       }
     }
     const folder = await repositoryFolder(context);
@@ -963,49 +1089,98 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return ABORTED;
     }
 
-    // Nothing is staged by these tools, so a commit of what is staged with
+    // These tools stage no content, so a commit of what is staged with
     // nothing staged is refused rather than made empty, and a commit of
     // named paths with no change in any of them is refused as well.
     const read = await readStatus(root, context);
     if (!("entries" in read)) {
       return read;
     }
+    /**
+     * The named paths that Git does not track yet, in the order they were
+     * named: the new files of this commit, which get an index entry of their
+     * name alone before it (`--intent-to-add`).
+     */
+    const fresh: RepositoryPath[] = [];
     if (paths.length === 0) {
       if (summarizeChanges(read.entries).staged === 0) {
         return gitFailed("nothing_staged");
       }
     } else {
-      // Every named path must be the exact path of a change that the status
-      // lists, and each is checked on its own. Git expands a pathspec that
-      // names a folder, so `["README.md", "src"]` would commit everything
-      // under `src`, and a path that matches nothing at all is no reason to
-      // commit the others: one such path refuses the whole commit, so a
-      // commit can never reach a path that these tools may not name, a
+      // Every named path must be a change that the status lists: either the
+      // exact path of a change that Git tracks, or a file that Git does not
+      // track yet (Project Manager decision of 2026-12-16). Git expands a
+      // pathspec that names a folder, so `["README.md", "src"]` would commit
+      // everything under `src`, and a path that matches nothing at all is no
+      // reason to commit the others: one such path refuses the whole commit,
+      // so a commit can never reach a path that these tools may not name, a
       // tracked `.env` among them.
-      const wanted = new Set(paths);
-      const matched = new Set<string>();
+      const tracked = new Set<string>();
+      const untracked = new Set<string>();
+      // The folders that the status collapsed: with `--untracked-files=normal`
+      // Git answers a folder whose every entry is untracked as that folder
+      // alone (`new/`), so a path named under one of them is a file that Git
+      // does not track either. The folder's own name never passes the lexical
+      // rules, since it ends with a slash, so only a path under it can be
+      // named, and the checks below hold that path to being a regular file of
+      // this repository.
+      const collapsed: string[] = [];
       for (const entry of read.entries) {
         if (entry.kind === "ignored") {
           continue;
         }
         const entryPath = entryPaths(entry);
-        const hit = wanted.has(entryPath.path)
-          ? entryPath.path
-          : entryPath.renamedFrom !== null && wanted.has(entryPath.renamedFrom)
-            ? entryPath.renamedFrom
-            : null;
-        if (hit === null) {
+        if (entry.kind === "untracked") {
+          if (entryPath.path.endsWith("/")) {
+            collapsed.push(entryPath.path);
+          } else {
+            untracked.add(entryPath.path);
+          }
           continue;
         }
-        // A commit of named paths takes their working-tree content without
-        // touching the index, which Git allows only for a path it tracks.
-        if (entry.kind === "untracked") {
+        tracked.add(entryPath.path);
+        if (entryPath.renamedFrom !== null) {
+          tracked.add(entryPath.renamedFrom);
+        }
+      }
+      for (const target of targets) {
+        const isTracked = tracked.has(target.text);
+        const isNew =
+          untracked.has(target.text) ||
+          collapsed.some((folder) => target.text.startsWith(folder));
+        if (isTracked && isNew) {
+          // The one state that stays `not_tracked`: the status lists the name
+          // twice, as a change of the index and as an untracked file, which
+          // is what a staged deletion of a file that is there again looks
+          // like. Git tracks no such path, so `--only` cannot take it, and an
+          // entry of the name would commit the file back as `HEAD` already
+          // holds it.
           return gitFailed("not_tracked");
         }
-        matched.add(hit);
+        if (!isTracked && !isNew) {
+          return gitFailed("nothing_staged");
+        }
+        if (isNew) {
+          fresh.push(target);
+        }
       }
-      if (paths.some((value) => !matched.has(value))) {
-        return gitFailed("nothing_staged");
+      // The write deny list over a new file, before anything is read. A
+      // commit may still carry a change of a tracked
+      // `.github/workflows/ci.yml`, which is in the repository already and
+      // which no tool of an agent could have written; it never adds a file
+      // of the deny list to the repository.
+      for (const target of fresh) {
+        if (isDeniedWritePath(target.segments)) {
+          return failed("path_denied");
+        }
+      }
+      // Then the file system, for each new file: a regular file of this
+      // repository, reached through no link.
+      for (const target of fresh) {
+        const refusal = await newFileRefusal(root, folder.dev, target);
+        if (refusal !== null) {
+          return refusal;
+        }
       }
     }
     if (context.signal.aborted) {
@@ -1027,6 +1202,35 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     const before = await headCommit(root, context);
     if (typeof before === "object" && before !== null) {
       return before;
+    }
+
+    // What lets `--only` take a new file: `git commit --only` is refused for
+    // a path that Git does not track, so each new file of this commit gets an
+    // index entry of its name alone first (`--intent-to-add`), which records
+    // no content and stages nothing. It is the last thing before the commit,
+    // it names exactly the new files that this call named and no other path,
+    // and it is undone when no commit was made (`removeIntent`), so a refusal
+    // or a failure leaves the index as it was. What the commit covers is
+    // still decided by `--only` with the same paths, so a change that another
+    // window stages or writes in that instant cannot reach it.
+    if (fresh.length > 0) {
+      const added = await git(
+        root,
+        [
+          "--literal-pathspecs",
+          ...overrides.args,
+          "add",
+          "--intent-to-add",
+          "--",
+          ...fresh.map((target) => target.text),
+        ],
+        GIT_TOOL_GIT_LIMITS.commit,
+        context,
+      );
+      if (!added.ok) {
+        await removeIntent(root, fresh, context);
+        return outcomeFailure(added);
+      }
     }
 
     const outcome = await git(
@@ -1067,9 +1271,25 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // agent commit it again.
     const after = await headCommit(root, context);
     if (typeof after === "object" && after !== null) {
+      // `HEAD` could not be read with the run's signal, which an abort while
+      // the commit ran is enough for, so it is read once more with a signal
+      // of its own, only to decide whether the entries that
+      // `--intent-to-add` wrote must go. An entry stays whenever that read
+      // does not say that `HEAD` stood still, because removing it after a
+      // commit that was made would stage the deletion of the file that was
+      // just committed. What the call answers is this failure either way.
+      if (fresh.length > 0) {
+        const again = await headCommit(root, settled(context));
+        if (again === null || again === before) {
+          await removeIntent(root, fresh, context);
+        }
+      }
       return after;
     }
     if (after === null || (!outcome.ok && after === before)) {
+      if (fresh.length > 0) {
+        await removeIntent(root, fresh, context);
+      }
       return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
     const id = after;

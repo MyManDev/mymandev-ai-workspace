@@ -456,7 +456,7 @@ const WRITE_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
 const COMMIT_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
   tool(
     GIT_TOOL_NAMES.commit,
-    "Commits with the person's own Git identity in this repository. Nothing is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists and that Git already tracks. A path that Git does not track yet is refused (not_tracked), because nothing is staged: a file you created has to be staged by the person. Answers { commit, branch, paths }.",
+    "Commits with the person's own Git identity in this repository. No content is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists or a file you have just created, which is committed by naming it. A new file of a path that a write is refused for is refused here too. Answers { commit, branch, paths }.",
     {
       message: field(
         "string",
@@ -464,7 +464,7 @@ const COMMIT_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
       ),
       paths: field(
         "array",
-        "The paths to commit, at most 64, each a change that git_status lists and that Git already tracks; without them exactly what is staged is committed.",
+        "The paths to commit, at most 64, each a change that git_status lists or a file you have just created; without them exactly what is staged is committed.",
         Object.freeze({ type: "string" }),
       ),
     },
@@ -607,7 +607,7 @@ export function claudeSystemPrompt(
       : []),
     ...(has(GIT_TOOL_NAMES.commit)
       ? [
-          "A commit is made with the person's own Git identity and stages nothing: commit the paths you changed by naming them, or what is already staged; a path that Git does not track yet is refused, so a file you created has to be staged by the person. Never put a co-author, a generated-by note, or any other mention of an AI in a commit message.",
+          "A commit is made with the person's own Git identity and stages no content: name the paths you changed, a file you have just created among them, or commit what is already staged. Never put a co-author, a generated-by note, or any other mention of an AI in a commit message.",
         ]
       : []),
     ...(has(GIT_TOOL_NAMES.push)

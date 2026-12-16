@@ -777,7 +777,7 @@ test("the system prompt of a request says what the run may do, names the tools o
     "old_text must stand in it exactly once, or the call is refused and nothing changes",
   );
   expect(prompt).toContain(
-    "with the person's own Git identity and stages nothing",
+    "with the person's own Git identity and stages no content",
   );
   expect(prompt).toContain("only to the upstream of the current branch");
   // A hidden name is not refused (`repository-path.ts`, decision of
@@ -790,8 +790,10 @@ test("the system prompt of a request says what the run may do, names the tools o
   expect(prompt).toContain(
     "you cannot run commands, and the network is reached only through git_push",
   );
-  // A commit of named paths stages nothing, so an untracked path is refused.
-  expect(prompt).toContain("a path that Git does not track yet is refused");
+  // A commit of named paths covers a file the run has just created as well
+  // (the decision of 2026-12-16), which the rule says and no longer denies.
+  expect(prompt).toContain("a file you have just created among them");
+  expect(prompt).not.toMatch(/has to be staged by the person/);
   // The project's CLAUDE.md: no AI attribution in a commit message.
   expect(prompt).toContain(
     "Never put a co-author, a generated-by note, or any other mention of an AI in a commit message.",

@@ -30,15 +30,18 @@
  *   Manager decision of 2026-12-07).
  * - `nothing_staged`: a commit of what is staged found nothing staged, or a
  *   commit of named paths found a named path that is no change of its own:
- *   every named path must be the exact path of a non-ignored change that the
- *   status lists, so a folder, which Git would expand over everything under
- *   it, and a path with no change are both refused. The Git tools never
- *   stage.
- * - `not_tracked`: a commit names a path that Git does not track yet. A
- *   commit of named paths takes their working-tree content without touching
- *   the index (`--only`), which Git allows only for a path it already knows,
- *   and these tools never stage one. Whoever created the file stages it, or
- *   it is committed with what is staged.
+ *   every named path must be a non-ignored change that the status lists,
+ *   either the exact path of a change that Git tracks or a file that Git
+ *   does not track yet, so a folder, which Git would expand over everything
+ *   under it, and a path with no change are both refused. The Git tools
+ *   stage no content.
+ * - `not_tracked`: a commit names a path that the status lists twice, as a
+ *   change of the index and as an untracked file, which is what a staged
+ *   deletion of a file that is there again looks like. Git tracks no such
+ *   path, so `--only` cannot take it, and an index entry of the name would
+ *   commit the file back as `HEAD` already holds it. A path that is only
+ *   untracked is committed by name since the Project Manager's decision of
+ *   2026-12-16: it is the new file that the commit covers.
  * - `detached_head`: `HEAD` is not a branch, so there is no branch whose
  *   upstream a push could go to.
  * - `no_upstream`: the branch configures no upstream

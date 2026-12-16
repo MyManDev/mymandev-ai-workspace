@@ -644,7 +644,7 @@ test("git_commit commits what is staged with the hooks off, never amends, never 
   expect(everything).not.toContain("--gpg-sign");
 });
 
-test("git_commit commits the named paths after `--`, without touching the index", async () => {
+test("git_commit commits the named paths after `--`, and what is staged for another path stays staged", async () => {
   const harness = setup();
   readyToCommit(harness, [changed(".M", "src/a.ts"), changed(".M", "b.ts")]);
   expect(
@@ -690,18 +690,311 @@ test("git_commit refuses when nothing is staged, and when no named path changed,
   ).toMatchObject({ ok: false, reason: "nothing_staged" });
 });
 
-test("git_commit refuses a named path that Git does not track yet", async () => {
-  const harness = setup();
-  readyToCommit(harness, ["? fresh.ts"]);
+test("git_commit commits a file that Git does not track yet: only its name goes into the index, and only for the paths the call named", async () => {
+  const harness = setup({
+    "/repo/fresh.ts": statOf(),
+    "/repo/untouched.ts": statOf(),
+  });
+  // Another new file that the call does not name: nothing of it may reach
+  // the index or the commit.
+  readyToCommit(harness, [
+    "? fresh.ts",
+    "? untouched.ts",
+    changed(".M", "other.ts"),
+  ]);
   expect(
     await call(harness, "git_commit", {
       message: "feat: fresh",
       paths: ["fresh.ts"],
     }),
+  ).toEqual({
+    ok: true,
+    result: { commit: SHA, branch: "main", paths: ["fresh.ts"] },
+  });
+  // The one `git add` these tools run: the name of the new file and nothing
+  // of its content, over the paths of this call alone.
+  const add = harness.read.call("add");
+  expect(add.cwd).toBe(FOLDER);
+  expect(add.args).toEqual([
+    "--literal-pathspecs",
+    "add",
+    "--intent-to-add",
+    "--",
+    "fresh.ts",
+  ]);
+  // The entry is left alone once the commit is made: removing it would stage
+  // the deletion of the file that was just committed.
+  expect(
+    harness.read.calls.some((one) => one.args.includes("update-index")),
+  ).toBe(false);
+  // The commit still covers the named path only.
+  const commit = harness.read.call("commit");
+  expect(commit.args).toContain("--only");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual([
+    "--",
+    "fresh.ts",
+  ]);
+  // The add runs after the identity check and immediately before the commit.
+  const order = harness.read.calls.map((one) =>
+    one.args.includes("add")
+      ? "add"
+      : one.args.includes("commit")
+        ? "commit"
+        : one.args.includes("var")
+          ? "var"
+          : "other",
+  );
+  expect(order.indexOf("add")).toBe(order.indexOf("commit") - 1);
+  expect(order.indexOf("var")).toBeLessThan(order.indexOf("add"));
+});
+
+test("git_commit commits a new file and a changed one together, and names only the new one to the index", async () => {
+  const harness = setup({ "/repo/src/fresh.ts": statOf() });
+  readyToCommit(harness, ["? src/fresh.ts", changed(".M", "b.ts")]);
+  expect(
+    await call(harness, "git_commit", {
+      message: "feat: both",
+      paths: ["src/fresh.ts", "b.ts"],
+    }),
+  ).toMatchObject({
+    ok: true,
+    result: { paths: ["src/fresh.ts", "b.ts"] },
+  });
+  expect(harness.read.call("add").args.slice(-2)).toEqual([
+    "--",
+    "src/fresh.ts",
+  ]);
+  const commit = harness.read.call("commit");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual([
+    "--",
+    "src/fresh.ts",
+    "b.ts",
+  ]);
+});
+
+test("git_commit commits a new file that the status collapsed into its folder", async () => {
+  const harness = setup({ "/repo/new/deep/fresh.ts": statOf() });
+  readyToCommit(harness, ["? new/"]);
+  expect(
+    await call(harness, "git_commit", {
+      message: "feat: deep",
+      paths: ["new/deep/fresh.ts"],
+    }),
+  ).toMatchObject({ ok: true, result: { paths: ["new/deep/fresh.ts"] } });
+  expect(harness.read.call("add").args.slice(-2)).toEqual([
+    "--",
+    "new/deep/fresh.ts",
+  ]);
+  // A path beside that folder is no change of this repository.
+  const other = setup({ "/repo/newer/fresh.ts": statOf() });
+  readyToCommit(other, ["? new/"]);
+  expect(
+    await call(other, "git_commit", {
+      message: "feat: beside",
+      paths: ["newer/fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+});
+
+test("git_commit refuses a new file of the write deny list, and reads nothing before it does", async () => {
+  for (const named of [
+    ".husky/pre-commit",
+    ".github/workflows/ci.yml",
+    "scripts/build.mjs",
+    "packages/app/eslint.config.mjs",
+  ]) {
+    const harness = setup({ [`/repo/${named}`]: statOf() });
+    readyToCommit(harness, [`? ${named}`]);
+    expect(
+      await call(harness, "git_commit", {
+        message: "chore: x",
+        paths: [named],
+      }),
+      named,
+    ).toEqual({ ok: false, code: "path_denied" });
+    // Nothing was added to the index, and nothing was committed.
+    expect(harness.read.calls.some((one) => one.args.includes("add"))).toBe(
+      false,
+    );
+    expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
+      false,
+    );
+  }
+});
+
+test("git_commit refuses a new file that the path rules refuse, whether or not it is there", async () => {
+  const harness = setup({ "/repo/.env": statOf() });
+  readyToCommit(harness, ["? .env"]);
+  expect(
+    await call(harness, "git_commit", { message: "chore: x", paths: [".env"] }),
+  ).toEqual({ ok: false, code: "path_refused", reason: "secret_path" });
+  // The lexical rules run before anything is read or run.
+  expect(harness.read.calls).toHaveLength(0);
+});
+
+test("git_commit refuses a new file that is not a regular file of this repository", async () => {
+  const cases: readonly (readonly [
+    string,
+    Partial<ToolFileStat> | null,
+    ToolRunOutcome,
+  ])[] = [
+    [
+      "a link",
+      { kind: "link" },
+      { ok: false, code: "path_refused", reason: "alias" },
+    ],
+    [
+      "a hard-linked file",
+      { nlink: 2n },
+      { ok: false, code: "path_refused", reason: "hard_link" },
+    ],
+    [
+      "a file on another device",
+      { dev: 9n },
+      { ok: false, code: "path_refused", reason: "other_device" },
+    ],
+    [
+      "a folder",
+      { kind: "directory" },
+      { ok: false, code: "git_failed", reason: "nothing_staged" },
+    ],
+    [
+      "nothing",
+      null,
+      { ok: false, code: "git_failed", reason: "nothing_staged" },
+    ],
+  ];
+  for (const [what, stat, expected] of cases) {
+    const harness = setup(
+      stat === null ? {} : { "/repo/fresh.ts": statOf(stat) },
+    );
+    readyToCommit(harness, ["? fresh.ts"]);
+    expect(
+      await call(harness, "git_commit", {
+        message: "feat: fresh",
+        paths: ["fresh.ts"],
+      }),
+      what,
+    ).toEqual(expected);
+    expect(
+      harness.read.calls.some((one) => one.args.includes("add")),
+      what,
+    ).toBe(false);
+  }
+});
+
+test("git_commit refuses a name that the status lists as a change and as an untracked file", async () => {
+  const harness = setup({ "/repo/a.ts": statOf() });
+  // A staged deletion of a file that is there again: Git tracks no such
+  // path, and an entry of the name would commit it back as HEAD holds it.
+  readyToCommit(harness, [changed("D.", "a.ts"), "? a.ts"]);
+  expect(
+    await call(harness, "git_commit", { message: "chore: x", paths: ["a.ts"] }),
   ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+  expect(harness.read.calls.some((one) => one.args.includes("add"))).toBe(
+    false,
+  );
   expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
     false,
   );
+});
+
+test("a commit that was not made leaves no index entry of a new file behind", async () => {
+  const failing = setup({ "/repo/fresh.ts": statOf() });
+  readyToCommit(failing, ["? fresh.ts"]);
+  failing.read.answer("commit", exited(1, "fatal: cannot do a partial commit"));
+  expect(
+    await call(failing, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "failed" });
+  const undone = failing.read.call("update-index");
+  expect(undone.args).toEqual([
+    "--literal-pathspecs",
+    "update-index",
+    "--force-remove",
+    "--",
+    "fresh.ts",
+  ]);
+
+  // The same when the entry itself could not be written.
+  const unaddable = setup({ "/repo/fresh.ts": statOf() });
+  readyToCommit(unaddable, ["? fresh.ts"]);
+  unaddable.read.answer("add", exited(1, "fatal: unable to write index"));
+  expect(
+    await call(unaddable, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "failed" });
+  expect(unaddable.read.calls.some((one) => one.args.includes("commit"))).toBe(
+    false,
+  );
+  expect(unaddable.read.call("update-index").args).toContain("--force-remove");
+
+  // An aborted run still has the entry removed: the commit may have been
+  // killed, and the index must not keep what the call put in it.
+  const aborting = setup({ "/repo/fresh.ts": statOf() });
+  readyToCommit(aborting, ["? fresh.ts"]);
+  const controller = new AbortController();
+  aborting.read.answer("commit", () => {
+    controller.abort();
+    return broke("timeout");
+  });
+  expect(
+    await call(
+      {
+        ...aborting,
+        context: { ...aborting.context, signal: controller.signal },
+      },
+      "git_commit",
+      { message: "feat: fresh", paths: ["fresh.ts"] },
+    ),
+  ).toMatchObject({ ok: false, code: "git_failed" });
+  expect(aborting.read.call("update-index").args).toContain("--force-remove");
+});
+
+test("a commit whose HEAD cannot be read afterwards reads it once more, and keeps the entry unless HEAD stood still", async () => {
+  // The second read says that `HEAD` did not move, so no commit was made and
+  // the entry goes; the answer stays the failure of the first read.
+  const stood = setup({ "/repo/fresh.ts": statOf() });
+  // Registered first, so that it answers before the ready-made reply.
+  let reads = 0;
+  stood.read.answer("--verify", () => {
+    reads += 1;
+    return reads === 2 ? broke("timeout") : ok(`${SHA}\n`);
+  });
+  readyToCommit(stood, ["? fresh.ts"]);
+  expect(
+    await call(stood, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
+  expect(stood.read.call("update-index").args).toContain("--force-remove");
+
+  // `HEAD` moved, so the commit was made and the entry stays: removing it
+  // would stage the deletion of the file that was just committed.
+  const moved = setup({ "/repo/fresh.ts": statOf() });
+  let seen = 0;
+  moved.read.answer("--verify", () => {
+    seen += 1;
+    if (seen === 2) {
+      return broke("timeout");
+    }
+    return ok(`${seen === 1 ? SHA : OTHER_SHA}\n`);
+  });
+  readyToCommit(moved, ["? fresh.ts"]);
+  expect(
+    await call(moved, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
+  expect(
+    moved.read.calls.some((one) => one.args.includes("update-index")),
+  ).toBe(false);
 });
 
 test("git_commit refuses a named path that the lexical rules refuse before anything runs", async () => {
@@ -716,7 +1009,7 @@ test("git_commit refuses a named path that the lexical rules refuse before anyth
   expect(harness.read.calls).toHaveLength(0);
 });
 
-test("git_commit may commit a path that the write tools refuse, because a commit writes no file", async () => {
+test("git_commit may commit a change of a tracked path that the write tools refuse, because a commit writes no file", async () => {
   const harness = setup();
   readyToCommit(harness, [changed(".M", ".github/workflows/ci.yml")]);
   expect(
