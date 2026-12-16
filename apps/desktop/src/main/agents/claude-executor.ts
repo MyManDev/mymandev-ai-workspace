@@ -418,7 +418,7 @@ const WRITE_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
   ),
   tool(
     WRITE_TOOL_NAMES.editFile,
-    "Replaces one piece of text in one text file of the repository, which must already be there. 'old_text' must stand in the file exactly once: nowhere is refused (text_not_found) and more than once is refused (text_not_unique), and the file is left as it is for both. 'new_text' may be empty, which deletes the text. The file may be up to 128 KiB, so use this instead of write_file for a file larger than 32 KiB. Answers { path, bytes }, bytes being the file's new size.",
+    "Replaces one piece of text in one text file of the repository, which must already be there. 'old_text' must stand in the file exactly once: nowhere is refused (text_not_found) and more than once is refused (text_not_unique), and the file is left as it is for both; an empty 'old_text' is refused (invalid_input), since empty text stands everywhere. 'new_text' may be empty, which deletes the text. Every other byte of the file is written back as it was. The file may be up to 128 KiB, so use this instead of write_file for a file larger than 32 KiB. Answers { path, bytes }, bytes being the file's new size.",
     {
       path: PATH_FIELD,
       old_text: field(

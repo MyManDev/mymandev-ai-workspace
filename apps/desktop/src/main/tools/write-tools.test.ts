@@ -964,7 +964,7 @@ test("edit_file refuses a link and a hard link at the path, and a path that leav
   expect(files.text("/work/outside/secret.txt")).toBe("outside secret");
 });
 
-test("a file that changes between the read and the rename is not overwritten with an edit of what it held before", async () => {
+test("a file that changes or is deleted between the read and the rename is neither overwritten with an edit of what it held before nor put back", async () => {
   const files = repository();
   const { edit } = toolsOf(files);
   // Somebody else writes the file in place after the edit read it and
@@ -988,6 +988,30 @@ test("a file that changes between the read and the rename is not overwritten wit
   expect(files.text(`${ROOT}/src/index.ts`)).toBe("export const a = 9;\n");
   expect(
     [...files.nodes.keys()].filter((key) =>
+      key.includes(WRITE_TOOL_LIMITS.tempPrefix),
+    ),
+  ).toEqual([]);
+
+  // The same for a file that is gone when the rename would happen: the edit
+  // refuses and never puts the file back, because a rename would create it
+  // again with the content that the file held before it was deleted.
+  const removed = repository();
+  const second = toolsOf(removed);
+  removed.on("create", 1, () => {
+    removed.nodes.delete(`${ROOT}/src/index.ts`);
+    removed.now += 1_000;
+    removed.touch(`${ROOT}/src`);
+  });
+  expect(
+    await runTool(second.edit, {
+      path: "src/index.ts",
+      old_text: "a = 1",
+      new_text: "a = 2",
+    }),
+  ).toEqual(refusal("changed"));
+  expect(removed.nodes.has(`${ROOT}/src/index.ts`)).toBe(false);
+  expect(
+    [...removed.nodes.keys()].filter((key) =>
       key.includes(WRITE_TOOL_LIMITS.tempPrefix),
     ),
   ).toEqual([]);

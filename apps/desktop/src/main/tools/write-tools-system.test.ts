@@ -669,7 +669,7 @@ test("on Windows, an 8.3 short name of a denied ancestor is refused by the rules
     return;
   }
   expect(gitShort).not.toBe(".git");
-  const { write, makeDirectory } = toolsOf();
+  const { write, edit, makeDirectory } = toolsOf();
   // The name rules compare one exact lower-cased segment, so `GIT~1` passes
   // them. What refuses it is the canonical path of the deepest existing
   // ancestor, over whose segments the name rules and the deny list run
@@ -683,12 +683,31 @@ test("on Windows, an 8.3 short name of a denied ancestor is refused by the rules
   expect(
     await runTool(makeDirectory, repo, { path: `${gitShort}/hooks/new` }),
   ).toEqual(refusal("git"));
+  // An edit is held to the same rules over the same real path: a file that
+  // `.git` holds is not editable by a short name of `.git` either.
+  expect(
+    await runTool(edit, repo, {
+      path: `${gitShort}/config`,
+      old_text: "core",
+      new_text: "COREX",
+    }),
+  ).toEqual(refusal("git"));
   expect(
     await runTool(write, repo, {
       path: `${hooksShort}/pre-commit`,
       content: "x\n",
     }),
   ).toEqual(DENIED);
+  expect(
+    await runTool(edit, repo, {
+      path: `${hooksShort}/pre-commit`,
+      old_text: "sh",
+      new_text: "bash",
+    }),
+  ).toEqual(DENIED);
+  expect(await readFile(path.join(repo, ".git", "config"), "utf8")).toBe(
+    "[core]\n",
+  );
   expect(
     await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
   ).toBe("#!/bin/sh\n");
@@ -964,6 +983,56 @@ test("on the real file system an edit is refused when old_text stands nowhere or
   // No temporary file is left behind anywhere.
   expect(await temporaryNames(path.join(repo, "src"))).toEqual([]);
   expect(await temporaryNames(repo)).toEqual([]);
+});
+
+test("an edit keeps a file's byte order mark, byte for byte, and counts it in the answer", async () => {
+  const { repo } = await layout();
+  const { edit } = toolsOf();
+  // A mark that this repository's own files carry on purpose
+  // (`BYTE_ORDER_MARK_FILES` of `scripts/check-text.mjs`: `README.md`,
+  // `CLAUDE.md`, `CONTRIBUTING.md`, and the process documents), none of
+  // which is on the write deny list. A read takes the mark off its answer,
+  // but an edit writes the text back, so taking it off would delete the
+  // three bytes from the file.
+  const mark = Buffer.from([0xef, 0xbb, 0xbf]);
+  const before = Buffer.concat([
+    mark,
+    Buffer.from("# Title\n\nthe old line\n", "utf8"),
+  ]);
+  const after = Buffer.concat([
+    mark,
+    Buffer.from("# Title\n\nthe new line\n", "utf8"),
+  ]);
+  expect(before).toHaveLength(25);
+  const marked = path.join(repo, "notes.md");
+  await writeFile(marked, before);
+  // The answer's `bytes` is the file's whole new size, the mark included:
+  // the text itself is 22 bytes.
+  expect(
+    await runTool(edit, repo, {
+      path: "notes.md",
+      old_text: "the old line",
+      new_text: "the new line",
+    }),
+  ).toEqual({ ok: true, result: { path: "notes.md", bytes: 25 } });
+  const written = await readFile(marked);
+  expect([...written.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+  expect(written.equals(after)).toBe(true);
+  expect((await stat(marked)).size).toBe(25);
+
+  // The mark is a character of the text like any other: an edit that names
+  // it replaces it, and the file then has none.
+  expect(
+    await runTool(edit, repo, {
+      path: "notes.md",
+      old_text: "\ufeff# Title",
+      new_text: "# Title",
+    }),
+  ).toEqual({ ok: true, result: { path: "notes.md", bytes: 22 } });
+  expect(await readFile(marked, "utf8")).toBe("# Title\n\nthe new line\n");
+  expect([...(await readFile(marked)).subarray(0, 3)]).toEqual([
+    0x23, 0x20, 0x54,
+  ]);
 });
 
 test("through the dispatcher, an edit is recorded and flushed before the file is touched, no record holds its text, an action that cannot be recorded does not happen, and a denied capability never reaches the tool", async () => {

@@ -19,7 +19,12 @@
 //   the same way that `write_file` writes. `old_text` must stand in the file
 //   exactly once: nowhere refuses the call (`text_not_found`), more than
 //   once refuses it as well (`text_not_unique`), and in both the file is
-//   left as it is. `new_text` may be empty, which deletes the text.
+//   left as it is. `new_text` may be empty, which deletes the text, while an
+//   empty `old_text` is refused (`invalid_input`), since empty text stands
+//   everywhere. Every byte that the call did not name is written back as it
+//   was, a leading byte order mark included: an edit keeps it as the
+//   character it is, where `read_file`, which only shows its text, takes it
+//   off (`textOf` of `read-tools.ts`).
 // - `create_directory` (`{ path }`): creates one folder, whose parent exists.
 // - `delete_path` (`{ path }`): deletes one file or one empty folder.
 // - `move_path` (`{ from, to }`): moves one file or folder inside the
@@ -91,9 +96,21 @@
 //     check the leaf the same way, and `delete_path` checks that nothing is
 //     at the leaf. `edit_file` checks one thing more, right before the
 //     rename: the leaf must still be the very file whose content it read,
-//     with the same identity, change time, and size, so that a file which
-//     changed between the read and the rename is never overwritten with an
-//     edit of what it held before (`changed`).
+//     with the same identity, change time, and size, and it must still be
+//     there at all, so that a file which changed between the read and the
+//     rename is not overwritten with an edit of what it held before, and a
+//     file that was deleted in that window is not created again
+//     (`changed`). What that check gives is what a change time gives, and
+//     no more: on POSIX a write by another process moves the `ctime`, so
+//     the check sees it; on Windows the NTFS change time can stay stale
+//     while another process holds the file open and has not flushed, so a
+//     write of the same size by such a writer can pass all three
+//     comparisons inside the few milliseconds that the temporary file takes
+//     and be overwritten. There is no cheap stronger check (a byte-by-byte
+//     re-read would be another read of the whole file and would still race),
+//     and a process of the same user can write the person's files itself
+//     (the TOCTOU note below), so this is an accepted documented limit, not
+//     a guarantee.
 //
 // A move of a folder is decided over the whole tree that it carries, not
 // only over the two paths that the call names (independent security review
@@ -894,8 +911,12 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * that very file as the edit read it: the same entry, with the same change
    * time and the same size, and it must still be there at all. An edit
    * writes the file's own content back with one piece of it replaced, so a
-   * file that somebody else wrote in the meantime must not be overwritten
-   * with an edit of what it held before (`changed`).
+   * file that changed in the meantime is not overwritten with an edit of
+   * what it held before, and a file that was deleted in that window is not
+   * created again (`changed`). It is a change-time check and gives what one
+   * gives: on Windows an unflushed concurrent writer can leave the NTFS
+   * change time stale and so defeat it (the rules at the top of this
+   * module, step 9).
    */
   async function destinationOfWrite(
     root: Root,
@@ -1187,7 +1208,11 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       if (filled > limit) {
         return failed("content_too_large");
       }
-      const text = textOf(buffer.subarray(0, filled), false);
+      // A leading byte order mark is kept as the character it is: an edit
+      // writes the text back, so taking the three bytes off would delete
+      // them from the file, which no call asked for. A read only shows its
+      // text, so `read_file` still takes it off (`textOf`).
+      const text = textOf(buffer.subarray(0, filled), false, true);
       // The file as the open file gave it, not as the path gave it: its
       // change time and its size are the ones that go with the content that
       // was just read, which is what the rename checks against.
