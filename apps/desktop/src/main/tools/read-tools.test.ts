@@ -1509,6 +1509,30 @@ test("a character cut by the bound is left out, and the text stays text", async 
   );
 });
 
+test("a byte order mark is taken off the content and still counted in the size", async () => {
+  // The decode of a read drops a leading mark on purpose, so the content an
+  // agent sees starts at the text. Only the read of an edit keeps the mark, so
+  // that a write puts it back; see textOf of read-tools.ts and readLeaf of
+  // write-tools.ts.
+  const files = repository().file(
+    `${ROOT}/marked.md`,
+    new Uint8Array([
+      0xef, 0xbb, 0xbf, 0x23, 0x20, 0x54, 0x69, 0x74, 0x6c, 0x65,
+    ]),
+  );
+  const { read } = toolsOf(files);
+  expect(await runTool(read, { path: "marked.md" })).toEqual({
+    ok: true,
+    result: {
+      path: "marked.md",
+      size: 10,
+      truncated: false,
+      binary: false,
+      content: "# Title",
+    },
+  });
+});
+
 test("binary content is flagged and not answered: NUL, or invalid UTF-8", async () => {
   const files = repository()
     .file(`${ROOT}/zero.bin`, new Uint8Array([0x61, 0x00, 0x62]))
