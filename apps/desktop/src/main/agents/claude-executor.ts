@@ -417,6 +417,19 @@ const WRITE_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
     ["path", "content"],
   ),
   tool(
+    WRITE_TOOL_NAMES.editFile,
+    "Replaces one piece of text in one text file of the repository, which must already be there. 'old_text' must stand in the file exactly once: nowhere is refused (text_not_found) and more than once is refused (text_not_unique), and the file is left as it is for both. 'new_text' may be empty, which deletes the text. The file may be up to 128 KiB, so use this instead of write_file for a file larger than 32 KiB. Answers { path, bytes }, bytes being the file's new size.",
+    {
+      path: PATH_FIELD,
+      old_text: field(
+        "string",
+        "The exact text to replace, as the file holds it; it must stand in the file exactly once.",
+      ),
+      new_text: field("string", "The text to put in its place; empty deletes."),
+    },
+    ["path", "old_text", "new_text"],
+  ),
+  tool(
     WRITE_TOOL_NAMES.createDirectory,
     "Creates one folder of the repository; the folder above it must exist. A folder that is already there answers created: false. Answers { path, created }.",
     { path: PATH_FIELD },
@@ -585,6 +598,11 @@ export function claudeSystemPrompt(
     ...(has(WRITE_TOOL_NAMES.writeFile)
       ? [
           "A write is refused for the paths that run code: anything under .git, .githooks, .husky, .devcontainer, .claude, scripts, or .circleci, the workflows and actions of .github, and names such as package.json, Makefile, Dockerfile, and some of the build or lint configuration. The file stays as it is; say so in your answer instead of working around it.",
+        ]
+      : []),
+    ...(has(WRITE_TOOL_NAMES.editFile)
+      ? [
+          "An edit replaces one piece of text in a file that is there: old_text must stand in it exactly once, or the call is refused and nothing changes.",
         ]
       : []),
     ...(has(GIT_TOOL_NAMES.commit)

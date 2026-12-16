@@ -567,8 +567,14 @@ function shown(name: string): boolean {
   return segmentRefusal(name) === null;
 }
 
-/** Text without NUL that is valid UTF-8, or null for binary content. */
-function textOf(bytes: Uint8Array, truncated: boolean): string | null {
+/**
+ * Text without NUL that is valid UTF-8, or null for binary content. With
+ * `truncated`, a character that the read stopped inside is left out, which a
+ * read of a whole file never has. `edit_file` of `write-tools.ts` reads a
+ * file's text with this, so that a write tool and a read tool agree on what
+ * text is and on what a file's bytes mean.
+ */
+export function textOf(bytes: Uint8Array, truncated: boolean): string | null {
   if (bytes.includes(0)) {
     return null;
   }

@@ -66,7 +66,7 @@
 // is recorded once it has its answer, as above. An abort after the record
 // leaves the record of an action that did not happen, followed in the same
 // file by the record of its call with the result `aborted`, so that a reader
-// sees that nothing happened. The four write tools of #36 use this, each
+// sees that nothing happened. The five write tools of #36 use this, each
 // with the kind `path`; no shell tool exists yet.
 //
 // Every answer is plain JSON data. A refusal is a code of a closed list,
@@ -145,6 +145,9 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   readable but is not written.
  * - `not_found`: nothing is at the path.
  * - `not_a_file` and `not_a_directory`: the path names another kind.
+ *   `edit_file` also answers `not_a_file` for a file whose content is not
+ *   text (a NUL byte, or bytes that are not UTF-8), because such a file
+ *   holds no text to replace.
  * - `not_empty`: the folder to delete holds entries (default until the
  *   Project Manager decides: `delete_path` deletes an empty folder only).
  * - `exists`: something is already at the path that a move would create
@@ -154,7 +157,15 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  * - `write_failed`: the file system failed while the tool wrote, created,
  *   deleted, or moved.
  * - `content_too_large`: the content to write is longer than
- *   `WRITE_TOOL_LIMITS.maxContentBytes`.
+ *   `WRITE_TOOL_LIMITS.maxContentBytes`, or the file that `edit_file` reads,
+ *   or the file that its edit would leave behind, is longer than
+ *   `WRITE_TOOL_LIMITS.maxEditedBytes` (the read tools' own ceiling).
+ * - `text_not_found`: the `old_text` of an edit stands nowhere in the file.
+ * - `text_not_unique`: it stands in the file in more than one place, so the
+ *   one place to change is not named. The file is untouched for both
+ *   (Project Manager decision of 2026-12-14: an edit replaces exactly one
+ *   occurrence). Two values added to the closed list under the same format
+ *   version, which the version rule of `tool-call-record.ts` allows.
  * - `git_failed`: a Git tool refused (`reason`: one of `GIT_TOOL_REFUSALS`).
  *   Git's own text is never passed on.
  * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`, or
@@ -182,6 +193,8 @@ export const TOOL_CALL_REFUSALS = Object.freeze([
   "read_failed",
   "write_failed",
   "content_too_large",
+  "text_not_found",
+  "text_not_unique",
   "git_failed",
   "answer_too_large",
   "answer_has_path",
@@ -212,6 +225,8 @@ export type ToolRunRefusal = Extract<
   | "read_failed"
   | "write_failed"
   | "content_too_large"
+  | "text_not_found"
+  | "text_not_unique"
   | "git_failed"
   | "answer_too_large"
 >;
@@ -229,6 +244,8 @@ const TOOL_RUN_REFUSALS: ReadonlySet<string> = new Set<ToolRunRefusal>([
   "read_failed",
   "write_failed",
   "content_too_large",
+  "text_not_found",
+  "text_not_unique",
   "git_failed",
   "answer_too_large",
 ]);

@@ -222,10 +222,11 @@ test("the dispatcher runs the read, write, and Git tools and the builder lists f
   const dispatcher = lines(
     callArguments("toolDispatcher", "createToolDispatcher"),
   );
-  // One registry of all ten tools (#36, wired on 2026-12-15): the read
-  // tools, the four write tools on the file system that can write, and the
-  // four Git tools with the two runners, the second of which is the only
-  // one that allows a transport, for the push.
+  // One registry of all eleven tools (#36, wired on 2026-12-15, with
+  // `edit_file` added on 2026-12-16): the read tools, the five write tools
+  // on the file system that can write, and the four Git tools with the two
+  // runners, the second of which is the only one that allows a transport,
+  // for the push.
   expect(dispatcher).toEqual([
     "registry: createToolRegistry([",
     "...createReadTools({ files: readToolFiles }),",

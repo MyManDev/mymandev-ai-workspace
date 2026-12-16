@@ -568,8 +568,8 @@ function start(): void {
   }
 
   // The tools of a run (#36: the read tools `list_directory` and
-  // `read_file`, the four write tools, and the four Git tools, wired into
-  // the one registry on 2026-12-15) and the context of a run (#34), for the
+  // `read_file`, the five write tools, and the four Git tools, wired into
+  // the one registry on 2026-12-15, `edit_file` added to it on 2026-12-16) and the context of a run (#34), for the
   // Claude executor below. They read the repository's folder through the
   // file system functions of `node:fs`, the write tools through the one
   // that can also write, resolve a repository to its folder through the
