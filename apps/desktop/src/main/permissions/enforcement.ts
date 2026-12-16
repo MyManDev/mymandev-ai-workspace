@@ -11,14 +11,22 @@
 // equal the run's, or the check denies. Nothing is cached, and nothing is
 // kept between calls.
 //
-// Every denial, and every allowed start of `terminal.execute`, is passed to
-// the injected recorder. `recheck` decides an action that is already
-// running again (a held action, after a change of the grants): it decides
-// exactly like `check` and records its denials, but it records no start,
-// because nothing starts (#55, review of #348 on #35; accepted by the
-// Project Manager on 2026-11-25). A record holds IDs, a capability name, a reason
-// from a closed list, and a time, never a path, a command, or a value that
-// the requester sent.
+// Every denial of a check, and every allowed start of `terminal.execute`,
+// is passed to the injected recorder. `recheck` decides an action that is
+// already running again (a held action, after a change of the grants): it
+// decides exactly like `check` and records its denials, but it records no
+// start, because nothing starts (#55, review of #348 on #35; accepted by the
+// Project Manager on 2026-11-25). `offer` decides a request that nothing is
+// about to take: whether a provider adapter may offer the tool of a
+// capability to a model at all (#36, Project Manager decision of
+// 2026-12-15). It decides exactly like `check` and records nothing, neither
+// a denial nor a start, because no action is tried: a probe of what to offer
+// would otherwise leave a `denied` record that cannot be told from the one
+// an attempted write or push leaves, and a run that holds nothing would
+// write up to one such line per capability per request into the same
+// rotating series as the real denials. A record holds IDs, a capability
+// name, a reason from a closed list, and a time, never a path, a command, or
+// a value that the requester sent.
 //
 // Not in this module: the grant store and the freshness of its records
 // (`grant-store.ts`; P-76), the wiring into a tool and the IPC, and stopping
@@ -221,10 +229,27 @@ export interface PermissionEnforcement {
    * call it before an action or a process start. It never throws.
    */
   recheck(run: HeldRun, request: unknown): EnforcementDecision;
+  /**
+   * Decides a request that nothing is about to take, so that a caller can
+   * ask whether a capability is granted at all: a provider adapter asks it
+   * to decide which tools to offer a model (#36, Project Manager decision of
+   * 2026-12-15). It decides exactly like `check`, from the same inputs and
+   * with the same closed list of reasons, and records nothing: no denial,
+   * because nothing was tried, and no shell start, because nothing starts,
+   * so an allowed `terminal.execute` is never denied with `record_failed`.
+   * Never call it before an action or a process start, and never act on its
+   * allowed request: the action's own `check` is what allows it. It never
+   * throws.
+   */
+  offer(run: HeldRun, request: unknown): EnforcementDecision;
 }
 
-/** Why a request is decided: before an action, or again while it runs. */
-type CheckPurpose = "start" | "recheck";
+/**
+ * Why a request is decided: before an action (`start`), again while it runs
+ * (`recheck`), or to decide what to offer, with no action behind it
+ * (`offer`, which records nothing).
+ */
+type CheckPurpose = "start" | "recheck" | "offer";
 
 /** Marks a value that could not be read or is not valid. */
 const INVALID: unique symbol = Symbol("invalid");
@@ -511,6 +536,12 @@ export function createPermissionEnforcement(
     let at: string | null | undefined;
 
     const deny = (reason: EnforcementDenialReason): EnforcementDecision => {
+      // An offering has no action behind it, so its denial is not recorded:
+      // nothing was tried, and a probe must not leave the line that an
+      // attempted write, commit, or push leaves (decision of 2026-12-15).
+      if (purpose === "offer") {
+        return Object.freeze({ allowed: false, reason });
+      }
       // A denial that the recorder does not take is dropped; it still denies.
       record({
         kind: "denied",
@@ -649,5 +680,7 @@ export function createPermissionEnforcement(
       decide(heldRun, request, "start"),
     recheck: (heldRun: HeldRun, request: unknown) =>
       decide(heldRun, request, "recheck"),
+    offer: (heldRun: HeldRun, request: unknown) =>
+      decide(heldRun, request, "offer"),
   });
 }

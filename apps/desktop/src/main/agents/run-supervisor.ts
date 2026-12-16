@@ -60,6 +60,12 @@
 //   server, as a re-check would (`denialEnd` of the decision's `denial`,
 //   `check_failed` without one): no grant is `cancelled` with
 //   `grant_inactive`, and so on.
+//   An executor also asks `RunExecution.offer`, which the enforcement
+//   point's `offer` decides as it decides a check and records nothing,
+//   because no action is tried: it says whether a capability is granted at
+//   all, so that an adapter can decide which tools to offer a model (#36,
+//   decision of 2026-12-15). Nothing is held by it, and no action may run
+//   on it; the action's own `check` is what allows it.
 // - Stops (#55, decision of 2026-11-19). An executor's action that it
 //   checked with `RunExecution.check` stays held until it ends. On every
 //   `onGrantsChanged`, each held action is checked again with the
@@ -167,6 +173,7 @@ import {
 import {
   RUN_EXECUTOR_REASON_PATTERN,
   type RunActionCheck,
+  type RunActionOffer,
   type RunExecution,
   type RunExecutionOutcome,
   type RunExecutor,
@@ -315,11 +322,16 @@ export interface RunSupervisorOptions {
   readonly grants: RunSupervisorGrants;
   readonly executors: RunExecutorRegistry;
   /**
-   * The enforcement point: `check` for `RunExecution.check`, and `recheck`
-   * for the checks of held actions after a change of the grants. Without
-   * one, every check of an executor denies.
+   * The enforcement point: `check` for `RunExecution.check`, `offer` for
+   * `RunExecution.offer`, which decides without holding or recording
+   * anything, and `recheck` for the checks of held actions after a change
+   * of the grants. Without one, every check and every offering of an
+   * executor denies.
    */
-  readonly enforcement?: Pick<PermissionEnforcement, "check" | "recheck">;
+  readonly enforcement?: Pick<
+    PermissionEnforcement,
+    "check" | "recheck" | "offer"
+  >;
   /**
    * Asked immediately before each send of `queued -> running`, for a run
    * that has an executor and a provider connection of this device. In
@@ -465,6 +477,12 @@ const SIGN_IN_DENIALS: ReadonlySet<EnforcementDenialReason> = new Set([
 ]);
 
 const CHECK_FAILED: RunActionCheck = Object.freeze({
+  allowed: false,
+  reason: "check_failed",
+});
+
+/** The same denial for an offering, which holds nothing. */
+const OFFER_FAILED: RunActionOffer = Object.freeze({
   allowed: false,
   reason: "check_failed",
 });
@@ -832,6 +850,27 @@ export function createRunSupervisor(
     }
   }
 
+  /**
+   * One offering of an executor (`RunExecution.offer`): the enforcement
+   * point decides it as it decides a check, and records nothing, because no
+   * action is tried. Nothing is held either, so there is no lease and no
+   * `end`; a closed supervisor, an aborted run, and a missing enforcement
+   * point all deny, as they do for a check.
+   */
+  function offerAction(execution: Execution, request: unknown): RunActionOffer {
+    if (closed || execution.aborted || enforcement === null) {
+      return OFFER_FAILED;
+    }
+    try {
+      const decision = enforcement.offer(execution.held, request);
+      return decision.allowed
+        ? Object.freeze({ allowed: true, request: decision.request })
+        : Object.freeze({ allowed: false, reason: decision.reason });
+    } catch {
+      return OFFER_FAILED;
+    }
+  }
+
   function checkAction(execution: Execution, request: unknown): RunActionCheck {
     if (closed || execution.aborted || enforcement === null) {
       return CHECK_FAILED;
@@ -891,6 +930,7 @@ export function createRunSupervisor(
       providerKind: plan.providerKind,
       signal: execution.controller.signal,
       check: (request: unknown) => checkAction(execution, request),
+      offer: (request: unknown) => offerAction(execution, request),
     });
     log("The host run supervisor started a run.");
     let outcome: Promise<RunExecutionOutcome>;

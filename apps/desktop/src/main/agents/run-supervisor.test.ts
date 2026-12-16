@@ -287,7 +287,10 @@ interface HarnessOptions {
   readonly providerUseCheck?: boolean;
   readonly withoutEnforcement?: boolean;
   /** An enforcement point instead of the fake one, such as the real one. */
-  readonly enforcement?: Pick<PermissionEnforcement, "check" | "recheck">;
+  readonly enforcement?: Pick<
+    PermissionEnforcement,
+    "check" | "recheck" | "offer"
+  >;
   /** Whether the activity is ready and live at the start; true by default. */
   readonly live?: boolean;
   readonly projectId?: ProjectId | null;
@@ -330,7 +333,7 @@ class Harness {
   readonly enforcementCalls: {
     run: HeldRun;
     request: unknown;
-    purpose: "check" | "recheck";
+    purpose: "check" | "recheck" | "offer";
   }[] = [];
   readonly timers: Timer[] = [];
   readonly logs: string[] = [];
@@ -415,6 +418,8 @@ class Harness {
                   this.decide(held, request, "check"),
                 recheck: (held: HeldRun, request: unknown) =>
                   this.decide(held, request, "recheck"),
+                offer: (held: HeldRun, request: unknown) =>
+                  this.decide(held, request, "offer"),
               },
             }),
       ...(options.providerUseCheck === true
@@ -456,7 +461,7 @@ class Harness {
   decide(
     held: HeldRun,
     request: unknown,
-    purpose: "check" | "recheck",
+    purpose: "check" | "recheck" | "offer",
   ): EnforcementDecision {
     this.enforcementCalls.push({ run: held, request, purpose });
     return this.enforcementAnswer === null
@@ -1063,6 +1068,61 @@ test("an executor's failure becomes failed with its code, or executor_failed", a
   expect(h.walk().at(-1)).toBe(
     `1 running>failed ${HOST_RUN_REASONS.executorFailed}`,
   );
+});
+
+// Offerings: decided, held by nothing, recorded by nothing.
+
+test("an offering of an executor is decided by the enforcement point, holds nothing, and denies once the run is aborted", async () => {
+  const h = await started();
+  const { execution } = h.claude.last;
+  const request = { capability: "repo.write", agentId: AGENT_A };
+  const offered = execution.offer(request);
+  expect(offered).toEqual({ allowed: true, request });
+  // Nothing is held, so there is no `end` and a change of the grants has
+  // nothing to check again.
+  expect("end" in offered).toBe(false);
+  expect(h.enforcementCalls.map((call) => call.purpose)).toEqual(["offer"]);
+  expect(h.enforcementCalls[0]?.run).toBe(execution.run);
+  h.grantsChanged();
+  expect(execution.signal.aborted).toBe(false);
+  expect(h.enforcementCalls.map((call) => call.purpose)).toEqual(["offer"]);
+
+  // A denial is passed on as it is, and nothing ends the run.
+  h.enforcementAnswer = "no_grant";
+  expect(execution.offer(request)).toEqual({
+    allowed: false,
+    reason: "no_grant",
+  });
+  expect(execution.signal.aborted).toBe(false);
+  h.enforcementAnswer = null;
+
+  // Once a held action is denied and the run is aborted, every offering
+  // denies, as every check does.
+  expect(
+    execution.check({ capability: "provider.use", agentId: AGENT_A }).allowed,
+  ).toBe(true);
+  h.enforcementAnswer = "no_grant";
+  h.grantsChanged();
+  expect(execution.signal.aborted).toBe(true);
+  h.enforcementAnswer = null;
+  expect(execution.offer(request)).toEqual({
+    allowed: false,
+    reason: "check_failed",
+  });
+  h.advance(STEP);
+});
+
+test("without an enforcement point every offering of an executor denies", async () => {
+  const h = new Harness({ runs: [run(1, "queued")], withoutEnforcement: true });
+  await h.answerProviders();
+  h.ack();
+  expect(
+    h.claude.last.execution.offer({
+      capability: "repo.write",
+      agentId: AGENT_A,
+    }),
+  ).toEqual({ allowed: false, reason: "check_failed" });
+  expect(h.enforcementCalls).toEqual([]);
 });
 
 // Stops: grants and the sign-in.
@@ -2212,6 +2272,10 @@ test("an enforcement point that throws at a start leaves the run queued, and the
       return { allowed: true, request: request as PermissionRequest };
     },
     recheck: (_held: HeldRun, request: unknown): EnforcementDecision => ({
+      allowed: true,
+      request: request as PermissionRequest,
+    }),
+    offer: (_held: HeldRun, request: unknown): EnforcementDecision => ({
       allowed: true,
       request: request as PermissionRequest,
     }),
