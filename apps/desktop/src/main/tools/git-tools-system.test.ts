@@ -572,6 +572,178 @@ test(
 );
 
 test(
+  "a file written where a tracked folder was is refused, and that folder stays in HEAD and in the index",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await mkdir(path.join(repo, "lib"), { recursive: true });
+    await writeFile(path.join(repo, "lib", "a.ts"), "a\n");
+    await writeFile(path.join(repo, "lib", "b.ts"), "b\n");
+    await writeFile(path.join(repo, "note"), "a tracked file\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: a tracked folder");
+    await clearMarkers(repo);
+    const before = head(repo, home);
+    // The entries are marked `assume-unchanged`, so the status lists no
+    // change of them at all and only answers the new file: a check that read
+    // the status instead of the index would see nothing to refuse.
+    git(
+      repo,
+      home,
+      "update-index",
+      "--assume-unchanged",
+      "lib/a.ts",
+      "lib/b.ts",
+    );
+    await rm(path.join(repo, "lib"), { recursive: true, force: true });
+    await writeFile(path.join(repo, "lib"), "a file now\n");
+
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: lib",
+        paths: ["lib"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+    // Nothing was committed, the tracked files are still in `HEAD` and still
+    // in the index, and nothing is staged.
+    expect(head(repo, home)).toBe(before);
+    expect(
+      git(repo, home, "ls-tree", "-r", "--name-only", "HEAD")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual(["README.md", "lib/a.ts", "lib/b.ts", "note"]);
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "lib/a.ts",
+      "lib/b.ts",
+      "note",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(hooksThatRan(repo)).toEqual([]);
+
+    // The other way round, a tracked file replaced by a folder: Git reports
+    // the file as deleted and reports nothing under the new folder, so a path
+    // named in it matches no change at all and never reaches the index.
+    await rm(path.join(repo, "note"));
+    await mkdir(path.join(repo, "note"), { recursive: true });
+    await writeFile(path.join(repo, "note", "deep.txt"), "deep\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: note",
+        paths: ["note/deep.txt"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "lib/a.ts",
+      "lib/b.ts",
+      "note",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+
+    // The control: Git itself does exactly what the refusal prevents, which
+    // is why the name is refused before anything is written to the index.
+    git(repo, home, "add", "--intent-to-add", "--", "lib");
+    git(
+      repo,
+      home,
+      "commit",
+      "--quiet",
+      "--only",
+      "-m",
+      "chore: control",
+      "--",
+      "lib",
+    );
+    expect(
+      git(repo, home, "show", "--name-status", "--format=", "HEAD")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual(["A\tlib", "D\tlib/a.ts", "D\tlib/b.ts"]);
+  },
+);
+
+test(
+  "a new file whose name differs only in case from a tracked folder leaves that folder's entries alone",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    // The spelling that `ls-files` under `<name>/` does not match while Git
+    // folds case: the refusal above does not fire here, and it does not have
+    // to, because Git leaves the entries of the other spelling as they are.
+    git(repo, home, "config", "core.ignorecase", "true");
+    await mkdir(path.join(repo, "Lib"), { recursive: true });
+    await writeFile(path.join(repo, "Lib", "a.ts"), "a\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: a tracked folder");
+    await clearMarkers(repo);
+    await rm(path.join(repo, "Lib"), { recursive: true, force: true });
+    await writeFile(path.join(repo, "lib"), "a file now\n");
+
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: lib",
+        paths: ["lib"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["lib"] } });
+    // The commit covers the named path alone, and the tracked file of the
+    // other spelling is still in `HEAD` and still in the index, with its
+    // deletion unstaged, as it was before the call.
+    expect(
+      git(repo, home, "show", "--name-status", "--format=", "HEAD").trim(),
+    ).toBe("A\tlib");
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "Lib/a.ts",
+      "README.md",
+      "lib",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(hooksThatRan(repo)).toEqual([]);
+  },
+);
+
+test(
+  "no program that the repository configures as its file system monitor runs for a commit of a new file",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    // A monitor is a program that the repository's own configuration names,
+    // and Git runs it for `git add` and `git update-index` as well. It leaves
+    // a marker and exits non-zero, which Git takes as "no answer".
+    const monitor = path.join(repo, ".git", "fsmonitor.sh");
+    await writeFile(
+      monitor,
+      "#!/bin/sh\necho ran >> .git/fsmonitor-ran\nexit 1\n",
+    );
+    await chmod(monitor, 0o755);
+    git(repo, home, "config", "core.fsmonitor", ".git/fsmonitor.sh");
+    const marker = path.join(repo, ".git", "fsmonitor-ran");
+
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["fresh.txt"] } });
+    expect(existsSync(marker)).toBe(false);
+
+    // The control: the same configuration does run the program for a plain
+    // `git add`, so this test would see a regression.
+    await writeFile(path.join(repo, "second.txt"), "second\n");
+    git(repo, home, "add", "--intent-to-add", "--", "second.txt");
+    expect(existsSync(marker)).toBe(true);
+  },
+);
+
+test(
   "a new file that Git ignores takes no other new file into the index with it",
   { timeout: TIMEOUT },
   async () => {
