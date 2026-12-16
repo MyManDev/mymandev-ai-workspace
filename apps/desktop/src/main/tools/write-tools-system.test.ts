@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RepositoryId } from "@mymandev/protocol";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { RunActionCheck } from "../agents/run-executor.ts";
 import type {
   EnforcementRecord,
@@ -51,6 +51,13 @@ import {
   WRITE_TOOL_NAMES,
   type WriteToolFileSystem,
 } from "./write-tools.ts";
+
+// These tests touch the real file system, so one of them takes a hundred times
+// what a test of the fake file system takes, and on a busy machine a single
+// call can take seconds. Vitest's default of five seconds a test then reports a
+// timeout where nothing is wrong, on these tests and on the ones beside them.
+// The bound below is generous enough that only a test that hangs reaches it.
+vi.setConfig({ testTimeout: 30_000 });
 
 const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009";
 const RUN: HeldRun = Object.freeze({
