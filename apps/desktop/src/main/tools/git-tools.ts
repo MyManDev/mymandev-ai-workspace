@@ -434,6 +434,16 @@ function hasVisibleCharacter(text: string): boolean {
  * through is in that module; a message that merely talks about this
  * project's own work, Claude and the other providers named in it included,
  * passes.
+ *
+ * **The order of the checks below is part of the rules.** `isWellFormed()`
+ * stands before `attributesCommitToAi`, so that the attribution rule reads
+ * no text with a lone surrogate in it: it folds and normalizes the message,
+ * and normalizing text that UTF-8 cannot hold is a question nobody should
+ * have to answer. Moving the attribution call ahead of it would take that
+ * protection away without any test turning red for the move alone, which is
+ * why the rule itself answers `false` for such a message rather than
+ * throwing (`commit-attribution.ts`); a message that is ill-formed is
+ * refused by this schema either way.
  */
 const CommitMessageSchema = z
   .string()

@@ -8,6 +8,7 @@ import { expect, test } from "vitest";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
+import { attributesCommitToAi } from "./commit-attribution.ts";
 import { GIT_TOOL_REFUSALS } from "./git-refusals.ts";
 import {
   createGitTools,
@@ -370,6 +371,40 @@ const ATTRIBUTING_MESSAGES: readonly string[] = [
   "chore: tidy\n\nCreated by an AI.",
   "chore: tidy\n\nWritten with a large language model",
   "chore: tidy\n\nMade with artificial intelligence",
+  // Every participle with every one of `by`, `with`, and `using`.
+  "chore: tidy\n\nWritten using Claude Code",
+  "chore: tidy\n\nMade using Claude",
+  "chore: tidy\n\nAssisted with Claude Code",
+  "chore: tidy\n\nAssisted using Claude Code",
+  "chore: tidy\n\nCreated using Claude",
+  // A model's name with the brand dropped, and another vendor's provider.
+  "chore: tidy\n\nCo-Authored-By: Opus 5",
+  "chore: tidy\n\nGenerated with Haiku 4.5",
+  "chore: tidy\n\nCo-Authored-By: Sonnet 4.5",
+  "chore: tidy\n\nCo-Authored-By: Cursor",
+  "chore: tidy\n\nCo-Authored-By: Devin",
+  "chore: tidy\n\nGenerated with Grok",
+  "chore: tidy\n\nGenerated with Llama 4",
+  "chore: tidy\n\nCo-Authored-By: Mistral",
+  "chore: tidy\n\nCo-Authored-By: DeepSeek",
+  "chore: tidy\n\nCo-Authored-By: Qwen",
+  // A digit glued to a name is the name.
+  "chore: tidy\n\nGenerated with GPT4",
+  "chore: tidy\n\nGenerated with ChatGPT4",
+  "chore: tidy\n\nCo-Authored-By: claude4",
+  "chore: tidy\n\nCo-Authored-By: <noreply@anthropic2.com>",
+  // A role alone on its line, with the name on the next plain line: Git
+  // reads two lines, a person reading the log reads one trailer.
+  "chore: tidy\n\nCo-Authored-By:\nClaude <noreply@anthropic.com>",
+  "chore: tidy\n\nGenerated with:\n\nClaude Code",
+  // The small-capital spelling, which reads as ASCII and decomposes to
+  // nothing: CLAUDE and ANTHROPIC.
+  "chore: tidy\n\nCo-Authored-By: \u1d04\u029f\u1d00\u1d1c\u1d05\u1d07",
+  "chore: tidy\n\nCo-Authored-By: <noreply@\u1d00\u0274\u1d1b\u029c\u0280\u1d0f\u1d18\u026a\u1d04.com>",
+  // The fold does not depend on the machine's locale: a Turkish dotless i
+  // and a dotted capital I both read as `i`.
+  "chore: tidy\n\nCo-Authored-By: Gem\u0131n\u0131",
+  "chore: tidy\n\nCO-AUTHORED-BY: GEM\u0130N\u0130",
   "Generated with Claude Code: tidy the tools",
   "chore: tidy. Generated with Claude Code.",
   // The same trailer, written to get past the rule.
@@ -419,6 +454,10 @@ const PLAIN_MESSAGES: readonly string[] = [
   "chore: tidy\n\nAuthor of this change: Jane Doe",
   "chore: tidy\n\nAuthor: a maintainer who detailed the retail chain",
   "docs: say that the generator of the prompt is tested",
+  // The boundaries ask for no letter and say nothing about a digit, so the
+  // words that hold a name inside them must stay letter-adjacent.
+  "chore: tidy\n\nAuthor: a maintainer who retailed the detailed chain",
+  "fix(renderer): keep the cursor in the message box",
 ];
 
 test("a message that attributes the commit to an AI does not parse, and one that only talks about the work does", () => {
@@ -435,6 +474,23 @@ test("a message that attributes the commit to an AI does not parse, and one that
       true,
     ]);
   }
+});
+
+test("the attribution rule reads no text that UTF-8 cannot hold, and answers for any text at all", () => {
+  const harness = setup();
+  // The schema asks `isWellFormed()` before it asks the attribution rule, so
+  // a message with a lone surrogate is refused for that and the rule never
+  // reads it. The order is the protection; the rule answers rather than
+  // throwing all the same, so that moving it cannot break a call.
+  expect(
+    parses(harness, "git_commit", {
+      message: "a\ud800b\n\nCo-Authored-By: Claude",
+    }),
+  ).toBe(false);
+  expect(parses(harness, "git_commit", { message: "a\ud800b" })).toBe(false);
+  expect(attributesCommitToAi("a\ud800b")).toBe(false);
+  expect(attributesCommitToAi("\ud800Co-Authored-By: Claude")).toBe(true);
+  expect(attributesCommitToAi("")).toBe(false);
 });
 
 test("git_status answers the branch, the counts, and the changed paths, and leaves out a path that no tool could name", async () => {
@@ -1306,20 +1362,24 @@ function dispatched(harness: Harness) {
     },
     now: () => new Date("2026-12-16T12:00:00.000Z"),
   });
+  const checks: string[] = [];
   const context: ToolCallContext = {
     run: RUN,
-    check: () => ({
-      allowed: true,
-      request: {
-        agentId: AGENT_ID,
-        capability: "git.commit",
-        repositoryId: REPOSITORY_ID,
-      },
-      end: () => undefined,
-    }),
+    check: () => {
+      checks.push("git.commit");
+      return {
+        allowed: true,
+        request: {
+          agentId: AGENT_ID,
+          capability: "git.commit",
+          repositoryId: REPOSITORY_ID,
+        },
+        end: () => undefined,
+      };
+    },
     signal: harness.context.signal,
   };
-  return { dispatcher, context, records, resolutions };
+  return { dispatcher, context, records, resolutions, checks };
 }
 
 test("a message that attributes the commit to an AI runs no Git command and records no action", async () => {
@@ -1331,11 +1391,14 @@ test("a message that attributes the commit to an AI runs no Git command and reco
       message: "chore: tidy\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
     }),
   ).toEqual({ ok: false, code: "invalid_input" });
-  // The schema refused before anything happened: no Git ran, no folder was
-  // resolved, and the only record is of the call itself, never of an action.
+  // The schema refused before Git ran and before any record of an action: no
+  // Git command, no folder resolved. It is **not** refused before the
+  // capability check, which the dispatcher makes first and records: the
+  // check was made, and the one record is of the call itself.
   expect(harness.read.calls).toEqual([]);
   expect(harness.push.calls).toEqual([]);
   expect(run.resolutions).toEqual([]);
+  expect(run.checks).toEqual(["git.commit"]);
   expect(run.records).toHaveLength(1);
   expect(run.records[0]).toMatchObject({
     kind: "tool_call_allowed",

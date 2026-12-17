@@ -8,10 +8,12 @@
 // the repository's history, where the workspace's Git rules forbid the
 // rewrite that would take it out again. The rule is held by the commit
 // message schema (`CommitMessageSchema` of `git-tools.ts`), so the refusal
-// happens where every other message rule happens: before the capability is
-// checked, before Git runs, and before the record of an action. The prompt
-// keeps saying it as well, so that a run does not spend a round being
-// refused.
+// happens where every other message rule happens: before Git runs and before
+// the record of an action. (Not before the capability check: the dispatcher
+// checks the capability and records the allowed call, then parses the input,
+// so a refused message leaves one `tool_call_allowed` line with the result
+// `invalid_input` and nothing else.) The prompt keeps saying it as well, so
+// that a run does not spend a round being refused.
 //
 // The workspace's own `.githooks/commit-msg` holds a person's commit to the
 // same rule, in its ASCII spellings. This module holds an agent's commit,
@@ -34,8 +36,10 @@
 //     commit an author or a generator. A noun that reads as a trailer key
 //     (`Author`, `Co-Authored-By`, `Committer`, `Generator`, `Assistant`,
 //     `AI`) counts on its own; a past participle (`generated`, `created`,
-//     `made`, `written`) counts only with `by`, `with`, or `using` after
-//     it, because on its own it is ordinary prose ("the generated prompt").
+//     `made`, `written`, `assisted`) counts only with `by`, `with`, or
+//     `using` after it, because on its own it is ordinary prose ("the
+//     generated prompt"). Every participle has all three words, so that no
+//     spelling of the same sentence is left out.
 //  2. **A position.** The role stands at the start of a line or of a
 //     sentence (after `.`, `!`, or `?`), with only characters that are no
 //     letter or digit before it, so an emoji, a bullet, or a quotation mark
@@ -44,10 +48,15 @@
 //     by` stands after `prompt`.
 //  3. **A name.** What follows the role on that line, together with the
 //     lines folded into it, names an AI (`AI_NAMES`): a vendor or a product
-//     (Claude, Anthropic, OpenAI, ChatGPT, GPT, Codex, Copilot, Gemini), or
-//     the kind itself (AI, LLM, artificial intelligence, a language model).
-//     A vendor's no-reply address is such a name, because the address holds
-//     the vendor: `noreply@anthropic.com`.
+//     (Claude, Anthropic, OpenAI, ChatGPT, GPT, Codex, Copilot, Gemini,
+//     Cursor, Devin, Grok, Llama, Mistral, DeepSeek, Qwen), a model name
+//     with no vendor beside it (Opus, Sonnet, Haiku), which is what a model
+//     writes when it drops the brand, or the kind itself (AI, LLM,
+//     artificial intelligence, a language model). A vendor's no-reply
+//     address is such a name, because the address holds the vendor:
+//     `noreply@anthropic.com`. A digit glued to a name does not hide it
+//     (`GPT4`, `claude4`), since only a letter beside a name makes it part
+//     of another word.
 //
 // So `Co-Authored-By: Jane Doe <jane@example.com>` passes, and so does a
 // `Co-Authored-By` trailer of a forge's bot, since no bot is named here:
@@ -59,14 +68,25 @@
 //
 // None of the bypasses works: the message is folded first (`fold`), which
 // takes the case, the separator between a trailer's name and its value, the
-// extra spaces, the diacritics, the invisible characters, and the look-alike
-// letters of another script out of it; the role is looked for in every line,
-// not only in the last block, because a trailer that Git itself would
-// ignore is still read by a person and by a forge; and a value continued on
-// an indented line, which Git folds into the trailer, is folded in here too.
+// extra spaces, the diacritics, the invisible characters, the look-alike
+// letters of another script, and the small-capital letters out of it; the
+// role is looked for in every line, not only in the last block, because a
+// trailer that Git itself would ignore is still read by a person and by a
+// forge; a value continued on an indented line, which Git folds into the
+// trailer, is folded in here too; and a role that stands alone on its line
+// takes its value from the next line that is not blank, indented or not,
+// for the same reason (`nextNonBlankLine`). The folding is independent of
+// the machine's locale, since `toLowerCase` is: a Turkish dotless `i` and a
+// dotted capital `I` both fold to `i`.
+//
 // The look-alike table is not exhaustive and is not meant to be: it is one
 // layer of three, with the prompt above it and a person reading the change
-// below it.
+// below it. Where the ladder stops is a decision of the Project Manager's
+// fix round of 2026-12-17: the small capitals are on this side of it,
+// because they read as ASCII to a human and have no decomposition of their
+// own; a leet spelling, a name split by dots or by spaces, and an HTML
+// entity are on the other side, as deliberate evasion that the prompt and
+// the person reading the change answer.
 
 /** Characters that may stand between two words of a role, or none. */
 const BETWEEN = String.raw`[^\p{L}\p{N}]*`;
@@ -97,9 +117,13 @@ const ROLE_WORDS: readonly (readonly string[])[] = Object.freeze([
   ["created", "using"],
   ["written", "by"],
   ["written", "with"],
+  ["written", "using"],
   ["made", "by"],
   ["made", "with"],
+  ["made", "using"],
   ["assisted", "by"],
+  ["assisted", "with"],
+  ["assisted", "using"],
   ["authored"],
   ["authors"],
   ["author"],
@@ -125,14 +149,24 @@ const ROLE_KEYS = new RegExp(
 );
 
 /**
- * What names an AI: a vendor, a product, or the kind itself. Each stands as
- * a word of its own, so `detail` is no `ai` and `maintain` is no `ai`, while
- * `noreply@anthropic.com` and `gpt-5` each hold one, because `@`, `.`, and
- * `-` are no letters. `bot` is deliberately absent: a forge's bot co-authors
- * a commit and is no AI.
+ * What names an AI: a vendor, a product, a model, or the kind itself. The
+ * model names stand without their vendor (`Co-Authored-By: Opus 5`), which
+ * is the form a model writes when it drops the brand, and the providers of
+ * other vendors are here because a run of one of them is a thing this
+ * project will have.
+ *
+ * **Only a letter beside a name makes it part of another word**, which is
+ * why the boundaries ask for no letter and say nothing about a digit: the
+ * false positives they exist for are letter-adjacent (`detailed`, `retail`,
+ * `maintain`, `chain` hold no `ai`), while a digit glued to a name is the
+ * name (`gpt4`, `chatgpt4`, `claude4`, `anthropic2.com`). An address and a
+ * version hold a name as well (`noreply@anthropic.com`, `gpt-5`), because
+ * `@`, `.`, and `-` are no letters.
+ * `bot` is deliberately absent: a forge's bot co-authors a commit and is no
+ * AI.
  */
 const AI_NAMES = new RegExp(
-  String.raw`(?<![\p{L}\p{N}])(?:` +
+  String.raw`(?<!\p{L})(?:` +
     [
       "claude",
       "anthropic",
@@ -142,13 +176,23 @@ const AI_NAMES = new RegExp(
       "codex",
       "copilot",
       "gemini",
+      "opus",
+      "sonnet",
+      "haiku",
+      "cursor",
+      "devin",
+      "grok",
+      "llama",
+      "mistral",
+      "deepseek",
+      "qwen",
       "llm",
       "ai",
       String.raw`a\.i\.?`,
       ["artificial", "intelligence"].join(BETWEEN_WORDS),
       ["language", "model"].join(BETWEEN_WORDS),
     ].join("|") +
-    String.raw`)(?![\p{L}\p{N}])`,
+    String.raw`)(?!\p{L})`,
   "u",
 );
 
@@ -159,6 +203,14 @@ const AI_NAMES = new RegExp(
  * compatibility normalization of `fold` already takes care of the
  * full-width forms, the mathematical alphabets, and the letters with a
  * diacritic.
+ *
+ * The small capitals are here as well (Project Manager's fix round of
+ * 2026-12-17): `\u1d04\u029f\u1d00\u1d1c\u1d05\u1d07` reads as a name to
+ * a person and has no decomposition at all, so nothing above would have
+ * folded it. The block U+1D00 to U+1D2B holds most of them; the small
+ * capitals of `g`, `h`, `l`, `n`, `r`, `b`, `s`, `y`, `f`, and `q` live
+ * outside it, and the names above cannot be spelled without them, so they
+ * are here too.
  */
 const LOOK_ALIKES: ReadonlyMap<string, string> = new Map(
   Object.entries({
@@ -203,6 +255,48 @@ const LOOK_ALIKES: ReadonlyMap<string, string> = new Map(
     "\u0261": "g",
     "\u0269": "i",
     "\u026a": "i",
+    "\u1d00": "a",
+    "\u1d03": "b",
+    "\u1d04": "c",
+    "\u1d05": "d",
+    "\u1d06": "d",
+    "\u1d07": "e",
+    "\u1d08": "e",
+    "\u1d09": "i",
+    "\u1d0a": "j",
+    "\u1d0b": "k",
+    "\u1d0c": "l",
+    "\u1d0d": "m",
+    "\u1d0e": "n",
+    "\u1d0f": "o",
+    "\u1d10": "o",
+    "\u1d11": "o",
+    "\u1d16": "o",
+    "\u1d17": "o",
+    "\u1d18": "p",
+    "\u1d19": "r",
+    "\u1d1a": "r",
+    "\u1d1b": "t",
+    "\u1d1c": "u",
+    "\u1d1d": "u",
+    "\u1d1e": "u",
+    "\u1d1f": "m",
+    "\u1d20": "v",
+    "\u1d21": "w",
+    "\u1d22": "z",
+    "\u1d26": "r",
+    "\u1d29": "p",
+    "\u1d2b": "l",
+    "\u0262": "g",
+    "\u0274": "n",
+    "\u0280": "r",
+    "\u028f": "y",
+    "\u0299": "b",
+    "\u029c": "h",
+    "\u029f": "l",
+    "\ua730": "f",
+    "\ua731": "s",
+    "\ua7af": "q",
   }),
 );
 
@@ -215,6 +309,12 @@ const LOOK_ALIKES: ReadonlyMap<string, string> = new Map(
  * mark, a soft hyphen); in lower case; and with every look-alike letter read
  * as the Latin letter it looks like. Line feeds are kept: the position of a
  * role is read from them.
+ *
+ * `toLowerCase` is used and never `toLocaleLowerCase`, so the fold does not
+ * change with the machine's locale: a dotted capital `I` folds to `i` here
+ * and under a Turkish locale alike, where the locale-aware one would answer
+ * a dotless `i` and leave `GEM\u0130N\u0130` unread. A dotless `i` is folded
+ * by the table instead.
  */
 function fold(message: string): string {
   let folded = "";
@@ -245,18 +345,50 @@ function continuation(lines: readonly string[], index: number): string {
   return value;
 }
 
+/** Whether the text holds anything that a name could be written with. */
+const WORD_CHARACTER = /[\p{L}\p{N}]/u;
+
+/**
+ * The first line after the line at `index` that holds more than whitespace,
+ * indented or not. A role that stands alone on its line, with nothing but a
+ * separator after it, takes its value from there (Project Manager's fix
+ * round of 2026-12-17): Git reads two unindented lines as two lines and not
+ * as one trailer, but a person reading the log, and a forge showing the
+ * message, read the name below the key as the name of the author, which is
+ * the same reason the roles are looked for in every line and not in the last
+ * block alone.
+ */
+function nextNonBlankLine(lines: readonly string[], index: number): string {
+  for (let next = index + 1; next < lines.length; next += 1) {
+    const line = lines[next] as string;
+    if (line.trim() !== "") {
+      return line;
+    }
+  }
+  return "";
+}
+
 /**
  * Whether the message gives the commit an author, a co-author, or a
  * generator that is an AI. The three conditions at the top of this module
  * must hold together: a role word, at the start of a line or of a sentence,
- * with an AI named after it on that line or on the lines folded into it.
+ * with an AI named after it on that line, on the lines folded into it, or,
+ * where the role's own line holds no name at all, on the next line that is
+ * not blank.
+ *
+ * It never throws, whatever the text: the message schema asks
+ * `isWellFormed()` before it asks this, so a lone surrogate does not reach
+ * here, and nothing here would mind one if it did.
  */
 export function attributesCommitToAi(message: string): boolean {
   const lines = fold(message).split("\n");
   return lines.some((line, index) => {
     for (const match of line.matchAll(ROLE_KEYS)) {
+      const rest = line.slice(match.index + match[0].length);
       const value =
-        line.slice(match.index + match[0].length) + continuation(lines, index);
+        rest +
+        continuation(lines, index) +
+        (WORD_CHARACTER.test(rest) ? "" : ` ${nextNonBlankLine(lines, index)}`);
       if (AI_NAMES.test(value)) {
         return true;
       }
