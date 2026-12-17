@@ -728,11 +728,11 @@ test("git_commit commits a file that Git does not track yet: only its name goes 
     "--",
     "fresh.ts",
   ]);
-  // The entry is left alone once the commit is made: removing it would stage
-  // the deletion of the file that was just committed.
-  expect(
-    harness.read.calls.some((one) => one.args.includes("update-index")),
-  ).toBe(false);
+  // The index is not put back once the commit is made: Git filled the entry
+  // with what was committed, and that is where it stays.
+  expect(harness.read.calls.some((one) => one.args.includes("reset"))).toBe(
+    false,
+  );
   // The commit still covers the named path only.
   const commit = harness.read.call("commit");
   expect(commit.args).toContain("--only");
@@ -961,56 +961,50 @@ test("git_commit refuses a new file that Git tracks paths under, and asks Git it
   expect(unread.read.calls.some((one) => one.args.includes("add"))).toBe(false);
 });
 
-test("a commit that failed while HEAD moved keeps the entries that commit holds and removes the others", async () => {
-  // The commit may have been written and the command killed afterwards, or
-  // another commit may have landed in that instant; the two are answered the
-  // same, as before, but the index must not keep a name that no commit holds.
-  const gone = setup({ "/repo/fresh.ts": statOf() });
+test("a commit that failed while HEAD moved puts the index back as well, without reading which commit it was", async () => {
+  // Either this commit was written and the command was killed afterwards, or
+  // another window's commit landed in that instant; both are answered as this
+  // commit, as before, and neither is read, because the index is put back to
+  // what `HEAD` holds for the named paths in both states. What `HEAD` holds
+  // is a committed file where a commit holds the path and nothing where none
+  // does, so nothing is staged for those paths either way.
+  const harness = setup({ "/repo/fresh.ts": statOf() });
   let reads = 0;
-  gone.read.answer("--verify", () => {
+  harness.read.answer("--verify", () => {
     reads += 1;
     return ok(`${reads === 1 ? SHA : OTHER_SHA}\n`);
   });
-  readyToCommit(gone, ["? fresh.ts"]);
-  gone.read.answer("commit", exited(1, "fatal: something"));
+  readyToCommit(harness, ["? fresh.ts"]);
+  harness.read.answer("commit", exited(1, "fatal: something"));
   expect(
-    await call(gone, "git_commit", {
+    await call(harness, "git_commit", {
       message: "feat: fresh",
       paths: ["fresh.ts"],
     }),
   ).toMatchObject({ ok: true, result: { commit: OTHER_SHA } });
-  expect(gone.read.call("ls-tree").args).toEqual([
+  expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
-    "ls-tree",
-    "-z",
-    "-r",
-    "--name-only",
-    OTHER_SHA,
+    "reset",
+    "-q",
+    "HEAD",
     "--",
     "fresh.ts",
   ]);
-  expect(gone.read.call("update-index").args).toContain("--force-remove");
-
-  // The commit holds the path, so Git filled its entry with what was
-  // committed and removing it would stage that file's deletion.
-  const held = setup({ "/repo/fresh.ts": statOf() });
-  let seen = 0;
-  held.read.answer("--verify", () => {
-    seen += 1;
-    return ok(`${seen === 1 ? SHA : OTHER_SHA}\n`);
-  });
-  readyToCommit(held, ["? fresh.ts"]);
-  held.read.answer("commit", broke("timeout"));
-  held.read.answer("ls-tree", ok("fresh.ts\0"));
+  // Nothing asks which commit `HEAD` holds, or what it holds: `HEAD` itself
+  // is the measure, and the one command reads and writes it.
+  const asked = harness.read.calls.flatMap((one) => one.args);
+  expect(asked).not.toContain("ls-tree");
+  expect(asked).not.toContain("diff-index");
+  // A commit that was made answers itself and puts nothing back.
+  const made = setup({ "/repo/fresh.ts": statOf() });
+  readyToCommit(made, ["? fresh.ts"]);
   expect(
-    await call(held, "git_commit", {
+    await call(made, "git_commit", {
       message: "feat: fresh",
       paths: ["fresh.ts"],
     }),
-  ).toMatchObject({ ok: true, result: { commit: OTHER_SHA } });
-  expect(held.read.calls.some((one) => one.args.includes("update-index"))).toBe(
-    false,
-  );
+  ).toMatchObject({ ok: true });
+  expect(made.read.calls.some((one) => one.args.includes("reset"))).toBe(false);
 });
 
 test("git_commit refuses a name that the status lists as a change and as an untracked file", async () => {
@@ -1039,11 +1033,15 @@ test("a commit that was not made leaves no index entry of a new file behind", as
       paths: ["fresh.ts"],
     }),
   ).toEqual({ ok: false, code: "git_failed", reason: "failed" });
-  const undone = failing.read.call("update-index");
+  // One command puts the index back: the entries of exactly these paths are
+  // set to what `HEAD` holds for them, which is nothing for a path that was
+  // untracked. With a pathspec `reset` moves no ref and touches no file.
+  const undone = failing.read.call("reset");
   expect(undone.args).toEqual([
     "--literal-pathspecs",
-    "update-index",
-    "--force-remove",
+    "reset",
+    "-q",
+    "HEAD",
     "--",
     "fresh.ts",
   ]);
@@ -1061,7 +1059,7 @@ test("a commit that was not made leaves no index entry of a new file behind", as
   expect(unaddable.read.calls.some((one) => one.args.includes("commit"))).toBe(
     false,
   );
-  expect(unaddable.read.call("update-index").args).toContain("--force-remove");
+  expect(unaddable.read.call("reset").args).toContain("HEAD");
 
   // An aborted run still has the entry removed: the commit may have been
   // killed, and the index must not keep what the call put in it.
@@ -1082,90 +1080,40 @@ test("a commit that was not made leaves no index entry of a new file behind", as
       { message: "feat: fresh", paths: ["fresh.ts"] },
     ),
   ).toMatchObject({ ok: false, code: "git_failed" });
-  expect(aborting.read.call("update-index").args).toContain("--force-remove");
+  expect(aborting.read.call("reset").args).toContain("HEAD");
 });
 
-test("a commit whose HEAD cannot be read afterwards reads it once more, and keeps the entry unless HEAD stood still", async () => {
-  // The second read says that `HEAD` did not move, so no commit was made and
-  // the entry goes; the answer stays the failure of the first read.
-  const stood = setup({ "/repo/fresh.ts": statOf() });
+test("a commit whose HEAD cannot be read afterwards puts the index back all the same", async () => {
+  // Whether the commit was made is not known here, and the one command does
+  // not need it: it asks `HEAD` itself, which holds the file where the commit
+  // landed and nothing where it did not.
+  const harness = setup({ "/repo/fresh.ts": statOf() });
   // Registered first, so that it answers before the ready-made reply.
   let reads = 0;
-  stood.read.answer("--verify", () => {
+  harness.read.answer("--verify", () => {
     reads += 1;
     return reads === 2 ? broke("timeout") : ok(`${SHA}\n`);
   });
-  readyToCommit(stood, ["? fresh.ts"]);
+  readyToCommit(harness, ["? fresh.ts"]);
   expect(
-    await call(stood, "git_commit", {
+    await call(harness, "git_commit", {
       message: "feat: fresh",
       paths: ["fresh.ts"],
     }),
   ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
-  expect(stood.read.call("update-index").args).toContain("--force-remove");
-
-  // `HEAD` moved and the commit it holds now holds the file, so Git filled
-  // that entry with what was committed and it stays: removing it would stage
-  // the deletion of a file that is in the commit.
-  const moved = setup({ "/repo/fresh.ts": statOf() });
-  let seen = 0;
-  moved.read.answer("--verify", () => {
-    seen += 1;
-    if (seen === 2) {
-      return broke("timeout");
-    }
-    return ok(`${seen === 1 ? SHA : OTHER_SHA}\n`);
-  });
-  readyToCommit(moved, ["? fresh.ts"]);
-  moved.read.answer("ls-tree", ok("fresh.ts\0"));
+  expect(harness.read.call("reset").args).toEqual([
+    "--literal-pathspecs",
+    "reset",
+    "-q",
+    "HEAD",
+    "--",
+    "fresh.ts",
+  ]);
+  // `HEAD` is read twice, before the commit and after it, and no third time:
+  // nothing of the undo depends on reading it again.
   expect(
-    await call(moved, "git_commit", {
-      message: "feat: fresh",
-      paths: ["fresh.ts"],
-    }),
-  ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
-  expect(
-    moved.read.calls.some((one) => one.args.includes("update-index")),
-  ).toBe(false);
-
-  // `HEAD` moved to a commit that does not hold the file, which is another
-  // commit than this one: the entry is still the name alone, and it goes.
-  const other = setup({ "/repo/fresh.ts": statOf() });
-  let reading = 0;
-  other.read.answer("--verify", () => {
-    reading += 1;
-    if (reading === 2) {
-      return broke("timeout");
-    }
-    return ok(`${reading === 1 ? SHA : OTHER_SHA}\n`);
-  });
-  readyToCommit(other, ["? fresh.ts"]);
-  expect(
-    await call(other, "git_commit", {
-      message: "feat: fresh",
-      paths: ["fresh.ts"],
-    }),
-  ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
-  expect(other.read.call("update-index").args).toContain("--force-remove");
-
-  // A second read that fails as well leaves every entry, since a commit that
-  // was made may hold them.
-  const unknown = setup({ "/repo/fresh.ts": statOf() });
-  let tries = 0;
-  unknown.read.answer("--verify", () => {
-    tries += 1;
-    return tries === 1 ? ok(`${SHA}\n`) : broke("timeout");
-  });
-  readyToCommit(unknown, ["? fresh.ts"]);
-  expect(
-    await call(unknown, "git_commit", {
-      message: "feat: fresh",
-      paths: ["fresh.ts"],
-    }),
-  ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
-  expect(
-    unknown.read.calls.some((one) => one.args.includes("update-index")),
-  ).toBe(false);
+    harness.read.calls.filter((one) => one.args.includes("--verify")),
+  ).toHaveLength(2);
 });
 
 test("git_commit refuses a named path that the lexical rules refuse before anything runs", async () => {

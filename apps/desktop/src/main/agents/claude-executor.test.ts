@@ -794,6 +794,11 @@ test("the system prompt of a request says what the run may do, names the tools o
   // (the decision of 2026-12-16), which the rule says and no longer denies.
   expect(prompt).toContain("a file you have just created among them");
   expect(prompt).not.toMatch(/has to be staged by the person/);
+  // And the one name of a new file that is refused (the decision of
+  // 2026-12-16): a file written where a tracked folder was.
+  expect(prompt).toContain(
+    "a name that Git still tracks files under is refused",
+  );
   // The project's CLAUDE.md: no AI attribution in a commit message.
   expect(prompt).toContain(
     "Never put a co-author, a generated-by note, or any other mention of an AI in a commit message.",

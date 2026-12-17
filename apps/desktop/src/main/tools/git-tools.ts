@@ -1050,26 +1050,47 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
-   * The same call with a signal of its own, for the commands that put the
+   * The same call with a signal of its own, for the command that puts the
    * index back after a commit that was not made: the run's own signal may
    * have aborted while the commit ran, and the runner answers `aborted`
    * without running anything then, which would leave the index holding what
-   * this call put in it. Neither command changes what the call answers.
+   * this call put in it. That command changes nothing the call answers.
    */
   function settled(context: ToolRunContext): ToolRunContext {
     return { ...context, signal: new AbortController().signal };
   }
 
   /**
-   * Removes the index entries that `--intent-to-add` wrote for the new files
-   * of a commit that was not made, so that a refused or failed commit leaves
-   * the index as it was. It names exactly those paths, and removes an entry
-   * whether or not Git holds one, which is the state those names were in
-   * before: an untracked path is a path with no entry in the index. Nothing
-   * is answered from it, since what the call answers is the commit's own
-   * refusal.
+   * Puts the index back after a commit that was not made: the entries that
+   * `--intent-to-add` wrote are the only thing this call put in it, and one
+   * command sets exactly those paths back to what `HEAD` holds for them
+   * (`git reset -q HEAD -- <paths>`).
+   *
+   * That is the state the path was in before the call wherever `HEAD` has not
+   * moved, and the state that leaves nothing staged for it wherever `HEAD`
+   * has; which of them it is need not be known. `HEAD` holds no such path
+   * when it has not moved, because a path a commit holds while the
+   * index holds no entry for it is a staged deletion, which is refused
+   * (`not_tracked`), so the entry goes and the file is untracked again. Where
+   * `HEAD` moved although the command failed, it holds the path if this
+   * commit was written and the command was killed afterwards, and it can hold
+   * it if another window's commit landed in that instant; `HEAD`'s content
+   * then becomes the entry, so nothing is staged for the path either way and
+   * no commit of anyone's is undone. Removing the entry instead would stage
+   * the deletion of a file that `HEAD` holds in both of those states, and
+   * keeping it would stage that deletion in the second, which is why neither
+   * is done and the tree is the measure.
+   *
+   * With a pathspec, `reset` can do nothing else: Git refuses a mode with
+   * paths (`Cannot do hard reset with paths`), so no ref moves, no branch
+   * changes, and no file of the working tree is touched; it writes index
+   * entries of the named paths and nothing more. An unborn `HEAD` is no
+   * special case, since Git takes the empty tree for it. It runs with a
+   * signal of its own, so that the index is put back even when the run
+   * aborted while the commit ran, and nothing is answered from it: what the
+   * call answers is the commit's own refusal.
    */
-  async function removeIntent(
+  async function putIndexBack(
     root: string,
     fresh: readonly RepositoryPath[],
     context: ToolRunContext,
@@ -1078,68 +1099,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       root,
       [
         "--literal-pathspecs",
-        "update-index",
-        "--force-remove",
+        "reset",
+        "-q",
+        "HEAD",
         "--",
         ...fresh.map((target) => target.text),
       ],
       GIT_TOOL_GIT_LIMITS.commit,
       settled(context),
     );
-  }
-
-  /**
-   * Puts the index back after a commit that was not made: the entries that
-   * `--intent-to-add` wrote are the only thing this call put in it, and they
-   * go again.
-   *
-   * `head` is the commit that `HEAD` holds now, null when it holds none, and
-   * `before` what it held before the commit. While `HEAD` stands still
-   * nothing was committed, and no path of `fresh` can be in it: a path that a
-   * commit holds while the index holds no entry for it is a staged deletion,
-   * which is refused (`not_tracked`). Where `HEAD` moved although the command
-   * failed, this commit may have been written and the command killed
-   * afterwards, or another commit may have landed in that instant, and the
-   * answer cannot tell the two apart; Git filled the entry of every path that
-   * commit holds with what was committed, so removing one would stage the
-   * deletion of a file that is in the commit. Only the entries of paths that
-   * the commit does not hold are removed, and a listing that cannot be read
-   * removes none.
-   */
-  async function putIndexBack(
-    root: string,
-    fresh: readonly RepositoryPath[],
-    before: string | null,
-    head: string | null,
-    context: ToolRunContext,
-  ): Promise<void> {
-    if (head === null || head === before) {
-      await removeIntent(root, fresh, context);
-      return;
-    }
-    const listed = await git(
-      root,
-      [
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        "-r",
-        "--name-only",
-        head,
-        "--",
-        ...fresh.map((target) => target.text),
-      ],
-      GIT_TOOL_GIT_LIMITS.names,
-      settled(context),
-    );
-    if (!listed.ok) {
-      return;
-    }
-    const held = new Set(listed.stdout.split("\0"));
-    const left = fresh.filter((target) => !held.has(target.text));
-    if (left.length > 0) {
-      await removeIntent(root, left, context);
-    }
   }
 
   async function commit(
@@ -1339,9 +1307,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       );
       if (!added.ok) {
         // Git writes the index before it refuses an ignored path, so an entry
-        // of this call can be there even now; nothing was committed, so they
-        // all go.
-        await removeIntent(root, fresh, context);
+        // of this call can be there even now.
+        await putIndexBack(root, fresh, context);
         return outcomeFailure(added);
       }
     }
@@ -1384,35 +1351,30 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // agent commit it again.
     const after = await headCommit(root, context);
     if (typeof after === "object" && after !== null) {
-      // `HEAD` could not be read with the run's signal, which an abort while
-      // the commit ran is enough for, so it is read once more with a signal
-      // of its own, only to decide which entries that `--intent-to-add` wrote
-      // must go (`putIndexBack`). A read that fails again leaves every entry,
-      // because a commit that was made may hold them. What the call answers is
-      // this failure either way.
+      // `HEAD` could not be read, so whether the commit was made is not known
+      // here; the index is put back all the same, because that asks `HEAD`
+      // itself and is right whether or not the commit landed. What the call
+      // answers is this failure.
       if (fresh.length > 0) {
-        const again = await headCommit(root, settled(context));
-        if (typeof again !== "object" || again === null) {
-          await putIndexBack(root, fresh, before, again, context);
-        }
+        await putIndexBack(root, fresh, context);
       }
       return after;
     }
     if (after === null || (!outcome.ok && after === before)) {
       if (fresh.length > 0) {
-        await putIndexBack(root, fresh, before, after, context);
+        await putIndexBack(root, fresh, context);
       }
       return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
     const id = after;
-    // The command failed while `HEAD` moved, which is answered as this
-    // commit, as it was before: either it was written and the command was
-    // killed afterwards, or another commit landed in that instant and this
-    // one failed. In the second case the entries that `--intent-to-add` wrote
-    // are still the names alone, and they go; in the first the commit holds
-    // them and they stay, which is what `putIndexBack` tells apart.
+    // The command failed while `HEAD` moved, which is answered as this commit,
+    // as it was before: either it was written and the command was killed
+    // afterwards, or another window's commit landed in that instant and this
+    // one failed. Which of the two it was is not read, because the index is
+    // put back to what `HEAD` holds either way, which leaves nothing staged
+    // for the named paths in both states.
     if (!outcome.ok && fresh.length > 0) {
-      await putIndexBack(root, fresh, before, id, context);
+      await putIndexBack(root, fresh, context);
     }
     const branch = await currentBranch(root, context);
     if (typeof branch === "object" && branch !== null) {

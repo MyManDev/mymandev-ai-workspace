@@ -667,6 +667,91 @@ test(
 );
 
 test(
+  "what puts the index back is what HEAD holds, which removing the entry would not be when another window committed the same path",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    // The state that no call can be driven into from the outside, because it
+    // needs a commit to land in the instant between this call's `git add
+    // --intent-to-add` and its own commit: the entry is in the index, and
+    // another window's commit has put the same path into `HEAD`. It is built
+    // here with an index of its own, which is what a commit in another window
+    // does to this one, and the two repairs are then compared. What the tool
+    // runs is the second (`putIndexBack`), and the unit test holds it to
+    // running exactly that command.
+    const states: { readonly repo: string; readonly how: string }[] = [];
+    for (const how of ["removing the entry", "HEAD"]) {
+      const repo = await repository(base, home, `window-${states.length}`);
+      await clearMarkers(repo);
+      await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+      git(repo, home, "add", "--intent-to-add", "--", "fresh.txt");
+      const index = path.join(base, `index-${states.length}`);
+      const elsewhere = { ...setupEnvironment(home), GIT_INDEX_FILE: index };
+      gitWith(repo, elsewhere, "read-tree", "HEAD");
+      gitWith(repo, elsewhere, "add", "--", "fresh.txt");
+      gitWith(
+        repo,
+        elsewhere,
+        "commit",
+        "--quiet",
+        "-m",
+        "chore: another window",
+      );
+      // `HEAD` holds the file while the index holds the name alone, which the
+      // status reads as a staged deletion of it.
+      expect(git(repo, home, "diff", "--cached", "--name-status").trim()).toBe(
+        "D\tfresh.txt",
+      );
+      states.push({ repo, how });
+    }
+
+    // Removing the entry, which is what a commit that was not made used to
+    // do, leaves that staged deletion standing: the next commit of what is
+    // staged would delete the file the other window had just committed.
+    const removed = states[0]?.repo as string;
+    git(removed, home, "update-index", "--force-remove", "--", "fresh.txt");
+    expect(git(removed, home, "diff", "--cached", "--name-status").trim()).toBe(
+      "D\tfresh.txt",
+    );
+
+    // Setting the entry to what `HEAD` holds leaves nothing staged, the file
+    // tracked, and the other window's commit as it is.
+    const put = states[1]?.repo as string;
+    const headBefore = head(put, home);
+    git(put, home, "reset", "-q", "HEAD", "--", "fresh.txt");
+    expect(git(put, home, "diff", "--cached", "--name-status").trim()).toBe("");
+    expect(git(put, home, "status", "--porcelain").trim()).toBe("");
+    expect(git(put, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "fresh.txt",
+    ]);
+    // With a pathspec, `reset` moves no ref and touches no file.
+    expect(head(put, home)).toBe(headBefore);
+    expect(await readFile(path.join(put, "fresh.txt"), "utf8")).toBe("fresh\n");
+
+    // And where this call's own commit was written and filled the entry, the
+    // same command changes nothing: the entry is already what `HEAD` holds.
+    const ours = await repository(base, home, "ours");
+    await clearMarkers(ours);
+    await writeFile(path.join(ours, "fresh.txt"), "fresh\n");
+    const tools = toolsFor(home);
+    expect(
+      await run(tools, "git_commit", ours, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["fresh.txt"] } });
+    const made = head(ours, home);
+    git(ours, home, "reset", "-q", "HEAD", "--", "fresh.txt");
+    expect(head(ours, home)).toBe(made);
+    expect(git(ours, home, "status", "--porcelain").trim()).toBe("");
+    expect(
+      git(ours, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("fresh.txt");
+  },
+);
+
+test(
   "a new file whose name differs only in case from a tracked folder leaves that folder's entries alone",
   { timeout: TIMEOUT },
   async () => {
