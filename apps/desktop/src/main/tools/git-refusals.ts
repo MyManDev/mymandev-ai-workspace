@@ -30,15 +30,25 @@
  *   Manager decision of 2026-12-07).
  * - `nothing_staged`: a commit of what is staged found nothing staged, or a
  *   commit of named paths found a named path that is no change of its own:
- *   every named path must be the exact path of a non-ignored change that the
- *   status lists, so a folder, which Git would expand over everything under
- *   it, and a path with no change are both refused. The Git tools never
- *   stage.
- * - `not_tracked`: a commit names a path that Git does not track yet. A
- *   commit of named paths takes their working-tree content without touching
- *   the index (`--only`), which Git allows only for a path it already knows,
- *   and these tools never stage one. Whoever created the file stages it, or
- *   it is committed with what is staged.
+ *   every named path must be the exact path of a non-ignored change that
+ *   the status lists and that Git tracks, or a file that Git does not track
+ *   yet, which the status lists by its own path or, where it collapsed a
+ *   folder whose every entry is untracked, as that folder. A folder, which
+ *   Git would expand over everything under it, a path with no change, and a
+ *   new file that is gone or is a folder when it is read are all refused.
+ *   The Git tools stage no content.
+ * - `not_tracked`: a commit names a path that Git does not track and cannot
+ *   take as a new file either, because Git holds something else under that
+ *   name. Two states, and no other reaches it: the status lists the name
+ *   twice, as a change of the index and as an untracked file, which is what
+ *   a staged deletion of a file that is there again looks like, where
+ *   `--only` can take no such path and an entry of the name would commit the
+ *   file back as `HEAD` already holds it; or Git tracks paths under the name
+ *   (`ls-files --cached`), which a tracked folder deleted and replaced by a
+ *   file of its name does, where the commit would record the deletion of
+ *   every one of them. A path that is only untracked is committed by name
+ *   since the Project Manager's decision of 2026-12-16: it is the new file
+ *   that the commit covers.
  * - `detached_head`: `HEAD` is not a branch, so there is no branch whose
  *   upstream a push could go to.
  * - `no_upstream`: the branch configures no upstream

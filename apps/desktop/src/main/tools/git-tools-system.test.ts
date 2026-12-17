@@ -277,7 +277,7 @@ test(
 );
 
 test(
-  "a commit of named paths takes their working-tree content and leaves the index alone; an untracked path is refused",
+  "a commit of named paths takes their working-tree content, and what is staged for another path stays staged",
   { timeout: TIMEOUT },
   async () => {
     const { base, home } = await layout();
@@ -296,16 +296,6 @@ test(
     ]);
     await clearMarkers(repo);
 
-    // A new file is not tracked, so a commit that stages nothing cannot
-    // include it by name.
-    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
-    expect(
-      await run(tools, "git_commit", repo, {
-        message: "feat: fresh",
-        paths: ["fresh.txt"],
-      }),
-    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
-
     // Both tracked files change; only the other one is staged.
     await writeFile(path.join(repo, "wanted.txt"), "wanted\n");
     await writeFile(path.join(repo, "other.txt"), "other\n");
@@ -322,11 +312,195 @@ test(
     expect(
       git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
     ).toBe("wanted.txt");
-    // The other file is still staged and uncommitted: the index was not
-    // touched, and nothing was staged.
+    // The other file is still staged and uncommitted: no content of it was
+    // staged or committed by the tool.
     expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe(
       "other.txt",
     );
+    expect(hooksThatRan(repo)).toEqual([]);
+  },
+);
+
+test(
+  "a commit covers a file that Git does not track yet, in a new folder as well, and stages nothing else",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, "tracked.txt"), "first\n");
+    await writeFile(path.join(repo, "other.txt"), "first\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: two files");
+    await clearMarkers(repo);
+
+    // What an agent holding `repo.write` and `git.commit` does: it writes a
+    // new file and a changed one, and commits both by name. Something else
+    // is staged meanwhile and must stay staged.
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    await writeFile(path.join(repo, "tracked.txt"), "changed\n");
+    await writeFile(path.join(repo, "other.txt"), "staged\n");
+    git(repo, home, "add", "other.txt");
+    // A second new file that the call never names: nothing of it may reach
+    // the index or the commit.
+    await writeFile(path.join(repo, "untouched.txt"), "untouched\n");
+
+    const outcome = await run(tools, "git_commit", repo, {
+      message: "feat: a new file and a changed one",
+      paths: ["fresh.txt", "tracked.txt"],
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: { branch: "main", paths: ["fresh.txt", "tracked.txt"] },
+    });
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual(["fresh.txt", "tracked.txt"]);
+    expect(git(repo, home, "show", "HEAD:fresh.txt")).toBe("fresh\n");
+    // The new file is tracked now and clean, what was staged for another
+    // path is still staged and uncommitted, and nothing else moved.
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe(
+      "other.txt",
+    );
+    expect(
+      git(repo, home, "status", "--porcelain").trim().split(/\r?\n/),
+    ).toEqual(["M  other.txt", "?? untouched.txt"]);
+    // The identity is the repository's own, no hook ran, and the commit is
+    // not signed, exactly as for a commit of a tracked path.
+    expect(
+      git(repo, home, "log", "-1", "--format=%an%n%ae%n%cn%n%ce").trim(),
+    ).toBe(`${NAME}\n${EMAIL}\n${NAME}\n${EMAIL}`);
+    expect(hooksThatRan(repo)).toEqual([]);
+    expect(git(repo, home, "log", "-1", "--format=%G?").trim()).toBe("N");
+    expect(JSON.stringify(outcome)).not.toContain("mymandev-git-tools-");
+
+    // A file in a folder that is new as well: `--untracked-files=normal`
+    // answers the folder alone, and the path under it is committed by name.
+    await mkdir(path.join(repo, "new", "deep"), { recursive: true });
+    await writeFile(path.join(repo, "new", "deep", "a.txt"), "deep\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: a file in a new folder",
+        paths: ["new/deep/a.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["new/deep/a.txt"] } });
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("new/deep/a.txt");
+    expect(
+      git(repo, home, "status", "--porcelain").trim().split(/\r?\n/),
+    ).toEqual(["M  other.txt", "?? untouched.txt"]);
+  },
+);
+
+test(
+  "a new file of a refused path or of the write deny list is never committed, and the index keeps nothing of it",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const before = head(repo, home);
+    await mkdir(path.join(repo, ".husky"), { recursive: true });
+    await writeFile(path.join(repo, ".husky", "pre-commit"), "#!/bin/sh\n");
+    await mkdir(path.join(repo, ".github", "workflows"), { recursive: true });
+    await writeFile(path.join(repo, ".github", "workflows", "ci.yml"), "on:\n");
+    await writeFile(path.join(repo, ".env"), "TOKEN=secret\n");
+
+    // The write deny list, over a file that Git does not track yet.
+    for (const named of [".husky/pre-commit", ".github/workflows/ci.yml"]) {
+      expect(
+        await run(tools, "git_commit", repo, {
+          message: "chore: hooks",
+          paths: [named],
+        }),
+        named,
+      ).toEqual({ ok: false, code: "path_denied" });
+    }
+    // The path rules, which run before anything is read.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "chore: env",
+        paths: [".env"],
+      }),
+    ).toEqual({ ok: false, code: "path_refused", reason: "secret_path" });
+
+    // Nothing was committed and the index holds nothing of any of them.
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(git(repo, home, "ls-files").trim()).toBe("README.md");
+
+    // A change of the same workflow that Git tracks is committed: the file
+    // is in the repository already.
+    git(repo, home, "add", "--force", ".github/workflows/ci.yml");
+    git(repo, home, "commit", "--quiet", "-m", "ci: add");
+    await clearMarkers(repo);
+    await writeFile(
+      path.join(repo, ".github", "workflows", "ci.yml"),
+      "on: push\n",
+    );
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "ci: update",
+        paths: [".github/workflows/ci.yml"],
+      }),
+    ).toMatchObject({ ok: true });
+  },
+);
+
+test(
+  "a commit refused for another reason, and one that fails after the name was written, leave the index as it was",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const before = head(repo, home);
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+
+    // Refused: the second named path is no change of its own. The new file
+    // keeps no index entry, because every refusal comes before the entry.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt", "README.md"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+    expect(git(repo, home, "status", "--porcelain").trim()).toBe(
+      "?? fresh.txt",
+    );
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+
+    // Refused for the identity, with the new file named on its own.
+    git(repo, home, "config", "--unset", "user.email");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "no_identity" });
+    expect(git(repo, home, "status", "--porcelain").trim()).toBe(
+      "?? fresh.txt",
+    );
+    git(repo, home, "config", "user.email", EMAIL);
+
+    // Failed: Git refuses a partial commit while a merge is going on, which
+    // happens after the name was written into the index. The entry is
+    // removed again, so the file is untracked as it was.
+    await writeFile(path.join(repo, ".git", "MERGE_HEAD"), `${before}\n`);
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: false, code: "git_failed" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "status", "--porcelain").trim()).toBe(
+      "?? fresh.txt",
+    );
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
     expect(hooksThatRan(repo)).toEqual([]);
   },
 );
@@ -394,6 +568,306 @@ test(
     expect(
       git(repo, home, "status", "--porcelain").includes("?? untracked.txt"),
     ).toBe(true);
+  },
+);
+
+test(
+  "a file written where a tracked folder was is refused, and that folder stays in HEAD and in the index",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await mkdir(path.join(repo, "lib"), { recursive: true });
+    await writeFile(path.join(repo, "lib", "a.ts"), "a\n");
+    await writeFile(path.join(repo, "lib", "b.ts"), "b\n");
+    await writeFile(path.join(repo, "note"), "a tracked file\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: a tracked folder");
+    await clearMarkers(repo);
+    const before = head(repo, home);
+    // The entries are marked `assume-unchanged`, so the status lists no
+    // change of them at all and only answers the new file: a check that read
+    // the status instead of the index would see nothing to refuse.
+    git(
+      repo,
+      home,
+      "update-index",
+      "--assume-unchanged",
+      "lib/a.ts",
+      "lib/b.ts",
+    );
+    await rm(path.join(repo, "lib"), { recursive: true, force: true });
+    await writeFile(path.join(repo, "lib"), "a file now\n");
+
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: lib",
+        paths: ["lib"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+    // Nothing was committed, the tracked files are still in `HEAD` and still
+    // in the index, and nothing is staged.
+    expect(head(repo, home)).toBe(before);
+    expect(
+      git(repo, home, "ls-tree", "-r", "--name-only", "HEAD")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual(["README.md", "lib/a.ts", "lib/b.ts", "note"]);
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "lib/a.ts",
+      "lib/b.ts",
+      "note",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(hooksThatRan(repo)).toEqual([]);
+
+    // The other way round, a tracked file replaced by a folder: Git reports
+    // the file as deleted and reports nothing under the new folder, so a path
+    // named in it matches no change at all and never reaches the index.
+    await rm(path.join(repo, "note"));
+    await mkdir(path.join(repo, "note"), { recursive: true });
+    await writeFile(path.join(repo, "note", "deep.txt"), "deep\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: note",
+        paths: ["note/deep.txt"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "nothing_staged" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "lib/a.ts",
+      "lib/b.ts",
+      "note",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+
+    // The control: Git itself does exactly what the refusal prevents, which
+    // is why the name is refused before anything is written to the index.
+    git(repo, home, "add", "--intent-to-add", "--", "lib");
+    git(
+      repo,
+      home,
+      "commit",
+      "--quiet",
+      "--only",
+      "-m",
+      "chore: control",
+      "--",
+      "lib",
+    );
+    expect(
+      git(repo, home, "show", "--name-status", "--format=", "HEAD")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual(["A\tlib", "D\tlib/a.ts", "D\tlib/b.ts"]);
+  },
+);
+
+test(
+  "what puts the index back is what HEAD holds, which removing the entry would not be when another window committed the same path",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    // The state that no call can be driven into from the outside, because it
+    // needs a commit to land in the instant between this call's `git add
+    // --intent-to-add` and its own commit: the entry is in the index, and
+    // another window's commit has put the same path into `HEAD`. It is built
+    // here with an index of its own, which is what a commit in another window
+    // does to this one, and the two repairs are then compared. What the tool
+    // runs is the second (`putIndexBack`), and the unit test holds it to
+    // running exactly that command.
+    const states: { readonly repo: string; readonly how: string }[] = [];
+    for (const how of ["removing the entry", "HEAD"]) {
+      const repo = await repository(base, home, `window-${states.length}`);
+      await clearMarkers(repo);
+      await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+      git(repo, home, "add", "--intent-to-add", "--", "fresh.txt");
+      const index = path.join(base, `index-${states.length}`);
+      const elsewhere = { ...setupEnvironment(home), GIT_INDEX_FILE: index };
+      gitWith(repo, elsewhere, "read-tree", "HEAD");
+      gitWith(repo, elsewhere, "add", "--", "fresh.txt");
+      gitWith(
+        repo,
+        elsewhere,
+        "commit",
+        "--quiet",
+        "-m",
+        "chore: another window",
+      );
+      // `HEAD` holds the file while the index holds the name alone, which the
+      // status reads as a staged deletion of it.
+      expect(git(repo, home, "diff", "--cached", "--name-status").trim()).toBe(
+        "D\tfresh.txt",
+      );
+      states.push({ repo, how });
+    }
+
+    // Removing the entry, which is what a commit that was not made used to
+    // do, leaves that staged deletion standing: the next commit of what is
+    // staged would delete the file the other window had just committed.
+    const removed = states[0]?.repo as string;
+    git(removed, home, "update-index", "--force-remove", "--", "fresh.txt");
+    expect(git(removed, home, "diff", "--cached", "--name-status").trim()).toBe(
+      "D\tfresh.txt",
+    );
+
+    // Setting the entry to what `HEAD` holds leaves nothing staged, the file
+    // tracked, and the other window's commit as it is.
+    const put = states[1]?.repo as string;
+    const headBefore = head(put, home);
+    git(put, home, "reset", "-q", "HEAD", "--", "fresh.txt");
+    expect(git(put, home, "diff", "--cached", "--name-status").trim()).toBe("");
+    expect(git(put, home, "status", "--porcelain").trim()).toBe("");
+    expect(git(put, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "README.md",
+      "fresh.txt",
+    ]);
+    // With a pathspec, `reset` moves no ref and touches no file.
+    expect(head(put, home)).toBe(headBefore);
+    expect(await readFile(path.join(put, "fresh.txt"), "utf8")).toBe("fresh\n");
+
+    // And where this call's own commit was written and filled the entry, the
+    // same command changes nothing: the entry is already what `HEAD` holds.
+    const ours = await repository(base, home, "ours");
+    await clearMarkers(ours);
+    await writeFile(path.join(ours, "fresh.txt"), "fresh\n");
+    const tools = toolsFor(home);
+    expect(
+      await run(tools, "git_commit", ours, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["fresh.txt"] } });
+    const made = head(ours, home);
+    git(ours, home, "reset", "-q", "HEAD", "--", "fresh.txt");
+    expect(head(ours, home)).toBe(made);
+    expect(git(ours, home, "status", "--porcelain").trim()).toBe("");
+    expect(
+      git(ours, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("fresh.txt");
+  },
+);
+
+test(
+  "a new file whose name differs only in case from a tracked folder leaves that folder's entries alone",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    // The spelling that `ls-files` under `<name>/` does not match while Git
+    // folds case: the refusal above does not fire here, and it does not have
+    // to, because Git leaves the entries of the other spelling as they are.
+    git(repo, home, "config", "core.ignorecase", "true");
+    await mkdir(path.join(repo, "Lib"), { recursive: true });
+    await writeFile(path.join(repo, "Lib", "a.ts"), "a\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: a tracked folder");
+    await clearMarkers(repo);
+    await rm(path.join(repo, "Lib"), { recursive: true, force: true });
+    await writeFile(path.join(repo, "lib"), "a file now\n");
+
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: lib",
+        paths: ["lib"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["lib"] } });
+    // The commit covers the named path alone, and the tracked file of the
+    // other spelling is still in `HEAD` and still in the index, with its
+    // deletion unstaged, as it was before the call.
+    expect(
+      git(repo, home, "show", "--name-status", "--format=", "HEAD").trim(),
+    ).toBe("A\tlib");
+    expect(git(repo, home, "ls-files").trim().split(/\r?\n/)).toEqual([
+      "Lib/a.ts",
+      "README.md",
+      "lib",
+    ]);
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(hooksThatRan(repo)).toEqual([]);
+  },
+);
+
+test(
+  "no program that the repository configures as its file system monitor runs for a commit of a new file",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    // A monitor is a program that the repository's own configuration names,
+    // and Git runs it for `git add` and `git update-index` as well. It leaves
+    // a marker and exits non-zero, which Git takes as "no answer".
+    const monitor = path.join(repo, ".git", "fsmonitor.sh");
+    await writeFile(
+      monitor,
+      "#!/bin/sh\necho ran >> .git/fsmonitor-ran\nexit 1\n",
+    );
+    await chmod(monitor, 0o755);
+    git(repo, home, "config", "core.fsmonitor", ".git/fsmonitor.sh");
+    const marker = path.join(repo, ".git", "fsmonitor-ran");
+
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["fresh.txt"] } });
+    expect(existsSync(marker)).toBe(false);
+
+    // The control: the same configuration does run the program for a plain
+    // `git add`, so this test would see a regression.
+    await writeFile(path.join(repo, "second.txt"), "second\n");
+    git(repo, home, "add", "--intent-to-add", "--", "second.txt");
+    expect(existsSync(marker)).toBe(true);
+  },
+);
+
+test(
+  "a new file that Git ignores takes no other new file into the index with it",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await writeFile(path.join(repo, ".gitignore"), "*.log\n");
+    git(repo, home, "add", ".gitignore");
+    git(repo, home, "commit", "--quiet", "-m", "chore: ignore");
+    await clearMarkers(repo);
+    const before = head(repo, home);
+    // A folder that is new as a whole, holding a file that Git ignores: the
+    // status answers the folder alone, so the ignored file is reached by
+    // name, and `git add` refuses it after it has already written the entry
+    // of the other new file. Both entries go again.
+    await mkdir(path.join(repo, "new"), { recursive: true });
+    await writeFile(path.join(repo, "new", "keep.txt"), "keep\n");
+    await writeFile(path.join(repo, "new", "skip.log"), "skip\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: two new files",
+        paths: ["new/keep.txt", "new/skip.log"],
+      }),
+    ).toMatchObject({ ok: false, code: "git_failed" });
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "status", "--porcelain").trim()).toBe("?? new/");
+    expect(git(repo, home, "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(hooksThatRan(repo)).toEqual([]);
+
+    // The file that Git does not ignore is committed on its own.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: the kept file",
+        paths: ["new/keep.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["new/keep.txt"] } });
+    expect(
+      git(repo, home, "show", "--name-only", "--format=", "HEAD").trim(),
+    ).toBe("new/keep.txt");
   },
 );
 
