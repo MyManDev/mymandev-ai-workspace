@@ -59,6 +59,16 @@
 // `--only` over the named paths covers those paths and nothing else, so no
 // change that the call did not name reaches the commit or the index.
 //
+// The Project Manager's second decision of 2026-12-16: the message that
+// `git_commit` accepts refuses AI attribution, rather than only being asked
+// for none in the prompt of a run. A co-author, a generated-by note, or any
+// other line that names an AI as an author or a generator of the commit is
+// refused by the message schema (`commit-attribution.ts`), which is where
+// every other message rule is held, so that nothing runs and no action is
+// recorded. What the rule refuses and what it lets through is in that
+// module: a message that talks about this project's own work, the providers
+// named in it included, passes.
+//
 // How a command is run, for all four:
 //
 // - In the repository's own folder only. The folder that the repository link
@@ -154,6 +164,7 @@ import {
   type PorcelainStatus,
   type StatusEntry,
 } from "../git-status.ts";
+import { attributesCommitToAi } from "./commit-attribution.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
   isMissing,
@@ -411,6 +422,18 @@ function hasVisibleCharacter(text: string): boolean {
  * joiner or non-joiner is **not** refused: a message in Persian with U+200C
  * is ordinary text, and a message is not recorded on the device, unlike an
  * action's subject.
+ *
+ * A message that attributes the commit to an AI is refused here as well
+ * (`attributesCommitToAi` of `commit-attribution.ts`, Project Manager
+ * decision of 2026-12-16): a co-author, a generated-by note, or any other
+ * line that names an AI as an author or a generator of this commit. It is
+ * refused as the other message rules are (`invalid_input`), so that nothing
+ * runs and no action is recorded: the rule belongs in the code and not in
+ * the prompt alone, because the history that the attribution would land in
+ * may not be rewritten. What the rule refuses and what it deliberately lets
+ * through is in that module; a message that merely talks about this
+ * project's own work, Claude and the other providers named in it included,
+ * passes.
  */
 const CommitMessageSchema = z
   .string()
@@ -420,7 +443,8 @@ const CommitMessageSchema = z
       hasVisibleCharacter(value) &&
       value.isWellFormed() &&
       !hasForbiddenControl(value) &&
-      !REORDERING_CHARACTERS.test(value),
+      !REORDERING_CHARACTERS.test(value) &&
+      !attributesCommitToAi(value),
   );
 
 const StatusInputSchema = z.strictObject({});
