@@ -418,6 +418,36 @@ test("recheck decides like check and records its denials, but never records a sh
   ]);
 });
 
+test("the shell is never offered, however the grant stands", () => {
+  // A tool of `terminal.execute` is asked for with a start, which is what
+  // writes the record of it. An offering records nothing, so a caller that
+  // reached for the offering where it needed the check would start a process
+  // that nothing on the device remembers; the offering refuses the capability
+  // outright instead (Project Manager decision of 2026-12-16).
+  const harness = setup({ records: [grant("terminal.execute")] });
+  expect(harness.enforcement.offer(RUN, request("terminal.execute"))).toEqual({
+    allowed: false,
+    reason: "request_invalid",
+  });
+  expect(harness.records).toEqual([]);
+  // It is refused before the store and the clock are read at all.
+  expect(harness.calls.store).toBe(0);
+  expect(harness.calls.clock).toBe(0);
+  // The check of the same request still allows it and still records its
+  // start: only the offering is closed.
+  expect(harness.enforcement.check(RUN, request("terminal.execute"))).toEqual({
+    allowed: true,
+    request: {
+      agentId: AGENT_ID,
+      capability: "terminal.execute",
+      repositoryId: REPOSITORY_ID,
+    },
+  });
+  expect(harness.records.map((one) => one.kind)).toEqual([
+    "shell_start_allowed",
+  ]);
+});
+
 test("an offering decides like a check and records nothing: no denial and no shell start", () => {
   const harness = setup({ records: [grant("repo.write")] });
   const decision = harness.enforcement.offer(RUN, request("repo.write"));
@@ -488,13 +518,15 @@ test("an offering decides like a check and records nothing: no denial and no she
   ).toEqual({ allowed: false, reason: "no_scope" });
   expect(harness.records).toEqual([]);
 
-  // An allowed terminal.execute records no shell start either, so an
-  // offering is never denied with record_failed.
+  // `terminal.execute` is refused outright, so an offering never reaches the
+  // record of a shell start and can never be denied with `record_failed`
+  // (the test above holds the refusal itself).
   const shell = setup({ records: [grant("terminal.execute")] });
   shell.state.recorderThrows = true;
-  expect(
-    shell.enforcement.offer(RUN, request("terminal.execute")).allowed,
-  ).toBe(true);
+  expect(shell.enforcement.offer(RUN, request("terminal.execute"))).toEqual({
+    allowed: false,
+    reason: "request_invalid",
+  });
   shell.state.recorderThrows = false;
   expect(shell.records).toEqual([]);
 });
