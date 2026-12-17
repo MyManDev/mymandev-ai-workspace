@@ -580,6 +580,19 @@ export function createPermissionEnforcement(
       }
       capability = parsedRequest.data.capability;
 
+      // The shell is never offered. No adapter needs to ask whether to list a
+      // tool of `terminal.execute`: the shell tool asks for a start, which is
+      // what writes the record of it. An offering records nothing, so a
+      // caller that reached for `offer` where it needed `check` would start a
+      // process that nothing on the device remembers. Refusing it here makes
+      // that mistake impossible rather than merely unused (Project Manager
+      // decision of 2026-12-16). The reason says the request is not one this
+      // entry point takes; it reaches the caller only, since an offering's
+      // denial is not recorded.
+      if (purpose === "offer" && capability === "terminal.execute") {
+        return deny("request_invalid");
+      }
+
       // The agent and the scope come from the run, never from the request.
       const checked = runRequest(run, capability);
       if (checked === null) {
