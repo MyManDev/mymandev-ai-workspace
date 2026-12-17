@@ -241,6 +241,7 @@ test("the refusal codes are a closed list", () => {
     "text_not_found",
     "text_not_unique",
     "git_failed",
+    "shell_failed",
     "answer_too_large",
     "answer_has_path",
     "tool_failed",

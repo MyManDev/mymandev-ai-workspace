@@ -1,0 +1,516 @@
+// Runs one command of an agent's shell tool (#36, third slice: the shell;
+// Project Manager decision of 2026-11-25), as `git-process.ts` runs one
+// command of Git: through `spawn`, with a fixed interpreter path, in a given
+// folder, with a wall-clock bound and an output bound, and with a kill that
+// takes the whole process tree. `tools/shell-tools.ts` is its only caller;
+// `createSystemShellRunner` below is the one that the entry point wires.
+//
+// What is deliberately unlike `git-process.ts`:
+//
+// - A command is text that the agent wrote, so it needs an interpreter: the
+//   runner is the one place in the desktop that starts a shell. Which
+//   interpreter, and how the command reaches it, is fixed here
+//   (`shellProgram`), never taken from the command, from `COMSPEC`, or from
+//   `SHELL`: a variable of the environment would otherwise choose the
+//   program that runs the agent's text.
+// - The environment is the application's own, passed on unchanged (default
+//   until the Project Manager decides). A command needs the person's own
+//   `PATH` to find the tools of their project, and it runs as the person's
+//   own user in their own repository, so withholding variables would protect
+//   nothing that the command could not read from the person's files anyway.
+//   This is the capability that `terminal.execute` grants, and the grant is
+//   what stands in front of it.
+// - A bound does not refuse. Git is killed at its bounds and the tool
+//   refuses, because a killed `git diff` leaves a patch that is no patch; a
+//   killed command leaves the output it wrote, which is what says what
+//   happened, so the runner answers it and says how the command ended
+//   (`SHELL_COMMAND_ENDS`).
+// - The kill takes the process tree. A command that starts a build starts
+//   children of its own, and killing the interpreter alone would leave them
+//   running after the bound, the run's abort, or the revocation of this
+//   device. On Windows that is `taskkill /t /f`, which walks the tree the
+//   system keeps; elsewhere the child is started as the leader of its own
+//   process group (`detached`) and the group is killed by its negative ID,
+//   so a child that left its parent behind dies with it.
+//
+// Not in this module: the capability check and the record before the start,
+// which the dispatcher makes (`tools/tool-dispatcher.ts`), the tool's own
+// bounds and answer (`tools/shell-tools.ts`), and anything that shows a
+// person that a command runs, which is a task of its own.
+import { execFile, spawn } from "node:child_process";
+import path from "node:path";
+
+/** How a command ended, as the runner saw it. */
+export const SHELL_COMMAND_ENDS = Object.freeze([
+  /** The command ended by itself, with an exit code or by a signal. */
+  "exited",
+  /** It ran longer than `ShellLimits.timeoutMs` and its tree was killed. */
+  "timeout",
+  /** It wrote more than `ShellLimits.maxBytes` and its tree was killed. */
+  "output_limit",
+] as const);
+export type ShellCommandEnd = (typeof SHELL_COMMAND_ENDS)[number];
+
+/** Why a command never ran. */
+export type ShellFailure =
+  /** The system's interpreter is not where it must be. */
+  | "shell_unavailable"
+  /** The process could not be started. */
+  | "spawn"
+  /** The run's signal aborted, or local execution was stopped. */
+  | "aborted";
+
+export type ShellOutcome =
+  | {
+      readonly ok: true;
+      /**
+       * The exit code of a command that ended by itself, or null when it
+       * ended by a signal or when the runner killed its tree at a bound.
+       */
+      readonly exitCode: number | null;
+      readonly stdout: string;
+      readonly stderr: string;
+      /** Whether the output bound cut the two texts above. */
+      readonly truncated: boolean;
+      readonly end: ShellCommandEnd;
+    }
+  | { readonly ok: false; readonly failure: ShellFailure };
+
+export interface ShellLimits {
+  /** Milliseconds until the process tree is killed. */
+  readonly timeoutMs: number;
+  /**
+   * The most bytes of output that are kept, over the two streams together;
+   * the process tree is killed once a chunk passes it.
+   */
+  readonly maxBytes: number;
+}
+
+/**
+ * How long the runner waits for a killed process to close before it answers
+ * anyway. A kill that the system did not carry out must never hold a tool
+ * call open: the answer is given with the output of the moment of the kill.
+ */
+export const SHELL_KILL_GRACE_MS = 5_000;
+
+/** The chunks of a stream, as the system gives them. */
+export interface ShellChild {
+  /** The process ID, or undefined when the process did not start. */
+  readonly pid: number | undefined;
+  readonly onStdout: (listener: (chunk: Buffer) => void) => void;
+  readonly onStderr: (listener: (chunk: Buffer) => void) => void;
+  /** The process could not be started, or died before it was reaped. */
+  readonly onError: (listener: (error: NodeJS.ErrnoException) => void) => void;
+  /** The process ended; `exitCode` is null when a signal ended it. */
+  readonly onClose: (listener: (exitCode: number | null) => void) => void;
+}
+
+/** The options that every command of the runner is started with. */
+export interface ShellSpawnOptions {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** No input: a command that reads from standard input reads the end of it. */
+  readonly stdio: readonly ["ignore", "pipe", "pipe"];
+  /** Never a second interpreter around the one that `shellProgram` chose. */
+  readonly shell: false;
+  readonly windowsHide: true;
+  /**
+   * True off Windows: the child leads its own process group, so the group,
+   * and not the interpreter alone, is what a kill takes.
+   */
+  readonly detached: boolean;
+  /**
+   * True on Windows: the arguments reach `cmd.exe` as they are written here,
+   * because the quoting rules of `cmd.exe` are not the ones that Node.js
+   * applies to an argument list.
+   */
+  readonly windowsVerbatimArguments: boolean;
+}
+
+export type ShellSpawnFunction = (
+  file: string,
+  args: readonly string[],
+  options: ShellSpawnOptions,
+) => ShellChild;
+
+/** Kills the whole process tree of `pid`. It never throws. */
+export type KillProcessTree = (pid: number) => void;
+
+/** Calls `callback` after `delayMs`; the result cancels the call. */
+export type ScheduleTimer = (
+  callback: () => void,
+  delayMs: number,
+) => () => void;
+
+export interface ShellRunner {
+  /**
+   * Runs `command` in the folder `cwd`. Never rejects: every failure is an
+   * outcome.
+   */
+  run(
+    cwd: string,
+    command: string,
+    limits: ShellLimits,
+    signal?: AbortSignal,
+  ): Promise<ShellOutcome>;
+  /**
+   * Kills the process tree of every command that runs now, and answers each
+   * of their calls `aborted`. The entry point wires it to the account
+   * service's `stopLocalExecution`, which a revoked device triggers
+   * (ADR 0014).
+   */
+  stopAll(): void;
+}
+
+export interface ShellRunnerOptions {
+  readonly spawn: ShellSpawnFunction;
+  readonly killTree: KillProcessTree;
+  /** The environment that a command gets; `process.env` in production. */
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  /** `process.platform` by default. */
+  readonly platform?: NodeJS.Platform;
+  /** `setTimeout` by default. */
+  readonly scheduleTimer?: ScheduleTimer;
+}
+
+/** The interpreter of a command, and the arguments it is given. */
+export interface ShellProgram {
+  readonly file: string;
+  readonly args: readonly string[];
+  readonly verbatim: boolean;
+}
+
+/** Where Windows keeps `cmd.exe`, as `SYSTEMROOT` says, or the usual folder. */
+function systemFolder(
+  environment: Readonly<Record<string, string | undefined>>,
+): string {
+  for (const name of ["SYSTEMROOT", "WINDIR"]) {
+    const value = environment[name];
+    if (value !== undefined && value !== "" && path.win32.isAbsolute(value)) {
+      return value;
+    }
+  }
+  return "C:\\Windows";
+}
+
+/**
+ * The interpreter that runs `command`, by its absolute path: `cmd.exe` of
+ * the system folder on Windows, `/bin/sh` elsewhere. Neither `COMSPEC` nor
+ * `SHELL` is read: either would let a variable of the environment choose the
+ * program that runs the agent's text, and on Windows a program named without
+ * a folder is also looked up in the child's working folder, which here is the
+ * repository.
+ *
+ * On Windows the command is passed as `/d /s /c "<command>"` with the
+ * arguments verbatim, which is how `cmd.exe` takes one command line: `/d`
+ * runs no `AutoRun` command of the registry, and `/s` with the outer quotes
+ * makes `cmd.exe` strip exactly those quotes and take the rest as it stands.
+ * Elsewhere it is `sh -c <command>`, one argument that no further quoting
+ * touches.
+ */
+export function shellProgram(
+  platform: NodeJS.Platform,
+  environment: Readonly<Record<string, string | undefined>>,
+  command: string,
+): ShellProgram {
+  if (platform === "win32") {
+    return Object.freeze({
+      file: path.win32.join(systemFolder(environment), "System32", "cmd.exe"),
+      args: Object.freeze(["/d", "/s", "/c", `"${command}"`]),
+      verbatim: true,
+    });
+  }
+  return Object.freeze({
+    file: "/bin/sh",
+    args: Object.freeze(["-c", command]),
+    verbatim: false,
+  });
+}
+
+const decoder = new TextDecoder("utf-8");
+
+/**
+ * The chunks as one text. A chunk that the output bound cut can end inside a
+ * character, which the decoder answers with a replacement character, as the
+ * Git runner's decoding does.
+ */
+function decode(chunks: readonly Buffer[]): string {
+  return chunks.length === 0 ? "" : decoder.decode(Buffer.concat([...chunks]));
+}
+
+function failed(failure: ShellFailure): ShellOutcome {
+  return Object.freeze({ ok: false, failure } as const);
+}
+
+/** A command that the runner has started and that has not answered yet. */
+interface RunningCommand {
+  /** Kills the tree and answers the call `aborted`. */
+  readonly stop: () => void;
+}
+
+/**
+ * Runs commands. Every command is started with the fixed interpreter of its
+ * platform, in the folder it is given, with the application's environment,
+ * without a console window, and with no input. It is killed, with the whole
+ * process tree it may have started, when it passes either bound, when the
+ * run's signal aborts, and when `stopAll` is called.
+ */
+export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
+  const platform = options.platform ?? process.platform;
+  const scheduleTimer =
+    options.scheduleTimer ??
+    ((callback: () => void, delayMs: number) => {
+      const timer = setTimeout(callback, delayMs);
+      return () => clearTimeout(timer);
+    });
+  const running = new Set<RunningCommand>();
+
+  const run: ShellRunner["run"] = (cwd, command, limits, signal) =>
+    new Promise<ShellOutcome>((resolve) => {
+      if (signal?.aborted === true) {
+        resolve(failed("aborted"));
+        return;
+      }
+      const program = shellProgram(platform, options.environment, command);
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let taken = 0;
+      let truncated = false;
+      let settled = false;
+      /** The bound that killed the tree, while the close is awaited. */
+      let killedBy: ShellCommandEnd | undefined;
+      let cancelTimeout: () => void = () => undefined;
+      let cancelGrace: () => void = () => undefined;
+      let child: ShellChild | undefined;
+
+      const onAbort = () => {
+        entry.stop();
+      };
+      const settle = (outcome: ShellOutcome) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cancelTimeout();
+        cancelGrace();
+        running.delete(entry);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(outcome);
+      };
+      const answer = (end: ShellCommandEnd, exitCode: number | null) => {
+        settle(
+          Object.freeze({
+            ok: true,
+            exitCode,
+            stdout: decode(stdout),
+            stderr: decode(stderr),
+            truncated,
+            end,
+          } as const),
+        );
+      };
+      const killTree = () => {
+        const pid = child?.pid;
+        if (pid !== undefined) {
+          try {
+            options.killTree(pid);
+          } catch {
+            // The outcome does not depend on the kill: the call is answered
+            // either way, and a process that survived it is the system's.
+          }
+        }
+      };
+      /**
+       * A bound was passed: the tree is killed, and the call is answered at
+       * the close of the process or after `SHELL_KILL_GRACE_MS`, whichever
+       * comes first, so that a kill the system did not carry out cannot hold
+       * the call open.
+       */
+      const killAtBound = (end: ShellCommandEnd) => {
+        if (settled || killedBy !== undefined) {
+          return;
+        }
+        killedBy = end;
+        cancelTimeout();
+        killTree();
+        cancelGrace = scheduleTimer(() => {
+          answer(end, null);
+        }, SHELL_KILL_GRACE_MS);
+      };
+      const entry: RunningCommand = {
+        stop: () => {
+          if (settled) {
+            return;
+          }
+          killTree();
+          settle(failed("aborted"));
+        },
+      };
+
+      /** Keeps a chunk, up to what is left of the output bound. */
+      const take = (chunks: Buffer[], chunk: Buffer) => {
+        if (settled || killedBy !== undefined) {
+          return;
+        }
+        const left = limits.maxBytes - taken;
+        if (chunk.length <= left) {
+          chunks.push(chunk);
+          taken += chunk.length;
+          return;
+        }
+        if (left > 0) {
+          chunks.push(chunk.subarray(0, left));
+          taken += left;
+        }
+        truncated = true;
+        killAtBound("output_limit");
+      };
+
+      try {
+        child = options.spawn(
+          program.file,
+          program.args,
+          Object.freeze({
+            cwd,
+            env: options.environment,
+            stdio: Object.freeze(["ignore", "pipe", "pipe"] as const),
+            shell: false,
+            windowsHide: true,
+            detached: platform !== "win32",
+            windowsVerbatimArguments: program.verbatim,
+          } as const),
+        );
+      } catch {
+        // `spawn` throws synchronously for arguments it refuses.
+        resolve(failed("spawn"));
+        return;
+      }
+
+      running.add(entry);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.onStdout((chunk) => {
+        take(stdout, chunk);
+      });
+      child.onStderr((chunk) => {
+        take(stderr, chunk);
+      });
+      child.onError((error) => {
+        settle(failed(error.code === "ENOENT" ? "shell_unavailable" : "spawn"));
+      });
+      child.onClose((exitCode) => {
+        if (killedBy === undefined) {
+          answer("exited", exitCode);
+          return;
+        }
+        // The tree was killed at a bound: the code of a killed process says
+        // nothing, so the bound is what the answer carries.
+        answer(killedBy, null);
+      });
+      // The abort listener above is added right after the start, which is
+      // synchronous: no abort can fall between the two, so none is missed
+      // (a listener added to a signal that already aborted is never called).
+      cancelTimeout = scheduleTimer(() => {
+        killAtBound("timeout");
+      }, limits.timeoutMs);
+    });
+
+  return Object.freeze({
+    run,
+    stopAll: () => {
+      for (const entry of [...running]) {
+        entry.stop();
+      }
+    },
+  });
+}
+
+/**
+ * Kills the whole process tree of a process ID. On Windows `taskkill /t /f`
+ * walks the tree that the system keeps and kills it; elsewhere the negative
+ * ID names the process group that `detached` gave the child, so every child
+ * it started, and every child of those, is killed with it. A process that is
+ * already gone, and a `taskkill` that fails, change nothing: the call that
+ * started the process is answered either way.
+ */
+export function createSystemKillProcessTree(
+  platform: NodeJS.Platform = process.platform,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): KillProcessTree {
+  if (platform === "win32") {
+    const taskkill = path.win32.join(
+      systemFolder(environment),
+      "System32",
+      "taskkill.exe",
+    );
+    return (pid) => {
+      try {
+        execFile(
+          taskkill,
+          ["/pid", String(pid), "/t", "/f"],
+          { windowsHide: true },
+          () => undefined,
+        );
+      } catch {
+        // Nothing more to do: the call is answered without the kill.
+      }
+    };
+  }
+  return (pid) => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // No such group, for example because the child never became its
+      // leader: the process itself is killed instead.
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  };
+}
+
+/**
+ * The shell runner of this process: Node.js's `spawn`, the system's kill of
+ * a process tree, and the application's own environment.
+ */
+export function createSystemShellRunner(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): ShellRunner {
+  return createShellRunner({
+    spawn: (file, args, spawnOptions) => {
+      const child = spawn(file, [...args], {
+        cwd: spawnOptions.cwd,
+        env: { ...spawnOptions.env },
+        stdio: [...spawnOptions.stdio],
+        shell: spawnOptions.shell,
+        windowsHide: spawnOptions.windowsHide,
+        detached: spawnOptions.detached,
+        windowsVerbatimArguments: spawnOptions.windowsVerbatimArguments,
+      });
+      const chunks =
+        (listener: (chunk: Buffer) => void) => (chunk: Buffer | string) => {
+          listener(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        };
+      return {
+        pid: child.pid,
+        onStdout: (listener) => {
+          child.stdout?.on("data", chunks(listener));
+        },
+        onStderr: (listener) => {
+          child.stderr?.on("data", chunks(listener));
+        },
+        onError: (listener) => {
+          child.on("error", listener);
+        },
+        onClose: (listener) => {
+          child.on("close", (exitCode) => {
+            listener(exitCode);
+          });
+        },
+      };
+    },
+    killTree: createSystemKillProcessTree(process.platform, environment),
+    environment,
+  });
+}

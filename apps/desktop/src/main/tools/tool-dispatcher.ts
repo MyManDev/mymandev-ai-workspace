@@ -67,7 +67,10 @@
 // leaves the record of an action that did not happen, followed in the same
 // file by the record of its call with the result `aborted`, so that a reader
 // sees that nothing happened. The five write tools of #36 use this, each
-// with the kind `path`; no shell tool exists yet.
+// with the kind `path`, the two Git tools that act with it as well, and the
+// shell tool of its third slice with the kind `command`, whose subject is the
+// first `MAX_RECORDED_COMMAND_BYTES` of the command's text and never a byte
+// of its output.
 //
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,
@@ -105,6 +108,7 @@ import type {
   RepositoryFolderResolution,
 } from "../repository-links/service.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
+import type { ShellToolRefusal } from "./shell-refusals.ts";
 import {
   parseRepositoryPath,
   type RepositoryPathRefusal,
@@ -168,6 +172,9 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   version, which the version rule of `tool-call-record.ts` allows.
  * - `git_failed`: a Git tool refused (`reason`: one of `GIT_TOOL_REFUSALS`).
  *   Git's own text is never passed on.
+ * - `shell_failed`: the shell tool could not start the command (`reason`: one
+ *   of `SHELL_TOOL_REFUSALS`). A command that ran is answered, however it
+ *   ended, so this code never carries the result of a command.
  * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`, or
  *   a tool's own bound on what one answer may hold.
  * - `answer_has_path`: the answer holds the repository's folder (default
@@ -196,6 +203,7 @@ export const TOOL_CALL_REFUSALS = Object.freeze([
   "text_not_found",
   "text_not_unique",
   "git_failed",
+  "shell_failed",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",
@@ -228,6 +236,7 @@ export type ToolRunRefusal = Extract<
   | "text_not_found"
   | "text_not_unique"
   | "git_failed"
+  | "shell_failed"
   | "answer_too_large"
 >;
 
@@ -247,6 +256,7 @@ const TOOL_RUN_REFUSALS: ReadonlySet<string> = new Set<ToolRunRefusal>([
   "text_not_found",
   "text_not_unique",
   "git_failed",
+  "shell_failed",
   "answer_too_large",
 ]);
 
@@ -260,7 +270,8 @@ export type ToolCallAnswer =
         | EnforcementDenialReason
         | RepositoryFolderFailure
         | RepositoryPathRefusal
-        | GitToolRefusal;
+        | GitToolRefusal
+        | ShellToolRefusal;
     };
 
 /** What a tool's run answers: JSON data, or a refusal of its own. */
@@ -269,7 +280,8 @@ export type ToolRunOutcome =
   | {
       readonly ok: false;
       readonly code: ToolRunRefusal;
-      readonly reason?: RepositoryPathRefusal | GitToolRefusal;
+      readonly reason?:
+        RepositoryPathRefusal | GitToolRefusal | ShellToolRefusal;
     };
 
 /** What a tool's run gets. */
@@ -541,7 +553,8 @@ function refuse(
     | EnforcementDenialReason
     | RepositoryFolderFailure
     | RepositoryPathRefusal
-    | GitToolRefusal,
+    | GitToolRefusal
+    | ShellToolRefusal,
 ): ToolCallAnswer {
   return Object.freeze(
     reason === undefined ? { ok: false, code } : { ok: false, code, reason },
