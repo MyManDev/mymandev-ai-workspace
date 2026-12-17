@@ -57,6 +57,11 @@
 //     `noreply@anthropic.com`. A digit glued to a name does not hide it
 //     (`GPT4`, `claude4`), since only a letter beside a name makes it part
 //     of another word.
+//     Three of the names are ordinary words of English as well (a cursor,
+//     an opus, a haiku), so after a role word at the start of a line they
+//     refuse a sentence that means none of this. The position condition is
+//     what keeps that rare: `fix(renderer): keep the cursor in the message
+//     box` passes, and no line of this repository is led by a role word.
 //
 // So `Co-Authored-By: Jane Doe <jane@example.com>` passes, and so does a
 // `Co-Authored-By` trailer of a forge's bot, since no bot is named here:
