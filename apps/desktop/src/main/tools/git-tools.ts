@@ -1084,17 +1084,29 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * With a pathspec, `reset` can do nothing else: Git refuses a mode with
    * paths (`Cannot do hard reset with paths`), so no ref moves, no branch
    * changes, and no file of the working tree is touched; it writes index
-   * entries of the named paths and nothing more. An unborn `HEAD` is no
-   * special case, since Git takes the empty tree for it. It runs with a
-   * signal of its own, so that the index is put back even when the run
+   * entries of the named paths and nothing more. A named path is a regular
+   * file of the repository (`newFileRefusal`) that Git tracks nothing under
+   * (`tracksUnderName`), so a pathspec of it reaches that one entry, where a
+   * pathspec that named a folder would reach every entry under it. An unborn
+   * `HEAD` is no special case, since Git takes the empty tree for it. It runs
+   * with a signal of its own, so that the index is put back even when the run
    * aborted while the commit ran, and nothing is answered from it: what the
    * call answers is the commit's own refusal.
+   *
+   * It runs no command for an empty list of paths, which is the one form of
+   * this command that would not be harmless: `reset` with no pathspec sets
+   * the whole index back to `HEAD`, so a commit of what a person staged that
+   * failed would unstage it. The callers ask after any commit that was not
+   * made, whether or not this call wrote an entry, and this holds them to it.
    */
   async function putIndexBack(
     root: string,
     fresh: readonly RepositoryPath[],
     context: ToolRunContext,
   ): Promise<void> {
+    if (fresh.length === 0) {
+      return;
+    }
     await git(
       root,
       [
@@ -1355,15 +1367,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // here; the index is put back all the same, because that asks `HEAD`
       // itself and is right whether or not the commit landed. What the call
       // answers is this failure.
-      if (fresh.length > 0) {
-        await putIndexBack(root, fresh, context);
-      }
+      await putIndexBack(root, fresh, context);
       return after;
     }
     if (after === null || (!outcome.ok && after === before)) {
-      if (fresh.length > 0) {
-        await putIndexBack(root, fresh, context);
-      }
+      await putIndexBack(root, fresh, context);
       return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
     const id = after;
@@ -1373,7 +1381,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // one failed. Which of the two it was is not read, because the index is
     // put back to what `HEAD` holds either way, which leaves nothing staged
     // for the named paths in both states.
-    if (!outcome.ok && fresh.length > 0) {
+    if (!outcome.ok) {
       await putIndexBack(root, fresh, context);
     }
     const branch = await currentBranch(root, context);

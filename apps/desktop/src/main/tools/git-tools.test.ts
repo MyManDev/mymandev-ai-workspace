@@ -1023,6 +1023,27 @@ test("git_commit refuses a name that the status lists as a change and as an untr
   );
 });
 
+test("a commit of what is staged that was not made runs no reset", async () => {
+  // `reset` with no pathspec would set the whole index back to HEAD, so the
+  // command runs only where this call wrote an entry. A commit that names no
+  // path writes none, and a failure of it must leave what a person staged
+  // exactly as they staged it.
+  const failing = setup({});
+  readyToCommit(failing, [changed("M.", "other.ts")]);
+  failing.read.answer("commit", exited(1, "fatal: cannot do a partial commit"));
+  expect(await call(failing, "git_commit", { message: "chore: x" })).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "failed",
+  });
+  expect(failing.read.calls.some((one) => one.args.includes("add"))).toBe(
+    false,
+  );
+  expect(failing.read.calls.some((one) => one.args.includes("reset"))).toBe(
+    false,
+  );
+});
+
 test("a commit that was not made leaves no index entry of a new file behind", async () => {
   const failing = setup({ "/repo/fresh.ts": statOf() });
   readyToCommit(failing, ["? fresh.ts"]);
