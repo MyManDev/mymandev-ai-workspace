@@ -35,6 +35,7 @@ import {
   CLAUDE_CREDENTIAL_FAILURES,
   createClaudeCredentialLoader,
 } from "../provider-keys/credential.ts";
+import { agentSystemPrompt } from "./agent-tools.ts";
 import type { ClaudeClientFactory } from "./claude-client.ts";
 import {
   CLAUDE_CREDENTIAL_SOURCE_FAILURES,
@@ -42,7 +43,6 @@ import {
   CLAUDE_ESTIMATE_OVERHEAD_TOKENS,
   CLAUDE_RUN_FAILURES,
   CLAUDE_RUN_LIMITS,
-  claudeSystemPrompt,
   createClaudeExecutor,
   type ClaudeCredential,
   type ClaudeCredentialSource,
@@ -443,7 +443,7 @@ function toolNames(
 function promptOf(
   params: Anthropic.MessageCreateParamsNonStreaming | undefined,
 ): string {
-  return claudeSystemPrompt(toolNames(params).map((name) => ({ name })));
+  return agentSystemPrompt(toolNames(params).map((name) => ({ name })));
 }
 
 /** The tools of `repo.read`, which go with the file list. */
@@ -498,7 +498,7 @@ test("a run without a repository asks Claude once with the model of the credenti
   const [params] = h.requests;
   expect(params?.model).toBe(MODEL);
   expect(params?.max_tokens).toBe(CLAUDE_RUN_LIMITS.maxOutputTokens);
-  expect(params?.system).toBe(claudeSystemPrompt([]));
+  expect(params?.system).toBe(agentSystemPrompt([]));
   expect(params?.system).toContain("You have no tools for this request");
   // No tools without the file list, and no parameter that differs between
   // models.
@@ -870,14 +870,14 @@ test("the system prompt of a request says what the run may do, names the tools o
   // without the shell tool says that no command can be run: the wording of
   // every mixture is the function's own, and only the four tools of
   // `repo.read` reach it here.
-  const withoutShell = claudeSystemPrompt(
+  const withoutShell = agentSystemPrompt(
     READ_TOOL_NAMES_OFFERED.map((name) => ({ name })),
   );
   expect(withoutShell).toContain(
     "you cannot run commands or reach the network",
   );
   expect(withoutShell).not.toContain("run_command");
-  const pushOnly = claudeSystemPrompt(
+  const pushOnly = agentSystemPrompt(
     [...READ_TOOL_NAMES_OFFERED, "git_push"].map((name) => ({ name })),
   );
   expect(pushOnly).toContain(
