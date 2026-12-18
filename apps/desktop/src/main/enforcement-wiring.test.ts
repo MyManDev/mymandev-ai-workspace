@@ -309,9 +309,13 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
 test("the one shell runner starts every command of the shell tool, and the account service stops it when the API revokes this device", () => {
   // One runner, created before the account service that stops it, with
   // nothing of its own: the spawn, the kill of a process tree, and this
-  // process's environment are the module's (`shell-process.ts`).
+  // process's environment are the module's (`shell-process.ts`). It goes
+  // into the list of closables right after it is created, as every entry of
+  // that list does, so that the quit stops every command it started without
+  // depending on the run supervisor's close
+  // (`close-on-quit.test.ts`).
   expect(ENTRY).toMatch(
-    /\n {2}const shellRunner = createSystemShellRunner\(\);\n/,
+    /\n {2}const shellRunner = createSystemShellRunner\(\);\n {2}closables\.add\(shellRunner\);\n/,
   );
   expect(ENTRY.match(/\bcreateSystemShellRunner\(/g)).toHaveLength(1);
   expect(imports("createSystemShellRunner", "./shell-process.ts")).toBe(true);
@@ -329,7 +333,7 @@ test("the one shell runner starts every command of the shell tool, and the accou
   expect(ENTRY.indexOf("const shellRunner = ")).toBeLessThan(
     ENTRY.indexOf("const toolDispatcher = "),
   );
-  expect(uses("shellRunner")).toBe(3);
+  expect(uses("shellRunner")).toBe(4);
 });
 
 test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {

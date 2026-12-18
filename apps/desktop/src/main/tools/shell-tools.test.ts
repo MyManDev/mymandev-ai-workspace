@@ -85,6 +85,9 @@ function runnerDouble(outcome: ShellOutcome = ended()) {
         return Promise.resolve(answer);
       },
       stopAll: () => undefined,
+      // The same stop under the name the quit's list needs; this double
+      // never runs a command, so neither name does anything here.
+      close: () => undefined,
     }),
   };
 }

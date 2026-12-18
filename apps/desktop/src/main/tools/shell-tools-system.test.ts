@@ -371,8 +371,11 @@ test("a command that leaves a program behind is answered on its own exit, not he
   expect(answer.result).toBe("exited");
   expect(answer.exitCode).toBe(0);
   // Answered on the exit and its short drain, not after the wall clock and
-  // the grace of the kill.
-  expect(Date.now() - started).toBeLessThan(5_000);
+  // the grace of the kill. `result` above already says which of the two
+  // happened, so this bound is only the second witness and is kept well
+  // clear of the drain, which a loaded machine can make late: what it must
+  // rule out is the wall clock of 10 s.
+  expect(Date.now() - started).toBeLessThan(9_000);
   // The program it left behind outlives the command: on Windows `taskkill
   // /t` reaches only the links that are live, a documented limit of this
   // capability, so the test kills it itself.

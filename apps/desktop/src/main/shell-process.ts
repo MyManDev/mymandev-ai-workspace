@@ -220,6 +220,25 @@ export interface ShellRunner {
    * (ADR 0014).
    */
   stopAll(): void;
+  /**
+   * The same stop, under the name that the quit's list of closables needs
+   * (`close-on-quit.ts`): the entry point adds the runner to that list right
+   * after it creates it, so the quit closes it after the run supervisor. It
+   * is the same function as `stopAll` and not a second behaviour - a runner
+   * that is asked to stop kills every command it started, whether the device
+   * was revoked or the application is quitting - and it carries both names
+   * so that the one reason reads at both call sites: `stopLocalExecution: ()
+   * => shellRunner.stopAll()` says what a revoked device does, and
+   * `closables.add(shellRunner)` says what the quit does, with no adapter in
+   * between.
+   *
+   * It exists so that "no command outlives the application" holds in the
+   * runner's own right. The run supervisor's close aborts every execution
+   * and the kill goes out in the same tick, so nothing is left behind
+   * today; this is the backstop for a day when the runner has a caller that
+   * is not a run.
+   */
+  close(): void;
 }
 
 export interface ShellRunnerOptions {
@@ -528,14 +547,13 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       }, limits.timeoutMs);
     });
 
-  return Object.freeze({
-    run,
-    stopAll: () => {
-      for (const entry of [...running]) {
-        entry.stop();
-      }
-    },
-  });
+  const stopAll = () => {
+    for (const entry of [...running]) {
+      entry.stop();
+    }
+  };
+  // `close` is `stopAll` itself, not a second path to it: see `ShellRunner`.
+  return Object.freeze({ run, stopAll, close: stopAll });
 }
 
 /**

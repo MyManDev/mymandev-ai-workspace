@@ -224,9 +224,19 @@ function start(): void {
   // created here, before the account service, because that service stops
   // local execution when the API revokes this device (ADR 0014) and the
   // runner is what stops: `stopAll` kills the process tree of every command
-  // that runs at that moment. It holds nothing that closes, and it starts
-  // nothing until a tool call that the enforcement point allowed.
+  // that runs at that moment. It starts nothing until a tool call that the
+  // enforcement point allowed.
+  //
+  // It is in the list of closables, added here like every other entry, so
+  // that the quit closes it in the reverse order: after the run supervisor,
+  // whose close aborts every execution and whose kill goes out in the same
+  // tick. Nothing is therefore left behind without this line; it is here so
+  // that "no command outlives the application" holds in the runner's own
+  // right, as the owner of the child processes, and not only because another
+  // service aborted its runs first. `close` is `stopAll` itself
+  // (`shell-process.ts`).
   const shellRunner = createSystemShellRunner();
+  closables.add(shellRunner);
 
   // The account: the device key, the sign-in, and the device session (ADR
   // 0014). This instance holds the single-instance lock, so no other
