@@ -514,7 +514,7 @@ const PUSH_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
 const SHELL_TOOLS: readonly Anthropic.Tool[] = Object.freeze([
   tool(
     SHELL_TOOL_NAMES.runCommand,
-    "Runs one command in the repository's top-level folder, through the system's command interpreter (cmd.exe on Windows, sh elsewhere), as the person's own user and with their own environment. It needs its own permission, which is checked again at every start, so a call can answer as denied. The command is killed with every process it started after 10 minutes, and after 256 KiB of output over both streams together. Answers { exitCode, stdout, stderr, truncated, result }: result is exited, timeout, or output_limit, exitCode is null unless the command ended by itself, and truncated says that the output was cut at the limit. An answer that holds the repository's own folder, which a command that prints absolute paths writes, is refused (answer_has_path).",
+    "Runs one command in the repository's top-level folder, through the system's command interpreter (cmd.exe on Windows, sh elsewhere), as the person's own user and with their own environment. It needs its own permission, which is checked again at every start, so a call can answer as denied. The command is killed with every process it started after 10 minutes, and after 256 KiB of output over both streams together. Answers { exitCode, stdout, stderr, truncated, result }: result is exited, timeout, or output_limit, exitCode is null unless the command ended by itself, and truncated says that the output was cut at the limit or to fit the answer. The repository's own folder, which a command that prints absolute paths writes, is replaced by <repository> in both streams.",
     {
       command: field(
         "string",

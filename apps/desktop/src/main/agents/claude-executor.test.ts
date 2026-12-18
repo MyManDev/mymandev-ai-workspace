@@ -21,7 +21,7 @@ import {
   createReadTools,
   type ReadToolFileSystem,
 } from "../tools/read-tools.ts";
-import { createShellTools } from "../tools/shell-tools.ts";
+import { createShellTools, SHELL_TOOL_LIMITS } from "../tools/shell-tools.ts";
 import {
   createToolDispatcher,
   createToolRegistry,
@@ -1801,6 +1801,13 @@ test("the results of one answer go back with at most maxToolResultBytesPerTurn b
   expect(results[2]?.is_error).toBe(true);
   expect(results[3]?.is_error).toBe(true);
   expect(CLAUDE_RUN_LIMITS.maxToolResultBytesPerTurn).toBe(256 * 1024);
+  // The shell tool holds its own answer to this very budget (security review
+  // of 2026-12-18, defect 1): its answer is JSON text measured here, so an
+  // answer that passed the budget would reach the agent as nothing at all
+  // and would refuse every later call of the same answer.
+  expect(SHELL_TOOL_LIMITS.maxAnswerBytes).toBe(
+    CLAUDE_RUN_LIMITS.maxToolResultBytesPerTurn,
+  );
 });
 
 test("tool calls beyond the limits of one answer and of the run are answered as refused without running", async () => {

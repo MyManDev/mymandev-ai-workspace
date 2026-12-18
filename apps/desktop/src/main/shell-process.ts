@@ -14,12 +14,25 @@
 //   `SHELL`: a variable of the environment would otherwise choose the
 //   program that runs the agent's text.
 // - The environment is the application's own, passed on unchanged (default
-//   until the Project Manager decides). A command needs the person's own
-//   `PATH` to find the tools of their project, and it runs as the person's
+//   until the Project Manager decides). A command needs the environment of
+//   the project's own tools - the `PATH` that a version manager set, the
+//   proxy variables of the person's network - and it runs as the person's
 //   own user in their own repository, so withholding variables would protect
 //   nothing that the command could not read from the person's files anyway.
 //   This is the capability that `terminal.execute` grants, and the grant is
-//   what stands in front of it.
+//   what stands in front of it. Two things are true of it and are not
+//   excuses (security review of 2026-12-18): the inherited environment hands
+//   a command `SSH_AUTH_SOCK`, `GIT_*`, `AWS_*`,
+//   `GOOGLE_APPLICATION_CREDENTIALS` and whatever else the person's profile
+//   exports, which one `env` reaches without reading a file; and the
+//   environment that a packaged application inherits is not always the
+//   person's own, since a macOS application started from Finder gets a bare
+//   `/usr/bin:/bin:/usr/sbin:/sbin` and none of the profile's `PATH`, so a
+//   command there finds fewer tools than the same command in the person's
+//   terminal. This application puts no secret of its own into `process.env`
+//   (nothing assigns to it anywhere in `src/` or in the packages, and no
+//   dotenv file is read), so the environment leaks none of the
+//   application's own credentials.
 // - A bound does not refuse. Git is killed at its bounds and the tool
 //   refuses, because a killed `git diff` leaves a patch that is no patch; a
 //   killed command leaves the output it wrote, which is what says what
@@ -28,10 +41,22 @@
 // - The kill takes the process tree. A command that starts a build starts
 //   children of its own, and killing the interpreter alone would leave them
 //   running after the bound, the run's abort, or the revocation of this
-//   device. On Windows that is `taskkill /t /f`, which walks the tree the
-//   system keeps; elsewhere the child is started as the leader of its own
+//   device. Off Windows the child is started as the leader of its own
 //   process group (`detached`) and the group is killed by its negative ID,
-//   so a child that left its parent behind dies with it.
+//   so a child that left its parent behind dies with it: a child that the
+//   command backgrounded stays in the group it was born into, and the group
+//   is what the kill names.
+//
+//   **A known limit on Windows** (security review of 2026-12-18; no parity
+//   with the above, where an earlier comment here claimed one). `taskkill
+//   /pid N /t /f` walks the parent links that are live at that moment, so a
+//   descendant whose intermediate parent has already exited is not reached:
+//   `start /b` and anything else that leaves a program behind survives the
+//   kill of the command that started it. Windows has one mechanism that
+//   would hold such a program - a Job Object with
+//   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` - and Node.js exposes no API for
+//   one, so this limit stays and is written down rather than worked around
+//   (`tool-execution.md`).
 //
 // Not in this module: the capability check and the record before the start,
 // which the dispatcher makes (`tools/tool-dispatcher.ts`), the tool's own
@@ -93,6 +118,29 @@ export interface ShellLimits {
  */
 export const SHELL_KILL_GRACE_MS = 5_000;
 
+/**
+ * How long the runner keeps reading the streams after the process itself
+ * exited, before it answers (security review of 2026-12-18, defect 4). A
+ * call is answered on the **exit** of the process it started and not on the
+ * close of its streams, because a command that starts a program in the
+ * background hands that program the same pipes: `start /b`, `npm run dev &`,
+ * `./server &`. The interpreter then exits at once and the pipes stay open
+ * for as long as the background program lives, so a close may never come and
+ * the call was held for the whole wall clock and answered `timeout` with
+ * `exitCode: null` - for a command that succeeded in 41 ms.
+ *
+ * The window exists so that output which the process wrote before it exited
+ * is not lost: it sits in the pipe and this process has still to read it,
+ * which takes a few turns of the event loop. A quarter of a second is orders
+ * of magnitude more than those reads need and is not noticeable against a
+ * command's own run; it is deliberately far below `SHELL_KILL_GRACE_MS`,
+ * which waits on the system carrying out a kill, where this waits only on
+ * reads that are already pending in this process. A close that arrives
+ * inside the window answers at once, which is what nearly every command
+ * does.
+ */
+export const SHELL_EXIT_DRAIN_MS = 250;
+
 /** The chunks of a stream, as the system gives them. */
 export interface ShellChild {
   /** The process ID, or undefined when the process did not start. */
@@ -101,7 +149,13 @@ export interface ShellChild {
   readonly onStderr: (listener: (chunk: Buffer) => void) => void;
   /** The process could not be started, or died before it was reaped. */
   readonly onError: (listener: (error: NodeJS.ErrnoException) => void) => void;
-  /** The process ended; `exitCode` is null when a signal ended it. */
+  /**
+   * The process itself ended; `exitCode` is null when a signal ended it. Its
+   * streams may still be open, held by a program that it left behind
+   * (`SHELL_EXIT_DRAIN_MS`).
+   */
+  readonly onExit: (listener: (exitCode: number | null) => void) => void;
+  /** The process ended and its streams closed; both are then over. */
   readonly onClose: (listener: (exitCode: number | null) => void) => void;
 }
 
@@ -180,13 +234,42 @@ export interface ShellProgram {
   readonly verbatim: boolean;
 }
 
-/** Where Windows keeps `cmd.exe`, as `SYSTEMROOT` says, or the usual folder. */
+/**
+ * Whether the value names a folder of a local drive, by its own full path:
+ * the rule of `deviceKeyFolder` (`device-key/key-folder.ts`), which refuses
+ * a root shorter than three characters, with the network roots refused as
+ * well.
+ *
+ * - `\evil` and `C:` are absolute to `path.win32` and still depend on the
+ *   current drive or the current folder, so `\evil\System32\cmd.exe` would
+ *   resolve against whatever drive the process sits on.
+ * - `\\server\share` and `\\?\UNC\server\share` would fetch the interpreter,
+ *   and `taskkill.exe` with it, from a network share: a program off this
+ *   machine would run the agent's text. `path.win32.parse` answers the whole
+ *   `\\server\share` as the root of such a path, so the length test alone
+ *   does not refuse it (the security review of 2026-12-18 read it as doing
+ *   so); the refusal of a root that begins with a separator is what does.
+ */
+function localSystemFolder(value: string): boolean {
+  if (!path.win32.isAbsolute(value)) {
+    return false;
+  }
+  const root = path.win32.parse(value).root;
+  return root.length >= 3 && !root.startsWith("\\") && !root.startsWith("/");
+}
+
+/**
+ * Where Windows keeps `cmd.exe`, as `SYSTEMROOT` says, or the usual folder.
+ * A value that is not the full path of a folder on a local drive is ignored,
+ * so that no variable of the environment can choose the program that runs
+ * the agent's text, which is this module's stated invariant.
+ */
 function systemFolder(
   environment: Readonly<Record<string, string | undefined>>,
 ): string {
   for (const name of ["SYSTEMROOT", "WINDIR"]) {
     const value = environment[name];
-    if (value !== undefined && value !== "" && path.win32.isAbsolute(value)) {
+    if (value !== undefined && value !== "" && localSystemFolder(value)) {
       return value;
     }
   }
@@ -233,6 +316,14 @@ const decoder = new TextDecoder("utf-8");
  * The chunks as one text. A chunk that the output bound cut can end inside a
  * character, which the decoder answers with a replacement character, as the
  * Git runner's decoding does.
+ *
+ * The decoder is shared and keeps its default `ignoreBOM: false`, so a byte
+ * order mark at the very start of a command's output is dropped from the
+ * text (security review of 2026-12-18). That is the Git runner's behaviour
+ * too and it is kept here for that reason: a tool on Windows that writes
+ * UTF-8 with a mark is read as its text, not as a text with a stray
+ * `U+FEFF`, and nothing in this application reads a command's output as
+ * bytes.
  */
 function decode(chunks: readonly Buffer[]): string {
   return chunks.length === 0 ? "" : decoder.decode(Buffer.concat([...chunks]));
@@ -281,6 +372,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       let killedBy: ShellCommandEnd | undefined;
       let cancelTimeout: () => void = () => undefined;
       let cancelGrace: () => void = () => undefined;
+      let cancelDrain: () => void = () => undefined;
       let child: ShellChild | undefined;
 
       const onAbort = () => {
@@ -293,6 +385,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         settled = true;
         cancelTimeout();
         cancelGrace();
+        cancelDrain();
         running.delete(entry);
         signal?.removeEventListener("abort", onAbort);
         resolve(outcome);
@@ -397,7 +490,8 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       child.onError((error) => {
         settle(failed(error.code === "ENOENT" ? "shell_unavailable" : "spawn"));
       });
-      child.onClose((exitCode) => {
+      /** The answer of a process that is over, by itself or at a bound. */
+      const answerEnd = (exitCode: number | null) => {
         if (killedBy === undefined) {
           answer("exited", exitCode);
           return;
@@ -405,7 +499,21 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         // The tree was killed at a bound: the code of a killed process says
         // nothing, so the bound is what the answer carries.
         answer(killedBy, null);
+      };
+      child.onExit((exitCode) => {
+        if (settled) {
+          return;
+        }
+        // The process is gone, so no bound can be reached any more; what is
+        // left is to read the output it wrote before it went
+        // (`SHELL_EXIT_DRAIN_MS`). A close inside the window answers first.
+        cancelTimeout();
+        cancelDrain();
+        cancelDrain = scheduleTimer(() => {
+          answerEnd(exitCode);
+        }, SHELL_EXIT_DRAIN_MS);
       });
+      child.onClose(answerEnd);
       // The abort listener above is added right after the start, which is
       // synchronous: no abort can fall between the two, so none is missed
       // (a listener added to a signal that already aborted is never called).
@@ -426,7 +534,9 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 
 /**
  * Kills the whole process tree of a process ID. On Windows `taskkill /t /f`
- * walks the tree that the system keeps and kills it; elsewhere the negative
+ * walks the parent links that the system keeps at that moment and kills what
+ * it reaches, which leaves out a descendant whose intermediate parent has
+ * already exited (the known limit in the header above); elsewhere the negative
  * ID names the process group that `detached` gave the child, so every child
  * it started, and every child of those, is killed with it. A process that is
  * already gone, and a `taskkill` that fails, change nothing: the call that
@@ -502,6 +612,11 @@ export function createSystemShellRunner(
         },
         onError: (listener) => {
           child.on("error", listener);
+        },
+        onExit: (listener) => {
+          child.on("exit", (exitCode) => {
+            listener(exitCode);
+          });
         },
         onClose: (listener) => {
           child.on("close", (exitCode) => {

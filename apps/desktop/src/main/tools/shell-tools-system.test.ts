@@ -18,6 +18,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { createSystemShellRunner, type ShellLimits } from "../shell-process.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
+import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
 import { createShellTools, SHELL_TOOL_NAMES } from "./shell-tools.ts";
 import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
 
@@ -322,6 +323,66 @@ test("the wall clock kills the whole process tree as well", async () => {
   const child = await startedChild(pidFile);
   expect(resultOf(await running).result).toBe("timeout");
   await until("the command's own child to die", () => !alive(child));
+});
+
+test("a command that prints the repository's folder answers the placeholder, in the real path and in the short name Windows keeps for it", async () => {
+  const { base, repo } = await layout();
+  const tool = toolOf({ timeoutMs: LIMITS.timeoutMs, maxBytes: 4_096 });
+  // `cd` with no argument prints the working folder on Windows, `pwd` does
+  // elsewhere: the real path of the repository's folder, which is where the
+  // command runs.
+  const printed = resultOf(
+    await runCommand(tool, repo, process.platform === "win32" ? "cd" : "pwd"),
+  );
+  expect(printed.stdout.trim()).toBe(SHELL_FOLDER_PLACEHOLDER);
+  expect(printed.stdout).not.toContain(path.basename(base));
+
+  if (process.platform !== "win32") {
+    return;
+  }
+  // The 8.3 short name of the same folder, which `realpath` never answers
+  // and which a command can ask for in one line. Where a volume generates no
+  // short names this prints the long path, which is replaced as well, so the
+  // test holds either way.
+  const short = resultOf(
+    await runCommand(tool, repo, 'for %I in (".") do @echo %~sfI'),
+  );
+  expect(short.stdout.trim()).toBe(SHELL_FOLDER_PLACEHOLDER);
+  expect(short.stdout).not.toContain(path.basename(base).slice(0, 6));
+});
+
+test("a command that leaves a program behind is answered on its own exit, not held until the wall clock", async () => {
+  const { repo } = await layout();
+  const pidFile = await processTree(repo);
+  // The program the command starts inherits the same pipes, so they stay
+  // open after the interpreter itself is gone and no close will ever come.
+  const command =
+    process.platform === "win32"
+      ? `start /b "" ${NODE} child.mjs`
+      : `${NODE} child.mjs &`;
+  const started = Date.now();
+  const answer = resultOf(
+    await runCommand(
+      toolOf({ timeoutMs: 10_000, maxBytes: 1_024 }),
+      repo,
+      command,
+    ),
+  );
+  expect(answer.result).toBe("exited");
+  expect(answer.exitCode).toBe(0);
+  // Answered on the exit and its short drain, not after the wall clock and
+  // the grace of the kill.
+  expect(Date.now() - started).toBeLessThan(5_000);
+  // The program it left behind outlives the command: on Windows `taskkill
+  // /t` reaches only the links that are live, a documented limit of this
+  // capability, so the test kills it itself.
+  const child = await startedChild(pidFile);
+  try {
+    process.kill(child, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+  await until("the program left behind to die", () => !alive(child));
 });
 
 test("a folder that is not the one the link recorded starts no command", async () => {

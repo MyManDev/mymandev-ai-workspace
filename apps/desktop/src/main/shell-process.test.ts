@@ -7,6 +7,7 @@ import {
   createShellRunner,
   createSystemKillProcessTree,
   SHELL_COMMAND_ENDS,
+  SHELL_EXIT_DRAIN_MS,
   SHELL_KILL_GRACE_MS,
   shellProgram,
   type ShellChild,
@@ -42,12 +43,14 @@ function childDouble(pid: number | null = 4242) {
   const stdout: ((chunk: Buffer) => void)[] = [];
   const stderr: ((chunk: Buffer) => void)[] = [];
   const errors: ((error: NodeJS.ErrnoException) => void)[] = [];
+  const exits: ((exitCode: number | null) => void)[] = [];
   const closes: ((exitCode: number | null) => void)[] = [];
   const child: ShellChild = {
     pid: pid ?? undefined,
     onStdout: (listener) => stdout.push(listener),
     onStderr: (listener) => stderr.push(listener),
     onError: (listener) => errors.push(listener),
+    onExit: (listener) => exits.push(listener),
     onClose: (listener) => closes.push(listener),
   };
   return {
@@ -60,6 +63,12 @@ function childDouble(pid: number | null = 4242) {
     writeErr: (text: string) => {
       for (const listener of stderr) {
         listener(Buffer.from(text, "utf8"));
+      }
+    },
+    /** The process itself ended; its streams may still be open. */
+    exit: (exitCode: number | null) => {
+      for (const listener of exits) {
+        listener(exitCode);
       }
     },
     close: (exitCode: number | null) => {
@@ -150,6 +159,30 @@ test("the interpreter is the system's own, by its absolute path, and never one t
   );
   expect(shellProgram("win32", { SYSTEMROOT: "windows" }, "x").file).toBe(
     "C:\\Windows\\System32\\cmd.exe",
+  );
+  // A system root that is not the full path of a folder on a local drive
+  // names no system folder either: `\evil` and `C:` follow the current drive
+  // or folder, and a network root would fetch the interpreter from a share,
+  // so a program off this machine would run the agent's text.
+  for (const root of [
+    "\\evil",
+    "/evil",
+    "C:",
+    "\\\\server\\share",
+    "\\\\server\\share\\windows",
+    "\\\\?\\UNC\\server\\share",
+  ]) {
+    expect(shellProgram("win32", { SYSTEMROOT: root }, "x").file).toBe(
+      "C:\\Windows\\System32\\cmd.exe",
+    );
+    expect(shellProgram("win32", { WINDIR: root }, "x").file).toBe(
+      "C:\\Windows\\System32\\cmd.exe",
+    );
+  }
+  // A second drive still names a system folder: the rule is of the root's
+  // form, not of the letter.
+  expect(shellProgram("win32", { SYSTEMROOT: "D:\\Windows" }, "x").file).toBe(
+    "D:\\Windows\\System32\\cmd.exe",
   );
   // Elsewhere: /bin/sh with the command as one argument.
   expect(shellProgram("linux", ENVIRONMENT, "echo hi")).toEqual({
@@ -313,6 +346,79 @@ test("a killed command that never closes is answered after the grace, and only o
   // A close that comes after the answer changes nothing.
   child.close(0);
   await expect(running).resolves.toMatchObject({ end: "timeout" });
+});
+
+test("a command is answered on its own exit, after a short drain, even when nothing ever closes its streams", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const running = harness.runner.run("/repo", "start /b server", LIMITS);
+  child.writeOut("up");
+  // The interpreter is gone; the program it left behind holds the pipes
+  // open, so no close will ever come. The wall clock is cancelled with the
+  // exit: a process that is over can reach no bound.
+  child.exit(0);
+  expect(
+    harness.timers
+      .filter((timer) => !timer.cancelled)
+      .map((timer) => timer.delayMs),
+  ).toEqual([SHELL_EXIT_DRAIN_MS]);
+  // Output that arrives while the drain runs is still kept: that is what the
+  // window is for.
+  child.writeErr("note");
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 0,
+    stdout: "up",
+    stderr: "note",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("a close inside the drain answers at once, and a later exit or close changes nothing", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const running = harness.runner.run("/repo", "echo hi", LIMITS);
+  child.writeOut("hi");
+  child.exit(3);
+  // The ordinary command: the streams close right after the exit, and the
+  // call is answered then, without waiting out the drain.
+  child.close(3);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 3,
+    stdout: "hi",
+    stderr: "",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.timers.every((timer) => timer.cancelled)).toBe(true);
+  child.exit(0);
+  child.close(0);
+  await expect(running).resolves.toMatchObject({ exitCode: 3 });
+});
+
+test("a command that a bound killed is answered on its exit as well, with the bound and not its code", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const running = harness.runner.run("/repo", "immortal", LIMITS);
+  child.writeOut("started");
+  harness.fire(1_000);
+  expect(harness.killed).toEqual([4242]);
+  // The kill ended the process, whose streams a program it left behind still
+  // holds: the drain answers, and long before the kill's own grace.
+  child.exit(null);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: null,
+    stdout: "started",
+    stderr: "",
+    truncated: false,
+    end: "timeout",
+  });
 });
 
 test("the wall clock does not run again once the output bound killed the tree", async () => {

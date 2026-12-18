@@ -26,8 +26,19 @@
 //   because that check's purpose is a start (`check`, not `recheck` and not
 //   `offer`), and refuses the start when the record cannot be written
 //   (`record_failed`, ADR 0015, P-70). The tool never calls the check
-//   itself, and it starts exactly one process per allowed call, so there is
-//   one record per start and one start per record.
+//   itself and starts exactly one process per allowed call.
+//
+//   `shell_start_allowed` says that a **start was permitted**, not that a
+//   command ran (security review of 2026-12-18, defect 3; the Project
+//   Manager's decision of that day: the record stays where it is and its
+//   meaning is said plainly). The check is the first thing the dispatcher
+//   does, before the input is parsed and before the folder resolves, as it
+//   is for every other tool, so a permitted start can still be refused
+//   afterwards: by the input rules (a command of several lines on Windows),
+//   by the record of the action, by the folder rules (a folder that was
+//   swapped), or by a failed spawn. The `tool_call_allowed` line that
+//   follows carries the real result of the call, so the two records are read
+//   together: the start record alone never says that a process existed.
 // - One `tool_action_started` record before the process starts, flushed to
 //   disk, holding the first `MAX_RECORDED_COMMAND_BYTES` (1 KiB) of the
 //   command's text and whether it was cut there. The tool declares the
@@ -68,6 +79,20 @@
 //   longer than what it answers, and the process tree is killed, which
 //   `result: "output_limit"` says: an answer with `truncated: true` is never
 //   the answer of a command that ran to its end.
+// - 256 KiB of the answer's own JSON text, which is the bound that the
+//   caller is given (security review of 2026-12-18, defect 1). The two
+//   bounds are the same number and are not the same bound: the JSON of 256
+//   KiB of output is always larger than 256 KiB - 262,223 bytes for plain
+//   ASCII, 266,666 for a line of a stack trace repeated, and six times the
+//   bound for output that is mostly escapes - and the
+//   Claude executor drops a whole answer that passes its budget of 256 KiB
+//   per turn and refuses every later tool call of the same answer, so a
+//   command that filled the output bound gave the agent nothing at all. The
+//   command is still read up to the output bound; the answer is then
+//   measured and its texts are cut until the encoded answer fits
+//   (`fitShellAnswer` of `shell-answer.ts`), with `truncated: true` for the
+//   cut. Nothing here assumes a ratio between the bytes of output and the
+//   bytes of JSON: the encoded size is measured.
 // - The command's own text: at most `maxCommandLength` UTF-16 code units,
 //   well-formed, with at least one visible character, and with no control
 //   character but the line feed and the tab, so that a script of several
@@ -78,22 +103,33 @@
 // The answer, as plain JSON data: `{ exitCode, stdout, stderr, truncated,
 // result }`. It holds no absolute path of its own, but the output of a
 // command is the command's own text: a command that writes the repository's
-// folder (`pwd`, a compiler that prints absolute paths) has its answer
-// refused by the dispatcher (`answer_has_path`), as every tool's answer is,
-// and one whose output JSON passes 1 MiB after escaping is refused
-// (`answer_too_large`). PENDING DECISION (Project Manager): whether the
-// shell's answer may carry the folder, since a build log commonly holds it,
-// and if not, whether the folder is replaced by a placeholder instead of
-// refusing the call. Nothing is worked around here: the dispatcher's rule
-// holds for this tool as it holds for the others.
+// folder (`pwd`, a compiler that prints absolute paths) would carry it.
+// **A shell answer carries the folder only as a placeholder** (Project
+// Manager decision of 2026-12-18, after the security review of that day:
+// refusing such an answer outright, and exempting the shell from the rule,
+// were both rejected). Both spellings of the folder - the one the resolution
+// named and its real path, which is where the command runs and what `pwd`
+// prints - are replaced by `SHELL_FOLDER_PLACEHOLDER` in the raw texts,
+// before they are JSON, so the person's directory layout never reaches the
+// provider and the output stays usable (`shell-answer.ts` says which
+// spellings are covered and why the replacement is the tool's and not the
+// dispatcher's). The dispatcher's `answer_has_path` rule is unchanged and
+// still holds for this tool as the backstop it is for every other, and so is
+// its `answer_too_large` ceiling of 1 MiB, which the answer bound above puts
+// out of reach.
 //
 // Cancel. The run's signal aborts: the process tree is killed, not the
 // interpreter alone, and the call answers `aborted`. The device's own
 // stopping of local execution (`stopAll` of the runner, which the entry
 // point wires to the account service's `stopLocalExecution`, ADR 0014) kills
 // the tree of every command that runs at that moment and answers each call
-// the same way. The kill takes the tree on Windows, macOS, and Linux
-// (`shell-process.ts`).
+// the same way. The kill takes the tree on Windows, macOS, and Linux, with
+// one documented limit on Windows, where a descendant whose intermediate
+// parent has already exited is not reached (`shell-process.ts`). A call is
+// answered on the exit of the process it started, with a short drain for the
+// output that is still in the pipe, and not on the close of its streams,
+// which a program that the command left behind can hold open for as long as
+// it lives.
 //
 // What this tool does not do: it starts no second process of its own, takes
 // no working folder, no environment, no argument list, and no input stream
@@ -110,6 +146,7 @@ import {
   resolveRepositoryRoot,
   type ReadToolFileSystem,
 } from "./read-tools.ts";
+import { shellAnswerOf } from "./shell-answer.ts";
 import type { ShellToolRefusal } from "./shell-refusals.ts";
 import {
   defineTool,
@@ -128,9 +165,17 @@ export const SHELL_TOOL_NAMES = Object.freeze({
  *
  * - `timeoutMs`: the wall clock of one command, 10 minutes. The process tree
  *   is killed at it and the call is answered `timeout`.
- * - `maxOutputBytes`: the most output that one call answers, 256 KiB over
- *   both streams together. The texts are cut there (`truncated: true`), and
- *   the process tree is killed (`output_limit`).
+ * - `maxOutputBytes`: the most output that one call reads, 256 KiB over both
+ *   streams together, counted in the bytes that arrive. The texts are cut
+ *   there (`truncated: true`), and the process tree is killed
+ *   (`output_limit`).
+ * - `maxAnswerBytes`: the most that the answer's own JSON text may take, the
+ *   same 256 KiB, measured. It is the bound that the caller is given: the
+ *   Claude executor's `maxToolResultBytesPerTurn` is this very number, and
+ *   an answer that passes it is dropped whole and takes every later tool
+ *   call of the same answer with it, so an answer is cut to fit it here
+ *   (`shell-answer.ts`). Escapes make the JSON of 256 KiB of output larger
+ *   than 256 KiB, so the two bounds are not the same bound.
  * - `maxCommandLength`: the longest command, in UTF-16 code units. The
  *   record of the action holds the first `MAX_RECORDED_COMMAND_BYTES` (1
  *   KiB) of it, whatever its length.
@@ -138,6 +183,7 @@ export const SHELL_TOOL_NAMES = Object.freeze({
 export const SHELL_TOOL_LIMITS = Object.freeze({
   timeoutMs: 10 * 60 * 1000,
   maxOutputBytes: 256 * 1024,
+  maxAnswerBytes: 256 * 1024,
   maxCommandLength: 8 * 1024,
 });
 
@@ -166,9 +212,19 @@ const ABORTED = failed("aborted");
  * Whether the text holds a control character other than the line feed and
  * the tab: NUL, the other C0 controls, the carriage return, DEL, and the C1
  * controls. A command may hold line feeds, so that a script of several lines
- * is one command, and tabs, which a heredoc of a makefile needs; a carriage
- * return and an escape sequence are refused, as they are in a commit
- * message.
+ * is one command, and tabs, which a heredoc of a makefile needs.
+ *
+ * The carriage return is refused on **every** platform, not only where a
+ * line feed is (security review of 2026-12-18: the rule is wider than the
+ * rationale of `cmd.exe` explains, and it stays). Its reason is the record,
+ * not the interpreter: a carriage return moves a reader's cursor back to the
+ * start of the line, so a command whose text holds one is shown as another
+ * command than the one that ran, wherever the records are read, which is the
+ * same reason a Unicode format character refuses the call
+ * (`recordableSubject`). `sh` would also take the return as part of the word
+ * before it, so `cd src\r` names a folder that no one wrote. An escape
+ * sequence is refused for the first of those reasons as well, as it is in a
+ * commit message.
  */
 function hasForbiddenControl(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
@@ -246,6 +302,12 @@ export interface ShellToolOptions {
   /** The bounds of one command; `SHELL_TOOL_RUN_LIMITS` without them. */
   readonly limits?: ShellLimits;
   /**
+   * The most that the answer's own JSON text may take, in bytes;
+   * `SHELL_TOOL_LIMITS.maxAnswerBytes` without it. The tests give it a small
+   * value to reach the trim without 256 KiB of output.
+   */
+  readonly maxAnswerBytes?: number;
+  /**
    * The platform whose interpreter will run the command, `process.platform`
    * by default. It decides one input rule: a command of several lines is
    * refused on Windows (`commandSchema`).
@@ -253,19 +315,34 @@ export interface ShellToolOptions {
   readonly platform?: NodeJS.Platform;
 }
 
-/** The answer of a command that ran, whichever way it ended. */
+/**
+ * The answer of a command that ran, whichever way it ended, ready to leave
+ * the device: the repository's folder, in both the spellings that the tool
+ * holds, replaced by the placeholder, and the answer cut to
+ * `maxAnswerBytes` of its own JSON text (`shell-answer.ts`).
+ */
 function answerOf(
   outcome: Extract<ShellOutcome, { ok: true }>,
+  folders: readonly string[],
+  platform: NodeJS.Platform,
+  maxAnswerBytes: number,
 ): ToolRunOutcome {
   return Object.freeze({
     ok: true,
-    result: Object.freeze({
-      exitCode: outcome.exitCode,
-      stdout: outcome.stdout,
-      stderr: outcome.stderr,
-      truncated: outcome.truncated,
-      result: outcome.end,
-    }),
+    result: Object.freeze(
+      shellAnswerOf({
+        answer: {
+          exitCode: outcome.exitCode,
+          stdout: outcome.stdout,
+          stderr: outcome.stderr,
+          truncated: outcome.truncated,
+          result: outcome.end,
+        },
+        folders,
+        platform,
+        maxBytes: maxAnswerBytes,
+      }),
+    ),
   } as const);
 }
 
@@ -278,6 +355,8 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
   const { runner, files } = options;
   const limits = options.limits ?? SHELL_TOOL_RUN_LIMITS;
   const platform = options.platform ?? process.platform;
+  const maxAnswerBytes =
+    options.maxAnswerBytes ?? SHELL_TOOL_LIMITS.maxAnswerBytes;
 
   async function runCommand(
     input: { readonly command: string },
@@ -299,7 +378,16 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
       context.signal,
     );
     if (outcome.ok) {
-      return answerOf(outcome);
+      // Both folders: the one the resolution named, which the dispatcher's
+      // own rule knows, and its real path, which is the command's working
+      // folder and the path that `pwd` prints. They are different strings
+      // and either of them in an answer is the layout of the person's device.
+      return answerOf(
+        outcome,
+        [context.folder, checked.root],
+        platform,
+        maxAnswerBytes,
+      );
     }
     switch (outcome.failure) {
       case "aborted":
