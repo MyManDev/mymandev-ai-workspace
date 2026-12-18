@@ -17,6 +17,8 @@ import {
   SAVE_PROVIDER_KEY_REFUSALS,
   SaveProviderKeyResultSchema,
   CLAUDE_MODEL_VIEWS,
+  CODEX_MODEL_VIEWS,
+  PROVIDER_MODEL_VIEWS,
   SET_PROVIDER_MODEL_REFUSALS,
   SetProviderModelResultSchema,
 } from "./ipc-contract.ts";
@@ -148,6 +150,14 @@ test("a list view holds the ID, kind, label, time, and status of each connection
       userId: CONNECTION,
     }),
   ).toEqual({ revision: 1, status: "ready", connections: [ITEM] });
+  const codexItem = { ...ITEM, kind: "codex", model: "gpt-6.3-astra" };
+  expect(
+    ProviderConnectionListViewSchema.parse({
+      revision: 1,
+      status: "ready",
+      connections: [codexItem],
+    }),
+  ).toEqual({ revision: 1, status: "ready", connections: [codexItem] });
   const full = Array.from(
     { length: PROVIDER_CONNECTION_LIMITS.connections },
     () => ITEM,
@@ -176,7 +186,10 @@ test("a list view holds the ID, kind, label, time, and status of each connection
     },
     { revision: 1, status: "ready", connections: [{ ...ITEM, label: "" }] },
     { revision: 1, status: "ready", connections: [{ ...ITEM, id: "x" }] },
-    // The model is always present: one of the closed list, or null (#30).
+    // The model is always present: one of a kind's closed list, or null
+    // (#30, #31). The item schema carries the models of both kinds, so that
+    // one list carries both; which fits the connection's kind is the main
+    // process's gate, not the schema's.
     {
       revision: 1,
       status: "ready",
@@ -186,6 +199,11 @@ test("a list view holds the ID, kind, label, time, and status of each connection
       revision: 1,
       status: "ready",
       connections: [{ ...ITEM, model: "claude-opus-4-8" }],
+    },
+    {
+      revision: 1,
+      status: "ready",
+      connections: [{ ...ITEM, model: "gpt-5" }],
     },
     { revision: 1, status: "ready", connections: [{ ...ITEM, model: "" }] },
   ]) {
@@ -248,7 +266,37 @@ test("the results of a registration and a removal are ok, a fixed refusal with a
 /** An obvious fake key; no result of the contract may hold it. */
 const SENTINEL_KEY = "FAKE-PROVIDER-KEY-SENTINEL-0123456789";
 
-test("storing a key takes one strict object of a connection ID, a key of 1 to 512 characters, and a model of the closed list or null, and no other key", () => {
+test("the models of the contract are each kind's own closed list, and the lists are disjoint", () => {
+  expect([...CLAUDE_MODEL_VIEWS]).toEqual([
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]);
+  // One model of each tier of the Codex provider's current family, the
+  // newest of each, from the most capable to the fastest (#31).
+  expect([...CODEX_MODEL_VIEWS]).toEqual([
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]);
+  expect([...PROVIDER_MODEL_VIEWS]).toEqual([
+    ...CLAUDE_MODEL_VIEWS,
+    ...CODEX_MODEL_VIEWS,
+  ]);
+  // No model is of both kinds, so a mismatch is always one list's answer.
+  const codex = new Set<string>(CODEX_MODEL_VIEWS);
+  for (const model of CLAUDE_MODEL_VIEWS) {
+    expect(codex.has(model), model).toBe(false);
+  }
+  for (const list of [CLAUDE_MODEL_VIEWS, CODEX_MODEL_VIEWS]) {
+    expect(Object.isFrozen(list)).toBe(true);
+  }
+  expect(Object.isFrozen(PROVIDER_MODEL_VIEWS)).toBe(true);
+});
+
+test("storing a key takes one strict object of a connection ID, a key of 1 to 512 characters, and a model of either kind or null, and no other key", () => {
   expect(INVOKE_CHANNELS.saveProviderKey).toBe("provider-connections:save-key");
   expect(INVOKE_CHANNELS.removeProviderKey).toBe(
     "provider-connections:remove-key",
@@ -261,7 +309,9 @@ test("storing a key takes one strict object of a connection ID, a key of 1 to 51
     model: "claude-sonnet-5-5",
   };
   expect(args.parse([request])).toEqual([request]);
-  for (const model of [...CLAUDE_MODEL_VIEWS, null]) {
+  // The channel carries a model of either kind; whether it fits the
+  // connection's kind is the main process's gate, not the channel's.
+  for (const model of [...PROVIDER_MODEL_VIEWS, null]) {
     expect(args.parse([{ ...request, model }])).toEqual([
       { ...request, model },
     ]);
@@ -286,6 +336,8 @@ test("storing a key takes one strict object of a connection ID, a key of 1 to 51
     [{ ...request, model: "claude-opus-4-8" }],
     [{ ...request, model: "claude-opus-5-5-20260401" }],
     [{ ...request, model: "Claude Opus 5.5" }],
+    [{ ...request, model: "gpt-5" }],
+    [{ ...request, model: "gpt-6.3" }],
     [{ ...request, model: 7 }],
   ]) {
     const parsed = args.safeParse(value);
@@ -303,19 +355,13 @@ test("storing a key takes one strict object of a connection ID, a key of 1 to 51
   }
 });
 
-test("changing the model takes one strict object of a connection ID and a model of the closed list, and no other key, never a key", () => {
+test("changing the model takes one strict object of a connection ID and a model of either kind, and no other key, never a key", () => {
   expect(INVOKE_CHANNELS.setProviderModel).toBe(
     "provider-connections:set-model",
   );
-  expect([...CLAUDE_MODEL_VIEWS]).toEqual([
-    "claude-fable-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-  ]);
   const { args, result } = INVOKE_CONTRACT[INVOKE_CHANNELS.setProviderModel];
   expect(result).toBe(SetProviderModelResultSchema);
-  for (const model of CLAUDE_MODEL_VIEWS) {
+  for (const model of PROVIDER_MODEL_VIEWS) {
     const request = { providerConnectionId: CONNECTION, model };
     expect(args.parse([request])).toEqual([request]);
   }
@@ -332,6 +378,9 @@ test("changing the model takes one strict object of a connection ID and a model 
     [{ ...request, model: null }],
     [{ ...request, model: "" }],
     [{ ...request, model: "claude-opus-4-8" }],
+    [{ ...request, model: "gpt-5" }],
+    [{ ...request, model: "gpt-6.3" }],
+    [{ ...request, model: "GPT-6.3 Astra" }],
     [{ ...request, providerConnectionId: CONNECTION.toUpperCase() }],
     [{ ...request, key: SENTINEL_KEY }],
     [{ ...request, kind: "claude" }],

@@ -30,19 +30,29 @@ import { describeWait } from "./wait-text.ts";
 // status says only whether one is stored (`ready`) or not
 // (`credential_missing`).
 //
-// A Claude connection's key is entered with the model that the person
-// chooses for it (#30, the Project Manager's decision of 2026-11-26): a
-// required select of the closed list, with no model chosen in advance for a
-// connection without one. The model is not secret, so the main process
-// sends it back, and it is shown with the connection; "Change the model"
-// changes it without the key, and "Choose the model" asks for it when a key
-// is stored without one (`model_missing`).
+// A connection's key is entered with the model that the person chooses for
+// it (#30, the Project Manager's decision of 2026-11-26; #31 for a Codex
+// connection): a required select of the closed list of the connection's own
+// kind, with no model chosen in advance for a connection without one. Each
+// kind offers its own models and never the other kind's. The model is not
+// secret, so the main process sends it back, and it is shown with the
+// connection; "Change the model" changes it without the key, and "Choose
+// the model" asks for it when a key is stored without one
+// (`model_missing`).
 
 /** A provider kind, as the contract names it. */
 export type ProviderKindView = ProviderConnectionItemView["kind"];
 
-/** A model of a Claude connection, as the contract names it. */
-export type ClaudeModelView = NonNullable<ProviderConnectionItemView["model"]>;
+/** A model of a connection of any kind, as the contract names it. */
+export type ProviderModelView = NonNullable<
+  ProviderConnectionItemView["model"]
+>;
+
+/** One model as the form offers it: its ID and the name that is shown. */
+export interface OfferedModel {
+  readonly id: ProviderModelView;
+  readonly name: string;
+}
 
 /**
  * The models that the key form offers for a Claude connection, in order,
@@ -50,24 +60,72 @@ export type ClaudeModelView = NonNullable<ProviderConnectionItemView["model"]>;
  * renderer imports no value of the contract, so the tests check that the
  * IDs match.
  */
-export const CLAUDE_MODELS_OFFERED: readonly {
-  readonly id: ClaudeModelView;
-  readonly name: string;
-}[] = Object.freeze([
+export const CLAUDE_MODELS_OFFERED: readonly OfferedModel[] = Object.freeze([
   Object.freeze({ id: "claude-fable-5-2", name: "Claude Fable 5.2" }),
   Object.freeze({ id: "claude-opus-5-5", name: "Claude Opus 5.5" }),
   Object.freeze({ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }),
   Object.freeze({ id: "claude-haiku-5-5", name: "Claude Haiku 5.5" }),
 ] as const);
 
-/** The name of a model of the list, or undefined for any other value. */
-export function claudeModelName(model: string): string | undefined {
-  return CLAUDE_MODELS_OFFERED.find((offered) => offered.id === model)?.name;
+/**
+ * The models that the key form offers for a Codex connection, in order,
+ * with their names, as the contract's `CODEX_MODEL_VIEWS` lists them (#31).
+ * The tests check that the IDs match.
+ */
+export const CODEX_MODELS_OFFERED: readonly OfferedModel[] = Object.freeze([
+  Object.freeze({ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }),
+  Object.freeze({ id: "gpt-6.2-sol", name: "GPT-6.2 Sol" }),
+  Object.freeze({ id: "gpt-6.1-terra", name: "GPT-6.1 Terra" }),
+  Object.freeze({ id: "gpt-6-luna", name: "GPT-6 Luna" }),
+] as const);
+
+/**
+ * The models of each kind, by kind: the only list a connection of that kind
+ * ever offers. A kind that is not a key here has no model to choose. A
+ * `Map`, as the main process's own list by kind is, so that no property of
+ * `Object`'s prototype can answer for a kind.
+ */
+const MODELS_OFFERED: ReadonlyMap<string, readonly OfferedModel[]> = new Map([
+  ["claude", CLAUDE_MODELS_OFFERED],
+  ["codex", CODEX_MODELS_OFFERED],
+]);
+
+/** What a kind with no models of its own offers: nothing. */
+const NO_MODELS: readonly OfferedModel[] = Object.freeze([]);
+
+/** The models that a connection of `kind` offers, in order. */
+export function modelsOffered(kind: ProviderKindView): readonly OfferedModel[] {
+  return MODELS_OFFERED.get(kind) ?? NO_MODELS;
+}
+
+/**
+ * The name of a model that a connection of `kind` offers, or undefined for
+ * anything else, a model of another kind included.
+ */
+export function providerModelName(
+  kind: ProviderKindView,
+  model: string,
+): string | undefined {
+  return modelsOffered(kind).find((offered) => offered.id === model)?.name;
 }
 
 /** Whether a connection of `kind` needs a model chosen with its key. */
 export function kindNeedsModel(kind: ProviderKindView): boolean {
-  return kind === "claude";
+  return modelsOffered(kind).length > 0;
+}
+
+/**
+ * The model that `kind` offers and `model` names, or null for anything
+ * else: no model at all, one that this version no longer offers, or one of
+ * another kind. The person is then asked to choose.
+ */
+function modelOfKind(
+  kind: ProviderKindView,
+  model: string | null,
+): ProviderModelView | null {
+  return model !== null && providerModelName(kind, model) !== undefined
+    ? (model as ProviderModelView)
+    : null;
 }
 
 /**
@@ -187,12 +245,12 @@ export const PROVIDER_CONNECTION_MESSAGES = Object.freeze({
   keyTooLong: `The key is longer than ${String(MAX_PROVIDER_KEY_LENGTH)} characters.`,
   keyUnsafe:
     "The key holds a space, a line break, or an invisible character. Paste the key alone.",
-  /** The term before a Claude connection's model, and the select's label. */
+  /** The term before a connection's model, and the select's label. */
   model: "Model",
   modelNone: "None chosen",
   modelChoose: "Choose a model",
   modelHint:
-    "The Claude model that agents use with this connection on this device. It is kept on this device with the key.",
+    "The model that agents use with this connection on this device. It is kept on this device with the key.",
   modelMissing: "Choose a model.",
   changeModel: "Change the model",
   chooseModel: "Choose the model",
@@ -284,7 +342,7 @@ const BUSY =
 const KEY_BUSY =
   "Another change of the AI provider connections or their API keys is still running. Wait a moment, then try again.";
 const MODEL_NOT_OFFERED =
-  "Choose one of the models of the list. A Claude connection needs one; a connection of another kind takes none.";
+  "Choose one of the models of the list. Every connection needs a model of its own provider, and takes no model of another provider.";
 const PROTECTION_UNAVAILABLE =
   "This device cannot protect it: the system's secure storage is not available. On Linux, a secret service such as GNOME Keyring or KWallet must be running.";
 const TOO_SOON = (wait: string) =>
@@ -379,12 +437,16 @@ export function describeSetProviderModel(
 }
 
 /**
- * The problem of a model before it is sent, or undefined: a Claude
- * connection needs one of `CLAUDE_MODELS_OFFERED`, and nothing is chosen
- * for the person.
+ * The problem of a model before it is sent, or undefined: a connection
+ * needs one of the models that its own kind offers, and nothing is chosen
+ * for the person. A model of another kind is a problem like any other value
+ * that the kind does not offer.
  */
-export function providerModelPrompt(model: string): string | undefined {
-  return claudeModelName(model) === undefined
+export function providerModelPrompt(
+  kind: ProviderKindView,
+  model: string,
+): string | undefined {
+  return providerModelName(kind, model) === undefined
     ? PROVIDER_CONNECTION_MESSAGES.modelMissing
     : undefined;
 }
@@ -545,19 +607,22 @@ export interface ProviderConnectionRow {
   readonly keyAction: "enter" | "replace";
   /** Whether a key may be stored, so that "Remove the API key" is offered. */
   readonly keyMayExist: boolean;
-  /** Whether the connection needs a model with its key: a Claude connection. */
+  /** Whether the connection's kind has a model to choose with its key. */
   readonly needsModel: boolean;
-  /** The model chosen for the connection on this device, or null. */
-  readonly model: ClaudeModelView | null;
+  /**
+   * The model chosen for the connection on this device, or null: only a
+   * model that this connection's own kind offers.
+   */
+  readonly model: ProviderModelView | null;
   /**
    * The name of the model for a connection that needs one: the model's
    * name, or "None chosen"; null for a connection of another kind.
    */
   readonly modelName: string | null;
   /**
-   * The model action without the key, for a Claude connection whose key is
-   * stored: "Change the model" (`ready`), "Choose the model"
-   * (`model_missing`), or none.
+   * The model action without the key, for a connection whose key is stored
+   * and whose kind has a model to choose: "Change the model" (`ready`),
+   * "Choose the model" (`model_missing`), or none.
    */
   readonly modelAction: "change" | "choose" | null;
 }
@@ -574,7 +639,7 @@ export interface ProviderConnectionsModel {
 function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
   const texts = PROVIDER_CONNECTION_STATUS_TEXTS[item.status];
   const needsModel = kindNeedsModel(item.kind);
-  const model = needsModel ? item.model : null;
+  const model = modelOfKind(item.kind, item.model);
   const keyStored = item.status === "ready" || item.status === "model_missing";
   let modelAction: ProviderConnectionRow["modelAction"] = null;
   if (needsModel && item.status === "ready") {
@@ -598,7 +663,8 @@ function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
     modelName: needsModel
       ? model === null
         ? PROVIDER_CONNECTION_MESSAGES.modelNone
-        : (claudeModelName(model) ?? PROVIDER_CONNECTION_MESSAGES.modelNone)
+        : (providerModelName(item.kind, model) ??
+          PROVIDER_CONNECTION_MESSAGES.modelNone)
       : null,
     modelAction,
   };
@@ -659,8 +725,10 @@ export function describeProviderConnections(
 export interface ProviderConnectionTarget {
   readonly id: string;
   readonly label: string;
+  /** The kind, so that the form offers that kind's models and no other. */
+  readonly kind: ProviderKindView;
   readonly kindName: string;
-  /** Whether the key form asks for a model: a Claude connection. */
+  /** Whether the key form asks for a model: its kind has one to choose. */
   readonly needsModel: boolean;
 }
 
@@ -770,18 +838,19 @@ export interface ProviderConnectionActions {
   readonly editModel: (model: string) => void;
   /**
    * Sends the key of the form, trimmed (`providerKeyToSend`), once it passes
-   * `providerKeyPrompt`, with the chosen model for a Claude connection once
-   * it passes `providerModelPrompt` (null for another kind); the key field
-   * is emptied first in every case, so the key is held no longer than this
-   * call. Closes the form once the main process stored it. While an action
+   * `providerKeyPrompt`, with the chosen model for a connection whose kind
+   * needs one, once it passes `providerModelPrompt` (null for a kind that
+   * needs none); the key field is emptied first in every case, so the key is
+   * held no longer than this call. Closes the form once the main process stored it. While an action
    * runs, nothing happens. Never rejects.
    */
   readonly saveKey: () => Promise<void>;
   /** Closes the key form and empties its fields. */
   readonly cancelKey: () => void;
   /**
-   * Opens the model form of a listed Claude connection whose key is stored
-   * (`modelAction`), to change its model without the key.
+   * Opens the model form of a listed connection whose key is stored
+   * (`modelAction`), to change its model, among its own kind's, without
+   * the key.
    */
   readonly askModel: (row: ProviderConnectionRow) => void;
   /**
@@ -840,6 +909,7 @@ export function createProviderConnectionActions(
     Object.freeze({
       id: row.id,
       label: row.label,
+      kind: row.kind,
       kindName: row.kindName,
       needsModel: row.needsModel,
     });
@@ -936,7 +1006,7 @@ export function createProviderConnectionActions(
       const problem = providerKeyPrompt(key);
       const model = target.needsModel ? view.draftModel : null;
       const modelProblem =
-        model === null ? undefined : providerModelPrompt(model);
+        model === null ? undefined : providerModelPrompt(target.kind, model);
       // The field is emptied before anything is sent, also when the key is
       // not sent: the person pastes it again.
       show({ draftKey: "", keyProblem: problem, modelProblem });
@@ -974,7 +1044,7 @@ export function createProviderConnectionActions(
         return;
       }
       const model = view.draftModel;
-      const modelProblem = providerModelPrompt(model);
+      const modelProblem = providerModelPrompt(target.kind, model);
       if (modelProblem !== undefined) {
         show({ modelProblem });
         return;

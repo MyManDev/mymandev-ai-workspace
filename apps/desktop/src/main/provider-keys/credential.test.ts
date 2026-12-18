@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PROVIDER_KINDS } from "@mymandev/protocol";
 import { afterEach, beforeEach, expect, test } from "vitest";
-import { CLAUDE_MODEL_VIEWS } from "../../shared/ipc-contract.ts";
+import {
+  CLAUDE_MODEL_VIEWS,
+  CODEX_MODEL_VIEWS,
+} from "../../shared/ipc-contract.ts";
 import type { SystemKeyProtection } from "../device-key/store.ts";
 import {
   CLAUDE_CREDENTIAL_FAILURES,
@@ -19,9 +22,13 @@ import type { ProviderCredential } from "./key-file.ts";
 import {
   CLAUDE_MODELS,
   type ClaudeModel,
+  CODEX_MODELS,
   isClaudeModel,
+  isCodexModel,
+  isProviderModel,
   isStorableModel,
   kindNeedsModel,
+  modelFitsKind,
 } from "./models.ts";
 import { createProviderKeyStore } from "./store.ts";
 
@@ -114,8 +121,81 @@ test("the closed list of Claude models is the contract's, Fable 5.2 and the curr
   }
   expect(isStorableModel(undefined)).toBe(false);
   expect(isStorableModel("claude-opus-4-8")).toBe(false);
-  // Only a Claude connection has a model to choose, so far.
-  expect(PROVIDER_KINDS.filter(kindNeedsModel)).toEqual(["claude"]);
+});
+
+test("the closed list of Codex models is the contract's, one model of each tier of the current family, and nothing else is a model", () => {
+  expect(CODEX_MODELS).toEqual([
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]);
+  expect(CODEX_MODELS).toBe(CODEX_MODEL_VIEWS);
+  expect(Object.isFrozen(CODEX_MODELS)).toBe(true);
+  for (const model of CODEX_MODELS) {
+    expect(isCodexModel(model)).toBe(true);
+    expect(isStorableModel(model)).toBe(true);
+  }
+  for (const value of [
+    null,
+    undefined,
+    "",
+    "gpt-6.3-astra ",
+    "GPT-6.3-ASTRA",
+    "gpt-6.3",
+    "gpt-6.4-nova",
+    "gpt-5",
+    "gpt",
+    7,
+    ["gpt-6.3-astra"],
+  ]) {
+    expect(isCodexModel(value), String(value)).toBe(false);
+  }
+  expect(isStorableModel("gpt-5")).toBe(false);
+  // Both kinds now have a model to choose (#31).
+  expect(PROVIDER_KINDS.filter(kindNeedsModel)).toEqual(["claude", "codex"]);
+  expect(kindNeedsModel("")).toBe(false);
+  // No property of Object's prototype answers for a kind.
+  for (const kind of [
+    "toString",
+    "constructor",
+    "__proto__",
+    "hasOwnProperty",
+  ]) {
+    expect(kindNeedsModel(kind), kind).toBe(false);
+    expect(modelFitsKind(kind, "claude-opus-5-5"), kind).toBe(false);
+  }
+});
+
+test("a model belongs to one kind: modelFitsKind refuses a Claude model for a Codex connection and a Codex model for a Claude one", () => {
+  // The two lists are disjoint, so a mismatch is always detectable; the
+  // check compares each kind's own list, never the models of all kinds.
+  for (const model of CLAUDE_MODELS) {
+    expect(modelFitsKind("claude", model), model).toBe(true);
+    expect(modelFitsKind("codex", model), model).toBe(false);
+    expect(isCodexModel(model), model).toBe(false);
+    expect(isProviderModel(model), model).toBe(true);
+  }
+  for (const model of CODEX_MODELS) {
+    expect(modelFitsKind("codex", model), model).toBe(true);
+    expect(modelFitsKind("claude", model), model).toBe(false);
+    expect(isClaudeModel(model), model).toBe(false);
+    expect(isProviderModel(model), model).toBe(true);
+  }
+  // An unknown ID, an empty string, a null, and a kind that is not one.
+  for (const kind of [...PROVIDER_KINDS, "gemini", ""]) {
+    for (const value of [null, undefined, "", "claude-opus-4-8", "gpt-5", 7]) {
+      expect(modelFitsKind(kind, value), `${kind} ${String(value)}`).toBe(
+        false,
+      );
+      expect(isProviderModel(value), String(value)).toBe(false);
+    }
+  }
+  // The store's gate is deliberately not kind-aware: it takes a model of
+  // either kind, or null, and the service checks the kind before it calls.
+  for (const model of [...CLAUDE_MODELS, ...CODEX_MODELS, null]) {
+    expect(isStorableModel(model), String(model)).toBe(true);
+  }
 });
 
 test("loadClaudeCredential returns the key and the model of a key stored with a model, and decrypts at each call", async () => {
@@ -187,6 +267,44 @@ test("there is no default model: a key without a model of the closed list is mod
     });
     expectNoKeyIn(result);
   }
+});
+
+test("a Claude connection whose stored payload holds a Codex model is model_missing: no model of another kind reaches the executor", async () => {
+  // The read path that hands a model to an executor. The key store is
+  // deliberately not kind-aware (`isStorableModel` takes a model of either
+  // kind), and the key file accepts any model of the shape it knows, so a
+  // payload written by a later version or against another list can hold a
+  // Codex model for a Claude connection. Membership of the models of all
+  // kinds (`isProviderModel`) is therefore never enough here: the loader
+  // compares the stored model with the Claude list alone, so that the
+  // Claude executor is never handed a model of the other kind.
+  const store = realStore();
+  const load = createClaudeCredentialLoader({
+    keys: store,
+    deviceId: () => DEVICE_ID,
+    connectionKind: listedClaude,
+  });
+  for (const model of CODEX_MODELS) {
+    await store.save(
+      { deviceId: DEVICE_ID, providerConnectionId: CONNECTION },
+      SENTINEL_KEY,
+      model,
+    );
+    const result = await load(CONNECTION);
+    expect(result, model).toEqual({ ok: false, reason: "model_missing" });
+    expectNoKeyIn(result);
+  }
+  // The same file with a Claude model opens, so the refusal above is the
+  // kind of the model and nothing else.
+  await store.setModel(
+    { deviceId: DEVICE_ID, providerConnectionId: CONNECTION },
+    "claude-opus-5-5",
+  );
+  expect(await load(CONNECTION)).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: "claude-opus-5-5",
+  });
 });
 
 test("loadClaudeCredential maps every failure to a fixed reason that never holds the key", async () => {

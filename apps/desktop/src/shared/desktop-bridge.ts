@@ -1059,7 +1059,8 @@ export interface ProviderConnectionsBridge {
    * device with the model chosen for it, over any key stored before. The
    * bridge passes on a new object with only the ID and the key, each a
    * string, and the model, a string or null; the main process requires a
-   * model of its closed list for a Claude connection and null otherwise.
+   * model of the closed list of the connection's own kind when that kind
+   * needs one, and null otherwise.
    * The result is `ok` or a refusal, never the key.
    */
   readonly saveKey: (
@@ -1068,9 +1069,9 @@ export interface ProviderConnectionsBridge {
     model: string | null,
   ) => Promise<SaveProviderKeyResult>;
   /**
-   * Changes the model of a Claude connection whose key is stored on this
-   * device, without the key. The bridge passes on a new object with only
-   * the ID and the model, each a string.
+   * Changes the model of a connection whose key is stored on this device,
+   * without the key, to a model of that connection's own kind. The bridge
+   * passes on a new object with only the ID and the model, each a string.
    */
   readonly setModel: (
     providerConnectionId: string,

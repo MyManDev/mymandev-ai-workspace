@@ -35,7 +35,7 @@ import {
   PROVIDER_KEY_PAYLOAD_VERSION,
   type ProviderKeyBinding,
 } from "./key-file.ts";
-import type { ClaudeModel } from "./models.ts";
+import type { ProviderModel } from "./models.ts";
 import {
   createProviderKeyStore,
   nodeProviderKeyFileSystem,
@@ -982,7 +982,7 @@ test("a payload whose fields do not match its version is corrupt, and a model is
   });
 });
 
-test("only a model of the closed list, or null, is stored: anything else is refused before anything is encrypted, and the previous file stays", async () => {
+test("only a model of a kind's closed list, or null, is stored: anything else is refused before anything is encrypted, and the previous file stays", async () => {
   const fake = fakeSafeStorage();
   const store = storeWith(fake);
   await store.save(BINDING_1, OTHER_KEY, "claude-opus-5-5");
@@ -995,34 +995,45 @@ test("only a model of the closed list, or null, is stored: anything else is refu
     " claude-opus-5-5",
     "claude-fable-5-1",
     "gpt-5",
+    "gpt-6.3",
+    "gpt-6.4-nova",
+    "GPT-6.3 Astra",
     "",
     undefined,
     7,
     { id: "claude-opus-5-5" },
   ]) {
     await expectRejection(
-      () => store.save(BINDING_1, SENTINEL_KEY, model as ClaudeModel),
+      () => store.save(BINDING_1, SENTINEL_KEY, model as ProviderModel),
       "invalid_model",
     );
     await expectRejection(
-      () => store.setModel(BINDING_1, model as ClaudeModel),
+      () => store.setModel(BINDING_1, model as ProviderModel),
       "invalid_model",
     );
   }
   // setModel never takes the model away.
   await expectRejection(
-    () => store.setModel(BINDING_1, null as unknown as ClaudeModel),
+    () => store.setModel(BINDING_1, null as unknown as ProviderModel),
     "invalid_model",
   );
   expect(
     fake.calls.filter((call) => call === "encryptStringAsync").length,
   ).toBe(encrypts.length);
   expect(await readFile(keyFile(), "utf8")).toBe(before);
+  // The store knows no provider kind by design (see `isStorableModel` in
+  // models.ts): it takes a model of either kind, or null, and the provider
+  // connection service checks the kind before it calls. The payload format
+  // is unchanged, so a Codex model is written as any other model is.
   for (const model of [
     "claude-fable-5-2",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
     null,
   ] as const) {
     await store.save(BINDING_1, SENTINEL_KEY, model);

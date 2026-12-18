@@ -38,7 +38,11 @@ import {
   type ProviderKeyErrorCode,
 } from "../provider-keys/errors.ts";
 import type { ProviderKeyBinding } from "../provider-keys/key-file.ts";
-import type { ClaudeModel } from "../provider-keys/models.ts";
+import type {
+  ClaudeModel,
+  CodexModel,
+  ProviderModel,
+} from "../provider-keys/models.ts";
 import type { ProviderKeyCheck } from "../provider-keys/store.ts";
 import {
   RATE_LIMITED_RETRY_MS,
@@ -960,6 +964,9 @@ const SENTINEL_KEY = "FAKE-PROVIDER-KEY-SENTINEL-0123456789";
 /** The model chosen with a Claude connection's key in these tests (#30). */
 const MODEL: ClaudeModel = "claude-sonnet-5-5";
 
+/** The model chosen with a Codex connection's key in these tests (#31). */
+const CODEX_MODEL: CodexModel = "gpt-6.2-sol";
+
 /**
  * A provider key store in memory with the binding rules of the real one:
  * each file is bound to a device and a connection, and a check of another
@@ -1004,7 +1011,7 @@ class FakeKeys implements ProviderConnectionKeys {
   readonly save = async (
     binding: ProviderKeyBinding,
     key: string,
-    model: ClaudeModel | null,
+    model: ProviderModel | null,
   ): Promise<void> => {
     this.calls.push(`save:${binding.providerConnectionId}:${String(model)}`);
     await this.gate("save");
@@ -1017,7 +1024,7 @@ class FakeKeys implements ProviderConnectionKeys {
 
   readonly setModel = async (
     binding: ProviderKeyBinding,
-    model: ClaudeModel,
+    model: ProviderModel,
   ): Promise<void> => {
     this.calls.push(`setModel:${binding.providerConnectionId}:${model}`);
     await this.gate("setModel");
@@ -1089,7 +1096,11 @@ test("the key state after a failed check: corrupt and bound elsewhere are missin
 
 test("each listed connection is unknown until its key is checked, then credential_missing or ready; offline every one is unknown", async () => {
   const keys = new FakeKeys();
-  keys.files.set(CONNECTION_2, { deviceId: DEVICE_ID, key: SENTINEL_KEY });
+  keys.files.set(CONNECTION_2, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
   keys.held.add("check");
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.answer(ok(TWO));
@@ -1408,7 +1419,7 @@ test("after the server confirmed a removal no key is stored or deleted for that 
   expect(keys.files.has(CONNECTION_1)).toBe(false);
   // Another connection is not affected.
   expect(
-    await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, null),
+    await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, CODEX_MODEL),
   ).toEqual({
     outcome: "ok",
   });
@@ -1473,7 +1484,7 @@ test("a key action that comes while a removal waits for the server or deletes it
   expect(keys.files.size).toBe(0);
   // Once the removal ended, a key action for another connection goes.
   expect(
-    await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, null),
+    await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, CODEX_MODEL),
   ).toEqual({
     outcome: "ok",
   });
@@ -1547,7 +1558,7 @@ test("a removal deletes the key file only after the server confirmed it; a refus
   await harness.ready(TWO);
   await settle();
   await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL);
-  await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, null);
+  await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, CODEX_MODEL);
   keys.calls.length = 0;
 
   // Refused by the server, or not known: the key stays.
@@ -1620,7 +1631,7 @@ test("connectionKind names the kind of a listed connection only, and the Claude 
   expect(harness.service.connectionKind(CONNECTION_1.toUpperCase())).toBeNull();
 
   await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL);
-  await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, null);
+  await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, CODEX_MODEL);
   keys.files.set(UNLISTED, {
     deviceId: DEVICE_ID,
     key: SENTINEL_KEY,
@@ -1732,30 +1743,33 @@ test("a removal that the server confirms while the Claude credential loader read
   expect(JSON.stringify(result)).not.toContain(SENTINEL_KEY);
 });
 
-// ---- The model of a Claude connection (#30) ------------------------------
+// ---- The model of a connection, of its own kind (#30, #31) ---------------
 
 function models(harness: Harness): (string | null)[] {
   return harness.service.state().connections.map((entry) => entry.model);
 }
 
-test("a Claude connection is ready only with a model of the closed list: a key without one is model_missing, and a connection of another kind needs none", async () => {
+test("a connection is ready only with a model of its own kind's closed list: a key without one, or with a model of the other kind, is model_missing", async () => {
   const keys = new FakeKeys();
-  // A Claude key of the format before models, and a Codex key.
+  // A Claude key and a Codex key, both of the format before models.
   keys.files.set(CONNECTION_1, { deviceId: DEVICE_ID, key: SENTINEL_KEY });
   keys.files.set(CONNECTION_2, { deviceId: DEVICE_ID, key: SENTINEL_KEY });
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(TWO);
   await settle();
-  expect(statuses(harness)).toEqual(["model_missing", "ready"]);
+  // A Codex connection needs a model as well now (#31): a stored key
+  // without one is model_missing, where it was ready before.
+  expect(statuses(harness)).toEqual(["model_missing", "model_missing"]);
   expect(models(harness)).toEqual([null, null]);
 
-  // A model that this version no longer offers counts as none.
+  // A model that this version no longer offers counts as none, and so does
+  // a model of the other kind: each key is read against the list of its own
+  // connection's kind, never against the models of all kinds.
   keys.files.set(CONNECTION_1, {
     deviceId: DEVICE_ID,
     key: SENTINEL_KEY,
     model: "claude-opus-4-8",
   });
-  // A Codex key never shows a model, whatever its file holds.
   keys.files.set(CONNECTION_2, {
     deviceId: DEVICE_ID,
     key: SENTINEL_KEY,
@@ -1764,24 +1778,102 @@ test("a Claude connection is ready only with a model of the closed list: a key w
   const fresh = new Harness(accountStatus(), "connected", keys);
   await fresh.ready(TWO);
   await settle();
-  expect(statuses(fresh)).toEqual(["model_missing", "ready"]);
+  expect(statuses(fresh)).toEqual(["model_missing", "model_missing"]);
   expect(models(fresh)).toEqual([null, null]);
 
+  // The mirror image: a Codex model stored for each connection. Only the
+  // Codex one counts it; the Claude one is asked to choose again.
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  keys.files.set(CONNECTION_2, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  const mixed = new Harness(accountStatus(), "connected", keys);
+  await mixed.ready(TWO);
+  await settle();
+  expect(statuses(mixed)).toEqual(["model_missing", "ready"]);
+  expect(models(mixed)).toEqual([null, CODEX_MODEL]);
+
   // Offline, the model of the last check stays and the status is unknown.
-  expect(await fresh.service.setModel(CONNECTION_1, MODEL)).toEqual({
+  expect(await mixed.service.setModel(CONNECTION_1, MODEL)).toEqual({
     outcome: "ok",
   });
   await settle();
-  expect(statuses(fresh)).toEqual(["ready", "ready"]);
-  expect(models(fresh)).toEqual([MODEL, null]);
-  fresh.setConnection("offline");
-  expect(statuses(fresh)).toEqual(["unknown", "unknown"]);
-  expect(models(fresh)).toEqual([MODEL, null]);
+  expect(statuses(mixed)).toEqual(["ready", "ready"]);
+  expect(models(mixed)).toEqual([MODEL, CODEX_MODEL]);
+  mixed.setConnection("offline");
+  expect(statuses(mixed)).toEqual(["unknown", "unknown"]);
+  expect(models(mixed)).toEqual([MODEL, CODEX_MODEL]);
   expect(exposed(harness)).not.toContain(SENTINEL_KEY);
   expect(exposed(fresh)).not.toContain(SENTINEL_KEY);
+  expect(exposed(mixed)).not.toContain(SENTINEL_KEY);
 });
 
-test("saveKey stores a Claude key only with a model of the closed list, and a key of another kind only without one; nothing else reaches the store", async () => {
+test("the key check and the listing each gate the stored model on a kind of their own, and each refuses a model of another kind on its own", async () => {
+  // The two gates are deliberately redundant: the key check measures the
+  // stored model against the kind the list held when the key was read, and
+  // the listing measures it again against the kind of the row it builds.
+  // With one kind they compute the same thing, so each is pinned here by a
+  // kind that differs between the two moments: a change of kind, which the
+  // server never makes, is the only way to tell them apart, and it shows
+  // that neither gate rides on the other.
+
+  // The key check's own gate: read as a Codex connection, listed as a
+  // Claude one when the row is built. The stored Claude model fits the row
+  // and not the read, so only the key check can refuse it.
+  const read = new FakeKeys();
+  read.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  read.held.add("check");
+  const checked = new Harness(accountStatus(), "connected", read);
+  await checked.ready(listOf(connection(CONNECTION_1, "Work laptop", "codex")));
+  expect(statuses(checked)).toEqual(["unknown"]);
+  expect(read.calls).toEqual([`check:${CONNECTION_1}`]);
+  // A second list read, which checks no key again while the first waits.
+  checked.setConnection("offline");
+  checked.setConnection("connected");
+  await checked.ready(ONE);
+  read.held.clear();
+  read.release();
+  await settle();
+  expect(read.calls).toHaveLength(1);
+  expect(models(checked)).toEqual([null]);
+  expect(statuses(checked)).toEqual(["model_missing"]);
+
+  // The listing's own gate: the mirror image. Read as a Claude connection,
+  // so the key check counts the stored Claude model, and listed as a Codex
+  // one when the row is built, so only the listing can refuse it.
+  const listed = new FakeKeys();
+  listed.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  listed.held.add("check");
+  const shown = new Harness(accountStatus(), "connected", listed);
+  await shown.ready(ONE);
+  shown.setConnection("offline");
+  shown.setConnection("connected");
+  await shown.ready(listOf(connection(CONNECTION_1, "Work laptop", "codex")));
+  listed.held.clear();
+  listed.release();
+  await settle();
+  expect(listed.calls).toHaveLength(1);
+  expect(models(shown)).toEqual([null]);
+  expect(statuses(shown)).toEqual(["model_missing"]);
+  expect(exposed(checked)).not.toContain(SENTINEL_KEY);
+  expect(exposed(shown)).not.toContain(SENTINEL_KEY);
+});
+
+test("saveKey stores a key only with a model of the connection's own kind: a model of the other kind is refused, and nothing else reaches the store", async () => {
   const keys = new FakeKeys();
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(TWO);
@@ -1793,30 +1885,40 @@ test("saveKey stores a Claude key only with a model of the closed list, and a ke
     retryAfterMs: null,
   };
   const results: unknown[] = [];
-  for (const model of [
-    null,
-    "",
-    "claude-opus-4-8",
-    "claude-opus-5-5-20260401",
-    "Claude Opus 5.5",
-    "gpt-5",
-  ]) {
-    const result = await harness.service.saveKey(
-      CONNECTION_1,
-      SENTINEL_KEY,
-      model,
-    );
-    results.push(result);
-    expect(result, String(model)).toEqual(invalidModel);
-  }
-  for (const model of [MODEL, "claude-opus-5-5", ""]) {
-    const result = await harness.service.saveKey(
-      CONNECTION_2,
-      SENTINEL_KEY,
-      model,
-    );
-    results.push(result);
-    expect(result, model).toEqual(invalidModel);
+  // The crux: the Claude connection refuses every Codex model, and the
+  // Codex connection every Claude model. Neither takes null, an unknown ID,
+  // or an empty string.
+  const refusedFor = {
+    [CONNECTION_1]: [
+      null,
+      "",
+      "claude-opus-4-8",
+      "claude-opus-5-5-20260401",
+      "Claude Opus 5.5",
+      "gpt-5",
+      "gpt-6.3-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
+      "gpt-6-luna",
+    ],
+    [CONNECTION_2]: [
+      null,
+      "",
+      "gpt-5",
+      "gpt-6.3",
+      "GPT-6.3 Astra",
+      "claude-fable-5-2",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+    ],
+  };
+  for (const [id, models_] of Object.entries(refusedFor)) {
+    for (const model of models_) {
+      const result = await harness.service.saveKey(id, SENTINEL_KEY, model);
+      results.push(result);
+      expect(result, `${id} ${String(model)}`).toEqual(invalidModel);
+    }
   }
   expect(keys.calls).toEqual([]);
   expect(keys.files.size).toBe(0);
@@ -1834,17 +1936,29 @@ test("saveKey stores a Claude key only with a model of the closed list, and a ke
     expect(models(harness)).toEqual([model, null]);
     expect(statuses(harness)).toEqual(["ready", "credential_missing"]);
   }
-  expect(
-    await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, null),
-  ).toEqual({ outcome: "ok" });
-  await settle();
-  expect(statuses(harness)).toEqual(["ready", "ready"]);
+  // Each of the Codex connection's own four models, in its order.
+  for (const model of [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]) {
+    expect(
+      await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, model),
+    ).toEqual({ outcome: "ok" });
+    await settle();
+    expect(models(harness)).toEqual(["claude-haiku-5-5", model]);
+    expect(statuses(harness)).toEqual(["ready", "ready"]);
+  }
   expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([
     `save:${CONNECTION_1}:claude-fable-5-2`,
     `save:${CONNECTION_1}:claude-opus-5-5`,
     `save:${CONNECTION_1}:claude-sonnet-5-5`,
     `save:${CONNECTION_1}:claude-haiku-5-5`,
-    `save:${CONNECTION_2}:null`,
+    `save:${CONNECTION_2}:gpt-6.3-astra`,
+    `save:${CONNECTION_2}:gpt-6.2-sol`,
+    `save:${CONNECTION_2}:gpt-6.1-terra`,
+    `save:${CONNECTION_2}:gpt-6-luna`,
   ]);
   // A refusal of the store keeps its code.
   keys.failures.save = "invalid_model";
@@ -1854,7 +1968,7 @@ test("saveKey stores a Claude key only with a model of the closed list, and a ke
   expect(exposed(harness, ...results)).not.toContain(SENTINEL_KEY);
 });
 
-test("setModel changes the model of a stored Claude key without the key, and is refused for anything else", async () => {
+test("setModel changes the model of a stored key without the key, and is refused for a model of another kind or anything else", async () => {
   const keys = new FakeKeys();
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(TWO);
@@ -1866,8 +1980,8 @@ test("setModel changes the model of a stored Claude key without the key, and is 
   });
   keys.calls.length = 0;
 
-  // Before the store: an invalid ID, an unlisted connection, a Codex
-  // connection, and a model outside the list.
+  // Before the store: an invalid ID, an unlisted connection, a model of the
+  // other kind each way round, and a model outside both lists.
   expect(await harness.service.setModel("nope", MODEL)).toEqual(
     refusal("invalid"),
   );
@@ -1877,11 +1991,19 @@ test("setModel changes the model of a stored Claude key without the key, and is 
       MODEL,
     ),
   ).toEqual(refusal("not_listed"));
+  // A Claude model for the Codex connection, and a Codex model for the
+  // Claude one: each kind takes only its own.
   expect(await harness.service.setModel(CONNECTION_2, MODEL)).toEqual(
     refusal("invalid_model"),
   );
-  for (const model of ["", "claude-opus-4-8", "gpt-5"]) {
+  expect(await harness.service.setModel(CONNECTION_1, CODEX_MODEL)).toEqual(
+    refusal("invalid_model"),
+  );
+  for (const model of ["", "claude-opus-4-8", "gpt-5", "gpt-6.3"]) {
     expect(await harness.service.setModel(CONNECTION_1, model), model).toEqual(
+      refusal("invalid_model"),
+    );
+    expect(await harness.service.setModel(CONNECTION_2, model), model).toEqual(
       refusal("invalid_model"),
     );
   }
@@ -1956,6 +2078,51 @@ test("setModel changes the model of a stored Claude key without the key, and is 
   expect(await harness.service.setModel(CONNECTION_1, MODEL)).toEqual(
     refusal("not_signed_in"),
   );
+  expect(exposed(harness)).not.toContain(SENTINEL_KEY);
+});
+
+test("a Codex connection offers its own four models and no Claude one: each is stored in turn, and a Claude model leaves the stored one as it was", async () => {
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_2, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: "gpt-6-luna",
+  });
+  const harness = new Harness(accountStatus(), "connected", keys);
+  await harness.ready(TWO);
+  await settle();
+  expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+  expect(models(harness)).toEqual([null, "gpt-6-luna"]);
+  // Its own four, from the most capable to the fastest.
+  for (const model of [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]) {
+    expect(await harness.service.setModel(CONNECTION_2, model), model).toEqual({
+      outcome: "ok",
+    });
+    await settle();
+    expect(models(harness)).toEqual([null, model]);
+    expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+  }
+  // No Claude model reaches the store, and the stored one stays as it was.
+  for (const model of [
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]) {
+    expect(await harness.service.setModel(CONNECTION_2, model), model).toEqual({
+      outcome: "refused",
+      reason: "invalid_model",
+      retryAfterMs: null,
+    });
+  }
+  expect(keys.files.get(CONNECTION_2)?.model).toBe("gpt-6-luna");
+  await settle();
+  expect(models(harness)).toEqual([null, "gpt-6-luna"]);
   expect(exposed(harness)).not.toContain(SENTINEL_KEY);
 });
 

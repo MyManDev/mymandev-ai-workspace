@@ -464,8 +464,9 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   saveProviderKey: "provider-connections:save-key",
   /**
-   * Changes the model of a Claude connection whose key is stored on this
-   * device, without the key (#30).
+   * Changes the model of a provider connection whose key is stored on this
+   * device, without the key, to a model of that connection's own kind
+   * (#30, #31).
    */
   setProviderModel: "provider-connections:set-model",
   /** Deletes the stored API key of a provider connection of this device. */

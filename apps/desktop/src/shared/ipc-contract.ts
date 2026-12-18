@@ -2785,6 +2785,41 @@ export const CLAUDE_MODEL_VIEWS = Object.freeze([
 export type ClaudeModelView = (typeof CLAUDE_MODEL_VIEWS)[number];
 
 /**
+ * The models that a person may choose for a Codex connection (#31, the
+ * Project Manager's decision of 2026-12-18), a closed list that the main
+ * process checks, as `CLAUDE_MODEL_VIEWS` is for a Claude connection: one
+ * model of each tier of the provider's current family, the newest of each,
+ * from the most capable to the fastest, by their provider model IDs, in
+ * the order that the Account screen offers them. There is no default
+ * either; the person chooses one when they enter the connection's key, and
+ * the choice is kept on this device next to the key. No other ID is
+ * accepted, also not a custom one. The renderer keeps a copy with the
+ * models' names that its tests compare.
+ */
+export const CODEX_MODEL_VIEWS = Object.freeze([
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+  "gpt-6-luna",
+] as const);
+export type CodexModelView = (typeof CODEX_MODEL_VIEWS)[number];
+
+/**
+ * Every model of every kind, the Claude ones first: what a model field of
+ * this contract may hold at all, so that one channel carries the models of
+ * both kinds. It is not a list that any connection offers, and being in it
+ * says nothing about whether a model fits a connection: which models a
+ * connection may use is decided by its kind, against that kind's own list,
+ * in the main process (its provider key models) and in the renderer. The
+ * main process refuses a model of the wrong kind with `invalid_model`.
+ */
+export const PROVIDER_MODEL_VIEWS = Object.freeze([
+  ...CLAUDE_MODEL_VIEWS,
+  ...CODEX_MODEL_VIEWS,
+] as const);
+export type ProviderModelView = (typeof PROVIDER_MODEL_VIEWS)[number];
+
+/**
  * Limits of the grant messages: the grants of the open project's agents
  * that one view holds, the most that the grant records hold
  * (`MAX_ANSWER_LIST_ITEMS`); this device's provider connections, the most
@@ -3838,11 +3873,12 @@ export const PROVIDER_CONNECTION_LIMITS = Object.freeze({
  * - `credential_missing`: the server lists the connection, and this device
  *   holds no usable key for it: no key file, or one that is damaged or
  *   bound to another device or connection.
- * - `model_missing` (#30, the Project Manager's decision of 2026-11-26): a
- *   Claude connection whose key is stored and decrypts here, but without a
- *   model of `CLAUDE_MODEL_VIEWS`: a key stored before models were chosen,
- *   or a model that this version no longer offers. There is no default
- *   model; the person chooses one.
+ * - `model_missing` (#30, the Project Manager's decision of 2026-11-26;
+ *   #31 for a Codex connection): a connection whose key is stored and
+ *   decrypts here, but without a model of its own kind's list: a key
+ *   stored before models were chosen, a model that this version no longer
+ *   offers, or a model of the other kind. There is no default model; the
+ *   person chooses one.
  * - `unknown`: this device is offline, the last read of the list failed,
  *   or the key could not be checked (not yet, or the system could not
  *   decrypt it), so the connection is shown as it was last read.
@@ -3892,9 +3928,11 @@ const ProviderConnectionLabelSchema = z
 /**
  * One connection of this device as the Account screen shows it: its ID,
  * kind, label, when it was registered, its status, and the model chosen
- * for it on this device (#30): a model of `CLAUDE_MODEL_VIEWS` for a Claude
- * connection whose key is stored with one, null otherwise. The model is not
- * secret; nothing else crosses: no device, no account, and no credential.
+ * for it on this device (#30, #31): a model of the connection's own kind
+ * (`CLAUDE_MODEL_VIEWS` for a Claude connection, `CODEX_MODEL_VIEWS` for a
+ * Codex one) whose key is stored with one, null otherwise; never a model
+ * of the other kind. The model is not secret; nothing else crosses: no
+ * device, no account, and no credential.
  */
 export const ProviderConnectionItemSchema = z.object({
   id: ProtocolIdSchema,
@@ -3902,7 +3940,7 @@ export const ProviderConnectionItemSchema = z.object({
   label: ProviderConnectionLabelSchema,
   createdAt: TimestampSchema,
   status: z.enum(PROVIDER_CONNECTION_STATUSES),
-  model: z.enum(CLAUDE_MODEL_VIEWS).nullable(),
+  model: z.enum(PROVIDER_MODEL_VIEWS).nullable(),
 });
 export type ProviderConnectionItemView = z.infer<
   typeof ProviderConnectionItemSchema
@@ -4046,15 +4084,16 @@ export const PROVIDER_KEY_LIMITS = Object.freeze({ key: 512 });
 /**
  * What the renderer sends, once, to store a provider key for a connection
  * of this device: the connection's ID, the key, and the model chosen for it
- * (#30), and no other key. `model` is always present: a model of
- * `CLAUDE_MODEL_VIEWS` for a Claude connection, which the main process
- * requires, and null for a connection of another kind, which has no model
- * to choose yet. No channel ever sends a key back.
+ * (#30, #31), and no other key. `model` is always present: a model of the
+ * connection's own kind, which the main process requires, and null only
+ * for a kind that has no model to choose. The schema accepts a model of
+ * either kind; the main process refuses one that does not fit the
+ * connection's kind. No channel ever sends a key back.
  */
 export const SaveProviderKeyViewSchema = z.strictObject({
   providerConnectionId: ProtocolIdSchema,
   key: z.string().min(1).max(PROVIDER_KEY_LIMITS.key),
-  model: z.enum(CLAUDE_MODEL_VIEWS).nullable(),
+  model: z.enum(PROVIDER_MODEL_VIEWS).nullable(),
 });
 export type SaveProviderKeyView = z.infer<typeof SaveProviderKeyViewSchema>;
 
@@ -4063,9 +4102,9 @@ export type SaveProviderKeyView = z.infer<typeof SaveProviderKeyViewSchema>;
  *
  * - `invalid`: the key has white space, a control or format character, or
  *   is not well-formed text. Nothing was stored.
- * - `invalid_model`: no model of `CLAUDE_MODEL_VIEWS` for a Claude
- *   connection, or a model for a connection of another kind. Nothing was
- *   stored.
+ * - `invalid_model`: no model of the connection's own kind: none at all
+ *   for a kind that needs one, a model of another kind, or a model for a
+ *   kind that has none to choose. Nothing was stored.
  * - `not_signed_in`: no signed-in device with a ready key.
  * - `not_listed`: the connection is not in the list that the main process
  *   holds, or the server confirmed its removal.
@@ -4120,13 +4159,15 @@ export type RemoveProviderKeyResult = z.infer<
 >;
 
 /**
- * What the renderer sends to change the model of a Claude connection whose
- * key is stored on this device, without entering the key again (#30): the
- * connection's ID and a model of `CLAUDE_MODEL_VIEWS`, and no other key.
+ * What the renderer sends to change the model of a connection whose key is
+ * stored on this device, without entering the key again (#30, #31): the
+ * connection's ID and a model, and no other key. The schema accepts a
+ * model of either kind; the main process refuses one that does not fit the
+ * connection's kind.
  */
 export const SetProviderModelViewSchema = z.strictObject({
   providerConnectionId: ProtocolIdSchema,
-  model: z.enum(CLAUDE_MODEL_VIEWS),
+  model: z.enum(PROVIDER_MODEL_VIEWS),
 });
 export type SetProviderModelView = z.infer<typeof SetProviderModelViewSchema>;
 
@@ -4135,8 +4176,8 @@ export type SetProviderModelView = z.infer<typeof SetProviderModelViewSchema>;
  * `not_listed`, `busy`, `protection_unavailable`, and `failed` as for
  * storing a key (nothing was changed), and:
  *
- * - `invalid_model`: the connection is not a Claude connection, so it has
- *   no model to choose.
+ * - `invalid_model`: the model is not one of the connection's own kind, or
+ *   the connection's kind has no model to choose.
  * - `credential_missing`: this device holds no usable key for the
  *   connection; the model is chosen when a key is entered.
  */

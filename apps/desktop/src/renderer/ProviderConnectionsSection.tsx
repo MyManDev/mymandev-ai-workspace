@@ -3,12 +3,12 @@ import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
 import { deviceTimeFormat, formatDeviceTime } from "./device-view.ts";
 import { syncModal } from "./JoinRequests.tsx";
 import {
-  CLAUDE_MODELS_OFFERED,
   createProviderConnectionActions,
   describeProviderConnections,
   followProviderConnections,
   IDLE_PROVIDER_CONNECTION_ACTIONS,
   initialProviderConnectionSectionView,
+  modelsOffered,
   PROVIDER_CONNECTION_MESSAGES,
   PROVIDER_KIND_NAMES,
   PROVIDER_KINDS_OFFERED,
@@ -18,6 +18,7 @@ import {
   type ProviderConnectionRow,
   type ProviderConnectionsModel,
   type ProviderConnectionTarget,
+  type ProviderKindView,
 } from "./provider-connection-view.ts";
 
 /** The ID of the section's title, which takes the focus without a tab stop. */
@@ -86,9 +87,10 @@ export interface ProviderConnectionsContentProps {
  * key" (or "Replace the API key" once one is stored), "Remove the API key"
  * while one may be stored, and "Remove". The key form opens under its
  * connection with one password field that is never prefilled (#33), and for
- * a Claude connection a required model select (#30). A Claude connection
- * also shows its model, and once its key is stored offers "Change the
- * model" (or "Choose the model" without one), a form with the select only.
+ * a connection whose kind has a model to choose a required select of that
+ * kind's own models (#30, #31). Such a connection also shows its model, and
+ * once its key is stored offers "Change the model" (or "Choose the model"
+ * without one), a form with the select only.
  * While
  * a device is signed in, a form adds a connection by its provider and
  * label; it has no field for a key or a token. While an action runs, every
@@ -272,17 +274,19 @@ function ConnectionItem({
 }
 
 /**
- * The required model select of a Claude connection (#30): labelled
- * "Model", with a first option "Choose a model" that is no model, so that
- * nothing is chosen for the person, then the models of
- * `CLAUDE_MODELS_OFFERED` by their names. A native `select`, so it is
- * reached with the keyboard and announced with its label, its hint, and
- * its problem.
+ * The required model select of a connection whose kind has a model to
+ * choose (#30, #31): labelled "Model", with a first option "Choose a model"
+ * that is no model, so that nothing is chosen for the person, then the
+ * models that `kind` offers (`modelsOffered`) by their names, and never a
+ * model of another kind. A native `select`, so it is reached with the
+ * keyboard and announced with its label, its hint, and its problem.
  */
 function ModelSelect({
+  kind,
   actions,
   handlers,
 }: {
+  readonly kind: ProviderKindView;
   readonly actions: ProviderConnectionActionsView;
   readonly handlers: ProviderConnectionHandlers;
 }) {
@@ -303,7 +307,7 @@ function ModelSelect({
         onChange={(event) => handlers.onModel(event.currentTarget.value)}
       >
         <option value="">{PROVIDER_CONNECTION_MESSAGES.modelChoose}</option>
-        {CLAUDE_MODELS_OFFERED.map((model) => (
+        {modelsOffered(kind).map((model) => (
           <option key={model.id} value={model.id}>
             {model.name}
           </option>
@@ -320,9 +324,9 @@ function ModelSelect({
 }
 
 /**
- * The form that changes the model of a Claude connection whose key is
- * stored, without the key (#30): the model select, "Store the model", and
- * "Cancel".
+ * The form that changes the model of a connection whose key is stored,
+ * without the key (#30, #31): the select of that connection's own kind's
+ * models, "Store the model", and "Cancel".
  */
 function ModelForm({
   target,
@@ -353,7 +357,7 @@ function ModelForm({
         </span>{" "}
         ({target.kindName})
       </h4>
-      <ModelSelect actions={actions} handlers={handlers} />
+      <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
       <div className="account-actions">
         <button
           type="submit"
@@ -376,8 +380,9 @@ function ModelForm({
 }
 
 /**
- * The form that stores a connection's API key: for a Claude connection the
- * required model select first (#30), then one password field, never
+ * The form that stores a connection's API key: for a connection whose kind
+ * has a model to choose, the required select of that kind's models first
+ * (#30, #31), then one password field, never
  * prefilled, that the actions empty as the key is sent; its hint says that
  * the key stays on this device and is never shown again; an alert for a
  * key that is not sent; "Store the key" and "Cancel". The field has no
@@ -415,7 +420,7 @@ function KeyForm({
         ({target.kindName})
       </h4>
       {target.needsModel ? (
-        <ModelSelect actions={actions} handlers={handlers} />
+        <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
       ) : null}
       <label className="account-label" htmlFor={PROVIDER_KEY_INPUT_ID}>
         {PROVIDER_CONNECTION_MESSAGES.keyLabel}
