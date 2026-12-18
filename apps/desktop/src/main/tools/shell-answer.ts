@@ -48,17 +48,38 @@ export interface ShellAnswer {
 }
 
 /**
- * A character that continues a name, so that a match of the folder which
- * ends or starts on one is not the folder: the plain substring test that the
- * dispatcher's rule makes would replace `/repo` inside `/real/repo`, and a
- * placeholder that over-replaces is a defect of its own. A boundary is the
- * end of the text, a separator, whitespace, a control character, or the
- * punctuation that a line commonly puts around a path (a quote, a colon, a
- * comma, a semicolon, a bracket). Everything else - a letter, a digit, a
- * dot, a hyphen, an underscore - continues the name, so `/real/repo-old` and
- * `/real/repository` hold no match of `/real/repo`.
+ * A character that continues a name after the folder, so that a match which
+ * ends inside a longer name is not the folder: a placeholder that
+ * over-replaces is a defect of its own, which the plain substring test of
+ * the dispatcher's rule shows. A boundary is the end of the text, a
+ * separator, whitespace, a control character, or the punctuation that a line
+ * commonly puts around a path (a quote, a colon, a comma, a semicolon, a
+ * bracket). Everything else continues the name, so `/real/repo-old`,
+ * `/real/repo.bak`, `/real/repository` and a sibling `app+1` hold no match
+ * of the folder.
  */
 const NAME_CHARACTER = "[^\\u0000-\\u0020\\u007f\"'<>:;,|?*()\\[\\]{}\\\\/]";
+
+/**
+ * A character that continues a name **before** the folder. The two classes
+ * are deliberately not the same (security review of 2026-12-18, second
+ * round). What comes before the folder has only one thing to stop: a match
+ * that is the tail of a longer path, `/real/repo` where the folder is
+ * `/repo`. That needs the characters which genuinely end a segment's name -
+ * a letter, a digit, a dot, a hyphen, an underscore - and nothing else.
+ *
+ * The punctuation below cannot end a path segment but is very often what a
+ * line puts in front of one: `PWD=/mnt/projects/app`, `--prefix=C:\...`,
+ * `set TEMP=C:\...`. Counting it as part of a name blocked the match there,
+ * which cost an `answer_has_path` refusal for a plain spelling - the very
+ * refusal that the placeholder exists to remove - and leaked the folder
+ * outright for a short (8.3) spelling, which the dispatcher's rule cannot
+ * see either. It is therefore a boundary here and stays part of a name in
+ * `NAME_CHARACTER`, where making it a boundary would replace a sibling
+ * folder such as `app+1`.
+ */
+const SEGMENT_END =
+  "[^\\u0000-\\u0020\\u007f\"'<>:;,|?*()\\[\\]{}\\\\/=@#$%&+!^`~]";
 
 /** Escapes the characters that a regular expression reads as syntax. */
 function escaped(text: string): string {
@@ -207,7 +228,7 @@ function folderPattern(
     return null;
   }
   return new RegExp(
-    `(?<!${NAME_CHARACTER})(?:${patterns.join("|")})(?!${NAME_CHARACTER})`,
+    `(?<!${SEGMENT_END})(?:${patterns.join("|")})(?!${NAME_CHARACTER})`,
     windows || platform === "darwin" ? "gi" : "g",
   );
 }

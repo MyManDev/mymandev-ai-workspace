@@ -77,8 +77,12 @@
 //   counted in bytes as they arrive. The texts are cut there, `truncated:
 //   true` says that they were, as a read tool's answer says that a file was
 //   longer than what it answers, and the process tree is killed, which
-//   `result: "output_limit"` says: an answer with `truncated: true` is never
-//   the answer of a command that ran to its end.
+//   `result: "output_limit"` says. `truncated: true` says that the output
+//   was cut, by this bound or to fit the answer bound below, and `result`
+//   says which: `output_limit` for a command that this bound killed,
+//   `exited` for a command that ran to its end whose answer was cut to fit
+//   (200 KiB of control characters never reaches this bound and does not fit
+//   the answer bound, so both are true of one answer).
 // - 256 KiB of the answer's own JSON text, which is the bound that the
 //   caller is given (security review of 2026-12-18, defect 1). The two
 //   bounds are the same number and are not the same bound: the JSON of 256

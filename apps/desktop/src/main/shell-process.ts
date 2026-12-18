@@ -138,6 +138,12 @@ export const SHELL_KILL_GRACE_MS = 5_000;
  * reads that are already pending in this process. A close that arrives
  * inside the window answers at once, which is what nearly every command
  * does.
+ *
+ * The window is a timer, so it is a window of wall clock and not of event
+ * loop turns: on a loop that is busy for longer than it, a `data` callback
+ * that was already queued can be processed after the drain has fired, and
+ * the answer then misses a tail of at most one pipe buffer. The alternative
+ * would be to wait on the streams, which is the close that may never come.
  */
 export const SHELL_EXIT_DRAIN_MS = 250;
 

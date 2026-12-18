@@ -787,6 +787,36 @@ test("the replacement is anchored on path boundaries, so a name that only starts
   expect(await hidden(LINK, `${REAL_FOLDER}.bak`)).toBe(`${REAL_FOLDER}.bak`);
 });
 
+test("the folder is replaced where a line puts punctuation in front of it, which cannot end a name", async () => {
+  // Found by the final check of the round of 2026-12-18. `=` and its kind
+  // cannot end a path segment, so they are a boundary before the folder, and
+  // a line that writes a path after one is very common: `PWD=`, `--prefix=`,
+  // `set TEMP=`. A plain spelling that was missed here cost an
+  // `answer_has_path` refusal, which the placeholder exists to remove; a
+  // short (8.3) spelling that was missed leaked the folder outright, because
+  // the dispatcher's rule cannot see that spelling either.
+  expect(await hidden(LINK, `PWD=${REAL_FOLDER}`)).toBe(
+    `PWD=${SHELL_FOLDER_PLACEHOLDER}`,
+  );
+  expect(await hidden(LINK, `--prefix=${REAL_FOLDER}/out`)).toBe(
+    `--prefix=${SHELL_FOLDER_PLACEHOLDER}/out`,
+  );
+  expect(
+    await hidden(WINDOWS, "set TEMP=C:\\Users\\dev\\Projects\\SHELL-~1\\t"),
+  ).toBe(`set TEMP=${SHELL_FOLDER_PLACEHOLDER}\\t`);
+  for (const before of ["!", "#", "$", "%", "&", "+", "@", "^", "`", "~"]) {
+    expect(await hidden(LINK, `${before}${REAL_FOLDER}`)).toBe(
+      `${before}${SHELL_FOLDER_PLACEHOLDER}`,
+    );
+  }
+  // The same characters stay part of a name **after** the folder, where
+  // making them a boundary would replace a sibling folder.
+  expect(await hidden(LINK, `${REAL_FOLDER}+1/x`)).toBe(`${REAL_FOLDER}+1/x`);
+  expect(await hidden(WINDOWS, `${WINDOWS.real}@2\\x`)).toBe(
+    `${WINDOWS.real}@2\\x`,
+  );
+});
+
 test("the folder is replaced with either separator, and where a command escaped the separators itself", async () => {
   // A command that writes the path with the other separator: the same folder.
   expect(await hidden(WINDOWS, `${WINDOWS.real.replaceAll("\\", "/")}/src`)) //
