@@ -123,12 +123,14 @@ import {
 } from "./repository-system.ts";
 import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
+import { createSystemShellRunner } from "./shell-process.ts";
 import { createGitTools } from "./tools/git-tools.ts";
 import {
   createReadTools,
   createSystemReadToolFileSystem,
 } from "./tools/read-tools.ts";
 import { createRepositoryWalkLister } from "./tools/repository-files.ts";
+import { createShellTools } from "./tools/shell-tools.ts";
 import {
   createToolDispatcher,
   createToolRegistry,
@@ -215,6 +217,26 @@ function start(): void {
     );
   });
   closables.add(repositories);
+
+  // The shell of an agent's run (#36, third slice): the one runner that
+  // starts a command of `run_command`, with Node.js's `spawn`, the system's
+  // kill of a whole process tree, and this process's environment. It is
+  // created here, before the account service, because that service stops
+  // local execution when the API revokes this device (ADR 0014) and the
+  // runner is what stops: `stopAll` kills the process tree of every command
+  // that runs at that moment. It starts nothing until a tool call that the
+  // enforcement point allowed.
+  //
+  // It is in the list of closables, added here like every other entry, so
+  // that the quit closes it in the reverse order: after the run supervisor,
+  // whose close aborts every execution and whose kill goes out in the same
+  // tick. Nothing is therefore left behind without this line; it is here so
+  // that "no command outlives the application" holds in the runner's own
+  // right, as the owner of the child processes, and not only because another
+  // service aborted its runs first. `close` is `stopAll` itself
+  // (`shell-process.ts`).
+  const shellRunner = createSystemShellRunner();
+  closables.add(shellRunner);
 
   // The account: the device key, the sign-in, and the device session (ADR
   // 0014). This instance holds the single-instance lock, so no other
@@ -303,9 +325,12 @@ function start(): void {
     // ADR 0014: a revoked device stops local execution. The local runtime
     // is a placeholder that executes nothing yet (runtime.ts), so there is
     // nothing to stop; stopping it would only leave it stopped with no way
-    // back after the next sign-in. The local runtime tasks (terminal,
-    // process, and agent execution) stop their work here.
-    stopLocalExecution: () => undefined,
+    // back after the next sign-in. What does execute is the shell of an
+    // agent's run (#36, third slice): every command that runs now is killed
+    // here, with the whole process tree it started, and its tool call is
+    // answered as aborted. Agent execution stops its own work here when it
+    // has some.
+    stopLocalExecution: () => shellRunner.stopAll(),
     providerKeys,
     onError: (message, error) =>
       error === undefined
@@ -568,8 +593,9 @@ function start(): void {
   }
 
   // The tools of a run (#36: the read tools `list_directory` and
-  // `read_file`, the five write tools, and the four Git tools, wired into
-  // the one registry on 2026-12-15, `edit_file` added to it on 2026-12-16) and the context of a run (#34), for the
+  // `read_file`, the five write tools, the four Git tools, wired into
+  // the one registry on 2026-12-15, `edit_file` added to it on 2026-12-16,
+  // and the shell tool `run_command` on 2026-12-17) and the context of a run (#34), for the
   // Claude executor below. They read the repository's folder through the
   // file system functions of `node:fs`, the write tools through the one
   // that can also write, resolve a repository to its folder through the
@@ -579,8 +605,10 @@ function start(): void {
   // context's file list (#37, #366). The Git tools get two runners of the
   // same `git`: the one of every other command of the desktop, whose
   // environment allows no protocol at all, and the one of the push alone,
-  // which allows a transport (`createSystemGitPushRunner`). They hold
-  // nothing that closes. `enforcement-wiring.test.ts` guards this wiring.
+  // which allows a transport (`createSystemGitPushRunner`). The shell tool
+  // gets the one shell runner created above, which the account service's
+  // `stopLocalExecution` stops. They hold nothing that closes.
+  // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();
   const toolDispatcher = createToolDispatcher({
@@ -592,6 +620,7 @@ function start(): void {
         pushRunner: createSystemGitPushRunner(),
         files: readToolFiles,
       }),
+      ...createShellTools({ runner: shellRunner, files: readToolFiles }),
     ]),
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
     recorder: enforcementRecorder,

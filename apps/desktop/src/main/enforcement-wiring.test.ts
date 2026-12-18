@@ -218,15 +218,16 @@ function uses(name: string): number {
   return ENTRY.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0;
 }
 
-test("the dispatcher runs the read, write, and Git tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
+test("the dispatcher runs the read, write, Git, and shell tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
   const dispatcher = lines(
     callArguments("toolDispatcher", "createToolDispatcher"),
   );
-  // One registry of all eleven tools (#36, wired on 2026-12-15, with
-  // `edit_file` added on 2026-12-16): the read tools, the five write tools
-  // on the file system that can write, and the four Git tools with the two
-  // runners, the second of which is the only one that allows a transport,
-  // for the push.
+  // One registry of all twelve tools (#36, wired on 2026-12-15, with
+  // `edit_file` added on 2026-12-16 and `run_command` on 2026-12-17): the
+  // read tools, the five write tools on the file system that can write, the
+  // four Git tools with the two runners, the second of which is the only one
+  // that allows a transport, for the push, and the shell tool with the one
+  // shell runner, which the account service stops.
   expect(dispatcher).toEqual([
     "registry: createToolRegistry([",
     "...createReadTools({ files: readToolFiles }),",
@@ -236,6 +237,7 @@ test("the dispatcher runs the read, write, and Git tools and the builder lists f
     "pushRunner: createSystemGitPushRunner(),",
     "files: readToolFiles,",
     "}),",
+    "...createShellTools({ runner: shellRunner, files: readToolFiles }),",
     "]),",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
     "recorder: enforcementRecorder,",
@@ -262,6 +264,7 @@ test("the dispatcher runs the read, write, and Git tools and the builder lists f
   expect(ENTRY.match(/\bcreateReadTools\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateWriteTools\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateGitTools\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateShellTools\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateToolRegistry\(/g)).toHaveLength(1);
   // The push runner is created once, for the Git tools alone: every other
   // command of the desktop runs with the runner that allows no protocol.
@@ -283,6 +286,7 @@ test("the dispatcher runs the read, write, and Git tools and the builder lists f
     imports("createSystemWriteToolFileSystem", "./tools/write-tools.ts"),
   ).toBe(true);
   expect(imports("createGitTools", "./tools/git-tools.ts")).toBe(true);
+  expect(imports("createShellTools", "./tools/shell-tools.ts")).toBe(true);
   expect(imports("createSystemGitRunner", "./repository-system.ts")).toBe(true);
   expect(imports("createSystemGitPushRunner", "./repository-system.ts")).toBe(
     true,
@@ -300,6 +304,36 @@ test("the dispatcher runs the read, write, and Git tools and the builder lists f
   expect(ENTRY.indexOf("const projectRepositories = ")).toBeLessThan(
     ENTRY.indexOf("const runContextBuilder = "),
   );
+});
+
+test("the one shell runner starts every command of the shell tool, and the account service stops it when the API revokes this device", () => {
+  // One runner, created before the account service that stops it, with
+  // nothing of its own: the spawn, the kill of a process tree, and this
+  // process's environment are the module's (`shell-process.ts`). It goes
+  // into the list of closables right after it is created, as every entry of
+  // that list does, so that the quit stops every command it started without
+  // depending on the run supervisor's close
+  // (`close-on-quit.test.ts`).
+  expect(ENTRY).toMatch(
+    /\n {2}const shellRunner = createSystemShellRunner\(\);\n {2}closables\.add\(shellRunner\);\n/,
+  );
+  expect(ENTRY.match(/\bcreateSystemShellRunner\(/g)).toHaveLength(1);
+  expect(imports("createSystemShellRunner", "./shell-process.ts")).toBe(true);
+  // ADR 0014: a revoked device stops local execution, which is the shell's
+  // running commands and their process trees.
+  expect(
+    lines(callArguments("account", "createSystemAccountService")),
+  ).toContain("stopLocalExecution: () => shellRunner.stopAll(),");
+  expect(ENTRY).not.toMatch(/stopLocalExecution: \(\) => undefined/);
+  // The runner is created before the account service and before the
+  // dispatcher, and it is used by exactly those two and nowhere else.
+  expect(ENTRY.indexOf("const shellRunner = ")).toBeLessThan(
+    ENTRY.indexOf("const account = "),
+  );
+  expect(ENTRY.indexOf("const shellRunner = ")).toBeLessThan(
+    ENTRY.indexOf("const toolDispatcher = "),
+  );
+  expect(uses("shellRunner")).toBe(4);
 });
 
 test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {

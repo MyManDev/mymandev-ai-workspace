@@ -30,8 +30,10 @@ export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
  * `content_too_large`, #36, second slice), of the Git tools (`git_failed`),
  * and of `edit_file` (`text_not_found`, `text_not_unique`, #36, Project
  * Manager decision of 2026-12-14) were added this way, and the lines written
- * before them stay readable. For a Git tool the record holds the result
- * only, never the reason of `GIT_TOOL_REFUSALS` that the answer carries.
+ * before them stay readable, as was `shell_failed` of the shell tool (#36,
+ * third slice). For a Git tool the record holds the result only, never the
+ * reason of `GIT_TOOL_REFUSALS` that the answer carries, and for the shell
+ * tool never the reason of `SHELL_TOOL_REFUSALS`.
  *
  * `record_refused` is the one result that is not the code of an answer: the
  * call was refused (`record_failed`) because the record of the action it was
@@ -58,6 +60,7 @@ export const TOOL_CALL_RECORD_RESULTS = Object.freeze([
   "text_not_found",
   "text_not_unique",
   "git_failed",
+  "shell_failed",
   "answer_too_large",
   "answer_has_path",
   "tool_failed",

@@ -1,0 +1,407 @@
+// The shell tool with real processes, in a small temporary folder that each
+// test removes. The commands are written so that they run in `cmd.exe` and
+// in `sh` alike: `echo`, `exit`, and this process's own Node.js, which runs
+// the two small scripts that the process-tree test needs. The fake runner of
+// `shell-tools.test.ts` covers the bounds and the failures that no real
+// process can be made to show reliably.
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import type { FileIdentity } from "../repository-links/identity.ts";
+import { createSystemShellRunner, type ShellLimits } from "../shell-process.ts";
+import { createSystemReadToolFileSystem } from "./read-tools.ts";
+import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
+import { createShellTools, SHELL_TOOL_NAMES } from "./shell-tools.ts";
+import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
+
+// These tests start real processes, so one of them takes a hundred times
+// what a test of the fake runner takes, and on a busy machine a single start
+// can take seconds. Vitest's default of five seconds a test then reports a
+// timeout where nothing is wrong, on these tests and on the ones beside
+// them. The bound below is generous enough that only a test that hangs
+// reaches it.
+vi.setConfig({ testTimeout: 30_000 });
+
+/** The bounds of these tests: short, so that a bound is reached at once. */
+const LIMITS: ShellLimits = Object.freeze({
+  timeoutMs: 2_000,
+  maxBytes: 32,
+});
+
+/** How long a test waits for a condition of the file system or a process. */
+const WAIT_MS = 15_000;
+
+const bases: string[] = [];
+
+afterEach(async () => {
+  for (const base of bases.splice(0)) {
+    // A process that the test killed can hold the folder for a moment
+    // longer on Windows, where a removal then fails with `EBUSY`.
+    await rm(base, {
+      recursive: true,
+      force: true,
+      maxRetries: 20,
+      retryDelay: 200,
+    });
+  }
+});
+
+/** A repository folder in a new temporary folder. */
+async function layout() {
+  const base = await realpath(
+    await mkdtemp(path.join(tmpdir(), "mymandev-shell-tools-")),
+  );
+  bases.push(base);
+  const repo = path.join(base, "repo");
+  await mkdir(repo);
+  return { base, repo };
+}
+
+/** The identity of a folder, as a repository link records it. */
+async function identityOf(folder: string): Promise<FileIdentity> {
+  const stats = await lstat(folder, { bigint: true });
+  return { dev: stats.dev.toString(), ino: stats.ino.toString() };
+}
+
+function toolOf(limits: ShellLimits = LIMITS): Tool {
+  const tools = createShellTools({
+    runner: createSystemShellRunner(),
+    files: createSystemReadToolFileSystem(),
+    limits,
+  });
+  const tool = tools[0] as Tool;
+  expect(tool.name).toBe(SHELL_TOOL_NAMES.runCommand);
+  return tool;
+}
+
+async function runCommand(
+  tool: Tool,
+  folder: string,
+  command: string,
+  signal: AbortSignal = new AbortController().signal,
+  identity?: FileIdentity,
+): Promise<ToolRunOutcome> {
+  const parsed = tool.parse({ command });
+  if (!parsed.ok) {
+    throw new Error("invalid input");
+  }
+  return parsed.run({
+    folder,
+    folderIdentity: identity ?? (await identityOf(folder)),
+    signal,
+  });
+}
+
+/** The result of a call that ran, for a shorter assertion. */
+function resultOf(outcome: ToolRunOutcome) {
+  if (!outcome.ok) {
+    throw new Error(`refused: ${outcome.code}`);
+  }
+  return outcome.result as {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    truncated: boolean;
+    result: string;
+  };
+}
+
+/** Waits until `ready` answers true, or fails after `WAIT_MS`. */
+async function until(
+  what: string,
+  ready: () => Promise<boolean> | boolean,
+): Promise<void> {
+  const end = Date.now() + WAIT_MS;
+  for (;;) {
+    if (await ready()) {
+      return;
+    }
+    if (Date.now() > end) {
+      throw new Error(`Timed out waiting for ${what}.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** Whether a process of this ID is still alive. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // A process that is gone is `ESRCH`; one that this user may not signal
+    // is `EPERM`, and is alive.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** This process's Node.js, quoted for both interpreters. */
+const NODE = `"${process.execPath}"`;
+
+test("runs a command in the repository's folder and answers its output, its error output, and its exit code", async () => {
+  const { repo } = await layout();
+  const tool = toolOf();
+  const hello = resultOf(await runCommand(tool, repo, "echo hello"));
+  expect(hello.stdout.trim()).toBe("hello");
+  expect(hello.stderr).toBe("");
+  expect(hello.exitCode).toBe(0);
+  expect(hello.result).toBe("exited");
+  expect(hello.truncated).toBe(false);
+
+  const wrote = resultOf(await runCommand(tool, repo, "echo oops 1>&2"));
+  expect(wrote.stderr.trim()).toBe("oops");
+  expect(wrote.stdout).toBe("");
+  expect(wrote.exitCode).toBe(0);
+
+  const failed = resultOf(await runCommand(tool, repo, "exit 3"));
+  expect(failed.exitCode).toBe(3);
+  expect(failed.result).toBe("exited");
+
+  // The command runs in the repository's folder: a file it creates is there.
+  expect(
+    resultOf(await runCommand(tool, repo, "echo made > made.txt")).exitCode,
+  ) //
+    .toBe(0);
+  expect((await lstat(path.join(repo, "made.txt"))).isFile()).toBe(true);
+
+  // A command the system does not know is an answer, not a refusal: the
+  // interpreter ran and said so. Its own text is longer than the output
+  // bound of these tests, so this one call gets room for it.
+  const unknown = resultOf(
+    await runCommand(
+      toolOf({ timeoutMs: LIMITS.timeoutMs, maxBytes: 4_096 }),
+      repo,
+      "mymandev-no-such-command",
+    ),
+  );
+  expect(unknown.exitCode).not.toBe(0);
+  expect(unknown.result).toBe("exited");
+});
+
+test("a command of several lines is a script where the interpreter takes one, and is refused on Windows", async () => {
+  const { repo } = await layout();
+  const tool = toolOf();
+  const script = "echo one\necho two";
+  if (process.platform === "win32") {
+    // `cmd.exe` would run the first line and drop the rest, so such a
+    // command does not even parse there.
+    expect(tool.parse({ command: script }).ok).toBe(false);
+    return;
+  }
+  const answer = resultOf(await runCommand(tool, repo, script));
+  expect(answer.stdout.trim().split("\n")).toEqual(["one", "two"]);
+});
+
+test("the output bound cuts the output, kills the command, and says so", async () => {
+  const { repo } = await layout();
+  const answer = resultOf(
+    await runCommand(
+      toolOf(),
+      repo,
+      `${NODE} -e "setInterval(() => process.stdout.write('0123456789'), 1)"`,
+    ),
+  );
+  expect(answer.result).toBe("output_limit");
+  expect(answer.truncated).toBe(true);
+  expect(answer.exitCode).toBe(null);
+  // At most the bound, counted in bytes: the text is all digits here.
+  expect(Buffer.byteLength(answer.stdout, "utf8")).toBe(LIMITS.maxBytes);
+});
+
+test("the wall clock kills the command and answers what it wrote until then", async () => {
+  const { repo } = await layout();
+  const answer = resultOf(
+    await runCommand(
+      toolOf(),
+      repo,
+      `${NODE} -e "process.stdout.write('waiting'); setInterval(() => {}, 1000)"`,
+    ),
+  );
+  expect(answer.result).toBe("timeout");
+  expect(answer.stdout).toContain("waiting");
+  expect(answer.exitCode).toBe(null);
+  expect(answer.truncated).toBe(false);
+});
+
+/**
+ * Two scripts in the repository: `tree.mjs` starts `child.mjs` and stays
+ * alive, and `child.mjs` writes its own process ID and stays alive as well.
+ * The child is an ordinary child of the first script, as a command that
+ * starts a build is, so a kill of the direct child alone would leave it
+ * running.
+ */
+async function processTree(repo: string): Promise<string> {
+  const pidFile = path.join(repo, "child.pid");
+  await writeFile(
+    path.join(repo, "child.mjs"),
+    [
+      'import { writeFileSync } from "node:fs";',
+      `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    path.join(repo, "tree.mjs"),
+    [
+      'import { spawn } from "node:child_process";',
+      'spawn(process.execPath, ["child.mjs"], { stdio: "ignore" });',
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"),
+  );
+  return pidFile;
+}
+
+/** The process ID in `pidFile`, once it is there. */
+async function startedChild(pidFile: string): Promise<number> {
+  const { readFile } = await import("node:fs/promises");
+  let pid = 0;
+  await until("the command's own child to start", async () => {
+    try {
+      pid = Number((await readFile(pidFile, "utf8")).trim());
+    } catch {
+      return false;
+    }
+    return Number.isInteger(pid) && pid > 0 && alive(pid);
+  });
+  return pid;
+}
+
+test("an abort kills the whole process tree, not the command's own process alone", async () => {
+  const { repo } = await layout();
+  const pidFile = await processTree(repo);
+  const controller = new AbortController();
+  const running = runCommand(
+    toolOf({ timeoutMs: 60_000, maxBytes: 1024 }),
+    repo,
+    `${NODE} tree.mjs`,
+    controller.signal,
+  );
+  const child = await startedChild(pidFile);
+  controller.abort();
+  expect(await running).toEqual({ ok: false, code: "aborted" });
+  // The grandchild dies with the command, on every platform. The kill of a
+  // tree is not synchronous, so the test waits for it.
+  await until("the command's own child to die", () => !alive(child));
+});
+
+test("stopping local execution kills every running command, with its whole tree", async () => {
+  const { repo } = await layout();
+  const pidFile = await processTree(repo);
+  const runner = createSystemShellRunner();
+  const tools = createShellTools({
+    runner,
+    files: createSystemReadToolFileSystem(),
+    limits: { timeoutMs: 60_000, maxBytes: 1024 },
+  });
+  const tool = tools[0] as Tool;
+  const running = runCommand(tool, repo, `${NODE} tree.mjs`);
+  const child = await startedChild(pidFile);
+  // What the account service calls when the API revokes this device.
+  runner.stopAll();
+  expect(await running).toEqual({ ok: false, code: "aborted" });
+  await until("the command's own child to die", () => !alive(child));
+});
+
+test("the wall clock kills the whole process tree as well", async () => {
+  const { repo } = await layout();
+  const pidFile = await processTree(repo);
+  const running = runCommand(
+    toolOf({ timeoutMs: 1_500, maxBytes: 1024 }),
+    repo,
+    `${NODE} tree.mjs`,
+  );
+  const child = await startedChild(pidFile);
+  expect(resultOf(await running).result).toBe("timeout");
+  await until("the command's own child to die", () => !alive(child));
+});
+
+test("a command that prints the repository's folder answers the placeholder, in the real path and in the short name Windows keeps for it", async () => {
+  const { base, repo } = await layout();
+  const tool = toolOf({ timeoutMs: LIMITS.timeoutMs, maxBytes: 4_096 });
+  // `cd` with no argument prints the working folder on Windows, `pwd` does
+  // elsewhere: the real path of the repository's folder, which is where the
+  // command runs.
+  const printed = resultOf(
+    await runCommand(tool, repo, process.platform === "win32" ? "cd" : "pwd"),
+  );
+  expect(printed.stdout.trim()).toBe(SHELL_FOLDER_PLACEHOLDER);
+  expect(printed.stdout).not.toContain(path.basename(base));
+
+  if (process.platform !== "win32") {
+    return;
+  }
+  // The 8.3 short name of the same folder, which `realpath` never answers
+  // and which a command can ask for in one line. Where a volume generates no
+  // short names this prints the long path, which is replaced as well, so the
+  // test holds either way.
+  const short = resultOf(
+    await runCommand(tool, repo, 'for %I in (".") do @echo %~sfI'),
+  );
+  expect(short.stdout.trim()).toBe(SHELL_FOLDER_PLACEHOLDER);
+  expect(short.stdout).not.toContain(path.basename(base).slice(0, 6));
+});
+
+test("a command that leaves a program behind is answered on its own exit, not held until the wall clock", async () => {
+  const { repo } = await layout();
+  const pidFile = await processTree(repo);
+  // The program the command starts inherits the same pipes, so they stay
+  // open after the interpreter itself is gone and no close will ever come.
+  const command =
+    process.platform === "win32"
+      ? `start /b "" ${NODE} child.mjs`
+      : `${NODE} child.mjs &`;
+  const started = Date.now();
+  const answer = resultOf(
+    await runCommand(
+      toolOf({ timeoutMs: 10_000, maxBytes: 1_024 }),
+      repo,
+      command,
+    ),
+  );
+  expect(answer.result).toBe("exited");
+  expect(answer.exitCode).toBe(0);
+  // Answered on the exit and its short drain, not after the wall clock and
+  // the grace of the kill. `result` above already says which of the two
+  // happened, so this bound is only the second witness and is kept well
+  // clear of the drain, which a loaded machine can make late: what it must
+  // rule out is the wall clock of 10 s.
+  expect(Date.now() - started).toBeLessThan(9_000);
+  // The program it left behind outlives the command: on Windows `taskkill
+  // /t` reaches only the links that are live, a documented limit of this
+  // capability, so the test kills it itself.
+  const child = await startedChild(pidFile);
+  try {
+    process.kill(child, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+  await until("the program left behind to die", () => !alive(child));
+});
+
+test("a folder that is not the one the link recorded starts no command", async () => {
+  const { repo } = await layout();
+  const answer = await runCommand(
+    toolOf(),
+    repo,
+    "echo started > started.txt",
+    new AbortController().signal,
+    // The identity of another folder: the repository's folder was swapped.
+    { dev: "1", ino: "1" },
+  );
+  expect(answer).toEqual({
+    ok: false,
+    code: "path_refused",
+    reason: "changed",
+  });
+  await expect(lstat(path.join(repo, "started.txt"))).rejects.toThrow();
+});

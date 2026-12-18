@@ -8,6 +8,7 @@ import {
   type ClosingHost,
 } from "./close-on-quit.ts";
 import { createLocalRuntime } from "./runtime.ts";
+import { createShellRunner } from "./shell-process.ts";
 import {
   stopRuntimeOnQuit,
   type Defer,
@@ -213,6 +214,54 @@ test("with Electron's listener order, the runtime holds back the first quit, the
     "quit",
   ]);
   expect(exited).toBe(true);
+});
+
+test("the shell runner in the list stops a live command at the quit, with its whole process tree", async () => {
+  // The entry point adds the runner to this very list
+  // (`enforcement-wiring.test.ts` guards the line), so what the quit does to
+  // a running command is what `close` does. The runner's `close` is its
+  // `stopAll`, so a revoked device and a quit stop a command the same way.
+  const app = fakeHost();
+  const errors: unknown[] = [];
+  const closables = closeOnQuit(app.host, (message, error) =>
+    errors.push([message, error]),
+  );
+  const killed: number[] = [];
+  const runner = createShellRunner({
+    spawn: () => ({
+      pid: 4242,
+      onStdout: () => undefined,
+      onStderr: () => undefined,
+      onError: () => undefined,
+      onExit: () => undefined,
+      onClose: () => undefined,
+    }),
+    killTree: (pid) => killed.push(pid),
+    environment: { PATH: "/usr/bin" },
+    platform: "linux",
+    scheduleTimer: () => () => undefined,
+  });
+  const closed: string[] = [];
+  closables.add(runner);
+  closables.add(noting("the run supervisor", closed));
+
+  const running = runner.run("/repo", "npm test", {
+    timeoutMs: 600_000,
+    maxBytes: 1024,
+  });
+  expect(killed).toEqual([]);
+
+  app.emitWillQuit();
+
+  // The list closes in reverse, so the supervisor closes before the runner;
+  // the command's tree is killed either way, because the runner owns it.
+  expect(closed).toEqual(["the run supervisor"]);
+  expect(killed).toEqual([4242]);
+  await expect(running).resolves.toEqual({ ok: false, failure: "aborted" });
+  expect(errors).toEqual([]);
+  // A second quit kills nothing again: the command already answered.
+  app.emitWillQuit();
+  expect(killed).toEqual([4242]);
 });
 
 /** `source` without its block and line comments. */
