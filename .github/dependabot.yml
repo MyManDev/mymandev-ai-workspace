@@ -31,6 +31,14 @@ updates:
       - dependency-name: typescript
         versions:
           - ">= 6.1.0"
+      # @electric-sql/pglite embeds the PostgreSQL that the tests run against,
+      # and 0.6 moved it to PostgreSQL 19 while the database workflow runs 18.
+      # A test engine of another major version than the server's is the drift
+      # that the version guard of packages/database refuses. Remove this rule
+      # when both engines move together (#409).
+      - dependency-name: "@electric-sql/pglite"
+        versions:
+          - ">= 0.6.0"
     # Minor and patch updates that belong together arrive in one pull request.
     # Major updates arrive one per pull request, except in the react and vite
     # groups, whose packages work only at matching versions (ADR 0016).
