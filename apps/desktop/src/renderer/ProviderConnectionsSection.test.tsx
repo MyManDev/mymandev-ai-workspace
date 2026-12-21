@@ -388,6 +388,7 @@ test("the question names the connection as text, puts Cancel first, and confirms
       question={{
         id: ID_1,
         label: MARKUP_LABEL,
+        kind: "claude",
         kindName: "Claude",
         needsModel: true,
         action: "remove",
@@ -500,6 +501,7 @@ test("the key form is one password field, never prefilled, under its connection,
     keyFor: {
       id: ID_1,
       label: MARKUP_LABEL,
+      kind: "claude",
       kindName: "Claude",
       needsModel: true,
     },
@@ -612,6 +614,7 @@ test("a ready connection offers to replace and remove its key, and the key quest
       question={{
         id: ID_1,
         label: "Work",
+        kind: "claude",
         kindName: "Claude",
         needsModel: true,
         action: "removeKey",
@@ -626,9 +629,12 @@ test("a ready connection offers to replace and remove its key, and the key quest
   expect(question).not.toContain(REMOVE_QUESTION_MESSAGES.title);
 });
 
-// ---- The model of a Claude connection (#30) ------------------------------
+// ---- The model of a connection, of its own kind (#30, #31) ---------------
 
-/** One Claude connection with a stored key, with a model or without one. */
+/**
+ * One Claude connection with a stored key, with a model or without one,
+ * beside a Codex connection with a key and a model of its own kind.
+ */
 function claudeWithKey(
   status: "ready" | "model_missing",
   model: "claude-opus-5-5" | null,
@@ -644,7 +650,7 @@ function claudeWithKey(
         label: "Home",
         createdAt: AT,
         status: "ready",
-        model: null,
+        model: "gpt-6.3-astra",
       },
     ],
   });
@@ -653,7 +659,16 @@ function claudeWithKey(
 const CLAUDE_TARGET = Object.freeze({
   id: ID_1,
   label: "Work",
+  kind: "claude" as const,
   kindName: "Claude",
+  needsModel: true,
+});
+
+const CODEX_TARGET = Object.freeze({
+  id: ID_2,
+  label: "Home",
+  kind: "codex" as const,
+  kindName: "Codex",
   needsModel: true,
 });
 
@@ -729,24 +744,44 @@ test("the key form of a Claude connection asks for a model first: a required, la
     new RegExp(`<select id="${PROVIDER_MODEL_INPUT_ID}"[^>]*disabled=""`, "u"),
   );
 
-  // A Codex connection's key form has no model.
+  // A Codex connection's key form offers exactly its own four models, in
+  // order, and no Claude one (#31).
   const codex = renderToString(
     content(
       known(),
-      {
-        ...IDLE_PROVIDER_CONNECTION_ACTIONS,
-        keyFor: {
-          id: ID_2,
-          label: "Home",
-          kindName: "Codex",
-          needsModel: false,
-        },
-      },
+      { ...IDLE_PROVIDER_CONNECTION_ACTIONS, keyFor: CODEX_TARGET },
       handlers,
     ),
   );
   expect(codex).toContain('type="password"');
-  expect(codex).not.toContain(PROVIDER_MODEL_INPUT_ID);
+  expect(codex).toContain(PROVIDER_MODEL_INPUT_ID);
+  expect(codex).toContain(
+    '<option value="" selected="">Choose a model</option><option value="gpt-6.3-astra">GPT-6.3 Astra</option><option value="gpt-6.2-sol">GPT-6.2 Sol</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6-luna">GPT-6 Luna</option>',
+  );
+  for (const model of [
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]) {
+    expect(codex, model).not.toContain(`value="${model}"`);
+  }
+  // And the Claude form offers no Codex model.
+  const claude = renderToString(
+    content(
+      known(),
+      { ...IDLE_PROVIDER_CONNECTION_ACTIONS, keyFor: CLAUDE_TARGET },
+      handlers,
+    ),
+  );
+  for (const model of [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ]) {
+    expect(claude, model).not.toContain(`value="${model}"`);
+  }
 });
 
 test("a Claude connection shows its model, and offers to change it without the key, or to choose one when its key has none", () => {
@@ -760,9 +795,13 @@ test("a Claude connection shows its model, and offers to change it without the k
   expect(ready).toContain(
     'aria-describedby="provider-connection-label-0">Change the model</button>',
   );
-  // The Codex connection shows no model and offers none.
-  expect(ready.match(/<dt>Model<\/dt>/gu)).toHaveLength(1);
-  expect(ready.match(/the model<\/button>/gu)).toHaveLength(1);
+  // The Codex connection shows the model of its own kind, and offers to
+  // change it the same way (#31).
+  expect(ready).toContain(
+    '<dt>Model</dt><dd translate="no">GPT-6.3 Astra</dd>',
+  );
+  expect(ready.match(/<dt>Model<\/dt>/gu)).toHaveLength(2);
+  expect(ready.match(/the model<\/button>/gu)).toHaveLength(2);
 
   const missing = renderToString(
     content(claudeWithKey("model_missing", null), undefined, handlers),
@@ -813,8 +852,14 @@ test("the model form holds the select only, with no key field, and submits, canc
     '<option value="claude-opus-5-5" selected="">Claude Opus 5.5</option>',
   );
   expect(html).toContain(">Store the model</button>");
-  // Its "Change the model" button gives way to the form.
-  expect(html).not.toContain(">Change the model</button>");
+  // Its "Change the model" button gives way to the form; the other
+  // connection, of the other kind, keeps its own.
+  expect(html).not.toContain(
+    'aria-describedby="provider-connection-label-0">Change the model</button>',
+  );
+  expect(html).toContain(
+    'aria-describedby="provider-connection-label-1">Change the model</button>',
+  );
 
   const elements = elementsOf(content(view, open, handlers));
   elements

@@ -74,11 +74,13 @@ export const MAX_MODEL_ID_LENGTH = 64;
 
 /**
  * The shape of a model ID in a payload that this code reads: lowercase
- * letters, digits, dots, and hyphens, as the Claude API's model IDs are.
- * Reading checks this shape only, so that a model that a later version
- * offers, or that this version no longer offers, keeps the key readable;
- * whether it is one of the closed list is checked where it is used
- * (models.ts). The store writes only a model of the closed list.
+ * letters, digits, dots, and hyphens, which the model IDs of every
+ * provider kind have, Claude's and Codex's alike. Reading checks this
+ * shape only, so that a model that a later version offers, or that this
+ * version no longer offers, keeps the key readable; whether it is one of
+ * a kind's closed list, and whether it is of the connection's own kind,
+ * is checked where it is used (models.ts, and the provider connection
+ * service). The store writes only a model of a closed list.
  */
 const MODEL_ID_SHAPE = /^[a-z0-9][a-z0-9.-]*$/u;
 

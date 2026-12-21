@@ -15,13 +15,16 @@
 //   bound to this device's ID and the connection's ID. `saveKey` takes it
 //   from the renderer once and stores it; `removeKey` deletes it. No state,
 //   result, or log holds a key, and nothing here sends one anywhere.
-// - The model (#30, the Project Manager's decision of 2026-11-26). A Claude
-//   connection's key is stored with the model that the person chose, one
-//   of the closed list of provider-keys/models.ts, in the same encrypted
-//   payload; `saveKey` refuses a Claude key without one, and a key of
-//   another kind with one (`invalid_model`). `setModel` changes the model of
-//   a stored key without the key. There is no default model. The state
-//   holds each connection's model, which is not secret.
+// - The model (#30, the Project Manager's decision of 2026-11-26; #31, of
+//   2026-12-18). The key of a connection whose kind needs a model is
+//   stored with the model that the person chose, one of the closed list of
+//   that connection's own kind (provider-keys/models.ts), in the same
+//   encrypted payload; `saveKey` refuses such a key without one, a key of
+//   a kind that needs none with one, and a model of another kind
+//   (`invalid_model`). `setModel` changes the model of a stored key
+//   without the key, to a model of that connection's own kind. There is no
+//   default model. The state holds each connection's model, which is not
+//   secret.
 // - Key actions. One at a time, and none while a registration or a removal
 //   runs, including the removal's deletion of the key file: such a key
 //   action is refused as `busy` and never reaches the store. A key action
@@ -39,14 +42,14 @@
 //   offline or the last list read failed; otherwise `ready` when the key
 //   file of the connection exists and decrypts for this device and this
 //   connection, `credential_missing` when there is none or it is damaged or
-//   bound elsewhere, `model_missing` for a Claude connection whose key
-//   decrypts without a model of the closed list (#30), and `unknown` while
-//   it was not checked yet or could not be checked. `ready` does not say
-//   that the provider accepts the key:
-//   no provider is called. Each listed connection is checked once after a
-//   list read lists it, and again after its key was stored or removed. A
-//   status check is the person acting on their own device, not a
-//   `provider.use` action, so it asks the permission enforcement point
+//   bound elsewhere, `model_missing` for a connection whose kind needs a
+//   model and whose key decrypts without a model of that kind's own closed
+//   list (#30, #31), and `unknown` while it was not checked yet or could
+//   not be checked. `ready` does not say that the provider accepts the
+//   key: no provider is called. Each listed connection is checked once
+//   after a list read lists it, and again after its key was stored or
+//   removed. A status check is the person acting on their own device, not
+//   a `provider.use` action, so it asks the permission enforcement point
 //   nothing.
 // - Removal. A connection's key file is deleted only after the server
 //   confirmed its removal (`ok`); every other answer keeps it. From that
@@ -117,9 +120,9 @@ import {
 import { isProviderKeyError } from "../provider-keys/errors.ts";
 import { isProviderKeyShape } from "../provider-keys/key-file.ts";
 import {
-  type ClaudeModel,
-  isClaudeModel,
   kindNeedsModel,
+  modelFitsKind,
+  type ProviderModel,
 } from "../provider-keys/models.ts";
 import type { ProviderKeyStore } from "../provider-keys/store.ts";
 import type { ScheduleTimer } from "../runtime.ts";
@@ -150,9 +153,9 @@ export interface ProviderConnectionFacts {
   /** What the last check of the connection's key found. */
   readonly key: ProviderKeyState;
   /**
-   * The connection needs a model (a Claude connection) and the key was
-   * stored without one of the closed list (#30). Read only for a `ready`
-   * key.
+   * The connection's kind needs a model (`kindNeedsModel`: a Claude or a
+   * Codex connection) and the key was stored without one of that kind's
+   * own closed list (#30, #31). Read only for a `ready` key.
    */
   readonly modelMissing: boolean;
 }
@@ -219,11 +222,12 @@ export interface ProviderConnectionEntry {
   readonly createdAt: string;
   readonly status: ProviderConnectionStatus;
   /**
-   * The model stored with the key of a Claude connection, when it is one of
-   * the closed list and the key decrypted at the last check; null
-   * otherwise, and always for a connection of another kind.
+   * The model stored with the connection's key, when it is one of the
+   * closed list of the connection's own kind and the key decrypted at the
+   * last check; null otherwise, a model of another kind included, and
+   * always for a kind that has no model to choose.
    */
-  readonly model: ClaudeModel | null;
+  readonly model: ProviderModel | null;
 }
 
 /** The service's state. Every value is frozen. */
@@ -315,9 +319,10 @@ export interface ProviderConnectionService {
    * and as `not_listed` after the server confirmed the connection's
    * removal. A sign-out meanwhile keeps the stored key (`ok`); another
    * device or a deleted device key deletes it again (`not_signed_in`).
-   * `model` is required for a Claude connection, one of the closed list,
-   * and must be null for a connection of another kind (`invalid_model`); it
-   * is stored with the key. Never rejects.
+   * `model` is required for a kind that has one to choose, and must be a
+   * model of that kind's own closed list; it must be null for a kind that
+   * has none. A model of another kind is refused (`invalid_model`). It is
+   * stored with the key. Never rejects.
    */
   readonly saveKey: (
     providerConnectionId: string,
@@ -325,10 +330,11 @@ export interface ProviderConnectionService {
     model: string | null,
   ) => Promise<SaveProviderKeyResult>;
   /**
-   * Changes the model stored with the key of a Claude connection of the
-   * list held now, without the key (#30). Refused as `saveKey` is, as
-   * `invalid_model` for a model outside the closed list or a connection of
-   * another kind, and as `credential_missing` when no usable key is stored.
+   * Changes the model stored with the key of a connection of the list held
+   * now, without the key (#30, #31). Refused as `saveKey` is, as
+   * `invalid_model` for a model outside the closed list of the connection's
+   * own kind (a model of another kind included) or for a kind with no model
+   * to choose, and as `credential_missing` when no usable key is stored.
    * Never rejects.
    */
   readonly setModel: (
@@ -422,11 +428,12 @@ const DEVICE_KEY_ENDED_STATES: ReadonlySet<AccountStatus["device"]> = new Set([
 
 /**
  * What the last check of a connection's key found, and the model stored
- * with it when that is one of the closed list. Never the key.
+ * with it when that is one of the closed list of the connection's own
+ * kind. Never the key.
  */
 interface KeyFacts {
   readonly state: ProviderKeyState;
-  readonly model: ClaudeModel | null;
+  readonly model: ProviderModel | null;
 }
 
 const UNCHECKED: KeyFacts = Object.freeze({ state: "unknown", model: null });
@@ -557,7 +564,16 @@ export function createProviderConnectionService(
                   ? NO_KEY
                   : (keyStates.get(item.id) ?? UNCHECKED);
               const needsModel = kindNeedsModel(item.kind);
-              const model = needsModel ? facts.model : null;
+              // Only a model of this connection's own kind is its model: a
+              // model of the other kind, or any model where the kind needs
+              // none, counts as none, so the person chooses again. The row
+              // is built from the kind the list holds now, which makes this
+              // the backstop of the key check's own gate (`checkKey`): the
+              // two are deliberately redundant, so whoever deletes one
+              // deletes the redundancy, not a duplicate.
+              const model = modelFits(item.kind, facts.model)
+                ? facts.model
+                : null;
               return Object.freeze({
                 id: item.id,
                 kind: item.kind,
@@ -767,6 +783,14 @@ export function createProviderConnectionService(
     lastKeyCheck += 1;
     const token = lastKeyCheck;
     const started = epoch;
+    // The kind of the connection whose key is read: a stored model counts
+    // only for the kind whose own list holds it. A connection's kind never
+    // changes, so the kind read now still describes it when the read
+    // answers; an unlisted connection has no kind and so no model, which
+    // errs toward `model_missing` and never toward handing out a model
+    // that was not checked: the next check, once the list holds the
+    // connection again, reads the stored model and counts it.
+    const kind = list?.find((item) => item.id === id)?.kind;
     keyChecks.set(id, token);
     void keys
       .check({ deviceId: device, providerConnectionId: id })
@@ -775,8 +799,17 @@ export function createProviderConnectionService(
           found.key === "ready"
             ? Object.freeze({
                 state: "ready",
-                // A model outside the closed list counts as none.
-                model: isClaudeModel(found.model) ? found.model : null,
+                // A model outside the list of this connection's kind
+                // counts as none, a model of the other kind included. The
+                // listing path in `buildState` checks the model again
+                // against the kind of the row it builds and is the
+                // backstop of this gate: the two are deliberately
+                // redundant, so whoever deletes one deletes the
+                // redundancy, not a duplicate.
+                model:
+                  kind !== undefined && modelFits(kind, found.model)
+                    ? found.model
+                    : null,
               })
             : NO_KEY,
         (error: unknown): KeyFacts => {
@@ -1076,15 +1109,17 @@ export function createProviderConnectionService(
   }
 
   /**
-   * Whether `model` fits a connection of `kind`: a model of the closed list
-   * for a Claude connection, null for any other kind. No model is ever
-   * picked for the person.
+   * Whether `model` fits a connection of `kind`: a model of that kind's own
+   * closed list when the kind needs one (`modelFitsKind`, which refuses a
+   * model of another kind), null when it needs none. Membership of the
+   * models of all kinds is never enough. No model is ever picked for the
+   * person.
    */
   function modelFits(
     kind: string,
     model: unknown,
-  ): model is ClaudeModel | null {
-    return kindNeedsModel(kind) ? isClaudeModel(model) : model === null;
+  ): model is ProviderModel | null {
+    return kindNeedsModel(kind) ? modelFitsKind(kind, model) : model === null;
   }
 
   async function saveKey(
@@ -1114,7 +1149,7 @@ export function createProviderConnectionService(
   async function storeKey(
     target: { readonly id: ProviderConnectionId; readonly deviceId: string },
     key: string,
-    model: ClaudeModel | null,
+    model: ProviderModel | null,
   ): Promise<SaveProviderKeyResult> {
     const generation = deviceGeneration;
     try {
@@ -1156,7 +1191,10 @@ export function createProviderConnectionService(
     if ("outcome" in target) {
       return target;
     }
-    if (!kindNeedsModel(target.kind) || !isClaudeModel(model)) {
+    // Null is no model to set, and a model of another kind is not this
+    // connection's. `modelFitsKind` answers false for a kind that has no
+    // model to choose, so this one gate covers both.
+    if (!modelFitsKind(target.kind, model)) {
       return refused("invalid_model");
     }
     keyAction = true;
@@ -1169,7 +1207,7 @@ export function createProviderConnectionService(
 
   async function storeModel(
     target: { readonly id: ProviderConnectionId; readonly deviceId: string },
-    model: ClaudeModel,
+    model: ProviderModel,
   ): Promise<SetProviderModelResult> {
     const generation = deviceGeneration;
     let result: SetProviderModelResult = OK;

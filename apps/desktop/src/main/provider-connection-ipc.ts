@@ -136,10 +136,13 @@ export interface ProviderConnectionIpc {
  * such as a credential can travel beside them; `provider-connections:remove`
  * takes one lowercase UUIDv7. `provider-connections:save-key` takes one
  * strict object of a connection ID, a key of 1 to 512 characters, and a
- * model of `CLAUDE_MODEL_VIEWS` or null, and no other key (#33, #30); the
- * key goes to the service once and is never part of a result, an event, or
- * a log. `provider-connections:set-model` takes one strict object of a
- * connection ID and a model of `CLAUDE_MODEL_VIEWS`, and no other key (#30).
+ * model of `PROVIDER_MODEL_VIEWS` or null, and no other key (#33, #30,
+ * #31); the key goes to the service once and is never part of a result, an
+ * event, or a log. `provider-connections:set-model` takes one strict object
+ * of a connection ID and a model of `PROVIDER_MODEL_VIEWS`, and no other
+ * key (#30, #31). Both channels take a model of either kind; whether the
+ * model fits the connection's kind is the service's gate, not the
+ * channel's.
  * `provider-connections:remove-key` takes one lowercase UUIDv7. The results
  * are parsed by the contract, so only fixed codes, a wait, and the
  * connections' IDs, kinds, labels, times, statuses, and models reach the
@@ -251,8 +254,9 @@ export function registerProviderConnectionIpc(
     createInvokeHandler(
       INVOKE_CHANNELS.setProviderModel,
       appUrl,
-      // The contract checked the ID and the model of the closed list; the
-      // service accepts only a Claude connection of its list with a key.
+      // The contract checked the ID and the model of either kind's closed
+      // list; the service accepts only a connection of its list with a key,
+      // and only a model of that connection's own kind (#31).
       (_event, [request]) =>
         service.setModel(request.providerConnectionId, request.model),
     ),

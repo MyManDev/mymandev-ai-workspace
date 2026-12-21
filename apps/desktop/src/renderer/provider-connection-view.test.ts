@@ -22,12 +22,16 @@ import {
   RemoveProviderConnectionResultSchema,
   SAVE_PROVIDER_KEY_REFUSALS,
   CLAUDE_MODEL_VIEWS,
+  CODEX_MODEL_VIEWS,
   SET_PROVIDER_MODEL_REFUSALS,
 } from "../shared/ipc-contract.ts";
 import {
   CLAUDE_MODELS_OFFERED,
-  claudeModelName,
+  CODEX_MODELS_OFFERED,
   describeSetProviderModel,
+  kindNeedsModel,
+  modelsOffered,
+  providerModelName,
   providerModelPrompt,
   SET_PROVIDER_MODEL_REFUSAL_MESSAGES,
   createProviderConnectionActions,
@@ -57,6 +61,7 @@ import {
   SAVE_PROVIDER_KEY_REFUSAL_MESSAGES,
   type ProviderConnectionActionsView,
   type ProviderConnectionSectionView,
+  type ProviderKindView,
 } from "./provider-connection-view.ts";
 
 // The pure parts of the AI provider section of the Account screen (#32):
@@ -111,7 +116,8 @@ test("the section's values match the protocol's", () => {
   expect(LABEL_SAFE_PATTERN.source).toBe(SAFE_TEXT_PATTERN.source);
   expect(LABEL_SAFE_PATTERN.flags).toBe(SAFE_TEXT_PATTERN.flags);
   expect(MAX_PROVIDER_KEY_LENGTH).toBe(PROVIDER_KEY_LIMITS.key);
-  // The models offered are the contract's closed list, in its order (#30).
+  // The models offered are the contract's closed lists, in their order
+  // (#30, #31): one list for each kind.
   expect(CLAUDE_MODELS_OFFERED.map((model) => model.id)).toEqual([
     ...CLAUDE_MODEL_VIEWS,
   ]);
@@ -120,6 +126,15 @@ test("the section's values match the protocol's", () => {
     "Claude Opus 5.5",
     "Claude Sonnet 5.5",
     "Claude Haiku 5.5",
+  ]);
+  expect(CODEX_MODELS_OFFERED.map((model) => model.id)).toEqual([
+    ...CODEX_MODEL_VIEWS,
+  ]);
+  expect(CODEX_MODELS_OFFERED.map((model) => model.name)).toEqual([
+    "GPT-6.3 Astra",
+    "GPT-6.2 Sol",
+    "GPT-6.1 Terra",
+    "GPT-6 Luna",
   ]);
   expect(Object.keys(SET_PROVIDER_MODEL_REFUSAL_MESSAGES).sort()).toEqual(
     [...SET_PROVIDER_MODEL_REFUSALS].sort(),
@@ -199,9 +214,10 @@ test("the section says what it knows, lists the connections with their status, a
       statusText: PROVIDER_CONNECTION_STATUS_TEXTS.credential_missing.text,
       keyAction: "enter",
       keyMayExist: false,
-      needsModel: false,
+      // A Codex connection needs a model as well now (#31).
+      needsModel: true,
       model: null,
-      modelName: null,
+      modelName: "None chosen",
       modelAction: null,
     },
   ]);
@@ -490,8 +506,9 @@ test("a removal asks first, sends the listed ID once on confirm, and a cancel se
   expect(views.at(-1)?.question).toEqual({
     id: ID_2,
     label: "Home",
+    kind: "codex",
     kindName: "Codex",
-    needsModel: false,
+    needsModel: true,
     action: "remove",
   });
   actions.cancel();
@@ -713,9 +730,19 @@ test("a key with a problem is not sent and its field is cleared; a refusal keeps
   expect(JSON.stringify(views.slice(before))).not.toContain(SENTINEL_KEY);
 
   actions.editKey(SENTINEL_KEY);
+  // A Codex connection needs a model of its own list; a Claude model is a
+  // problem like any other value it does not offer, and nothing is sent.
+  actions.editModel("claude-opus-5-5");
+  await actions.saveKey();
+  expect(views.at(-1)?.modelProblem).toBe(
+    PROVIDER_CONNECTION_MESSAGES.modelMissing,
+  );
+  expect(fake.calls).toEqual([]);
+
+  actions.editKey(SENTINEL_KEY);
+  actions.editModel("gpt-6.1-terra");
   const refused = actions.saveKey();
-  // A Codex connection sends no model.
-  expect(fake.calls).toEqual([`saveKey ${ID_2} ${SENTINEL_KEY} null`]);
+  expect(fake.calls).toEqual([`saveKey ${ID_2} ${SENTINEL_KEY} gpt-6.1-terra`]);
   fake.pending[0]?.resolve({
     outcome: "refused",
     reason: "protection_unavailable",
@@ -761,6 +788,7 @@ test("removing a key asks first and sends the listed ID once; the focus stays", 
   expect(views.at(-1)?.question).toEqual({
     id: ID_1,
     label: "Work",
+    kind: "claude",
     kindName: "Claude",
     needsModel: true,
     action: "removeKey",
@@ -830,9 +858,59 @@ test("opening the key form of another connection never carries over what was typ
   expect(fake.calls).toEqual([]);
 });
 
-// ---- The model of a Claude connection (#30) ------------------------------
+// ---- The model of a connection, of its own kind (#30, #31) ---------------
 
-test("a Claude connection shows its model, offers to change it once its key is stored, and asks for one without it; another kind has none", () => {
+test("a connection of each kind offers exactly its own four models, in order, and no model of the other kind", () => {
+  // The crux in the renderer: each kind's select is built from its own list.
+  expect(modelsOffered("claude")).toBe(CLAUDE_MODELS_OFFERED);
+  expect(modelsOffered("codex")).toBe(CODEX_MODELS_OFFERED);
+  expect(modelsOffered("claude")).toHaveLength(4);
+  expect(modelsOffered("codex")).toHaveLength(4);
+  for (const kind of ["claude", "codex"] as const) {
+    expect(kindNeedsModel(kind)).toBe(true);
+  }
+  for (const offered of CLAUDE_MODELS_OFFERED) {
+    expect(providerModelName("claude", offered.id)).toBe(offered.name);
+    expect(providerModelName("codex", offered.id), offered.id).toBeUndefined();
+    expect(
+      modelsOffered("codex").some((other) => other.id === offered.id),
+      offered.id,
+    ).toBe(false);
+  }
+  for (const offered of CODEX_MODELS_OFFERED) {
+    expect(providerModelName("codex", offered.id)).toBe(offered.name);
+    expect(providerModelName("claude", offered.id), offered.id).toBeUndefined();
+    expect(
+      modelsOffered("claude").some((other) => other.id === offered.id),
+      offered.id,
+    ).toBe(false);
+  }
+});
+
+test("no property of Object's prototype answers for a kind: it offers no model and needs none", () => {
+  // The lists are held in a `Map`, as the main process holds its own in
+  // its models module, so that a value that is not a kind finds nothing
+  // rather than a property of `Object`'s prototype. The contract's
+  // schema lets only the two kinds through, so nothing here is reachable
+  // today; the cast stands for the value that only a bug could pass.
+  for (const name of [
+    "toString",
+    "constructor",
+    "__proto__",
+    "hasOwnProperty",
+  ]) {
+    const kind = name as ProviderKindView;
+    expect(modelsOffered(kind), name).toEqual([]);
+    expect(kindNeedsModel(kind), name).toBe(false);
+    expect(providerModelName(kind, "claude-opus-5-5"), name).toBeUndefined();
+    expect(providerModelName(kind, "gpt-6.2-sol"), name).toBeUndefined();
+    expect(providerModelPrompt(kind, "claude-opus-5-5"), name).toBe(
+      PROVIDER_CONNECTION_MESSAGES.modelMissing,
+    );
+  }
+});
+
+test("a connection shows the model of its own kind, offers to change it once its key is stored, and asks for one without it", () => {
   const model = describeProviderConnections(
     known({
       connections: [
@@ -841,8 +919,20 @@ test("a Claude connection shows its model, offers to change it once its key is s
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
           status: "ready",
+          model: "gpt-6.2-sol",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000104", "New", {}),
+        // A model of the other kind is no model of this connection: the
+        // person is asked to choose one of its own.
+        item("0192f0a0-7b3c-7d4e-8f50-000000000105", "Crossed", {
+          kind: "codex",
+          status: "ready",
+          model: "claude-opus-5-5",
+        }),
+        item("0192f0a0-7b3c-7d4e-8f50-000000000106", "Crossed too", {
+          status: "ready",
+          model: "gpt-6.2-sol",
+        }),
       ],
     }),
   );
@@ -867,13 +957,16 @@ test("a Claude connection shows its model, offers to change it once its key is s
       "change",
     ],
     ["No model chosen", "replace", true, true, null, "None chosen", "choose"],
-    ["Ready", "replace", true, false, null, null, null],
+    ["Ready", "replace", true, true, "gpt-6.2-sol", "GPT-6.2 Sol", "change"],
     ["No API key", "enter", false, true, null, "None chosen", null],
+    ["Ready", "replace", true, true, null, "None chosen", "change"],
+    ["Ready", "replace", true, true, null, "None chosen", "change"],
   ]);
   expect(PROVIDER_CONNECTION_STATUS_TEXTS.model_missing.text).toContain(
     "no model is chosen",
   );
-  // A model that the renderer does not know is never shown by its ID.
+  // A model that the renderer does not know, and a model of the other kind,
+  // are never shown by their ID.
   const strange = describeProviderConnections(
     known({
       connections: [
@@ -881,22 +974,52 @@ test("a Claude connection shows its model, offers to change it once its key is s
           status: "ready",
           model: "claude-unknown" as "claude-opus-5-5",
         }),
+        item(ID_2, "Codex", {
+          kind: "codex",
+          status: "ready",
+          model: "gpt-unknown" as "gpt-6.2-sol",
+        }),
       ],
     }),
   );
-  expect(strange.rows?.[0]?.modelName).toBe("None chosen");
+  expect(strange.rows?.map((row) => row.modelName)).toEqual([
+    "None chosen",
+    "None chosen",
+  ]);
 });
 
-test("a model is checked against the closed list before it is sent, and every answer of changing it has its own sentence", () => {
-  expect(claudeModelName("claude-sonnet-5-5")).toBe("Claude Sonnet 5.5");
-  expect(claudeModelName("claude-opus-4-8")).toBeUndefined();
+test("a model is checked against its own kind's closed list before it is sent, and every answer of changing it has its own sentence", () => {
+  expect(providerModelName("claude", "claude-sonnet-5-5")).toBe(
+    "Claude Sonnet 5.5",
+  );
+  expect(providerModelName("claude", "claude-opus-4-8")).toBeUndefined();
+  expect(providerModelName("codex", "gpt-6.3-astra")).toBe("GPT-6.3 Astra");
+  expect(providerModelName("codex", "gpt-6.4-nova")).toBeUndefined();
   for (const model of CLAUDE_MODEL_VIEWS) {
-    expect(providerModelPrompt(model)).toBeUndefined();
-  }
-  for (const model of ["", "claude-opus-4-8", "Claude Opus 5.5", "x"]) {
-    expect(providerModelPrompt(model)).toBe(
+    expect(providerModelPrompt("claude", model)).toBeUndefined();
+    // A Claude model is not a Codex connection's to send.
+    expect(providerModelPrompt("codex", model), model).toBe(
       PROVIDER_CONNECTION_MESSAGES.modelMissing,
     );
+  }
+  for (const model of CODEX_MODEL_VIEWS) {
+    expect(providerModelPrompt("codex", model)).toBeUndefined();
+    expect(providerModelPrompt("claude", model), model).toBe(
+      PROVIDER_CONNECTION_MESSAGES.modelMissing,
+    );
+  }
+  for (const model of [
+    "",
+    "claude-opus-4-8",
+    "Claude Opus 5.5",
+    "x",
+    "gpt-5",
+  ]) {
+    for (const kind of ["claude", "codex"] as const) {
+      expect(providerModelPrompt(kind, model), `${kind} ${model}`).toBe(
+        PROVIDER_CONNECTION_MESSAGES.modelMissing,
+      );
+    }
   }
   expect(describeSetProviderModel({ outcome: "ok" })).toBe(
     "The model was stored on this device.",
@@ -984,7 +1107,7 @@ test("the model form changes the model of a stored key without the key, once, an
         item(ID_2, "Home", { status: "model_missing" }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
-          status: "ready",
+          status: "credential_missing",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000104", "New", {}),
       ],

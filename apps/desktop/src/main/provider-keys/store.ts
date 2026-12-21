@@ -19,12 +19,15 @@
 //   encrypted payload (key-file.ts); a reader that asks for another device
 //   or another connection is refused (`bound_elsewhere`).
 // - The model chosen for the connection (#30, the Project Manager's
-//   decision of 2026-11-26) is kept in the same encrypted payload as the
-//   key, so that it is written atomically, bound, and deleted with it.
-//   `save` and `setModel` accept only a model of the closed list of
-//   models.ts, or null (`invalid_model`); a key stored before models were
-//   chosen (payload version 1) opens with the model null. No model is ever
-//   picked for the person.
+//   decision of 2026-11-26; #31 for a Codex connection) is kept in the same
+//   encrypted payload as the key, so that it is written atomically, bound,
+//   and deleted with it. `save` and `setModel` accept only a model of a
+//   closed list of models.ts, or null (`invalid_model`); a key stored
+//   before models were chosen (payload version 1) opens with the model
+//   null. No model is ever picked for the person. The store knows no
+//   provider kind, by design: see `isStorableModel` in models.ts. Whether
+//   the model fits the connection's kind is checked by the provider
+//   connection service before it calls the store.
 // - The plaintext is never cached. `check` decrypts and drops the key,
 //   returning the model only; `read` decrypts and hands the key and the
 //   model to its caller, the adapter that starts a run, which holds the key
@@ -70,7 +73,11 @@ import {
   type ProviderKeyBinding,
   providerKeyFileName,
 } from "./key-file.ts";
-import { type ClaudeModel, isClaudeModel, isStorableModel } from "./models.ts";
+import {
+  isProviderModel,
+  isStorableModel,
+  type ProviderModel,
+} from "./models.ts";
 
 /** The folder of the key files, inside the device key's local data folder. */
 export const PROVIDER_KEY_FOLDER = "provider-keys";
@@ -128,15 +135,16 @@ export interface ProviderKeyStore {
   /**
    * Encrypts `key` and `model`, bound to the binding's device and
    * connection, and writes them atomically over the connection's key file.
-   * `model` is a model of the closed list (models.ts), or null for a
-   * connection without a model to choose. Rejects with `invalid_binding`,
+   * `model` is a model of a closed list (models.ts), or null for a
+   * connection without a model to choose; the caller has already checked
+   * that it fits the connection's kind. Rejects with `invalid_binding`,
    * `invalid_key`, `invalid_model`, `system_protection_unavailable`,
    * `folder_unavailable`, or `write_failed`; the previous file then stays.
    */
   readonly save: (
     binding: ProviderKeyBinding,
     key: string,
-    model: ClaudeModel | null,
+    model: ProviderModel | null,
   ) => Promise<void>;
   /**
    * Changes the model stored next to the connection's key without the
@@ -148,7 +156,7 @@ export interface ProviderKeyStore {
    */
   readonly setModel: (
     binding: ProviderKeyBinding,
-    model: ClaudeModel,
+    model: ProviderModel,
   ) => Promise<void>;
   /**
    * `ready` with the stored model when the connection's key file exists and
@@ -381,7 +389,7 @@ export function createProviderKeyStore(
   async function save(
     requested: ProviderKeyBinding,
     key: string,
-    model: ClaudeModel | null,
+    model: ProviderModel | null,
   ): Promise<void> {
     const binding = checkBinding(requested);
     if (!isProviderKeyShape(key)) {
@@ -397,7 +405,7 @@ export function createProviderKeyStore(
   async function write(
     binding: ProviderKeyBinding,
     key: string,
-    model: ClaudeModel | null,
+    model: ProviderModel | null,
   ): Promise<void> {
     const folder = keyFolder();
     const ciphertext = await encrypt(
@@ -412,11 +420,11 @@ export function createProviderKeyStore(
 
   async function setModel(
     requested: ProviderKeyBinding,
-    model: ClaudeModel,
+    model: ProviderModel,
   ): Promise<void> {
     const binding = checkBinding(requested);
     // Null is not a model to set: a model is chosen, never taken away.
-    if (!isClaudeModel(model)) {
+    if (!isProviderModel(model)) {
       throw new ProviderKeyError("invalid_model");
     }
     const stored = await open(binding);
@@ -570,9 +578,9 @@ export function createProviderKeyStore(
     save: (
       binding: ProviderKeyBinding,
       key: string,
-      model: ClaudeModel | null,
+      model: ProviderModel | null,
     ) => exclusive(() => save(binding, key, model)),
-    setModel: (binding: ProviderKeyBinding, model: ClaudeModel) =>
+    setModel: (binding: ProviderKeyBinding, model: ProviderModel) =>
       exclusive(() => setModel(binding, model)),
     check: (binding: ProviderKeyBinding) => exclusive(() => check(binding)),
     read: (binding: ProviderKeyBinding) => exclusive(() => read(binding)),
