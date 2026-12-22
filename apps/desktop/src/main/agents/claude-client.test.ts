@@ -15,6 +15,8 @@ import { afterEach, expect, test, vi } from "vitest";
 import {
   ANTHROPIC_API_ORIGIN,
   CLAUDE_FAILURES,
+  CLAUDE_KEY_CHECK_MAX_RETRIES,
+  CLAUDE_KEY_CHECK_TIMEOUT_MS,
   claudeFailureOf,
   createAnthropicClientFactory,
   type ClaudeFetch,
@@ -514,4 +516,216 @@ test("a client without a given fetch sends its requests with the global fetch, w
   }
   expect(inits).toHaveLength(1);
   expect(inits[0]).toMatchObject(PROVIDER_REQUEST_OPTIONS);
+});
+
+// The key check of #32 goes through this same client: `readModel` asks the
+// provider for the chosen model with the connection's key.
+
+/** A `fetch` that keeps each request's method, URL, headers, and body. */
+function methodFetch(answer: () => Response) {
+  const requests: {
+    method: string;
+    url: string;
+    headers: Headers;
+    body: unknown;
+  }[] = [];
+  const fetch: ClaudeFetch = async (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const headers = new Headers(
+      input instanceof Request ? input.headers : undefined,
+    );
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    requests.push({
+      method: init?.method ?? (input instanceof Request ? input.method : "GET"),
+      url,
+      headers,
+      body: init?.body,
+    });
+    return answer();
+  };
+  return { fetch, requests };
+}
+
+test("readModel asks the provider for one model with a GET and no body, and answers nothing of the response", async () => {
+  const { fetch, requests } = methodFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          id: "claude-sonnet-5-5",
+          type: "model",
+          display_name: "Claude Sonnet 5.5",
+          created_at: "2026-01-01T00:00:00Z",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  );
+  const client = createAnthropicClientFactory({ fetch })(API_KEY);
+  const answer = await client.readModel("claude-sonnet-5-5", {
+    signal: new AbortController().signal,
+  });
+  // Nothing of the provider's answer crosses: only that it answered.
+  expect(answer).toBeUndefined();
+  expect(requests).toHaveLength(1);
+  const [request] = requests;
+  expect(request?.method.toUpperCase()).toBe("GET");
+  expect(request?.url).toBe(
+    `${ANTHROPIC_API_ORIGIN}/v1/models/claude-sonnet-5-5`,
+  );
+  // No body, so the request costs no tokens and no spend.
+  expect(request?.body == null).toBe(true);
+  expect(request?.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
+  expect(request?.headers.get("x-api-key")).toBeNull();
+});
+
+test("readModel refuses a key once, without retrying it, and ends with the signal", async () => {
+  let calls = 0;
+  const refusing = methodFetch(() => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "authentication_error", message: "invalid x-api-key" },
+      }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+  });
+  const signal = new AbortController().signal;
+  const client = createAnthropicClientFactory({ fetch: refusing.fetch })(
+    API_KEY,
+  );
+  const refused: unknown = await client
+    .readModel("claude-sonnet-5-5", { signal })
+    .then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+  expect(CLAUDE_KEY_CHECK_MAX_RETRIES).toBe(0);
+  expect(CLAUDE_KEY_CHECK_TIMEOUT_MS).toBeGreaterThan(0);
+  expect(calls).toBe(1);
+  expect(claudeFailureOf(refused, signal)).toBe("provider_auth_failed");
+
+  const hanging: ClaudeFetch = (_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  const controller = new AbortController();
+  const waiting = createAnthropicClientFactory({ fetch: hanging })(
+    API_KEY,
+  ).readModel("claude-sonnet-5-5", { signal: controller.signal });
+  controller.abort();
+  const stopped: unknown = await waiting.then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  expect(claudeFailureOf(stopped, controller.signal)).toBe("aborted");
+});
+
+test("readModel does not retry an answer that the SDK would retry, such as a 529 or a 500", async () => {
+  for (const [status, type, failure] of [
+    [529, "overloaded_error", "provider_overloaded"],
+    [500, "api_error", "provider_unavailable"],
+  ] as const) {
+    let calls = 0;
+    const answering = methodFetch(() => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ type: "error", error: { type, message: "wait" } }),
+        {
+          status,
+          headers: {
+            "content-type": "application/json",
+            // The wait that the SDK would take before a retry is a
+            // millisecond, so that a retry, if any, shows here at once.
+            "retry-after-ms": "1",
+          },
+        },
+      );
+    });
+    const signal = new AbortController().signal;
+    const error: unknown = await createAnthropicClientFactory({
+      fetch: answering.fetch,
+    })(API_KEY)
+      .readModel("claude-sonnet-5-5", { signal })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+    // One request: the SDK's own default would have sent three.
+    expect(calls, String(status)).toBe(1);
+    expect(claudeFailureOf(error, signal)).toBe(failure);
+  }
+  // A run's request still retries the same answer.
+  let runCalls = 0;
+  const overloaded = methodFetch(() => {
+    runCalls += 1;
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "overloaded_error", message: "wait" },
+      }),
+      {
+        status: 529,
+        headers: {
+          "content-type": "application/json",
+          "retry-after-ms": "1",
+        },
+      },
+    );
+  });
+  await createAnthropicClientFactory({ fetch: overloaded.fetch })(API_KEY)
+    .create(PARAMS, { signal: new AbortController().signal })
+    .catch(() => undefined);
+  expect(runCalls).toBe(3);
+});
+
+test("readModel ends a request that does not answer after CLAUDE_KEY_CHECK_TIMEOUT_MS, as provider_timeout, far before a run's timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const hanging: ClaudeFetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        calls += 1;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    const controller = new AbortController();
+    let settled = false;
+    const waiting = createAnthropicClientFactory({ fetch: hanging })(API_KEY)
+      .readModel("claude-sonnet-5-5", { signal: controller.signal })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      )
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(CLAUDE_KEY_CHECK_TIMEOUT_MS - 1);
+    expect(calls).toBe(1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    if (!settled) {
+      // Without the check's own timeout the request would wait for a
+      // run's; end it so that the test fails on the assertion below
+      // instead of hanging.
+      controller.abort();
+    }
+    const error = await waiting;
+    expect(settled && !controller.signal.aborted).toBe(true);
+    expect(error).toBeInstanceOf(Anthropic.APIConnectionTimeoutError);
+    expect(claudeFailureOf(error, controller.signal)).toBe("provider_timeout");
+    // No retry after the timeout either.
+    expect(calls).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

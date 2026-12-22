@@ -1,8 +1,11 @@
 import { expect, test } from "vitest";
 import { EVENT_CHANNELS, INVOKE_CHANNELS } from "./ipc-channels.ts";
 import {
+  CHECK_PROVIDER_CONNECTION_REFUSALS,
+  CheckProviderConnectionResultSchema,
   EVENT_CONTRACT,
   INVOKE_CONTRACT,
+  PROVIDER_CHECK_VERDICT_VIEWS,
   PROVIDER_CONNECTION_LIMITS,
   PROVIDER_CONNECTION_LIST_PROBLEMS,
   PROVIDER_CONNECTION_STATUSES,
@@ -35,8 +38,9 @@ const ITEM = {
   kind: "claude",
   label: "Work laptop",
   createdAt: AT,
-  status: "ready",
+  status: "accepted",
   model: "claude-sonnet-5-5",
+  checkedAt: AT,
 };
 
 test("the provider connection channels have their own names and schemas", () => {
@@ -173,7 +177,9 @@ test("a list view holds the ID, kind, label, time, and status of each connection
     },
     { revision: -1, status: "ready", connections: [] },
     { revision: 1, status: "ready", connections: [{ ...ITEM, kind: "x" }] },
-    // `registered` was the status of #32, before the key of #33.
+    // `registered` was the status of #32, before the key of #33, and
+    // `ready` the status of #33, before the provider was ever asked (#32,
+    // the decision of 2026-12-22).
     {
       revision: 1,
       status: "ready",
@@ -182,7 +188,18 @@ test("a list view holds the ID, kind, label, time, and status of each connection
     {
       revision: 1,
       status: "ready",
-      connections: [{ ...ITEM, status: "check_failed" }],
+      connections: [{ ...ITEM, status: "ready" }],
+    },
+    // The time of the check is always present: a timestamp or null.
+    {
+      revision: 1,
+      status: "ready",
+      connections: [{ ...ITEM, checkedAt: undefined }],
+    },
+    {
+      revision: 1,
+      status: "ready",
+      connections: [{ ...ITEM, checkedAt: "the 24th" }],
     },
     { revision: 1, status: "ready", connections: [{ ...ITEM, label: "" }] },
     { revision: 1, status: "ready", connections: [{ ...ITEM, id: "x" }] },
@@ -423,4 +440,84 @@ test("the results of storing and removing a key, and of changing the model, are 
   // One key action at a time, and none while a write runs.
   expect(SAVE_PROVIDER_KEY_REFUSALS).toContain("busy");
   expect(REMOVE_PROVIDER_KEY_REFUSALS).toContain("busy");
+});
+
+test("checking a connection takes one lowercase UUIDv7 and no key, and answers a verdict of the closed list or a fixed refusal without a wait", () => {
+  expect(INVOKE_CHANNELS.checkProviderConnection).toBe(
+    "provider-connections:check",
+  );
+  const { args, result } =
+    INVOKE_CONTRACT[INVOKE_CHANNELS.checkProviderConnection];
+  expect(result).toBe(CheckProviderConnectionResultSchema);
+  expect(args.parse([CONNECTION])).toEqual([CONNECTION]);
+  // Nothing travels beside the ID: no key, no model, and no device.
+  for (const value of [
+    [],
+    [CONNECTION, CONNECTION],
+    [CONNECTION.toUpperCase()],
+    [{ providerConnectionId: CONNECTION }],
+    [{ providerConnectionId: CONNECTION, key: SENTINEL_KEY }],
+    [CONNECTION, SENTINEL_KEY],
+  ]) {
+    const parsed = args.safeParse(value);
+    expect(parsed.success, JSON.stringify(value)?.slice(0, 80)).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues ?? [])).not.toContain(
+      SENTINEL_KEY,
+    );
+  }
+  // A verdict of the closed list, and no field beside it.
+  for (const verdict of PROVIDER_CHECK_VERDICT_VIEWS) {
+    expect(
+      CheckProviderConnectionResultSchema.parse({
+        outcome: "ok",
+        verdict,
+        key: SENTINEL_KEY,
+      }),
+    ).toEqual({ outcome: "ok", verdict });
+  }
+  for (const value of [
+    { outcome: "ok" },
+    { outcome: "ok", verdict: "ready" },
+    { outcome: "ok", verdict: "provider_auth_failed" },
+    // A check happens on this device: its outcome is always known.
+    { outcome: "unknown" },
+  ]) {
+    expect(
+      CheckProviderConnectionResultSchema.safeParse(value).success,
+      JSON.stringify(value),
+    ).toBe(false);
+  }
+  for (const reason of CHECK_PROVIDER_CONNECTION_REFUSALS) {
+    expect(
+      CheckProviderConnectionResultSchema.parse({
+        outcome: "refused",
+        reason,
+        retryAfterMs: null,
+        key: SENTINEL_KEY,
+      }),
+    ).toEqual({ outcome: "refused", reason, retryAfterMs: null });
+    // No refusal of a check waits: nothing was sent to the server.
+    expect(
+      CheckProviderConnectionResultSchema.safeParse({
+        outcome: "refused",
+        reason,
+        retryAfterMs: 1_000,
+      }).success,
+      reason,
+    ).toBe(false);
+  }
+  // Every reason that an adapter can answer has a code here (key-check.ts).
+  for (const reason of [
+    "unsupported",
+    "credential_missing",
+    "model_missing",
+    "unreadable",
+    "not_listed",
+    "not_signed_in",
+    "invalid",
+    // One check at a time, and none while a key action runs.
+    "busy",
+  ]) {
+    expect(CHECK_PROVIDER_CONNECTION_REFUSALS).toContain(reason);
+  }
 });

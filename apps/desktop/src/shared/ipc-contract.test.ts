@@ -366,11 +366,12 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.saveProviderKey &&
       channel !== INVOKE_CHANNELS.setProviderModel &&
       channel !== INVOKE_CHANNELS.removeProviderKey &&
+      channel !== INVOKE_CHANNELS.checkProviderConnection &&
       channel !== INVOKE_CHANNELS.requestRun &&
       channel !== INVOKE_CHANNELS.takeRunRequestOutcome &&
       channel !== INVOKE_CHANNELS.createAgent,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 51);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 52);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [

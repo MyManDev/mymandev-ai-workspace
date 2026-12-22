@@ -8,10 +8,11 @@ import {
   type RegisterProviderConnectionResponse,
   RegisterProviderConnectionResponseSchema,
 } from "@mymandev/protocol";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   type AccountStatus,
   type ConnectionStatus,
+  PROVIDER_CHECK_VERDICT_VIEWS,
   PROVIDER_CONNECTION_LIMITS,
   PROVIDER_CONNECTION_STATUSES,
   PROVIDER_KIND_VIEWS,
@@ -20,6 +21,11 @@ import {
   RegisterProviderConnectionResultSchema,
   RemoveProviderConnectionResultSchema,
 } from "../../shared/ipc-contract.ts";
+import { INVOKE_CHANNELS } from "../../shared/ipc-channels.ts";
+import {
+  type ClaudeFetch,
+  createAnthropicClientFactory,
+} from "../agents/claude-client.ts";
 import {
   WORKSPACE_ACTION_FAILURES,
   type WorkspaceActionFailure,
@@ -32,6 +38,8 @@ import type {
   WorkspaceReadFailure,
   WorkspaceReadResult,
 } from "../api-reads.ts";
+import type { IpcFrame, IpcInvokeListener, StatusReceiver } from "../ipc.ts";
+import { registerProviderConnectionIpc } from "../provider-connection-ipc.ts";
 import { createClaudeCredentialLoader } from "../provider-keys/credential.ts";
 import {
   ProviderKeyError,
@@ -48,6 +56,22 @@ import {
   RATE_LIMITED_RETRY_MS,
   WORKSPACE_RETRY_BASE_MS,
 } from "../workspace/service.ts";
+import type {
+  ProviderCheckEntry,
+  ProviderCheckRead,
+  ProviderCheckStore,
+} from "./check-store.ts";
+import { createClaudeKeyCheck } from "./claude-check.ts";
+import {
+  type CheckProviderKey,
+  createProviderKeyCheckRegistry,
+  PROVIDER_CHECK_VERDICTS,
+  PROVIDER_KEY_CHECK_ABORTED,
+  PROVIDER_KEY_CHECK_REFUSALS,
+  type ProviderKeyCheckAnswer,
+  providerCheckVerdict,
+  providerKeyCheckRefused,
+} from "./key-check.ts";
 import {
   createProviderConnectionService,
   type ProviderConnectionAccount,
@@ -68,6 +92,8 @@ const OTHER_DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000014";
 const CONNECTION_1 = "0192f0a0-7b3c-7d4e-8f50-000000000101";
 const CONNECTION_2 = "0192f0a0-7b3c-7d4e-8f50-000000000102";
 const AT = "2026-11-24T09:00:00.000Z";
+/** When a check answers, from the harness's wall clock. */
+const CHECKED_AT = "2026-12-22T10:00:00.000Z";
 const LOGIN = "octocat";
 
 /** Every label of the fixtures, which no log may hold. */
@@ -173,10 +199,17 @@ class Harness {
   readonly states: ProviderConnectionsState[] = [];
   readonly service: ProviderConnectionService;
 
+  /** The wall clock that a check's time is read from. */
+  wall = new Date(CHECKED_AT);
+
   constructor(
     status: AccountStatus = accountStatus(),
     state: ConnectionStatus["state"] = "connected",
     keys?: ProviderConnectionKeys,
+    extras: {
+      readonly check?: CheckProviderKey;
+      readonly checks?: ProviderCheckStore;
+    } = {},
   ) {
     this.accountStatus = status;
     this.connectionStatus = { state, revision: 0 } as ConnectionStatus;
@@ -217,6 +250,9 @@ class Harness {
       account,
       connection: client,
       ...(keys === undefined ? {} : { keys }),
+      ...(extras.check === undefined ? {} : { check: extras.check }),
+      ...(extras.checks === undefined ? {} : { checks: extras.checks }),
+      clock: () => this.wall,
       grants: {
         ownGrantAnswered: () => {
           this.grantReads += 1;
@@ -299,51 +335,123 @@ test("the contract's provider connection values match the protocol's", () => {
     connections: MAX_ANSWER_LIST_ITEMS,
     label: LIMITS.providerConnectionLabel,
   });
-  // The closed list of statuses (#33).
+  // The closed list of statuses (#33, #32).
   expect([...PROVIDER_CONNECTION_STATUSES]).toEqual([
     "credential_missing",
     "model_missing",
-    "ready",
+    "not_checked",
+    "accepted",
+    "key_refused",
+    "billing_problem",
+    "model_refused",
+    "check_failed",
     "unknown",
+  ]);
+  // Every verdict that a check can answer has a status of its own, so that
+  // no two answers of the provider reach the person as one word.
+  expect([...PROVIDER_CHECK_VERDICTS]).toEqual([
+    "accepted",
+    "key_refused",
+    "billing_problem",
+    "model_refused",
+    "failed",
+  ]);
+  expect([...PROVIDER_CHECK_VERDICT_VIEWS]).toEqual([
+    ...PROVIDER_CHECK_VERDICTS,
   ]);
 });
 
-test("the status comes from a closed list: unknown while the list is not current, else the key's state, and model_missing for a key without its model", () => {
+test("the status comes from a closed list: the key file first, then the model, then what the provider last answered", () => {
   for (const modelMissing of [false, true]) {
-    expect(
-      providerConnectionStatus({
-        listCurrent: true,
-        key: "missing",
-        modelMissing,
-      }),
-    ).toBe("credential_missing");
-    expect(
-      providerConnectionStatus({
-        listCurrent: true,
-        key: "unknown",
-        modelMissing,
-      }),
-    ).toBe("unknown");
-    for (const key of ["ready", "missing", "unknown"] as const) {
+    for (const check of [null, ...PROVIDER_CHECK_VERDICTS]) {
+      // No key here: nothing that the provider ever said can change that.
       expect(
-        providerConnectionStatus({ listCurrent: false, key, modelMissing }),
+        providerConnectionStatus({
+          listCurrent: true,
+          key: "missing",
+          modelMissing,
+          check,
+        }),
+      ).toBe("credential_missing");
+      expect(
+        providerConnectionStatus({
+          listCurrent: true,
+          key: "unknown",
+          modelMissing,
+          check,
+        }),
       ).toBe("unknown");
+      for (const key of ["ready", "missing", "unknown"] as const) {
+        expect(
+          providerConnectionStatus({
+            listCurrent: false,
+            key,
+            modelMissing,
+            check,
+          }),
+        ).toBe("unknown");
+      }
+      // A key without its model asks for a model, whatever was checked
+      // before: the check sends the model with the key.
+      expect(
+        providerConnectionStatus({
+          listCurrent: true,
+          key: "ready",
+          modelMissing: true,
+          check,
+        }),
+      ).toBe("model_missing");
     }
   }
+  // A key with its model: what the last check that still applies said, and
+  // `not_checked` when none does.
   expect(
     providerConnectionStatus({
       listCurrent: true,
       key: "ready",
       modelMissing: false,
+      check: null,
     }),
-  ).toBe("ready");
-  expect(
-    providerConnectionStatus({
-      listCurrent: true,
-      key: "ready",
-      modelMissing: true,
-    }),
-  ).toBe("model_missing");
+  ).toBe("not_checked");
+  for (const [verdict, status] of [
+    ["accepted", "accepted"],
+    ["key_refused", "key_refused"],
+    ["billing_problem", "billing_problem"],
+    ["model_refused", "model_refused"],
+    ["failed", "check_failed"],
+  ] as const) {
+    expect(
+      providerConnectionStatus({
+        listCurrent: true,
+        key: "ready",
+        modelMissing: false,
+        check: verdict,
+      }),
+      verdict,
+    ).toBe(status);
+  }
+  // Every status of the contract is reachable, and every one but the four
+  // that no check decides comes from a verdict.
+  const reached = new Set(
+    [null, ...PROVIDER_CHECK_VERDICTS].map((check) =>
+      providerConnectionStatus({
+        listCurrent: true,
+        key: "ready",
+        modelMissing: false,
+        check,
+      }),
+    ),
+  );
+  expect([...reached].sort()).toEqual(
+    [...PROVIDER_CONNECTION_STATUSES]
+      .filter(
+        (status) =>
+          status !== "credential_missing" &&
+          status !== "model_missing" &&
+          status !== "unknown",
+      )
+      .sort(),
+  );
 });
 
 test("a signed-in device reads its list at once, and each connection holds its ID, kind, label, time, and status only", async () => {
@@ -367,6 +475,7 @@ test("a signed-in device reads its list at once, and each connection holds its I
         createdAt: AT,
         status: "credential_missing",
         model: null,
+        checkedAt: null,
       },
       {
         id: CONNECTION_2,
@@ -375,6 +484,7 @@ test("a signed-in device reads its list at once, and each connection holds its I
         createdAt: AT,
         status: "credential_missing",
         model: null,
+        checkedAt: null,
       },
     ],
   });
@@ -479,6 +589,7 @@ test("a failed read keeps what was read, each connection unknown, and retries wi
         createdAt: AT,
         status: "unknown",
         model: null,
+        checkedAt: null,
       },
     ],
   });
@@ -1094,7 +1205,7 @@ test("the key state after a failed check: corrupt and bound elsewhere are missin
   expect(providerKeyStateAfterFailure(new Error("other"))).toBe("unknown");
 });
 
-test("each listed connection is unknown until its key is checked, then credential_missing or ready; offline every one is unknown", async () => {
+test("each listed connection is unknown until its key is checked, then credential_missing or not_checked; offline every one is unknown", async () => {
   const keys = new FakeKeys();
   keys.files.set(CONNECTION_2, {
     deviceId: DEVICE_ID,
@@ -1112,14 +1223,14 @@ test("each listed connection is unknown until its key is checked, then credentia
   keys.held.clear();
   keys.release();
   await settle();
-  expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+  expect(statuses(harness)).toEqual(["credential_missing", "not_checked"]);
 
   // Another list read checks no key again.
   harness.setConnection("offline");
   expect(statuses(harness)).toEqual(["unknown", "unknown"]);
   harness.setConnection("connected");
   await harness.ready(TWO);
-  expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+  expect(statuses(harness)).toEqual(["credential_missing", "not_checked"]);
   expect(keys.calls).toHaveLength(2);
   expect(exposed(harness)).not.toContain(SENTINEL_KEY);
 });
@@ -1153,7 +1264,7 @@ test("a key that cannot be checked is unknown; a damaged one or one bound to ano
   expect(statuses(third)).toEqual(["credential_missing"]);
 });
 
-test("a key is stored once, bound to this device and the connection, and the connection becomes ready; removing it makes it credential_missing", async () => {
+test("a key is stored once, bound to this device and the connection, and the connection becomes not_checked; removing it makes it credential_missing", async () => {
   const keys = new FakeKeys();
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(TWO);
@@ -1175,7 +1286,7 @@ test("a key is stored once, bound to this device and the connection, and the con
     model: MODEL,
   });
   await settle();
-  expect(statuses(harness)).toEqual(["ready", "credential_missing"]);
+  expect(statuses(harness)).toEqual(["not_checked", "credential_missing"]);
   // Nothing was sent to the server.
   expect(harness.writes).toEqual([]);
 
@@ -1300,7 +1411,7 @@ test("a store that cannot protect or write the key refuses it with a fixed reaso
   expect(exposed(harness, results)).not.toContain(SENTINEL_KEY);
 });
 
-test("a key stored while the device signs out stays bound to it (D4), and is ready once the same device signs in again", async () => {
+test("a key stored while the device signs out stays bound to it (D4), and is not_checked once the same device signs in again", async () => {
   const keys = new FakeKeys();
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(ONE);
@@ -1324,7 +1435,7 @@ test("a key stored while the device signs out stays bound to it (D4), and is rea
   harness.setAccount(accountStatus());
   await harness.ready(ONE);
   await settle();
-  expect(statuses(harness)).toEqual(["ready"]);
+  expect(statuses(harness)).toEqual(["not_checked"]);
   expect(exposed(harness)).not.toContain(SENTINEL_KEY);
 });
 
@@ -1749,7 +1860,7 @@ function models(harness: Harness): (string | null)[] {
   return harness.service.state().connections.map((entry) => entry.model);
 }
 
-test("a connection is ready only with a model of its own kind's closed list: a key without one, or with a model of the other kind, is model_missing", async () => {
+test("a connection leaves model_missing only with a model of its own kind's closed list: a key without one, or with a model of the other kind, is model_missing", async () => {
   const keys = new FakeKeys();
   // A Claude key and a Codex key, both of the format before models.
   keys.files.set(CONNECTION_1, { deviceId: DEVICE_ID, key: SENTINEL_KEY });
@@ -1796,7 +1907,7 @@ test("a connection is ready only with a model of its own kind's closed list: a k
   const mixed = new Harness(accountStatus(), "connected", keys);
   await mixed.ready(TWO);
   await settle();
-  expect(statuses(mixed)).toEqual(["model_missing", "ready"]);
+  expect(statuses(mixed)).toEqual(["model_missing", "not_checked"]);
   expect(models(mixed)).toEqual([null, CODEX_MODEL]);
 
   // Offline, the model of the last check stays and the status is unknown.
@@ -1804,7 +1915,7 @@ test("a connection is ready only with a model of its own kind's closed list: a k
     outcome: "ok",
   });
   await settle();
-  expect(statuses(mixed)).toEqual(["ready", "ready"]);
+  expect(statuses(mixed)).toEqual(["not_checked", "not_checked"]);
   expect(models(mixed)).toEqual([MODEL, CODEX_MODEL]);
   mixed.setConnection("offline");
   expect(statuses(mixed)).toEqual(["unknown", "unknown"]);
@@ -1934,7 +2045,7 @@ test("saveKey stores a key only with a model of the connection's own kind: a mod
     ).toEqual({ outcome: "ok" });
     await settle();
     expect(models(harness)).toEqual([model, null]);
-    expect(statuses(harness)).toEqual(["ready", "credential_missing"]);
+    expect(statuses(harness)).toEqual(["not_checked", "credential_missing"]);
   }
   // Each of the Codex connection's own four models, in its order.
   for (const model of [
@@ -1948,7 +2059,7 @@ test("saveKey stores a key only with a model of the connection's own kind: a mod
     ).toEqual({ outcome: "ok" });
     await settle();
     expect(models(harness)).toEqual(["claude-haiku-5-5", model]);
-    expect(statuses(harness)).toEqual(["ready", "ready"]);
+    expect(statuses(harness)).toEqual(["not_checked", "not_checked"]);
   }
   expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([
     `save:${CONNECTION_1}:claude-fable-5-2`,
@@ -2030,7 +2141,7 @@ test("setModel changes the model of a stored key without the key, and is refused
     model: "claude-opus-5-5",
   });
   await settle();
-  expect(statuses(harness)).toEqual(["ready", "credential_missing"]);
+  expect(statuses(harness)).toEqual(["not_checked", "credential_missing"]);
   expect(models(harness)).toEqual(["claude-opus-5-5", null]);
   // Nothing was sent to the server.
   expect(harness.writes).toEqual([]);
@@ -2091,7 +2202,7 @@ test("a Codex connection offers its own four models and no Claude one: each is s
   const harness = new Harness(accountStatus(), "connected", keys);
   await harness.ready(TWO);
   await settle();
-  expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+  expect(statuses(harness)).toEqual(["credential_missing", "not_checked"]);
   expect(models(harness)).toEqual([null, "gpt-6-luna"]);
   // Its own four, from the most capable to the fastest.
   for (const model of [
@@ -2105,7 +2216,7 @@ test("a Codex connection offers its own four models and no Claude one: each is s
     });
     await settle();
     expect(models(harness)).toEqual([null, model]);
-    expect(statuses(harness)).toEqual(["credential_missing", "ready"]);
+    expect(statuses(harness)).toEqual(["credential_missing", "not_checked"]);
   }
   // No Claude model reaches the store, and the stored one stays as it was.
   for (const model of [
@@ -2148,4 +2259,995 @@ test("a model stored while another device signs in is deleted with its key file 
     retryAfterMs: null,
   });
   expect(keys.files.has(CONNECTION_1)).toBe(false);
+});
+
+// ---- The key check against the provider (#32) ------------------------------
+
+/**
+ * The key check of every kind, which answers at once or waits until a test
+ * answers it. It keeps what it was asked, so that a test can prove that the
+ * check carries the connection and its kind and no key.
+ */
+class FakeCheck {
+  readonly targets: string[] = [];
+  readonly signals: AbortSignal[] = [];
+  /** The answer of the next check, or null to hold it until `release`. */
+  answer: ProviderKeyCheckAnswer | null = providerCheckVerdict(
+    "accepted",
+    MODEL,
+  );
+  /** When set, the next check rejects with this instead of answering. */
+  error: unknown = null;
+  private readonly waiting: ((answer: ProviderKeyCheckAnswer) => void)[] = [];
+
+  readonly check: CheckProviderKey = (target, signal) => {
+    this.targets.push(`${target.kind}:${target.providerConnectionId}`);
+    this.signals.push(signal);
+    if (this.error !== null) {
+      return Promise.reject(this.error);
+    }
+    const answer = this.answer;
+    return answer === null
+      ? new Promise<ProviderKeyCheckAnswer>((resolve) => {
+          this.waiting.push(resolve);
+        })
+      : Promise.resolve(answer);
+  };
+
+  release(answer: ProviderKeyCheckAnswer): void {
+    for (const resolve of this.waiting.splice(0)) {
+      resolve(answer);
+    }
+  }
+}
+
+/** The verdict file in memory, with what was read and written. */
+class FakeCheckStore implements ProviderCheckStore {
+  entries: readonly ProviderCheckEntry[] = [];
+  readonly writes: (readonly ProviderCheckEntry[])[] = [];
+  reads = 0;
+  /** What the read answers; by default the entries it holds. */
+  reading: ProviderCheckRead | null = null;
+  readFails = false;
+  writeFails = false;
+  /** Reads and writes of these kinds wait until `release` runs. */
+  readonly held = new Set<"read" | "write">();
+  private readonly waiting: (() => void)[] = [];
+  /** The order in which reads and writes started and ended. */
+  readonly events: string[] = [];
+
+  private async gate(kind: "read" | "write"): Promise<void> {
+    if (this.held.has(kind)) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    }
+  }
+
+  /** Lets every read and write that waits go on. */
+  release(): void {
+    for (const resolve of this.waiting.splice(0)) {
+      resolve();
+    }
+  }
+
+  readonly read = async (): Promise<ProviderCheckRead> => {
+    this.reads += 1;
+    this.events.push("read");
+    await Promise.resolve();
+    await this.gate("read");
+    this.events.push("read done");
+    if (this.readFails) {
+      throw new Error("EACCES");
+    }
+    return (
+      this.reading ??
+      (this.entries.length === 0
+        ? { kind: "none" }
+        : { kind: "entries", entries: this.entries })
+    );
+  };
+
+  readonly write = async (
+    entries: readonly ProviderCheckEntry[],
+  ): Promise<void> => {
+    this.writes.push([...entries]);
+    this.events.push("write");
+    await Promise.resolve();
+    await this.gate("write");
+    if (this.writeFails) {
+      throw new Error("EACCES");
+    }
+    this.entries = [...entries];
+    this.events.push("write done");
+  };
+}
+
+/** A harness whose one Claude connection holds a key and a model. */
+function checkable(extras: {
+  readonly check?: CheckProviderKey;
+  readonly checks?: ProviderCheckStore;
+}): { harness: Harness; keys: FakeKeys } {
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  const harness = new Harness(accountStatus(), "connected", keys, extras);
+  return { harness, keys };
+}
+
+async function readyCheckable(extras: {
+  readonly check?: CheckProviderKey;
+  readonly checks?: ProviderCheckStore;
+}): Promise<{ harness: Harness; keys: FakeKeys }> {
+  const made = checkable(extras);
+  await made.harness.ready(ONE);
+  await settle();
+  expect(statuses(made.harness)).toEqual(["not_checked"]);
+  return made;
+}
+
+test("each verdict of a check becomes the connection's own status, with the time it answered", async () => {
+  const expected: Record<string, string> = {
+    accepted: "accepted",
+    key_refused: "key_refused",
+    billing_problem: "billing_problem",
+    model_refused: "model_refused",
+    // A check that could not be completed says nothing about the key: the
+    // person tries again, which is another case than never having checked.
+    failed: "check_failed",
+  };
+  for (const verdict of PROVIDER_CHECK_VERDICTS) {
+    const check = new FakeCheck();
+    check.answer = providerCheckVerdict(verdict, MODEL);
+    const { harness } = await readyCheckable({ check: check.check });
+    expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+      outcome: "ok",
+      verdict,
+    });
+    await settle();
+    // The check carried the connection and its kind, and no key.
+    expect(check.targets).toEqual([`claude:${CONNECTION_1}`]);
+    expect(statuses(harness), verdict).toEqual([expected[verdict]]);
+    expect(harness.service.state().connections[0]?.checkedAt).toBe(CHECKED_AT);
+    expect(exposed(harness)).not.toContain(SENTINEL_KEY);
+  }
+  // Every verdict has a status of its own, and every status one case.
+  expect(new Set(Object.values(expected)).size).toBe(
+    PROVIDER_CHECK_VERDICTS.length,
+  );
+});
+
+test("a check is refused for a connection this device cannot check, and sends nothing", async () => {
+  const check = new FakeCheck();
+  const keys = new FakeKeys();
+  const harness = new Harness(accountStatus(), "connected", keys, {
+    check: check.check,
+  });
+  // Before the list answered there is no connection to check.
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "not_listed",
+    retryAfterMs: null,
+  });
+  await harness.ready(ONE);
+  await settle();
+  expect(await harness.service.checkConnection("not-an-id")).toEqual({
+    outcome: "refused",
+    reason: "invalid",
+    retryAfterMs: null,
+  });
+  expect(
+    await harness.service.checkConnection(CONNECTION_1.toUpperCase()),
+  ).toEqual({ outcome: "refused", reason: "invalid", retryAfterMs: null });
+  expect(await harness.service.checkConnection(CONNECTION_2)).toEqual({
+    outcome: "refused",
+    reason: "not_listed",
+    retryAfterMs: null,
+  });
+  harness.setAccount(SIGNED_OUT);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "not_signed_in",
+    retryAfterMs: null,
+  });
+  expect(check.targets).toEqual([]);
+
+  // Each refusal of an adapter crosses as it is: the service invents none.
+  for (const reason of PROVIDER_KEY_CHECK_REFUSALS) {
+    const refusing = new FakeCheck();
+    refusing.answer = providerKeyCheckRefused(reason);
+    const { harness: own } = await readyCheckable({ check: refusing.check });
+    expect(await own.service.checkConnection(CONNECTION_1), reason).toEqual({
+      outcome: "refused",
+      reason,
+      retryAfterMs: null,
+    });
+    await settle();
+    // A refusal is no verdict: the status stays as it was.
+    expect(statuses(own), reason).toEqual(["not_checked"]);
+    expect(own.service.state().connections[0]?.checkedAt).toBeNull();
+  }
+
+  // Without an adapter at all nothing can be checked.
+  const { harness: alone } = await readyCheckable({});
+  expect(await alone.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+});
+
+test("a check that cannot complete keeps no verdict, and its error never reaches the person", async () => {
+  // An adapter that rejects: nothing is read from its error.
+  const failing = new FakeCheck();
+  failing.error = new Error(`401 invalid x-api-key ${SENTINEL_KEY}`);
+  const { harness } = await readyCheckable({ check: failing.check });
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.logs).toContain("A provider connection could not be checked.");
+  expect(exposed(harness)).not.toContain(SENTINEL_KEY);
+  expect(exposed(harness)).not.toContain("x-api-key");
+  // A key action is free again once the rejection is handled.
+  failing.error = null;
+  failing.answer = providerCheckVerdict("accepted", MODEL);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+
+  // A check that the signal ended answers nothing that is kept.
+  const aborting = new FakeCheck();
+  aborting.answer = PROVIDER_KEY_CHECK_ABORTED;
+  const { harness: ended } = await readyCheckable({ check: aborting.check });
+  expect(await ended.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  await settle();
+  expect(statuses(ended)).toEqual(["not_checked"]);
+
+  // Closing the service ends the check on its way, and its answer is dropped.
+  const held = new FakeCheck();
+  held.answer = null;
+  const { harness: closing } = await readyCheckable({ check: held.check });
+  const onItsWay = closing.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(held.signals[0]?.aborted).toBe(false);
+  closing.service.close();
+  expect(held.signals[0]?.aborted).toBe(true);
+  held.release(providerCheckVerdict("accepted", MODEL));
+  expect(await onItsWay).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+});
+
+test("one check runs at a time: a second is busy, and no key is stored or removed under one", async () => {
+  const check = new FakeCheck();
+  check.answer = null;
+  const { harness, keys } = await readyCheckable({ check: check.check });
+  const first = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(check.targets).toHaveLength(1);
+  const busy = {
+    outcome: "refused",
+    reason: "busy",
+    retryAfterMs: null,
+  };
+  // A second check, and every key action, waits until the first answered.
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual(busy);
+  expect(
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL),
+  ).toEqual(busy);
+  expect(
+    await harness.service.setModel(CONNECTION_1, "claude-opus-5-5"),
+  ).toEqual(busy);
+  expect(await harness.service.removeKey(CONNECTION_1)).toEqual(busy);
+  expect(check.targets).toHaveLength(1);
+  expect(keys.calls).toEqual([`check:${CONNECTION_1}`]);
+
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await first).toEqual({ outcome: "ok", verdict: "accepted" });
+  await settle();
+  expect(statuses(harness)).toEqual(["accepted"]);
+
+  // In quick succession the second check runs once the first answered.
+  check.answer = providerCheckVerdict("key_refused", MODEL);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "key_refused",
+  });
+  await settle();
+  expect(check.targets).toHaveLength(2);
+  expect(statuses(harness)).toEqual(["key_refused"]);
+});
+
+test("a connection that left the list while the provider answered keeps no verdict", async () => {
+  const check = new FakeCheck();
+  check.answer = null;
+  const checks = new FakeCheckStore();
+  const { harness } = await readyCheckable({ check: check.check, checks });
+  const pending = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  // The removal is confirmed while the check is on its way.
+  const removing = harness.service.remove(CONNECTION_1);
+  const write = harness.writes.shift();
+  expect(write?.name).toBe("removeProviderConnection");
+  write?.answer({ ok: true, value: null });
+  await settle();
+  expect(await removing).toEqual({ outcome: "ok" });
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await pending).toEqual({
+    outcome: "refused",
+    reason: "not_listed",
+    retryAfterMs: null,
+  });
+  await settle();
+  expect(checks.entries).toEqual([]);
+  // The row stays until the list is read again, and it holds no verdict.
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.service.state().connections[0]?.checkedAt).toBeNull();
+
+  // A list that no longer holds the connection forgets its verdict.
+  const kept = new FakeCheck();
+  const store = new FakeCheckStore();
+  const { harness: second } = await readyCheckable({
+    check: kept.check,
+    checks: store,
+  });
+  expect(await second.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(store.entries.map((entry) => entry.providerConnectionId)).toEqual([
+    CONNECTION_1,
+  ]);
+  second.setConnection("offline");
+  second.setConnection("connected");
+  await second.ready(listOf(connection(CONNECTION_2, "Personal", "codex")));
+  await settle();
+  expect(store.entries).toEqual([]);
+});
+
+test("a verdict outlasts the process: the file is read once at the start, and a check made meanwhile wins", async () => {
+  const checks = new FakeCheckStore();
+  checks.entries = [
+    {
+      providerConnectionId: CONNECTION_1,
+      model: MODEL,
+      verdict: "key_refused",
+      at: AT,
+    },
+    // A connection that this device's list no longer holds.
+    {
+      providerConnectionId: CONNECTION_2,
+      model: null,
+      verdict: "accepted",
+      at: AT,
+    },
+  ];
+  const check = new FakeCheck();
+  const { harness } = checkable({ check: check.check, checks });
+  await harness.ready(ONE);
+  await settle();
+  expect(checks.reads).toBe(1);
+  expect(statuses(harness)).toEqual(["key_refused"]);
+  expect(harness.service.state().connections[0]?.checkedAt).toBe(AT);
+  // The entry of a connection the list does not hold is forgotten.
+  expect(checks.entries.map((entry) => entry.providerConnectionId)).toEqual([
+    CONNECTION_1,
+  ]);
+
+  // A verdict belongs to the model it was the answer for.
+  expect(
+    await harness.service.setModel(CONNECTION_1, "claude-opus-5-5"),
+  ).toEqual({ outcome: "ok" });
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+
+  // A check made before the file answered wins over the file.
+  const slow = new FakeCheckStore();
+  slow.entries = [
+    {
+      providerConnectionId: CONNECTION_1,
+      model: MODEL,
+      verdict: "key_refused",
+      at: AT,
+    },
+  ];
+  slow.reading = { kind: "entries", entries: slow.entries };
+  const racing = new FakeCheck();
+  const { harness: fresh } = checkable({
+    check: racing.check,
+    checks: slow,
+  });
+  const checked = fresh.service.checkConnection(CONNECTION_1);
+  await fresh.ready(ONE);
+  await settle();
+  expect(await checked).toEqual({
+    outcome: "refused",
+    reason: "not_listed",
+    retryAfterMs: null,
+  });
+  expect(statuses(fresh)).toEqual(["key_refused"]);
+});
+
+test("a file that is not one of this format, a read that fails, and a write that fails change no verdict that is shown", async () => {
+  const corrupt = new FakeCheckStore();
+  corrupt.reading = { kind: "corrupt" };
+  const check = new FakeCheck();
+  const { harness } = await readyCheckable({
+    check: check.check,
+    checks: corrupt,
+  });
+  expect(statuses(harness)).toEqual(["not_checked"]);
+
+  const unreadable = new FakeCheckStore();
+  unreadable.readFails = true;
+  const { harness: blocked } = await readyCheckable({
+    check: check.check,
+    checks: unreadable,
+  });
+  expect(blocked.logs).toContain(
+    "The provider connection checks could not be read.",
+  );
+  expect(statuses(blocked)).toEqual(["not_checked"]);
+
+  const unwritable = new FakeCheckStore();
+  unwritable.writeFails = true;
+  const { harness: keeping } = await readyCheckable({
+    check: check.check,
+    checks: unwritable,
+  });
+  expect(await keeping.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(keeping.logs).toContain(
+    "The provider connection checks could not be kept.",
+  );
+  // The answer still reaches the person; only the file is behind.
+  expect(statuses(keeping)).toEqual(["accepted"]);
+});
+
+test("a verdict never describes another key: storing or removing one, or another device, drops it", async () => {
+  const check = new FakeCheck();
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await readyCheckable({
+    check: check.check,
+    checks,
+  });
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(statuses(harness)).toEqual(["accepted"]);
+
+  // Another key for the same connection is unchecked.
+  expect(
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(checks.entries).toEqual([]);
+
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(await harness.service.removeKey(CONNECTION_1)).toEqual({
+    outcome: "ok",
+  });
+  await settle();
+  expect(statuses(harness)).toEqual(["credential_missing"]);
+  expect(checks.entries).toEqual([]);
+  expect(keys.files.has(CONNECTION_1)).toBe(false);
+
+  // A key of this device stays checkable after a sign-out and back in: the
+  // verdict belongs to the key, which the sign-out does not delete.
+  expect(
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  await settle();
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(statuses(harness)).toEqual(["accepted"]);
+  harness.setAccount(SIGNED_OUT);
+  expect(statuses(harness)).toEqual([]);
+  harness.setAccount(accountStatus());
+  await harness.ready(ONE);
+  await settle();
+  expect(statuses(harness)).toEqual(["accepted"]);
+
+  // Another device's list is another device's: the key is not this one's.
+  harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+  await harness.ready(ONE);
+  await settle();
+  expect(statuses(harness)).toEqual(["credential_missing"]);
+  expect(exposed(harness)).not.toContain(SENTINEL_KEY);
+});
+
+test("no key, device, label, or provider text reaches a state, a record, a log, or a result of a check", async () => {
+  const check = new FakeCheck();
+  const checks = new FakeCheckStore();
+  const { harness } = await readyCheckable({ check: check.check, checks });
+  const results: unknown[] = [];
+  for (const verdict of PROVIDER_CHECK_VERDICTS) {
+    check.answer = providerCheckVerdict(verdict, MODEL);
+    results.push(await harness.service.checkConnection(CONNECTION_1));
+    await settle();
+  }
+  for (const reason of PROVIDER_KEY_CHECK_REFUSALS) {
+    check.answer = providerKeyCheckRefused(reason);
+    results.push(await harness.service.checkConnection(CONNECTION_1));
+  }
+  check.error = new Error(`403 ${SENTINEL_KEY}`);
+  results.push(await harness.service.checkConnection(CONNECTION_1));
+  await settle();
+  const text = `${exposed(harness, results)}${JSON.stringify(checks.writes)}`;
+  for (const value of [SENTINEL_KEY, DEVICE_ID, OTHER_DEVICE_ID, LOGIN]) {
+    expect(text).not.toContain(value);
+  }
+  // The label is the screen's own; no record and no log holds it, and no
+  // log names the connection it was about.
+  const written = JSON.stringify(checks.writes);
+  for (const value of [...LABELS, DEVICE_ID, SENTINEL_KEY]) {
+    expect(written).not.toContain(value);
+  }
+  for (const log of harness.logs) {
+    for (const value of [...LABELS, CONNECTION_1, SENTINEL_KEY]) {
+      expect(log).not.toContain(value);
+    }
+  }
+});
+
+test("the removal of one connection ends only that connection's check; the check of another goes on and is kept", async () => {
+  const check = new FakeCheck();
+  check.answer = null;
+  const checks = new FakeCheckStore();
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  const harness = new Harness(accountStatus(), "connected", keys, {
+    check: check.check,
+    checks,
+  });
+  await harness.ready(
+    listOf(
+      connection(CONNECTION_1, "Work laptop"),
+      connection(CONNECTION_2, "Personal"),
+    ),
+  );
+  await settle();
+  const pending = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(check.targets).toEqual([`claude:${CONNECTION_1}`]);
+
+  // Another connection is removed while the check is on its way.
+  const removing = harness.service.remove(CONNECTION_2);
+  const write = harness.writes.shift();
+  expect(write?.params).toEqual({ providerConnectionId: CONNECTION_2 });
+  write?.answer({ ok: true, value: null });
+  expect(await removing).toEqual({ outcome: "ok" });
+  await settle();
+  expect(check.signals[0]?.aborted).toBe(false);
+
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await pending).toEqual({ outcome: "ok", verdict: "accepted" });
+  await settle();
+  expect(statuses(harness)).toEqual(["accepted", "credential_missing"]);
+  expect(checks.entries.map((entry) => entry.providerConnectionId)).toEqual([
+    CONNECTION_1,
+  ]);
+
+  // The removal of the connection whose check is on its way ends it.
+  const own = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  const removingOwn = harness.service.remove(CONNECTION_1);
+  harness.writes.shift()?.answer({ ok: true, value: null });
+  expect(await removingOwn).toEqual({ outcome: "ok" });
+  expect(check.signals[1]?.aborted).toBe(true);
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await own).toEqual({
+    outcome: "refused",
+    reason: "not_listed",
+    retryAfterMs: null,
+  });
+});
+
+test("a verdict that answers after a sign-out, or after another device signed in, is neither recorded nor shown", async () => {
+  // Signed out and back in on the same device: the list holds the
+  // connection again, with the same key, when the old check answers.
+  const check = new FakeCheck();
+  check.answer = null;
+  const checks = new FakeCheckStore();
+  const { harness } = await readyCheckable({ check: check.check, checks });
+  const pending = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  harness.setAccount(SIGNED_OUT);
+  expect(check.signals[0]?.aborted).toBe(true);
+  harness.setAccount(accountStatus());
+  await harness.ready(ONE);
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  const shown = harness.states.length;
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await pending).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.service.state().connections[0]?.checkedAt).toBeNull();
+  expect(harness.states.slice(shown).map((state) => state.status)).toEqual([]);
+  expect(checks.writes).toEqual([]);
+
+  // Another device signed in, whose list holds the same connection.
+  const other = new FakeCheck();
+  other.answer = null;
+  const store = new FakeCheckStore();
+  const { harness: moved } = await readyCheckable({
+    check: other.check,
+    checks: store,
+  });
+  const onItsWay = moved.service.checkConnection(CONNECTION_1);
+  await settle();
+  moved.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+  await moved.ready(ONE);
+  await settle();
+  other.release(providerCheckVerdict("key_refused", MODEL));
+  expect(await onItsWay).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  await settle();
+  expect(store.writes).toEqual([]);
+  expect(moved.service.state().connections[0]?.checkedAt).toBeNull();
+  expect(statuses(moved)).toEqual(["credential_missing"]);
+});
+
+test("the model of a verdict is the model the adapter checked, not the one the service last read", async () => {
+  const check = new FakeCheck();
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await readyCheckable({
+    check: check.check,
+    checks,
+  });
+  expect(harness.service.state().connections[0]?.model).toBe(MODEL);
+  // The key file changed after the service read it: the adapter reads the
+  // file itself and checks the model that it holds now.
+  const checked: ClaudeModel = "claude-opus-5-5";
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: checked,
+  });
+  check.answer = providerCheckVerdict("accepted", checked);
+  const calls = keys.calls.length;
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(checks.entries).toEqual([
+    {
+      providerConnectionId: CONNECTION_1,
+      model: checked,
+      verdict: "accepted",
+      at: CHECKED_AT,
+    },
+  ]);
+  // The service read the key file again, so the row compares the verdict
+  // with the model that the file holds now, and it applies.
+  expect(keys.calls.slice(calls)).toEqual([`check:${CONNECTION_1}`]);
+  expect(harness.service.state().connections[0]?.model).toBe(checked);
+  expect(statuses(harness)).toEqual(["accepted"]);
+
+  // A model that does not fit the connection's kind is kept as none, and
+  // so applies to no model that is stored.
+  check.answer = providerCheckVerdict("accepted", CODEX_MODEL);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(checks.entries[0]?.model).toBeNull();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+});
+
+test("a refusal of the adapter that says what the key file holds reads that file again, so the status follows it", async () => {
+  const cases: [
+    "credential_missing" | "model_missing" | "unreadable",
+    (keys: FakeKeys) => void,
+    string,
+  ][] = [
+    [
+      "credential_missing",
+      (keys) => {
+        keys.files.delete(CONNECTION_1);
+      },
+      "credential_missing",
+    ],
+    [
+      "model_missing",
+      (keys) => {
+        keys.files.set(CONNECTION_1, {
+          deviceId: DEVICE_ID,
+          key: SENTINEL_KEY,
+          model: null,
+        });
+      },
+      "model_missing",
+    ],
+    [
+      "unreadable",
+      (keys) => {
+        keys.failures.check = "unreadable";
+      },
+      "unknown",
+    ],
+  ];
+  for (const [reason, change, status] of cases) {
+    const check = new FakeCheck();
+    check.answer = providerKeyCheckRefused(reason);
+    const { harness, keys } = await readyCheckable({ check: check.check });
+    // The file changed after the service read it, as the adapter found.
+    change(keys);
+    const calls = keys.calls.length;
+    expect(await harness.service.checkConnection(CONNECTION_1), reason).toEqual(
+      { outcome: "refused", reason, retryAfterMs: null },
+    );
+    await settle();
+    expect(keys.calls.slice(calls), reason).toEqual([`check:${CONNECTION_1}`]);
+    expect(statuses(harness), reason).toEqual([status]);
+  }
+
+  // Any other refusal says nothing of the file, which is not read again.
+  for (const reason of ["invalid", "not_listed", "unsupported"] as const) {
+    const check = new FakeCheck();
+    check.answer = providerKeyCheckRefused(reason);
+    const { harness, keys } = await readyCheckable({ check: check.check });
+    const calls = keys.calls.length;
+    await harness.service.checkConnection(CONNECTION_1);
+    await settle();
+    expect(keys.calls.slice(calls), reason).toEqual([]);
+  }
+});
+
+test("no write of the check file starts before its first read answered", async () => {
+  const checks = new FakeCheckStore();
+  checks.held.add("read");
+  const check = new FakeCheck();
+  const { harness } = checkable({ check: check.check, checks });
+  await harness.ready(ONE);
+  await settle();
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  // The verdict is shown at once, and waits for the read to be written.
+  expect(statuses(harness)).toEqual(["accepted"]);
+  expect(checks.events).toEqual(["read"]);
+  expect(checks.writes).toEqual([]);
+
+  checks.release();
+  await settle();
+  expect(checks.events).toEqual(["read", "read done", "write", "write done"]);
+  expect(checks.entries.map((entry) => entry.verdict)).toEqual(["accepted"]);
+
+  // A read that fails lets the writes go on as well.
+  const failing = new FakeCheckStore();
+  failing.held.add("read");
+  failing.readFails = true;
+  const { harness: second } = checkable({
+    check: check.check,
+    checks: failing,
+  });
+  await second.ready(ONE);
+  await settle();
+  await second.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(failing.writes).toEqual([]);
+  failing.release();
+  await settle();
+  expect(failing.entries.map((entry) => entry.verdict)).toEqual(["accepted"]);
+});
+
+test("a verdict recorded just before the close is still written after it", async () => {
+  const check = new FakeCheck();
+  const checks = new FakeCheckStore();
+  const { harness } = await readyCheckable({ check: check.check, checks });
+  checks.held.add("write");
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  expect(checks.writes).toHaveLength(1);
+  // A second verdict while the first write is on its way, then the quit.
+  check.answer = providerCheckVerdict("key_refused", MODEL);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "key_refused",
+  });
+  await settle();
+  harness.service.close();
+  checks.held.clear();
+  checks.release();
+  await settle();
+  await settle();
+  expect(checks.writes.map((entries) => entries[0]?.verdict)).toEqual([
+    "accepted",
+    "key_refused",
+  ]);
+  expect(checks.entries.map((entry) => entry.verdict)).toEqual(["key_refused"]);
+});
+
+test("a verdict recorded before the file's first read answered keeps the file's other verdicts, also when the service closed meanwhile", async () => {
+  const checks = new FakeCheckStore();
+  checks.entries = [
+    {
+      providerConnectionId: CONNECTION_2,
+      model: MODEL,
+      verdict: "key_refused",
+      at: AT,
+    },
+  ];
+  checks.held.add("read");
+  const check = new FakeCheck();
+  const { harness } = checkable({ check: check.check, checks });
+  await harness.ready(TWO);
+  await settle();
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  await settle();
+  harness.service.close();
+  checks.release();
+  await settle();
+  await settle();
+  // The write replaces the file, so it holds the file's verdict too.
+  expect(
+    checks.entries
+      .map((entry) => [entry.providerConnectionId, entry.verdict])
+      .sort(),
+  ).toEqual([
+    [CONNECTION_1, "accepted"],
+    [CONNECTION_2, "key_refused"],
+  ]);
+});
+
+test("end to end, a 401 whose body repeats the key reaches no state, result, log, record, or IPC answer", async () => {
+  const PROVIDER_TEXT = "invalid x-api-key";
+  let requests = 0;
+  const fetch: ClaudeFetch = async () => {
+    requests += 1;
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: {
+          type: "authentication_error",
+          message: `${PROVIDER_TEXT}: ${SENTINEL_KEY}`,
+        },
+        request_id: `req_${SENTINEL_KEY}`,
+      }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+  };
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  let harness: Harness | null = null;
+  const credentials = createClaudeCredentialLoader({
+    keys: {
+      read: (binding) => {
+        const file = keys.files.get(binding.providerConnectionId);
+        if (file === undefined || file.deviceId !== binding.deviceId) {
+          return Promise.reject(new ProviderKeyError("missing"));
+        }
+        return Promise.resolve({ key: file.key, model: file.model ?? null });
+      },
+    },
+    deviceId: () => DEVICE_ID,
+    connectionKind: (id) => harness?.service.connectionKind(id) ?? null,
+  });
+  const check = createProviderKeyCheckRegistry({
+    claude: createClaudeKeyCheck({
+      credentials,
+      client: createAnthropicClientFactory({ fetch }),
+    }),
+  });
+  const checks = new FakeCheckStore();
+  const consoleCalls: unknown[] = [];
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      consoleCalls.push(args);
+    });
+  }
+  try {
+    harness = new Harness(accountStatus(), "connected", keys, {
+      check,
+      checks,
+    });
+    await harness.ready(ONE);
+    await settle();
+
+    // The real IPC handler, called as the renderer calls it.
+    const appUrl = "http://localhost:5173/";
+    const handlers = new Map<string, IpcInvokeListener>();
+    const ipcErrors: unknown[] = [];
+    const ipc = registerProviderConnectionIpc(
+      { handle: (channel, listener) => handlers.set(channel, listener) },
+      appUrl,
+      {
+        service: harness.service,
+        scheduleTimer: () => () => undefined,
+        onError: (message, error) => ipcErrors.push([message, error]),
+      },
+    );
+    const appFrame: IpcFrame = {
+      url: appUrl,
+      parent: null,
+      detached: false,
+      isDestroyed: () => false,
+    };
+    const sender: StatusReceiver = {
+      mainFrame: appFrame,
+      isDestroyed: () => false,
+      send: () => undefined,
+      once: () => undefined,
+    };
+    const call = (channel: string, ...args: unknown[]) =>
+      handlers.get(channel)?.({ senderFrame: appFrame, sender }, ...args);
+
+    const result = await call(
+      INVOKE_CHANNELS.checkProviderConnection,
+      CONNECTION_1,
+    );
+    await settle();
+    expect(result).toEqual({ outcome: "ok", verdict: "key_refused" });
+    expect(requests).toBe(1);
+    const view = await call(INVOKE_CHANNELS.getProviderConnections);
+    expect(statuses(harness)).toEqual(["key_refused"]);
+    ipc.close();
+
+    const everything = [
+      exposed(harness, result, view),
+      JSON.stringify(checks.writes),
+      JSON.stringify(checks.entries),
+      JSON.stringify(ipcErrors),
+      JSON.stringify(consoleCalls),
+    ].join("\n");
+    for (const value of [SENTINEL_KEY, PROVIDER_TEXT, "authentication_error"]) {
+      expect(everything).not.toContain(value);
+    }
+  } finally {
+    harness?.service.close();
+    vi.restoreAllMocks();
+  }
 });

@@ -57,6 +57,7 @@ export interface ProviderConnectionHandlers {
   readonly onSaveModel: () => void;
   readonly onCancelModel: () => void;
   readonly onRemoveKey: (row: ProviderConnectionRow) => void;
+  readonly onCheck: (row: ProviderConnectionRow) => void;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }
@@ -82,8 +83,10 @@ export interface ProviderConnectionsContentProps {
  * shows its provider, its label, as text that a person entered with
  * `dir="auto"` and never translated, when it was added, and its status with
  * its sentence, which one hint above the list describes
- * (`aria-describedby`), so that nobody reads "Ready" as a provider that
- * accepted the key; its buttons are described by the label: "Enter an API
+ * (`aria-describedby`), so that nobody takes a verdict of an earlier check
+ * for what the provider says now; a status that a check decided also shows
+ * when that check answered. Its buttons are described by the label: "Check
+ * the connection" while a key and its model are stored (#32), "Enter an API
  * key" (or "Replace the API key" once one is stored), "Remove the API key"
  * while one may be stored, and "Remove". The key form opens under its
  * connection with one password field that is never prefilled (#33), and for
@@ -194,6 +197,16 @@ function ConnectionItem({
         <dd aria-describedby={PROVIDER_CONNECTION_STATUS_HINT_ID}>
           {row.statusName}. {row.statusText}
         </dd>
+        {row.checkedAt === null ? null : (
+          <>
+            <dt>{PROVIDER_CONNECTION_MESSAGES.checked}</dt>
+            <dd>
+              <time dateTime={row.checkedAt}>
+                {formatDeviceTime(row.checkedAt, format)}
+              </time>
+            </dd>
+          </>
+        )}
         {row.modelName === null ? null : (
           <>
             <dt>{PROVIDER_CONNECTION_MESSAGES.model}</dt>
@@ -203,6 +216,17 @@ function ConnectionItem({
       </dl>
       {handlers === undefined ? null : (
         <div className="account-actions">
+          {row.mayCheck ? (
+            <button
+              type="button"
+              className="panel-action"
+              aria-describedby={labelId}
+              aria-disabled={running ? "true" : undefined}
+              onClick={running ? undefined : () => handlers.onCheck(row)}
+            >
+              {PROVIDER_CONNECTION_MESSAGES.check}
+            </button>
+          ) : null}
           {keyOpen ? null : (
             <button
               type="button"
@@ -685,6 +709,9 @@ export function providerConnectionHandlers(
     },
     onCancelModel: controller.cancelModel,
     onRemoveKey: controller.askRemoveKey,
+    onCheck: (row) => {
+      void controller.check(row);
+    },
     onConfirm: () => {
       void controller.confirm().then((removed) => {
         if (removed) {

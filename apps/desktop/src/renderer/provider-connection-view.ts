@@ -1,5 +1,8 @@
 import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
 import type {
+  CheckProviderConnectionRefusal,
+  CheckProviderConnectionResult,
+  ProviderCheckVerdictView,
   ProviderConnectionItemView,
   ProviderConnectionListProblem,
   ProviderConnectionListView,
@@ -26,9 +29,15 @@ import { describeWait } from "./wait-text.ts";
 // A connection's API key (#33) is entered in a password field that is
 // never prefilled, sent to the main process once, and cleared as it is
 // sent; the main process stores it encrypted on this device. No answer of
-// the main process ever holds a key, so it is never shown again: the
-// status says only whether one is stored (`ready`) or not
-// (`credential_missing`).
+// the main process ever holds a key, so it is never shown again.
+//
+// "Check the connection" (#32, the Project Manager's decision of
+// 2026-12-22) asks the main process to send one request to the provider
+// with the connection's stored key. The person starts it; nothing checks by
+// itself. Its verdict becomes the connection's status, so a status says
+// both what this device holds and what the provider last answered, and the
+// connection's own line says when that was. The renderer never sees a key,
+// and never the provider's own words: the result is one of a closed list.
 //
 // A connection's key is entered with the model that the person chooses for
 // it (#30, the Project Manager's decision of 2026-11-26; #31 for a Codex
@@ -229,17 +238,21 @@ export const PROVIDER_CONNECTION_MESSAGES = Object.freeze({
   status: "Status",
   /**
    * Above the list, as the hint of every connection's status
-   * (`aria-describedby`): what a status says and what it does not.
-   * "Ready" is easy to read as "the provider accepts the key", which no
-   * status ever says.
+   * (`aria-describedby`): what a status says, and how old what it says
+   * can be. Only a check asks the provider, and only when the person asks
+   * for it, so a verdict is of its own moment and of no later one.
    */
   statusHint:
-    'A status says what this device knows: "Ready" means that an API key for the connection is stored here and can be read, never that the provider accepts it. Whether the provider accepts a key shows when an agent uses the connection.',
+    "A status says two things: what this device holds for the connection, and what the provider answered the last time you checked its key. Nothing checks by itself, so a status that a check decided is as old as that check, which is shown with it.",
+  /** The term before the time of the check that the status reports. */
+  checked: "Checked",
+  /** Asks the provider whether it accepts the connection's stored key. */
+  check: "Check the connection",
   enterKey: "Enter an API key",
   replaceKey: "Replace the API key",
   removeKey: "Remove the API key",
   keyLabel: "API key",
-  keyHint: `The provider's API key for this connection, up to ${String(MAX_PROVIDER_KEY_LENGTH)} characters. It is encrypted and kept on this device only, never sent to the server, and never shown again. This device does not check it with the provider.`,
+  keyHint: `The provider's API key for this connection, up to ${String(MAX_PROVIDER_KEY_LENGTH)} characters. It is encrypted and kept on this device only, never sent to the server, and never shown again. Storing it asks the provider nothing; "Check the connection" does that afterwards.`,
   saveKey: "Store the key",
   keyMissing: "Enter the key.",
   keyTooLong: `The key is longer than ${String(MAX_PROVIDER_KEY_LENGTH)} characters.`,
@@ -265,8 +278,10 @@ export const PROVIDER_KIND_NAMES: Readonly<Record<ProviderKindView, string>> =
   });
 
 /**
- * The name and the sentence of each status (#33). No status says that a
- * provider works: `ready` says only that a key is stored here and decrypts.
+ * The name and the sentence of each status (#33, #32). Each sentence says
+ * what the person does next, and no two say the same thing: `accepted` is
+ * the only one that says that the provider accepts the key, and it says it
+ * of the moment of the check that is shown beside it.
  */
 export const PROVIDER_CONNECTION_STATUS_TEXTS: Readonly<
   Record<
@@ -280,17 +295,90 @@ export const PROVIDER_CONNECTION_STATUS_TEXTS: Readonly<
   }),
   model_missing: Object.freeze({
     name: "No model chosen",
-    text: "An API key for this connection is stored on this device, but no model is chosen for it. Choose one to use the connection here.",
+    text: "An API key for this connection is stored on this device, but no model is chosen for it. Choose one, then check the connection.",
   }),
-  ready: Object.freeze({
-    name: "Ready",
-    text: "An API key for this connection is stored on this device. Whether the provider accepts it shows when an agent uses it.",
+  not_checked: Object.freeze({
+    name: "Not checked",
+    text: "An API key is stored on this device, and the provider has not been asked whether it accepts it. Check the connection to find out.",
+  }),
+  accepted: Object.freeze({
+    name: "Accepted by the provider",
+    text: "At the last check the provider accepted this key and offered this model to it. Billing is checked when an agent runs. Nothing at the provider is watched, so check again if something changed there.",
+  }),
+  key_refused: Object.freeze({
+    name: "Key refused",
+    text: "At the last check the provider refused this key, or refused to let it do this. Replace the key here, or allow it to use the provider's API.",
+  }),
+  billing_problem: Object.freeze({
+    name: "Account problem at the provider",
+    text: "The provider took this key and refused the request because of the account it belongs to: its billing, its spend limit, or a hold on it. Settle that with the provider; another key would not help.",
+  }),
+  model_refused: Object.freeze({
+    name: "Model refused",
+    text: "The provider does not offer the chosen model to this key. Choose a different model; the key itself was not refused.",
+  }),
+  check_failed: Object.freeze({
+    name: "Check did not finish",
+    text: "The last check could not be completed: the provider could not be reached, took too long, asked to wait, was overloaded, or gave an answer that does not say whether it accepts the key. It says nothing about the key. Check again.",
   }),
   unknown: Object.freeze({
     name: "Unknown",
     text: "This device is offline, the list could not be read, or the stored key could not be checked, so the connection is shown as it was last read.",
   }),
 });
+
+/**
+ * The statuses that say that a usable API key is stored on this device, so
+ * that the connection offers "Replace the API key" rather than "Enter an
+ * API key". `unknown` is not one: nothing is claimed then.
+ */
+const KEY_STORED_STATUSES: ReadonlySet<ProviderConnectionStatusView> = new Set([
+  "model_missing",
+  "not_checked",
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "check_failed",
+]);
+
+/**
+ * The statuses from which a check can be started: a key and, for a kind
+ * that needs one, a model are stored, so there is something to send.
+ * `model_missing` is not one, because the check sends the model with the
+ * key and there is none to send; the person chooses one first.
+ */
+const CHECKABLE_STATUSES: ReadonlySet<ProviderConnectionStatusView> = new Set([
+  "not_checked",
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "check_failed",
+]);
+
+/**
+ * The statuses that a check decided, so that the time of that check belongs
+ * beside them. `not_checked` is not one: there is no verdict whose age to
+ * show. The main process already keeps the time and the status together;
+ * the row drops a time that does not belong to its status as well, so that
+ * no screen can show the age of a verdict that no status reports.
+ */
+const CHECKED_STATUSES: ReadonlySet<ProviderConnectionStatusView> = new Set([
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "check_failed",
+]);
+
+/**
+ * The statuses that ask the person to choose a model rather than change
+ * one: none is chosen (`model_missing`), or the chosen one was refused
+ * (`model_refused`), where choosing the same again would change nothing.
+ */
+const CHOOSE_MODEL_STATUSES: ReadonlySet<ProviderConnectionStatusView> =
+  new Set(["model_missing", "model_refused"]);
 
 /** Why the list is `unavailable`. What was read before stays shown. */
 export const PROVIDER_CONNECTION_PROBLEM_MESSAGES: Readonly<
@@ -311,6 +399,7 @@ export const PROVIDER_CONNECTION_DONE_MESSAGES = Object.freeze({
   saveKey: "The API key was stored on this device.",
   setModel: "The model was stored on this device.",
   removeKey: "The API key was deleted from this device.",
+  check: "The connection was checked.",
 });
 
 /** The start of the sentence after an action that was refused. */
@@ -320,6 +409,7 @@ export const PROVIDER_CONNECTION_NOT_DONE_MESSAGES = Object.freeze({
   saveKey: "The API key was not stored.",
   setModel: "The model was not stored.",
   removeKey: "The API key was not deleted.",
+  check: "The connection was not checked.",
 });
 
 /** The sentence after an action whose answer did not show what happened. */
@@ -470,6 +560,55 @@ export function describeSaveProviderKey(result: SaveProviderKeyResult): string {
     : `${PROVIDER_CONNECTION_NOT_DONE_MESSAGES.saveKey} ${SAVE_PROVIDER_KEY_REFUSAL_MESSAGES[result.reason]}`;
 }
 
+/** Why a check was refused, one sentence for each refusal. */
+export const CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES: Readonly<
+  Record<CheckProviderConnectionRefusal, string>
+> = Object.freeze({
+  invalid: "The request was not valid.",
+  not_signed_in: SIGNED_OUT,
+  not_listed:
+    "The connection is no longer in the list. Wait until the list has loaded, then try again.",
+  busy: KEY_BUSY,
+  unsupported:
+    "This version cannot check a connection of this provider yet. Its agents report whether the key works when they use it.",
+  credential_missing:
+    "This device holds no usable API key for this connection. Enter the key, then check it.",
+  model_missing:
+    "No model is chosen for this connection. The check sends the model with the key, so choose one first.",
+  unreadable:
+    "This device could not read the stored key just now. Try again; if it keeps failing, enter the key again.",
+  failed: "This device could not check it. Try again.",
+});
+
+/**
+ * The sentence after a check that was made, one for each verdict: what the
+ * provider answered, and what to do about it. The connection's status says
+ * the same, so these stay short and name no provider text.
+ */
+export const PROVIDER_CHECK_VERDICT_MESSAGES: Readonly<
+  Record<ProviderCheckVerdictView, string>
+> = Object.freeze({
+  accepted:
+    "The provider accepted the key and offers it the chosen model. Billing is checked when an agent runs.",
+  key_refused:
+    "The provider refused the key. Replace it, or allow it to use the provider's API.",
+  billing_problem:
+    "The provider took the key and refused the request because of its account: its billing, its spend limit, or a hold on it.",
+  model_refused:
+    "The provider refused the chosen model for this key. Choose another model.",
+  failed:
+    "The check could not be completed, so it says nothing about the key. Try again.",
+});
+
+/** The sentence after the answer of a check. */
+export function describeCheckProviderConnection(
+  result: CheckProviderConnectionResult,
+): string {
+  return result.outcome === "ok"
+    ? `${PROVIDER_CONNECTION_DONE_MESSAGES.check} ${PROVIDER_CHECK_VERDICT_MESSAGES[result.verdict]}`
+    : `${PROVIDER_CONNECTION_NOT_DONE_MESSAGES.check} ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES[result.reason]}`;
+}
+
 /** The sentence after the answer of removing a key. */
 export function describeRemoveProviderKey(
   result: RemoveProviderKeyResult,
@@ -601,10 +740,22 @@ export interface ProviderConnectionRow {
   readonly statusName: string;
   readonly statusText: string;
   /**
-   * "Replace" once a key is stored (`ready`, `model_missing`), "Enter"
+   * "Replace" once a key is stored (`KEY_STORED_STATUSES`), "Enter"
    * otherwise.
    */
   readonly keyAction: "enter" | "replace";
+  /**
+   * Whether "Check the connection" is offered: a key, and the model it is
+   * used with, are stored, so there is something to send
+   * (`CHECKABLE_STATUSES`).
+   */
+  readonly mayCheck: boolean;
+  /**
+   * When the check whose verdict the status reports answered, or null for
+   * a status that no check decided. Nothing else is shown with it: it is
+   * the age of that verdict.
+   */
+  readonly checkedAt: string | null;
   /** Whether a key may be stored, so that "Remove the API key" is offered. */
   readonly keyMayExist: boolean;
   /** Whether the connection's kind has a model to choose with its key. */
@@ -621,8 +772,9 @@ export interface ProviderConnectionRow {
   readonly modelName: string | null;
   /**
    * The model action without the key, for a connection whose key is stored
-   * and whose kind has a model to choose: "Change the model" (`ready`),
-   * "Choose the model" (`model_missing`), or none.
+   * and whose kind has a model to choose: "Choose the model" while none is
+   * chosen or the chosen one was refused (`CHOOSE_MODEL_STATUSES`),
+   * "Change the model" otherwise, or none.
    */
   readonly modelAction: "change" | "choose" | null;
 }
@@ -640,12 +792,10 @@ function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
   const texts = PROVIDER_CONNECTION_STATUS_TEXTS[item.status];
   const needsModel = kindNeedsModel(item.kind);
   const model = modelOfKind(item.kind, item.model);
-  const keyStored = item.status === "ready" || item.status === "model_missing";
+  const keyStored = KEY_STORED_STATUSES.has(item.status);
   let modelAction: ProviderConnectionRow["modelAction"] = null;
-  if (needsModel && item.status === "ready") {
-    modelAction = "change";
-  } else if (needsModel && item.status === "model_missing") {
-    modelAction = "choose";
+  if (needsModel && keyStored) {
+    modelAction = CHOOSE_MODEL_STATUSES.has(item.status) ? "choose" : "change";
   }
   return {
     id: item.id,
@@ -657,6 +807,8 @@ function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
     statusName: texts.name,
     statusText: texts.text,
     keyAction: keyStored ? "replace" : "enter",
+    mayCheck: CHECKABLE_STATUSES.has(item.status),
+    checkedAt: CHECKED_STATUSES.has(item.status) ? item.checkedAt : null,
     keyMayExist: item.status !== "credential_missing",
     needsModel,
     model,
@@ -864,6 +1016,13 @@ export interface ProviderConnectionActions {
   /** Opens the question before removing a listed connection's API key. */
   readonly askRemoveKey: (row: ProviderConnectionRow) => void;
   /**
+   * Checks a listed connection whose key and model are stored (`mayCheck`)
+   * against its provider, and keeps the sentence of what it answered. The
+   * list changes with the state that the main process sends, never with
+   * this answer. While an action runs, nothing happens. Never rejects.
+   */
+  readonly check: (row: ProviderConnectionRow) => Promise<void>;
+  /**
    * Runs the open question: removes the connection, or its key. Resolves to
    * true when the main process removed the connection, so that the focus
    * can leave its button.
@@ -890,7 +1049,7 @@ export interface ProviderConnectionActions {
 export function createProviderConnectionActions(
   bridge: Pick<
     ProviderConnectionsBridge,
-    "register" | "remove" | "saveKey" | "setModel" | "removeKey"
+    "register" | "remove" | "saveKey" | "setModel" | "removeKey" | "check"
   >,
   onView: (view: ProviderConnectionActionsView) => void,
 ): ProviderConnectionActions {
@@ -1068,6 +1227,18 @@ export function createProviderConnectionActions(
       if (!view.running && listed(row)) {
         show({ question: questionOf(row, "removeKey") });
       }
+    },
+    check: async (row: ProviderConnectionRow) => {
+      if (view.running || !listed(row) || !row.mayCheck) {
+        return;
+      }
+      await run(
+        () => bridge.check(row.id),
+        describeCheckProviderConnection,
+        PROVIDER_CONNECTION_NOT_DONE_MESSAGES.check,
+        // The status carries what it found; nothing else follows from it.
+        () => false,
+      );
     },
     confirm: async () => {
       const question = view.question;
