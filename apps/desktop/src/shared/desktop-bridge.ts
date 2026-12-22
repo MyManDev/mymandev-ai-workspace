@@ -59,6 +59,7 @@ import type {
   RunRequestOutcome,
   RunRequestResult,
   RunRequestView,
+  RunStopResult,
   RuntimeStatus,
   ShellActivityView,
   SignOutResult,
@@ -838,6 +839,16 @@ export interface AgentBridge {
   readonly takeRunRequestOutcome: (
     projectId: string,
   ) => Promise<RunRequestOutcome | null>;
+  /**
+   * Stops a run that this device hosts and that is queued or running
+   * (#35, third part), by the run's ID, a string: the agent panel offers it
+   * for a run of an agent that the account owns, that this device hosts,
+   * and that is enabled (`grantableHere`). The main process decides from
+   * what it holds whether the run is this device's to stop, and answers
+   * `ok`, also for a second stop of the same run, or a fixed refusal. The
+   * run shows as `cancelled` once the server acknowledged the stop.
+   */
+  readonly stopRun: (runId: string) => Promise<RunStopResult>;
   /**
    * Creates an agent in the open project (#294): the project that the
    * panel shows and the agent's name, two strings. The main process sends

@@ -7,6 +7,8 @@ import type {
   AgentView,
   CreateAgentRefusal,
   CreateAgentResult,
+  RunStopRefusal,
+  RunStopResult,
 } from "../shared/ipc-contract.ts";
 import { describeWait } from "./wait-text.ts";
 
@@ -132,6 +134,10 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     // check before each request of a run that did start.
     provider_use_denied:
       "Failed before the run started because the agent may not use this AI provider connection. Grant it the use of the connection on the Permissions screen, then ask again.",
+    // The agent's owner stopped the run on the agent's device (#35, third
+    // part).
+    stopped_on_host:
+      "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
     executor_failed:
       "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
     // The run context.
@@ -244,6 +250,13 @@ export interface RunRow {
   readonly reason: RunReason | null;
   readonly createdAt: string;
   readonly finishedAt: string | null;
+  /**
+   * Whether the panel offers to stop the run on this device (#35, third
+   * part): it is queued or running, and its agent is one that the account
+   * owns, that this device hosts, and that is enabled (`grantableHere`).
+   * The main process decides the stop itself.
+   */
+  readonly stoppable: boolean;
 }
 
 /** What the panel lists, in the order of the main process. */
@@ -297,28 +310,34 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
 
 function runRows(
   runs: readonly AgentRunView[],
-  agentNames: ReadonlyMap<string, string>,
+  agents: ReadonlyMap<string, AgentView>,
 ): RunRow[] {
-  return runs.map((run) => ({
-    id: run.id,
-    agentName: agentNames.get(run.agentId) ?? AGENT_MESSAGES.unknownAgent,
-    state: run.state,
-    stateLabel: RUN_STATE_LABELS[run.state],
-    reason: describeRunReason(run),
-    createdAt: run.createdAt,
-    finishedAt: run.finishedAt,
-  }));
+  return runs.map((run) => {
+    const agent = agents.get(run.agentId);
+    return {
+      id: run.id,
+      agentName: agent?.name ?? AGENT_MESSAGES.unknownAgent,
+      state: run.state,
+      stateLabel: RUN_STATE_LABELS[run.state],
+      reason: describeRunReason(run),
+      createdAt: run.createdAt,
+      finishedAt: run.finishedAt,
+      stoppable:
+        (run.state === "queued" || run.state === "running") &&
+        agent?.grantableHere === true,
+    };
+  });
 }
 
 function listsOf(state: AgentActivityView): AgentPanelLists {
-  const agentNames = new Map(
-    state.agents.map((agent) => [agent.id, agent.name] as const),
+  const agents = new Map(
+    state.agents.map((agent) => [agent.id, agent] as const),
   );
   return {
     agents: state.agents,
-    unfinishedRuns: runRows(state.unfinishedRuns, agentNames),
+    unfinishedRuns: runRows(state.unfinishedRuns, agents),
     moreUnfinishedRuns: state.moreUnfinishedRuns,
-    finishedRuns: runRows(state.finishedRuns, agentNames),
+    finishedRuns: runRows(state.finishedRuns, agents),
   };
 }
 
@@ -420,6 +439,150 @@ export function formatAgentTime(
 ): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);
+}
+
+// Stopping a run on this device (#35, third part).
+
+/** The fixed texts of stopping a run on this device. */
+export const RUN_STOP_MESSAGES = Object.freeze({
+  stop: "Stop run",
+  stopping: "Stopping the run.",
+  done: "The run is being stopped. It shows as cancelled once the server confirms it.",
+  notDone: "The run could not be stopped.",
+  /** After a call that failed on its way; nothing was stopped. */
+  notSent: "The run could not be stopped. It was not sent. Try again.",
+});
+
+/** Why a stop was refused, after "The run could not be stopped." */
+export const RUN_STOP_REFUSAL_MESSAGES: Readonly<
+  Record<RunStopRefusal, string>
+> = Object.freeze({
+  unavailable:
+    "This device is not connected or not signed in, or the agents are still loading. Try again once the runs show.",
+  not_found: "It is no longer in progress.",
+  not_hosted_here:
+    "This device does not run this agent's runs, so it cannot stop them.",
+  not_active:
+    "It is not queued or running on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
+  ending: "It is already ending on this device.",
+});
+
+/** The sentence after a result of a stop. */
+export function describeRunStopResult(result: RunStopResult): string {
+  return result.outcome === "ok"
+    ? RUN_STOP_MESSAGES.done
+    : `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES[result.reason]}`;
+}
+
+/**
+ * The stops of one project's runs: the runs whose stop waits for its
+ * answer, and the sentence while one waits or after the last answer.
+ */
+export interface RunStopView {
+  readonly projectId: string;
+  readonly pending: ReadonlySet<string>;
+  readonly sentence: string;
+}
+
+export function idleRunStop(projectId: string): RunStopView {
+  return { projectId, pending: new Set(), sentence: "" };
+}
+
+/** A change of the stops of one project, applied to the view as it is then. */
+export type RunStopChange = (current: RunStopView) => RunStopView;
+
+/**
+ * Starts the stop of `runId` in `view`, unless one of it waits, in which
+ * case nothing is sent and both are null. Otherwise the call is made once,
+ * and never again on its own: `begin` marks the run pending with the
+ * sentence that says so, and `answer` settles with the change after the
+ * answer, which takes the run off the pending ones and shows the answer's
+ * sentence. Each applies to the view as it is then, and changes nothing in
+ * a view of another project.
+ */
+export function startRunStop(
+  agents: Pick<AgentBridge, "stopRun">,
+  view: RunStopView,
+  runId: string,
+): {
+  readonly begin: RunStopChange | null;
+  readonly answer: Promise<RunStopChange> | null;
+} {
+  if (view.pending.has(runId)) {
+    return { begin: null, answer: null };
+  }
+  const { projectId } = view;
+  const change =
+    (pendingAfter: boolean, sentence: string): RunStopChange =>
+    (current) => {
+      if (current.projectId !== projectId) {
+        return current;
+      }
+      const pending = new Set(current.pending);
+      if (pendingAfter) {
+        pending.add(runId);
+      } else {
+        pending.delete(runId);
+      }
+      return { ...current, pending, sentence };
+    };
+  const answer = agents.stopRun(runId).then(
+    (result) => change(false, describeRunStopResult(result)),
+    () => change(false, RUN_STOP_MESSAGES.notSent),
+  );
+  return { begin: change(true, RUN_STOP_MESSAGES.stopping), answer };
+}
+
+/**
+ * The stops of the projects that the panel showed, by project ID, so that
+ * one project's pending stops and sentence never show on another project.
+ */
+export type RunStops = ReadonlyMap<string, RunStopView>;
+
+export const NO_RUN_STOPS: RunStops = new Map();
+
+/** The stops of `projectId`, or none. */
+export function runStopOf(stops: RunStops, projectId: string): RunStopView {
+  return stops.get(projectId) ?? idleRunStop(projectId);
+}
+
+function withRunStop(stops: RunStops, view: RunStopView): RunStops {
+  return new Map(stops).set(view.projectId, view);
+}
+
+/** What the stop of the panel's runs shows, and what it does. */
+export interface RunStopControls {
+  readonly view: RunStopView;
+  readonly onStop: (runId: string) => void;
+}
+
+/**
+ * The stop controls of `projectId` over the stops of every project, which
+ * `update` changes (React's state setter in `AgentPanel`). An answer
+ * changes the stops of the project that it was sent for, also while
+ * another project is shown.
+ */
+export function runStopControls(
+  agents: Pick<AgentBridge, "stopRun">,
+  projectId: string,
+  stops: RunStops,
+  update: (change: (current: RunStops) => RunStops) => void,
+): RunStopControls {
+  const view = runStopOf(stops, projectId);
+  return {
+    view,
+    onStop: (runId: string) => {
+      const { begin, answer } = startRunStop(agents, view, runId);
+      const apply = (change: RunStopChange) =>
+        update((current) =>
+          withRunStop(current, change(runStopOf(current, projectId))),
+        );
+      if (begin !== null) {
+        apply(begin);
+      }
+      void answer?.then(apply);
+    },
+  };
 }
 
 // Creating an agent from the panel (#294).

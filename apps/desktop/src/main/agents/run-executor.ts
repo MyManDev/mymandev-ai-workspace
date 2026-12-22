@@ -87,7 +87,8 @@ export interface RunExecution {
    * Aborted when the run must stop at once: a grant that the run relies on
    * stopped being active, the device signed out or changed, the connection
    * was lost, the server finished the run (for example a cancellation), the
-   * server refused one of the run's transitions, or the app quits (#55,
+   * server refused one of the run's transitions, the agent's owner stopped
+   * the run on this device (#35, third part), or the app quits (#55,
    * decision of 2026-11-19). See `RunExecutor`.
    */
   readonly signal: AbortSignal;

@@ -91,6 +91,7 @@ import type {
   RunRequestResult,
   RunRequestView,
   ShellActivityView,
+  RunStopResult,
   RuntimeStatus,
   SignOutResult,
   StartSignInOptions,
@@ -245,7 +246,7 @@ function subscribeRevisions<T extends { readonly revision: number }>(
  * the ID of `providerConnections.removeKey`, a string, the ID of
  * `providerConnections.check`, a string, the four IDs of
  * `agents.requestRun`, each a string, and its repository ID, a string or
- * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings, and the handle of `shell.stopCommand`, a string.
+ * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, the run ID of `agents.stopRun`, a string, the project ID and the name of `agents.createAgent`, two strings, and the handle of `shell.stopCommand`, a string.
  * `account.startSignIn` passes on a fixed option of its own when the
  * renderer asks for another browser, and `workspaces.select` and
  * `workspaces.openProject` when it asks to discard the chat messages that
@@ -861,8 +862,9 @@ export function createDesktopBridge(
   });
 
   // Only a new object with the four IDs of a run request goes on, each a
-  // string, a project ID string for a kept outcome, and a project ID and a
-  // name string for a new agent; the main process checks each value.
+  // string, a project ID string for a kept outcome, a run ID string for a
+  // stop, and a project ID and a name string for a new agent; the main
+  // process checks each value.
   // Another value is refused here without naming it.
   const agents: AgentBridge = Object.freeze({
     getState: () =>
@@ -902,6 +904,10 @@ export function createDesktopBridge(
         : Promise.reject(
             new TypeError("takeRunRequestOutcome needs a project ID string."),
           ),
+    stopRun: (runId: string) =>
+      typeof runId === "string"
+        ? (ipc.invoke(INVOKE_CHANNELS.stopRun, runId) as Promise<RunStopResult>)
+        : Promise.reject(new TypeError("stopRun needs a run ID string.")),
     createAgent: (projectId: string, name: string) =>
       typeof projectId === "string" && typeof name === "string"
         ? (ipc.invoke(

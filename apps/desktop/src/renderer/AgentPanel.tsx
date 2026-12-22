@@ -12,9 +12,13 @@ import {
   formatAgentTime,
   initialAgentPanelView,
   NO_AGENT_CREATE_FORMS,
+  NO_RUN_STOPS,
+  RUN_STOP_MESSAGES,
+  runStopControls,
   type AgentCreateControls,
   type AgentPanelView,
   type RunRow,
+  type RunStopControls,
 } from "./agent-view.ts";
 import {
   announceRunningCommands,
@@ -35,9 +39,10 @@ import {
 
 /**
  * The agents of the side panel: the open project's agents with their
- * owners, its runs in progress, and its recently finished runs, and a form
- * that creates an agent on this device (#294). The main process keeps them
- * current with the run events of the workspace.
+ * owners, its runs in progress, and its recently finished runs, a form
+ * that creates an agent on this device (#294), and a stop for each run in
+ * progress that this device hosts (#35, third part). The main process
+ * keeps them current with the run events of the workspace.
  */
 export function AgentPanel({
   agents,
@@ -52,12 +57,18 @@ export function AgentPanel({
 }) {
   const view = useAgentPanel(agents);
   const create = useAgentCreate(agents, projectId, onOpenPermissions);
+  const stop = useRunStop(agents, projectId);
   return (
-    <AgentPanelContent view={view} projectId={projectId} create={create} />
+    <AgentPanelContent
+      view={view}
+      projectId={projectId}
+      create={create}
+      stop={stop}
+    />
   );
 }
 
-export type { AgentCreateControls };
+export type { AgentCreateControls, RunStopControls };
 
 export interface AgentPanelContentProps {
   readonly view: AgentPanelView;
@@ -73,6 +84,11 @@ export interface AgentPanelContentProps {
    * with the agent list of the project that the shell shows.
    */
   readonly create?: AgentCreateControls | undefined;
+  /**
+   * The stop of the runs in progress that this device hosts; none without
+   * the bridge. Its status paragraph follows the runs in progress.
+   */
+  readonly stop?: RunStopControls | undefined;
 }
 
 /**
@@ -81,12 +97,19 @@ export interface AgentPanelContentProps {
  * announces a new text. Names and reasons are text that people and agents
  * entered, so each one takes its direction from its own content
  * (`dir="auto"`). A run's state is text; its dot only repeats it in color.
+ * A run in progress that this device hosts has a "Stop run" button, named
+ * by its text and described by the run's agent and state; while its stop
+ * waits for the answer, it stays focusable and does nothing
+ * (`aria-disabled`). The answer goes to the stop's status paragraph, which
+ * is always rendered with the bridge, so that a screen reader announces a
+ * new text.
  */
 export function AgentPanelContent({
   view,
   projectId,
   timeFormat,
   create,
+  stop,
 }: AgentPanelContentProps) {
   const { status, lists } = describeAgentPanel(view, projectId);
   const format = timeFormat ?? agentTimeFormat();
@@ -115,7 +138,13 @@ export function AgentPanelContent({
             labelledBy="unfinished-runs-heading"
             empty={AGENT_MESSAGES.noUnfinishedRuns}
             format={format}
+            stop={stop}
           />
+          {stop === undefined ? null : (
+            <p className="agent-note" id="run-stop-status" role="status">
+              {stop.view.sentence}
+            </p>
+          )}
           {lists.moreUnfinishedRuns === 0 ? null : (
             <p className="agent-note">
               {describeMoreUnfinishedRuns(lists.moreUnfinishedRuns)}
@@ -412,20 +441,29 @@ function RunList({
   labelledBy,
   empty,
   format,
+  stop,
 }: {
   readonly runs: readonly RunRow[];
   readonly labelledBy: string;
   /** The text without runs. */
   readonly empty: string;
   readonly format: Intl.DateTimeFormat;
+  /** The stop of the runs that this device hosts; none for finished runs. */
+  readonly stop?: RunStopControls | undefined;
 }) {
   if (runs.length === 0) {
     return <p>{empty}</p>;
   }
   return (
     <ul className="agent-run-list" aria-labelledby={labelledBy}>
-      {runs.map((run) => (
-        <RunItem key={run.id} run={run} format={format} />
+      {runs.map((run, index) => (
+        <RunItem
+          key={run.id}
+          run={run}
+          index={index}
+          format={format}
+          stop={stop}
+        />
       ))}
     </ul>
   );
@@ -433,18 +471,33 @@ function RunList({
 
 function RunItem({
   run,
+  index,
   format,
+  stop,
 }: {
   readonly run: RunRow;
+  /** The run's place in its list, for the ids of its stop button. */
+  readonly index: number;
   readonly format: Intl.DateTimeFormat;
+  readonly stop?: RunStopControls | undefined;
 }) {
   const { reason } = run;
+  const stoppable = stop !== undefined && run.stoppable;
+  // The ids that describe the run's stop button, its agent and its state,
+  // by its place in the list, so that no run ID is in the page.
+  const agentId = `run-stop-${String(index)}-agent`;
+  const stateId = `run-stop-${String(index)}-state`;
+  const pending = stop?.view.pending.has(run.id) === true;
   return (
     <li className="agent-run" data-state={run.state}>
-      <p className="agent-run-agent" dir="auto">
+      <p
+        className="agent-run-agent"
+        dir="auto"
+        id={stoppable ? agentId : undefined}
+      >
         {run.agentName}
       </p>
-      <p className="agent-run-state">
+      <p className="agent-run-state" id={stoppable ? stateId : undefined}>
         <span className="agent-run-dot" aria-hidden="true" />
         {run.stateLabel}
       </p>
@@ -469,6 +522,23 @@ function RunItem({
           Finished <Time timestamp={run.finishedAt} format={format} />
         </p>
       )}
+      {stoppable ? (
+        <div className="account-actions">
+          <button
+            type="button"
+            className="panel-action"
+            aria-describedby={`${agentId} ${stateId}`}
+            aria-disabled={pending ? "true" : undefined}
+            onClick={() => {
+              if (!pending) {
+                stop.onStop(run.id);
+              }
+            }}
+          >
+            {RUN_STOP_MESSAGES.stop}
+          </button>
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -551,6 +621,21 @@ function useRunningCommands(bridge: ShellBridge | undefined): {
         : runningCommandsControls(bridge, followed.view, stopping, setStopping),
     announcement: followed.announcement,
   };
+}
+
+/**
+ * The stop of the runs of `projectId`, or undefined without the bridge.
+ * Each project keeps its own pending stops and sentence while the panel is
+ * shown (`runStopControls`).
+ */
+function useRunStop(
+  bridge: AgentBridge | undefined,
+  projectId: string,
+): RunStopControls | undefined {
+  const [stops, setStops] = useState(NO_RUN_STOPS);
+  return bridge === undefined
+    ? undefined
+    : runStopControls(bridge, projectId, stops, setStops);
 }
 
 /** Follows the agent activity while the panel is shown. */

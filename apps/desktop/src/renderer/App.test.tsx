@@ -372,6 +372,7 @@ test("with the bridge, the agent panel waits for the first agent activity", () =
     subscribeState: () => () => undefined,
     requestRun: () => Promise.reject(new Error("not called")),
     takeRunRequestOutcome: () => Promise.resolve(null),
+    stopRun: () => Promise.reject(new Error("not called")),
     createAgent: () => Promise.reject(new Error("not called")),
   };
   const html = render({
@@ -955,6 +956,7 @@ test("the project panel's content gives the repository panel the repository brid
     subscribeState: () => () => undefined,
     requestRun: () => Promise.reject(new Error("not called")),
     takeRunRequestOutcome: () => Promise.resolve(null),
+    stopRun: () => Promise.reject(new Error("not called")),
     createAgent: () => Promise.reject(new Error("not called")),
   };
   const mounts: RepositoryPanelView = {
