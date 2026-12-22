@@ -26,6 +26,8 @@ import {
   RunRequestOutcomeSchema,
   RunRequestResultSchema,
   RunRequestViewSchema,
+  RUN_STOP_REFUSALS,
+  RunStopResultSchema,
   RevokeGrantResultSchema,
   CHAT_LIMITS,
   CHAT_LOAD_OLDER_RESULTS,
@@ -341,7 +343,7 @@ const PROJECT_REPOSITORY_ACTION_CHANNELS: ReadonlySet<string> = new Set([
   INVOKE_CHANNELS.unlinkRepository,
 ]);
 
-test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
+test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the run stop, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
   const channels = Object.entries(INVOKE_CONTRACT).filter(
     ([channel]) =>
       channel !== INVOKE_CHANNELS.unmountRepository &&
@@ -372,10 +374,11 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.checkProviderConnection &&
       channel !== INVOKE_CHANNELS.requestRun &&
       channel !== INVOKE_CHANNELS.takeRunRequestOutcome &&
+      channel !== INVOKE_CHANNELS.stopRun &&
       channel !== INVOKE_CHANNELS.createAgent &&
       channel !== INVOKE_CHANNELS.stopShellCommand,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 53);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 54);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [
@@ -3519,6 +3522,58 @@ test("a kept run request outcome takes one project ID, and crosses without a run
   }
   // A repository that is no longer linked here is refused before a send.
   expect(RUN_REQUEST_LOCAL_REFUSALS.has("repository_not_linked")).toBe(true);
+});
+
+test("a stop of a run takes the run's ID alone, and answers ok or a fixed refusal without an ID (#35)", () => {
+  const { args, result } = INVOKE_CONTRACT[INVOKE_CHANNELS.stopRun];
+  expect(INVOKE_CHANNELS.stopRun).toBe("agents:stop-run");
+  expect(args.parse([RUN_ID])).toEqual([RUN_ID]);
+  for (const value of [
+    [],
+    [RUN_ID, RUN_ID],
+    [RUN_ID, "stopped_on_host"],
+    [RUN_ID, AGENT_PROJECT_ID],
+    [RUN_ID.toUpperCase()],
+    [{ runId: RUN_ID }],
+    ["run"],
+    [null],
+    [7],
+  ]) {
+    expect(args.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+  expect(RUN_STOP_REFUSALS).toEqual([
+    "unavailable",
+    "not_found",
+    "not_hosted_here",
+    "not_active",
+    "ending",
+  ]);
+  expect(Object.isFrozen(RUN_STOP_REFUSALS)).toBe(true);
+  expect(result).toBe(RunStopResultSchema);
+  expect(result.parse({ outcome: "ok" })).toEqual({ outcome: "ok" });
+  for (const reason of RUN_STOP_REFUSALS) {
+    expect(result.parse({ outcome: "refused", reason })).toEqual({
+      outcome: "refused",
+      reason,
+    });
+  }
+  // No ID crosses beside an answer.
+  expect(
+    result.parse({ outcome: "ok", runId: RUN_ID, hostDeviceId: RUN_ID }),
+  ).toEqual({ outcome: "ok" });
+  // A reason beside ok is dropped too.
+  expect(result.parse({ outcome: "ok", reason: "ending" })).toEqual({
+    outcome: "ok",
+  });
+  for (const value of [
+    { outcome: "refused", reason: "conflict" },
+    { outcome: "refused", reason: "stopped_on_host" },
+    { outcome: "refused" },
+    { outcome: "stopped" },
+    null,
+  ]) {
+    expect(result.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
 });
 
 test("the provider connections cross with an ID, a kind, and a label only", () => {

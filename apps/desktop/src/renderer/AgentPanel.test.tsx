@@ -13,6 +13,7 @@ import {
   AgentPanelContent,
   RunningCommands,
   type AgentCreateControls,
+  type RunStopControls,
 } from "./AgentPanel.tsx";
 import {
   AGENT_CREATE_MESSAGES,
@@ -24,6 +25,10 @@ import {
   agentTimeFormat,
   formatAgentTime,
   RUN_STATE_LABELS,
+  RUN_STOP_MESSAGES,
+  NO_RUN_STOPS,
+  runStopControls,
+  runStopOf,
   type AgentPanelView,
 } from "./agent-view.ts";
 import {
@@ -770,6 +775,42 @@ function renderCommands(
   );
 }
 
+// Stopping a run on this device (#35, third part).
+
+/** The activity with the builder's runs hosted here. */
+function hostedHere(): AgentPanelView {
+  return known({
+    agents: READY.agents.map((agent) =>
+      agent.id === BUILDER ? { ...agent, grantableHere: true } : agent,
+    ),
+  });
+}
+
+function stopControls(
+  pending: readonly string[] = [],
+  sentence = "",
+  onStop: (runId: string) => void = () => undefined,
+): RunStopControls {
+  return {
+    view: { projectId: PROJECT, pending: new Set(pending), sentence },
+    onStop,
+  };
+}
+
+function renderWithStop(
+  view: AgentPanelView,
+  stop: RunStopControls | undefined,
+): string {
+  return renderToString(
+    <AgentPanelContent
+      view={view}
+      projectId={PROJECT}
+      timeFormat={TOKYO_TIMES}
+      stop={stop}
+    />,
+  );
+}
+
 /** The live region of the indicator, with `text` in it. */
 function liveRegion(text = ""): string {
   return `<p class="agent-commands-announcement" role="status"><span>${text}</span></p>`;
@@ -865,4 +906,113 @@ test("a command whose text cannot be shown says so and is still stoppable, and t
   expect(html).toContain(RUNNING_COMMAND_MESSAGES.unknownCommand);
   expect(html).toContain(describeMoreRunningCommands(2));
   expect(html.match(/<button/g)).toHaveLength(1);
+});
+
+const STOP_BUTTON = (index: number, disabled = false) =>
+  `<div class="account-actions"><button type="button" class="panel-action" aria-describedby="run-stop-${String(index)}-agent run-stop-${String(index)}-state"${disabled ? ' aria-disabled="true"' : ""}>Stop run</button></div>`;
+
+test("a run in progress that this device hosts has a Stop run button, described by its agent and its state, and the stop's status follows the runs in progress", () => {
+  const html = renderWithStop(hostedHere(), stopControls());
+  // The builder's running and queued runs, not the reviewer's.
+  expect(html.match(/>Stop run</g)).toHaveLength(2);
+  expect(html).toContain(
+    '<li class="agent-run" data-state="running"><p class="agent-run-agent" dir="auto" id="run-stop-0-agent">Builder</p>' +
+      '<p class="agent-run-state" id="run-stop-0-state"><span class="agent-run-dot" aria-hidden="true"></span>Running</p>',
+  );
+  expect(html).toContain(`${STOP_BUTTON(0)}</li>`);
+  expect(html).toContain(`${STOP_BUTTON(2)}</li>`);
+  expect(html).not.toContain("run-stop-1-");
+  // The status paragraph, always rendered, after the runs in progress and
+  // before the finished runs.
+  const statusAt = html.indexOf(
+    '<p class="agent-note" id="run-stop-status" role="status"></p>',
+  );
+  expect(statusAt).toBeGreaterThan(html.indexOf('class="agent-run-list"'));
+  expect(statusAt).toBeLessThan(html.indexOf('id="finished-runs-heading"'));
+  // Every id is unique, every reference points to one, and no run ID is in
+  // the page.
+  const ids = attributeValues(html, "id");
+  expect(new Set(ids).size).toBe(ids.length);
+  for (const reference of attributeValues(html, "aria-describedby").flatMap(
+    (value) => value.split(" "),
+  )) {
+    expect(ids).toContain(reference);
+  }
+  for (const item of [...READY.unfinishedRuns, ...READY.finishedRuns]) {
+    expect(html).not.toContain(item.id);
+  }
+  expect(html).not.toMatch(/\sstyle=/);
+});
+
+test("a stop that waits keeps its button focusable and inert, and the sentence shows in the status paragraph", () => {
+  let stopped: string[] = [];
+  const runningId = READY.unfinishedRuns[0]?.id ?? "";
+  const html = renderWithStop(
+    hostedHere(),
+    stopControls([runningId], "Stopping the run.", (runId) => {
+      stopped = [...stopped, runId];
+    }),
+  );
+  expect(html).toContain(STOP_BUTTON(0, true));
+  expect(html).toContain(STOP_BUTTON(2));
+  expect(html).toContain(
+    '<p class="agent-note" id="run-stop-status" role="status">Stopping the run.</p>',
+  );
+  // A button, not a link or a disabled control, so the keyboard reaches it.
+  expect(html).not.toMatch(/<button[^>]*\sdisabled[=\s>]/);
+  expect(stopped).toEqual([]);
+});
+
+test("no Stop run without the bridge, for runs that this device does not host, or for finished runs", () => {
+  // Without the bridge: neither the buttons nor the status paragraph.
+  const without = renderWithStop(hostedHere(), undefined);
+  expect(without).not.toContain("Stop run");
+  expect(without).not.toContain("run-stop-status");
+  // No agent hosted here.
+  const elsewhere = renderWithStop(known(), stopControls());
+  expect(elsewhere).not.toContain("Stop run");
+  expect(elsewhere).toContain(
+    '<p class="agent-note" id="run-stop-status" role="status"></p>',
+  );
+  // Finished runs and a run that waits for input.
+  const finished = renderWithStop(
+    known({
+      agents: READY.agents.map((agent) => ({ ...agent, grantableHere: true })),
+      unfinishedRuns: [run("d102", REVIEWER, "awaiting_input")],
+    }),
+    stopControls(),
+  );
+  expect(finished).not.toContain("Stop run");
+});
+
+test("the panel hands the stop of the shown project's runs to the bridge, once per press", async () => {
+  const calls: string[] = [];
+  const agents = {
+    stopRun: (runId: string) => {
+      calls.push(runId);
+      return Promise.resolve({ outcome: "ok" as const });
+    },
+  };
+  let stops = NO_RUN_STOPS;
+  const controls = runStopControls(agents, PROJECT, stops, (change) => {
+    stops = change(stops);
+  });
+  const runningId = READY.unfinishedRuns[0]?.id ?? "";
+  controls.onStop(runningId);
+  expect(calls).toEqual([runningId]);
+  const waiting = renderWithStop(hostedHere(), {
+    view: runStopOf(stops, PROJECT),
+    onStop: () => undefined,
+  });
+  expect(waiting).toContain(STOP_BUTTON(0, true));
+  await Promise.resolve();
+  await Promise.resolve();
+  const answered = renderWithStop(hostedHere(), {
+    view: runStopOf(stops, PROJECT),
+    onStop: () => undefined,
+  });
+  expect(answered).toContain(STOP_BUTTON(0));
+  expect(answered).toContain(
+    `<p class="agent-note" id="run-stop-status" role="status">${RUN_STOP_MESSAGES.done}</p>`,
+  );
 });

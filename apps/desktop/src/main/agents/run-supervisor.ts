@@ -129,6 +129,45 @@
 //   dropped. Another device drops every owed transition. The owed
 //   transitions of a project that is never opened again stay in memory
 //   until the app quits, at most one for each of its unfinished runs.
+// - Stops on this device (#35, third part). `stop(runId)` stops one run of
+//   this device that is `queued` or `running`, at its owner's request on
+//   the agent's host device (the renderer's `agents:stop-run`). A running
+//   run's executor is aborted at once, which ends its provider request and
+//   kills its shell commands through the run's signal, and the run is
+//   reported `running -> cancelled`; a queued run is reported
+//   `queued -> cancelled`, and its agent is busy while the stop is held, so
+//   it does not start meanwhile. Both carry `stopped_on_host`. Every stop
+//   needs a signed-in device and an open connection. A run that the
+//   supervisor already holds is stopped without a look at the open
+//   project, at whether its agent is still enabled, or at the activity: it
+//   is always a run that this device took on, so a run of one project
+//   stops while another is open. Any other run is stopped only when the
+//   supervisor would adopt it: a queued run of the open project whose agent
+//   this signed-in device hosts, that is not disabled or reserved, while
+//   the activity is live. A run that is not this device's, not queued or
+//   running here, not known, or whose end is already due, on its way, or
+//   owed, is refused with a fixed code and nothing changes. A second stop
+//   of the same run answers as the first and changes nothing. The races,
+//   each with one terminal transition: the first that the supervisor sees
+//   wins between a stop and the executor's own end (an outcome that comes
+//   after the stop is ignored, as after every abort; a stop after the
+//   outcome is refused as `ending`);
+//   the server wins against a stop, because it records one transition and
+//   refuses the other (a run that it finished is dropped, a stop that it
+//   refuses waits for the next reload); and a stop wins against a start
+//   that is on its way: once `queued -> running` is acknowledged the
+//   executor never starts, and `running -> cancelled` is sent instead. A
+//   stop of a queued run, or one whose start was on its way, that cannot be
+//   sent because the connection closed is owed, and after the next reload it
+//   is sent from the run's state then, `queued` or `running`. A stop that
+//   waits (for the pace, behind a transition in flight, through a
+//   `rate_limited` backoff, or owed) stays in memory only, like every owed
+//   transition, until the server applies it; it does not survive the app's
+//   quit or a crash (the Project Manager's decision of 2026-12-22). After
+//   the restart, a queued run is still `queued` and starts, and a running
+//   run is reported `failed` with `host_interrupted` after the next reload,
+//   not `cancelled` with `stopped_on_host`. Another device drops a waiting
+//   stop, as it drops every owed transition.
 // - Sends. One transition in flight at a time, at most one send every
 //   `RUN_SUPERVISOR_SEND_INTERVAL_MS`, resends included. The host run model
 //   checks every transition against `RUN_TRANSITIONS` and every reason
@@ -152,7 +191,11 @@ import {
   type RunState,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import type { AccountStatus } from "../../shared/ipc-contract.ts";
+import type {
+  AccountStatus,
+  RunStopRefusal,
+  RunStopResult,
+} from "../../shared/ipc-contract.ts";
 import type { AccountService } from "../account.ts";
 import type { ConnectionClient } from "../connection/client.ts";
 import {
@@ -209,6 +252,12 @@ export const HOST_RUN_REASONS = Object.freeze({
    * #35 and #55).
    */
   providerUseDenied: "provider_use_denied",
+  /**
+   * The agent's owner stopped the run on this device, its host device
+   * (#35, third part): `queued -> cancelled`, or `running -> cancelled`
+   * once the executor's signal aborted.
+   */
+  stoppedOnHost: "stopped_on_host",
   /** The executor failed without a reason code that may be shown. */
   executorFailed: "executor_failed",
 } as const);
@@ -369,6 +418,14 @@ export interface RunSupervisorOptions {
 
 export interface RunSupervisor {
   /**
+   * Stops one run of this device that is `queued` or `running`, by its ID
+   * (#35, third part); see "Stops on this device". `ok` when the stop is
+   * taken, also for a second stop of the same run, which changes nothing;
+   * otherwise a fixed refusal, and nothing changes. The run shows as
+   * `cancelled` once the server acknowledged it. Never throws.
+   */
+  readonly stop: (runId: string) => RunStopResult;
+  /**
    * Stops listening, cancels the timers, and aborts every execution without
    * a report: after the next start, the runs are reported as interrupted.
    */
@@ -423,10 +480,11 @@ interface Execution {
 
 /**
  * Why a transition is due: `start` and `refuse` for a queued run, `orphan`
- * for an interrupted one, `owed` for a transition held over a reload, and
- * `finish` for the end of an execution or of an abort.
+ * for an interrupted one, `owed` for a transition held over a reload,
+ * `finish` for the end of an execution or of an abort, and `stop` for a
+ * stop on this device of a run that does not execute here.
  */
-type Purpose = "start" | "refuse" | "orphan" | "owed" | "finish";
+type Purpose = "start" | "refuse" | "orphan" | "owed" | "finish" | "stop";
 
 type Stage =
   | {
@@ -454,6 +512,11 @@ interface Entry {
   readonly projectId: ProjectId;
   /** The device that adopted the run; only it sends for the run. */
   readonly deviceId: DeviceId;
+  /**
+   * Whether the run was stopped on this device (`stop`): its next
+   * transition is its stop, and a second stop changes nothing.
+   */
+  stopRequested: boolean;
   stage: Stage;
 }
 
@@ -629,6 +692,17 @@ export function denialEnd(reason: EnforcementDenialReason): DenialEnd {
 function stopOfDenial(reason: EnforcementDenialReason): Transition {
   const end = denialEnd(reason);
   return { from: "running", to: end.state, reason: end.reason };
+}
+
+/** The stop on this device of a run in `from`; see "Stops on this device". */
+function stopTransition(from: "queued" | "running"): Transition {
+  return { from, to: "cancelled", reason: HOST_RUN_REASONS.stoppedOnHost };
+}
+
+const STOP_TAKEN: RunStopResult = Object.freeze({ outcome: "ok" });
+
+function stopRefused(reason: RunStopRefusal): RunStopResult {
+  return Object.freeze({ outcome: "refused", reason });
 }
 
 /** The transition that reports a run that an interruption stopped. */
@@ -976,6 +1050,25 @@ export function createRunSupervisor(
 
   // The interruptions.
 
+  /**
+   * What is owed for a send that an interruption ended: the transition
+   * itself, or for a start, the report of the interruption, unless the run
+   * was stopped on this device meanwhile, whose stop is owed instead; after
+   * the next reload it goes from the run's state then (`afterReload`).
+   */
+  function owedAfterSending(
+    entry: Entry,
+    stage: Extract<Stage, { kind: "sending" }>,
+    cause: Exclude<Interruption, "device_changed">,
+  ): Transition {
+    if (stage.start === null) {
+      return stage.transition;
+    }
+    return entry.stopRequested
+      ? stopTransition("queued")
+      : interruptedTransition(cause);
+  }
+
   /** Reports every run that an interruption stopped, or drops them all. */
   function interruptAll(cause: Interruption): void {
     if (cause !== "device_changed" && entries.size > 0) {
@@ -1000,17 +1093,18 @@ export function createRunSupervisor(
           stage.model.close();
           entry.stage = {
             kind: "owed",
-            transition:
-              stage.start === null
-                ? stage.transition
-                : interruptedTransition(cause),
+            transition: owedAfterSending(entry, stage, cause),
           };
           break;
         case "executing":
           abortExecution(entry, interruptedTransition(cause), "owed");
           break;
         case "due":
-          if (stage.purpose === "finish" || stage.purpose === "owed") {
+          if (
+            stage.purpose === "finish" ||
+            stage.purpose === "owed" ||
+            stage.purpose === "stop"
+          ) {
             entry.stage = { kind: "owed", transition: stage.transition };
           } else {
             // Computed from the activity: the next reload computes it again.
@@ -1226,6 +1320,21 @@ export function createRunSupervisor(
       const run = live.state.unfinishedRuns.find(
         (item) => item.id === entry.runId,
       );
+      if (
+        entry.stopRequested &&
+        run !== undefined &&
+        (run.state === "queued" || run.state === "running")
+      ) {
+        // A stop goes from the run's state now: its start may or may not
+        // have been applied.
+        entry.stage = {
+          kind: "due",
+          transition: stopTransition(run.state),
+          purpose: "stop",
+          start: null,
+        };
+        continue;
+      }
       if (run === undefined || run.state !== transition.from) {
         // The run moved on without it, or ended.
         entries.delete(entry.runId);
@@ -1250,6 +1359,7 @@ export function createRunSupervisor(
         workspaceId: live.workspaceId,
         projectId: live.projectId,
         deviceId: live.device,
+        stopRequested: false,
         stage: {
           kind: "due",
           transition: {
@@ -1331,6 +1441,7 @@ export function createRunSupervisor(
           workspaceId: live.workspaceId,
           projectId: live.projectId,
           deviceId: live.device,
+          stopRequested: false,
           stage: { kind: "due", transition, purpose, start },
         });
       };
@@ -1508,9 +1619,10 @@ export function createRunSupervisor(
         live.projectId !== entry.projectId
       ) {
         if (live !== null || agents.state().projectId !== entry.projectId) {
-          // Another project is open, or none: an owed transition waits for
-          // its project's next reload, the others are computed again then.
-          if (stage.purpose === "owed") {
+          // Another project is open, or none: an owed transition or a stop
+          // waits for its project's next reload, the others are computed
+          // again then.
+          if (stage.purpose === "owed" || stage.purpose === "stop") {
             entry.stage = { kind: "owed", transition: stage.transition };
           } else {
             entries.delete(entry.runId);
@@ -1521,6 +1633,17 @@ export function createRunSupervisor(
       const run = live.state.unfinishedRuns.find(
         (item) => item.id === entry.runId,
       );
+      if (
+        stage.purpose === "stop" &&
+        run !== undefined &&
+        run.state !== stage.transition.from &&
+        (run.state === "queued" || run.state === "running")
+      ) {
+        // A start that was sent once more after `rate_limited` may have
+        // been applied: the stop goes from the run's state.
+        entry.stage = { ...stage, transition: stopTransition(run.state) };
+        return entry;
+      }
       if (run === undefined || run.state !== stage.transition.from) {
         // The run moved on meanwhile.
         entries.delete(entry.runId);
@@ -1649,7 +1772,19 @@ export function createRunSupervisor(
     inFlight = null;
     retryAttempt = 0;
     reloadAttempt = 0;
-    if (stage.start !== null && runState === "running" && signInOver()) {
+    if (stage.start !== null && runState === "running" && entry.stopRequested) {
+      // Stopped on this device while the start was on its way: the
+      // executor never starts.
+      log(
+        `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+      );
+      entry.stage = {
+        kind: "due",
+        transition: stopTransition("running"),
+        purpose: "finish",
+        start: null,
+      };
+    } else if (stage.start !== null && runState === "running" && signInOver()) {
       // The sign-in ended while the start was on its way.
       log(`A run was stopped on this device (${HOST_RUN_REASONS.signedOut}).`);
       entry.stage = {
@@ -1705,13 +1840,23 @@ export function createRunSupervisor(
       log(
         "The server limited a run transition (rate_limited); it is sent again later.",
       );
-      entry.stage = {
-        kind: "due",
-        transition: stage.transition,
-        purpose: stage.purpose,
-        start: stage.start,
-        notBefore: now() + delay,
-      };
+      entry.stage =
+        stage.start !== null && entry.stopRequested
+          ? {
+              // A start that a stop waits for: the stop goes instead.
+              kind: "due",
+              transition: stopTransition("queued"),
+              purpose: "stop",
+              start: null,
+              notBefore: now() + delay,
+            }
+          : {
+              kind: "due",
+              transition: stage.transition,
+              purpose: stage.purpose,
+              start: stage.start,
+              notBefore: now() + delay,
+            };
       wantReload();
     } else if (stop === null || stop.cause === "refused") {
       log(
@@ -1724,10 +1869,7 @@ export function createRunSupervisor(
       log(`A run transition is held until the next reload (${stop.cause}).`);
       entry.stage = {
         kind: "owed",
-        transition:
-          stage.start === null
-            ? stage.transition
-            : interruptedTransition(cause),
+        transition: owedAfterSending(entry, stage, cause),
       };
       if (stop.cause === "no_acknowledgement" || stop.cause === "not_sent") {
         // The connection may stay open: nothing else reloads.
@@ -1735,6 +1877,100 @@ export function createRunSupervisor(
       }
     }
     evaluate();
+  }
+
+  // The stops on this device.
+
+  /** Stops `runId` on this device; see "Stops on this device". */
+  function stop(runId: string): RunStopResult {
+    if (closed || device === null || !connected) {
+      return stopRefused("unavailable");
+    }
+    const entry = entries.get(runId as RunId);
+    if (entry !== undefined) {
+      // Held: always a run that this device took on, so neither the open
+      // project, nor its agent's state, nor the activity is looked at.
+      if (entry.deviceId !== device) {
+        return stopRefused("not_hosted_here");
+      }
+      if (entry.stopRequested) {
+        // A second stop of the same run: one stop.
+        return STOP_TAKEN;
+      }
+      const stage = entry.stage;
+      if (stage.kind === "executing") {
+        entry.stopRequested = true;
+        log(
+          `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+        );
+        abortExecution(entry, stopTransition("running"), "due");
+        evaluate();
+        return STOP_TAKEN;
+      }
+      if (stage.kind === "due" && stage.purpose === "start") {
+        // Not sent yet: the stop goes instead, after the same wait.
+        entry.stopRequested = true;
+        entry.stage = {
+          kind: "due",
+          transition: stopTransition("queued"),
+          purpose: "stop",
+          start: null,
+          ...(stage.notBefore === undefined
+            ? {}
+            : { notBefore: stage.notBefore }),
+        };
+        evaluate();
+        return STOP_TAKEN;
+      }
+      if (stage.kind === "sending" && stage.start !== null) {
+        // The start is on its way: its acknowledgement sends the stop
+        // instead of starting the executor (`acknowledged`).
+        entry.stopRequested = true;
+        return STOP_TAKEN;
+      }
+      // Its end is due, on its way, or owed.
+      return stopRefused("ending");
+    }
+    const live = liveActivity();
+    if (live === null) {
+      return stopRefused("unavailable");
+    }
+    const run = live.state.unfinishedRuns.find((item) => item.id === runId);
+    if (run === undefined) {
+      return stopRefused("not_found");
+    }
+    if (!adoptable(agentOf(live, run.agentId), live)) {
+      return stopRefused("not_hosted_here");
+    }
+    if (run.state !== "queued") {
+      // Awaiting input, or running without an execution here: an
+      // interrupted run, which the next reload reports, or one whose
+      // aborted executor has not settled yet.
+      return stopRefused("not_active");
+    }
+    log(
+      `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+    );
+    // Its agent is busy while the entry is held, so the run does not start
+    // meanwhile.
+    startWaits.delete(run.id);
+    dropped.delete(run.id);
+    entries.set(run.id, {
+      runId: run.id,
+      agentId: run.agentId,
+      workspaceId: live.workspaceId,
+      projectId: live.projectId,
+      deviceId: live.device,
+      stopRequested: true,
+      stage: {
+        kind: "due",
+        transition: stopTransition("queued"),
+        purpose: "stop",
+        start: null,
+      },
+    });
+    evaluate();
+    return STOP_TAKEN;
   }
 
   // The evaluation.
@@ -1798,6 +2034,14 @@ export function createRunSupervisor(
   evaluate();
 
   return Object.freeze({
+    stop: (runId: string): RunStopResult => {
+      try {
+        return stop(runId);
+      } catch {
+        log("A stop of a run on this device failed.");
+        return stopRefused("unavailable");
+      }
+    },
     close: () => {
       if (closed) {
         return;

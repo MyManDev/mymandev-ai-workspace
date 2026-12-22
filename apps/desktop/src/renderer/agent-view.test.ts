@@ -5,7 +5,9 @@ import {
   AGENT_LIMITS,
   AGENT_RUN_STATES,
   CREATE_AGENT_REFUSALS,
+  RUN_STOP_REFUSALS,
   type CreateAgentResult,
+  type RunStopResult,
   type AgentActivityView,
   type AgentRunStateView,
   type AgentRunView,
@@ -33,7 +35,17 @@ import {
   RUN_CANCEL_MESSAGES,
   RUN_HOST_MESSAGES,
   RUN_STATE_LABELS,
+  RUN_STOP_MESSAGES,
+  RUN_STOP_REFUSAL_MESSAGES,
+  describeRunStopResult,
+  idleRunStop,
+  NO_RUN_STOPS,
+  runStopControls,
+  runStopOf,
+  startRunStop,
   type AgentPanelView,
+  type RunStops,
+  type RunStopView,
 } from "./agent-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
@@ -208,6 +220,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: null,
           createdAt: CREATED_AT,
           finishedAt: null,
+          stoppable: false,
         },
         {
           id: READY.unfinishedRuns[1]?.id,
@@ -217,6 +230,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: { kind: "text", text: "Which branch?" },
           createdAt: CREATED_AT,
           finishedAt: null,
+          stoppable: false,
         },
         {
           id: READY.unfinishedRuns[2]?.id,
@@ -226,6 +240,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: null,
           createdAt: CREATED_AT,
           finishedAt: null,
+          stoppable: false,
         },
       ],
       moreUnfinishedRuns: 0,
@@ -242,6 +257,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           },
           createdAt: CREATED_AT,
           finishedAt: FINISHED_AT,
+          stoppable: false,
         },
         {
           id: READY.finishedRuns[1]?.id,
@@ -251,6 +267,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: { kind: "text", text: "The tests failed." },
           createdAt: CREATED_AT,
           finishedAt: FINISHED_AT,
+          stoppable: false,
         },
         {
           id: READY.finishedRuns[2]?.id,
@@ -260,6 +277,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: null,
           createdAt: CREATED_AT,
           finishedAt: FINISHED_AT,
+          stoppable: false,
         },
       ],
     },
@@ -756,4 +774,178 @@ test("a name with a problem is not sent, and typing clears the problem", () => {
     expect(editAgentDraft(next, "R").problem).toBeUndefined();
   }
   expect(fake.calls).toEqual([]);
+});
+
+// Stopping a run on this device (#35, third part).
+
+test("a run's stop is offered only while it is queued or running and its agent is grantable here", () => {
+  // The builder is grantable here; the reviewer, disabled, is not.
+  const [builder, reviewer] = READY.agents;
+  const hosted = { ...builder!, grantableHere: true };
+  const model = describeAgentPanel(
+    known({
+      agents: [hosted, reviewer!],
+      unfinishedRuns: [
+        run("d101", BUILDER, "running"),
+        run("d102", BUILDER, "queued"),
+        run("d103", BUILDER, "awaiting_input"),
+        run("d104", REVIEWER, "running"),
+        run("d105", REVIEWER, "queued"),
+        run("d106", UNLISTED_AGENT, "running"),
+      ],
+      finishedRuns: [
+        run("e101", BUILDER, "completed"),
+        run("e102", BUILDER, "failed"),
+        run("e103", BUILDER, "cancelled", "stopped_on_host"),
+      ],
+    }),
+    PROJECT,
+  );
+  expect(model.lists?.unfinishedRuns.map((row) => row.stoppable)).toEqual([
+    true,
+    true,
+    false,
+    false,
+    false,
+    false,
+  ]);
+  expect(model.lists?.finishedRuns.map((row) => row.stoppable)).toEqual([
+    false,
+    false,
+    false,
+  ]);
+});
+
+test("a run stopped on its agent's device shows its own sentence", () => {
+  expect(
+    describeRunReason(run("e101", BUILDER, "cancelled", "stopped_on_host")),
+  ).toEqual({
+    kind: "host_code",
+    code: "stopped_on_host",
+    text: "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
+  });
+  // The sentence names the agent's device, which every member reads.
+  expect(RUN_HOST_MESSAGES.stopped_on_host).toContain("the agent's device");
+  expect(RUN_HOST_MESSAGES.stopped_on_host).not.toContain("this device");
+});
+
+test("each result of a stop has its own sentence", () => {
+  expect(describeRunStopResult({ outcome: "ok" })).toBe(RUN_STOP_MESSAGES.done);
+  expect(Object.keys(RUN_STOP_REFUSAL_MESSAGES).sort()).toEqual(
+    [...RUN_STOP_REFUSALS].sort(),
+  );
+  const sentences = new Set<string>();
+  for (const reason of RUN_STOP_REFUSALS) {
+    const sentence = describeRunStopResult({ outcome: "refused", reason });
+    expect(sentence).toBe(
+      `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES[reason]}`,
+    );
+    expect(sentence).toMatch(/^[A-Z].*\.$/);
+    expect(sentence).not.toContain("_");
+    sentences.add(sentence);
+  }
+  expect(sentences.size).toBe(RUN_STOP_REFUSALS.length);
+});
+
+function fakeStop(answer: () => Promise<RunStopResult>) {
+  const calls: string[] = [];
+  const agents: Pick<AgentBridge, "stopRun"> = {
+    stopRun: (runId: string) => {
+      calls.push(runId);
+      return answer();
+    },
+  };
+  return { agents, calls };
+}
+
+const RUN_A = run("d101", BUILDER, "running").id;
+const RUN_B = run("d102", BUILDER, "queued").id;
+
+test("a stop sends the run ID once, shows that it waits, and its answer's sentence; a second press while it waits sends nothing", async () => {
+  const fake = fakeStop(() => Promise.resolve({ outcome: "ok" }));
+  const idle = idleRunStop(PROJECT);
+  const { begin, answer } = startRunStop(fake.agents, idle, RUN_A);
+  expect(fake.calls).toEqual([RUN_A]);
+  const waiting = begin?.(idle);
+  expect(waiting).toEqual({
+    projectId: PROJECT,
+    pending: new Set([RUN_A]),
+    sentence: RUN_STOP_MESSAGES.stopping,
+  });
+  // While it waits, another press sends nothing.
+  expect(startRunStop(fake.agents, waiting!, RUN_A)).toEqual({
+    begin: null,
+    answer: null,
+  });
+  expect(fake.calls).toHaveLength(1);
+  const settle = await answer;
+  expect(settle?.(waiting!)).toEqual({
+    projectId: PROJECT,
+    pending: new Set(),
+    sentence: RUN_STOP_MESSAGES.done,
+  });
+  // The answer for the stops of another project changes nothing.
+  const other = idleRunStop(OTHER_PROJECT);
+  expect(settle?.(other)).toBe(other);
+
+  // A refusal, and a call that failed on its way.
+  const refusing = fakeStop(() =>
+    Promise.resolve({ outcome: "refused", reason: "ending" }),
+  );
+  const refused = startRunStop(refusing.agents, idle, RUN_A);
+  expect((await refused.answer)?.(refused.begin!(idle))).toEqual({
+    projectId: PROJECT,
+    pending: new Set(),
+    sentence: `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES.ending}`,
+  });
+  const failing = fakeStop(() => Promise.reject(new Error("secret")));
+  const failed = startRunStop(failing.agents, idle, RUN_A);
+  expect((await failed.answer)?.(failed.begin!(idle))).toEqual({
+    projectId: PROJECT,
+    pending: new Set(),
+    sentence: RUN_STOP_MESSAGES.notSent,
+  });
+});
+
+test("the stop controls keep each project's stops, and two stops at once each end on their own answer", async () => {
+  const answers: ((result: RunStopResult) => void)[] = [];
+  const fake = fakeStop(
+    () =>
+      new Promise((resolve) => {
+        answers.push(resolve);
+      }),
+  );
+  let stops: RunStops = NO_RUN_STOPS;
+  const update = (change: (current: RunStops) => RunStops) => {
+    stops = change(stops);
+  };
+  // Both presses come from the same render, before either answer.
+  const controls = runStopControls(fake.agents, PROJECT, stops, update);
+  expect(controls.view).toEqual(idleRunStop(PROJECT));
+  controls.onStop(RUN_A);
+  controls.onStop(RUN_B);
+  expect(fake.calls).toEqual([RUN_A, RUN_B]);
+  expect(runStopOf(stops, PROJECT).pending).toEqual(new Set([RUN_A, RUN_B]));
+  // A press of a pending run, from a render after the first press.
+  runStopControls(fake.agents, PROJECT, stops, update).onStop(RUN_A);
+  expect(fake.calls).toHaveLength(2);
+
+  answers[0]?.({ outcome: "ok" });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(runStopOf(stops, PROJECT)).toEqual({
+    projectId: PROJECT,
+    pending: new Set([RUN_B]),
+    sentence: RUN_STOP_MESSAGES.done,
+  });
+  answers[1]?.({ outcome: "refused", reason: "not_found" });
+  await Promise.resolve();
+  await Promise.resolve();
+  const view: RunStopView = runStopOf(stops, PROJECT);
+  expect(view.pending).toEqual(new Set());
+  expect(view.sentence).toBe(
+    `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES.not_found}`,
+  );
+  // Another project has its own, untouched stops.
+  expect(runStopOf(stops, OTHER_PROJECT)).toEqual(idleRunStop(OTHER_PROJECT));
 });

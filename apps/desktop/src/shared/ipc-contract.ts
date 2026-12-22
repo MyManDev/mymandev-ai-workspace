@@ -3331,6 +3331,55 @@ export const RunRequestOutcomeSchema = z.discriminatedUnion("outcome", [
 ]);
 export type RunRequestOutcome = z.infer<typeof RunRequestOutcomeSchema>;
 
+// Stopping a run on its host device (#35, third part).
+
+/**
+ * Why a stop of a run on this device was refused; nothing changed. A run
+ * that the host run supervisor already holds is always one that this
+ * device took on: its stop looks at neither the open project, nor its
+ * agent's state, nor the agent activity.
+ *
+ * - `unavailable`: this device is not signed in or not connected, or, for
+ *   a run that the supervisor does not hold, the open project's agent
+ *   activity is not loaded and live.
+ * - `not_found`: the supervisor does not hold the run, and the open project
+ *   has no unfinished run with this ID, for example because it finished
+ *   meanwhile.
+ * - `not_hosted_here`: the supervisor does not hold the run, and its agent
+ *   is not one whose runs this device runs: another device hosts it, its
+ *   host is not known, the account does not own it, it is disabled, or, in
+ *   a development build, the development agent switch moves its runs.
+ * - `not_active`: the run is neither queued nor running on this device: it
+ *   waits for input, or it is running without this device running it, as
+ *   after a restart, which the next reload reports.
+ * - `ending`: the run's end is already due, on its way to the server, or
+ *   held until the next reload, for example because its executor finished.
+ */
+export const RUN_STOP_REFUSALS = Object.freeze([
+  "unavailable",
+  "not_found",
+  "not_hosted_here",
+  "not_active",
+  "ending",
+] as const);
+export type RunStopRefusal = (typeof RUN_STOP_REFUSALS)[number];
+
+/**
+ * The result of a stop of a run on this device (#35, third part): `ok`
+ * when the host run supervisor took it, also for a second stop of the same
+ * run, which changes nothing; the run shows as `cancelled` in the agent
+ * activity once the server acknowledged it. Otherwise `refused` with a
+ * fixed reason. No ID crosses.
+ */
+export const RunStopResultSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("ok") }),
+  z.object({
+    outcome: z.literal("refused"),
+    reason: z.enum(RUN_STOP_REFUSALS),
+  }),
+]);
+export type RunStopResult = z.infer<typeof RunStopResultSchema>;
+
 // Creating an agent from the agent panel (#294).
 
 /**
@@ -4744,6 +4793,11 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: z.tuple([ProtocolIdSchema]),
     /** Null when nothing is kept for it. */
     result: RunRequestOutcomeSchema.nullable(),
+  }),
+  [INVOKE_CHANNELS.stopRun]: Object.freeze({
+    /** The run's ID, and nothing else. */
+    args: z.tuple([ProtocolIdSchema]),
+    result: RunStopResultSchema,
   }),
   [INVOKE_CHANNELS.createAgent]: Object.freeze({
     /** The open project's ID and the new agent's name. */

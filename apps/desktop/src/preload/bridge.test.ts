@@ -193,6 +193,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "createAgent",
     "getState",
     "requestRun",
+    "stopRun",
     "subscribeState",
     "takeRunRequestOutcome",
   ]);
@@ -2316,6 +2317,34 @@ test("a kept run request outcome is asked for with the project ID string alone, 
       (caught: unknown) => caught,
     );
     expect(error).toBeInstanceOf(TypeError);
+  }
+  expect(fake.invoked).toHaveLength(1);
+});
+
+test("a stop of a run is asked for with the run ID string alone, and another value is refused without calling the main process (#35)", async () => {
+  const fake = fakeIpc();
+  const stopRun = createDesktopBridge("44.9.1", fake.ipc).agents.stopRun as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+  const answer = stopRun(PROJECT_ID, "extra", { force: true });
+  fake.answers[0]?.resolve({ outcome: "ok" });
+  await expect(answer).resolves.toEqual({ outcome: "ok" });
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.stopRun, args: [PROJECT_ID] },
+  ]);
+  for (const value of [
+    undefined,
+    null,
+    7,
+    { runId: PROJECT_ID },
+    [PROJECT_ID],
+  ]) {
+    const error = await stopRun(value).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(TypeError);
+    expect(String(error)).not.toContain(PROJECT_ID);
   }
   expect(fake.invoked).toHaveLength(1);
 });

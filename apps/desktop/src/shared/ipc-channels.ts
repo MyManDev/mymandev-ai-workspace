@@ -341,6 +341,13 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   takeRunRequestOutcome: "agents:take-run-request-outcome",
   /**
+   * Stops a run that this device hosts and that is queued or running
+   * (#35, third part), by the run's ID alone. The main process decides
+   * from what it holds whether the run is this device's to stop; the
+   * answer is a fixed result.
+   */
+  stopRun: "agents:stop-run",
+  /**
    * Creates an agent in the open project (#294), by the project ID and the
    * agent's name. The main process sends it from this device, which the
    * API makes the agent's host device, as the signed-in account, which

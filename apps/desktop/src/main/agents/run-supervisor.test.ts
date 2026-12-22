@@ -317,6 +317,8 @@ class Harness {
   readonly createdByEvent = new Set<RunId>();
   /** The unfinished runs that the last reload of the runs read. */
   snapshot: readonly AgentRunListItem[] = [];
+  /** Agents that the activity shows disabled, besides `AGENT_DISABLED`. */
+  readonly disabledAgents = new Set<AgentId>();
   /** When the supervisor asked for a reload, on the test's clock. */
   readonly reloadRequests: number[] = [];
   revision = 1;
@@ -514,7 +516,11 @@ class Harness {
       status: "ready",
       workspaceId: WS_A,
       projectId: this.projectId,
-      agents: agentList(this.projectId),
+      agents: agentList(this.projectId).map((agent) =>
+        this.disabledAgents.has(agent.id)
+          ? { ...agent, disabledAt: new Date(AT).toISOString() }
+          : agent,
+      ),
       unfinishedRuns: project
         .filter((item) => !isTerminalRunState(item.state))
         .sort(newestFirst),
@@ -2564,6 +2570,632 @@ test("wired: the end of the sign-in still stops the run, reported cancelled with
 });
 
 // Close.
+
+// Stops on this device (#35, third part).
+
+const STOPPED = `running>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`;
+const STOPPED_QUEUED = `queued>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`;
+
+test("the stop's code is a host reason that the server takes from a device, and none of the server's", () => {
+  expect(HOST_RUN_REASONS.stoppedOnHost).toBe("stopped_on_host");
+  expect(RUN_CANCEL_REASONS as readonly string[]).not.toContain(
+    HOST_RUN_REASONS.stoppedOnHost,
+  );
+  for (const previousState of ["queued", "running"] as const) {
+    const payload = {
+      runId: runId(1),
+      agentId: AGENT_A,
+      previousState,
+      state: "cancelled" as const,
+      reason: HOST_RUN_REASONS.stoppedOnHost,
+    };
+    expect(canTransition(previousState, "cancelled")).toBe(true);
+    expect(AgentRunStateChangedPayloadSchema.safeParse(payload).success).toBe(
+      true,
+    );
+    expect(
+      runReasonAllowed({ actor: { kind: "agent", agentId: AGENT_A }, payload }),
+    ).toBe(true);
+  }
+});
+
+test("a stop of a running run aborts its executor's signal at once and reports it cancelled with stopped_on_host; the outcome after it is ignored", async () => {
+  const h = await started([run(1, "queued"), run(2, "queued")]);
+  const { signal } = h.claude.last.execution;
+  expect(signal.aborted).toBe(false);
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  // At once, before anything is sent: the provider request and the shell
+  // commands of the run end through this signal.
+  expect(signal.aborted).toBe(true);
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  h.ack();
+  expect(h.runState(1)).toBe("cancelled");
+  // The agent's next run waits for the aborted executor to settle.
+  h.advance(10 * STEP);
+  expect(h.providerReads).toHaveLength(0);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  await h.answerProviders();
+  h.advance(STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${STOPPED}`,
+    "2 queued>running",
+  ]);
+  expect(h.violations).toEqual([]);
+  expect(h.logs).toContain(
+    `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+  );
+});
+
+test("a stop of a queued run reports queued -> cancelled, and the run does not start while the stop is held", async () => {
+  // Behind the agent's running run.
+  const h = await started([run(1, "queued"), run(2, "queued")]);
+  expect(h.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `2 ${STOPPED_QUEUED}`]);
+  h.ack();
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `2 ${STOPPED_QUEUED}`,
+    "1 running>completed",
+  ]);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.providerReads).toHaveLength(0);
+  expect(h.claude.calls).toHaveLength(1);
+  expect(h.violations).toEqual([]);
+
+  // Before its start was decided: its agent is busy while the stop is
+  // held, so the read of the provider connections starts nothing.
+  const g = new Harness({ runs: [run(1, "queued")] });
+  expect(g.providerReads).toHaveLength(1);
+  expect(g.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(g.walk()).toEqual([`1 ${STOPPED_QUEUED}`]);
+  await g.answerProviders();
+  g.ack();
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual([`1 ${STOPPED_QUEUED}`]);
+  expect(g.claude.calls).toEqual([]);
+  expect(g.violations).toEqual([]);
+
+  // A queued run that waits after the check before its start.
+  const f = new Harness({
+    runs: [run(1, "queued")],
+    beforeStart: () => ({ start: "wait" }),
+  });
+  await f.answerProviders();
+  expect(f.sent).toEqual([]);
+  expect(f.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(f.walk()).toEqual([`1 ${STOPPED_QUEUED}`]);
+  f.ack();
+  f.grantsChanged();
+  f.reload();
+  f.advance(10 * STEP);
+  expect(f.walk()).toEqual([`1 ${STOPPED_QUEUED}`]);
+  expect(f.violations).toEqual([]);
+});
+
+test("two stops of the same run are one stop: the second answers ok and changes nothing", async () => {
+  const h = await started();
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.advance(STEP);
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  h.ack();
+  // Once the server has it, the run is no longer in progress.
+  expect(h.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "not_found",
+  });
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(2);
+
+  const g = await started([run(1, "queued"), run(2, "queued")]);
+  for (let press = 0; press < 3; press += 1) {
+    expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  }
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual(["1 queued>running", `2 ${STOPPED_QUEUED}`]);
+  expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  g.advance(10 * STEP);
+  expect(g.sent).toHaveLength(2);
+  expect(g.violations).toEqual([]);
+});
+
+test("a stop that is not this device's to make is refused with a fixed code, and nothing changes", async () => {
+  const h = new Harness({
+    runs: [
+      run(1, "queued", { agent: AGENT_FOREIGN }),
+      run(2, "queued", { agent: AGENT_DISABLED }),
+      run(3, "queued", { agent: AGENT_UNKNOWN_HOST }),
+      run(4, "queued", { agent: AGENT_B }),
+      run(5, "completed"),
+      run(6, "queued", { agent: AGENT_OTHER_PROJECT, project: PROJECT_2 }),
+    ],
+    reserved: [AGENT_B],
+  });
+  const refused = (n: number) => h.supervisor.stop(runId(n));
+  for (const n of [1, 2, 3, 4]) {
+    expect(refused(n), String(n)).toEqual({
+      outcome: "refused",
+      reason: "not_hosted_here",
+    });
+  }
+  for (const n of [5, 6, 99]) {
+    expect(refused(n), String(n)).toEqual({
+      outcome: "refused",
+      reason: "not_found",
+    });
+  }
+  // Anything that is not a run ID is unknown.
+  expect(h.supervisor.stop("")).toEqual({
+    outcome: "refused",
+    reason: "not_found",
+  });
+  h.advance(10 * STEP);
+  expect(h.sent).toEqual([]);
+
+  // A run that waits for input, and a running run that this process does
+  // not run: the reload reports it as interrupted, so a stop is refused.
+  const g = new Harness({
+    runs: [run(1, "awaiting_input"), run(2, "running", { agent: AGENT_B })],
+  });
+  expect(g.walk()).toEqual([
+    `1 awaiting_input>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  ]);
+  expect(g.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "ending",
+  });
+  g.refuse("conflict");
+  expect(g.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "not_active",
+  });
+  g.advance(STEP);
+  expect(g.walk()).toEqual([
+    `1 awaiting_input>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+    `2 running>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  ]);
+  g.refuse("not_found");
+  expect(g.supervisor.stop(runId(2))).toEqual({
+    outcome: "refused",
+    reason: "not_active",
+  });
+  g.advance(10 * STEP);
+  expect(g.sent).toHaveLength(2);
+
+  // Without a connection, a sign-in, or an open project, nothing is
+  // stopped.
+  const f = new Harness({ runs: [run(1, "queued")] });
+  f.setConnection(LOST);
+  expect(f.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  const e = new Harness({ runs: [run(1, "queued")] });
+  e.setAccount(SIGNED_OUT);
+  expect(e.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  const d = new Harness({ runs: [run(1, "queued")], projectId: null });
+  expect(d.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  for (const harness of [f, e, d]) {
+    harness.advance(10 * STEP);
+    expect(harness.sent).toEqual([]);
+  }
+  // After close, nothing is stopped.
+  const c = await started();
+  c.supervisor.close();
+  expect(c.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  expect(c.sent).toHaveLength(1);
+});
+
+test("a stop and the executor's own end: the first that the supervisor sees wins, with one terminal transition", async () => {
+  // The executor's end first: the answer was posted and the run completed,
+  // so the stop is refused and the completion goes.
+  const h = await started();
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  expect(h.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "ending",
+  });
+  h.advance(STEP);
+  expect(h.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "ending",
+  });
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual(["1 queued>running", "1 running>completed"]);
+  expect(h.violations).toEqual([]);
+
+  // A failure, the same.
+  const g = await started();
+  g.claude.last.resolve({ outcome: "failed", reason: "provider_billing" });
+  await settle();
+  expect(g.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "ending",
+  });
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual([
+    "1 queued>running",
+    "1 running>failed provider_billing",
+  ]);
+
+  // The stop first, also when the executor's promise already resolved but
+  // the supervisor has not seen it yet: its outcome is ignored.
+  const f = await started();
+  f.claude.last.resolve({ outcome: "completed" });
+  expect(f.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  f.advance(STEP);
+  f.ack();
+  f.advance(10 * STEP);
+  expect(f.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  expect(f.violations).toEqual([]);
+});
+
+test("a stop and a cancellation of the server: the server's transition is the one, and nothing is sent twice", async () => {
+  // The server first: the run is finished, so there is nothing to stop.
+  const h = await started();
+  h.setRun(runId(1), "cancelled");
+  h.changed();
+  expect(h.supervisor.stop(runId(1))).toEqual({
+    outcome: "refused",
+    reason: "not_found",
+  });
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(1);
+
+  // The stop first, not sent yet: the server's cancellation drops it.
+  const g = await started();
+  expect(g.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  g.setRun(runId(1), "cancelled");
+  g.changed();
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual(["1 queued>running"]);
+
+  // The same for a queued run.
+  const f = await started([run(1, "queued"), run(2, "queued")]);
+  expect(f.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  f.setRun(runId(2), "cancelled");
+  f.changed();
+  f.advance(10 * STEP);
+  expect(f.walk()).toEqual(["1 queued>running"]);
+
+  // The stop on its way when the server cancelled: the server refuses it,
+  // and the next reload brings the server's state; nothing is sent again.
+  const e = await started();
+  expect(e.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  e.advance(STEP);
+  expect(e.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  e.setRun(runId(1), "cancelled");
+  e.refuse("conflict");
+  e.reload();
+  e.advance(RUN_SUPERVISOR_RELOAD_MAX_MS);
+  expect(e.sent).toHaveLength(2);
+  expect(e.runState(1)).toBe("cancelled");
+});
+
+test("a stop while the start is on its way wins: the executor never starts, and the stop goes from the run's state", async () => {
+  // Acknowledged: running -> cancelled instead of the executor.
+  const h = new Harness({ runs: [run(1, "queued")] });
+  await h.answerProviders();
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.ack();
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.claude.calls).toEqual([]);
+  expect(h.sent).toHaveLength(2);
+  expect(h.violations).toEqual([]);
+
+  // Refused with rate_limited: the stop goes instead, after the backoff.
+  const g = new Harness({ runs: [run(1, "queued")] });
+  await g.answerProviders();
+  expect(g.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  g.refuse("rate_limited");
+  g.advance(RUN_SUPERVISOR_RETRY_DELAY_MS);
+  expect(g.walk()).toEqual(["1 queued>running", `1 ${STOPPED_QUEUED}`]);
+  g.ack();
+  g.advance(10 * STEP);
+  expect(g.claude.calls).toEqual([]);
+  expect(g.violations).toEqual([]);
+
+  // Sent once more without an acknowledgement, the first send applied, and
+  // the second refused with rate_limited: the stop goes from running.
+  const k = new Harness({ runs: [run(1, "queued")] });
+  await k.answerProviders();
+  expect(k.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  k.advance(HOST_RUN_ACK_TIMEOUT_MS);
+  expect(k.walk()).toEqual(["1 queued>running", "1 queued>running"]);
+  k.setRun(runId(1), "running");
+  k.changed();
+  k.refuse("rate_limited");
+  k.advance(RUN_SUPERVISOR_RETRY_DELAY_MS);
+  expect(k.walk()).toEqual([
+    "1 queued>running",
+    "1 queued>running",
+    `1 ${STOPPED}`,
+  ]);
+  k.ack();
+  k.advance(10 * STEP);
+  expect(k.claude.calls).toEqual([]);
+  expect(k.sent).toHaveLength(3);
+
+  // The connection lost meanwhile: the stop is owed, and after the reload it
+  // goes from the run's state, whether the start was applied or not.
+  for (const applied of [false, true]) {
+    const f = new Harness({ runs: [run(1, "queued")] });
+    await f.answerProviders();
+    expect(f.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+    if (applied) {
+      f.setRun(runId(1), "running");
+    }
+    f.setConnection(LOST);
+    f.reconnect();
+    f.advance(STEP);
+    expect(f.walk(), String(applied)).toEqual([
+      "1 queued>running",
+      `1 ${applied ? STOPPED : STOPPED_QUEUED}`,
+    ]);
+    f.ack();
+    f.advance(10 * STEP);
+    expect(f.providerReads).toHaveLength(0);
+    expect(f.claude.calls).toEqual([]);
+    expect(f.violations).toEqual([]);
+  }
+});
+
+test("a stop whose report the connection lost is sent after the reload, once", async () => {
+  const h = await started();
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.advance(STEP);
+  h.setConnection(LOST);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.reconnect();
+  h.advance(STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${STOPPED}`,
+    `1 ${STOPPED}`,
+  ]);
+  expect(h.sent[2]?.id).not.toBe(h.sent[1]?.id);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(3);
+  expect(h.violations).toEqual([]);
+
+  // A queued run's stop, the same.
+  const g = await started([run(1, "queued"), run(2, "queued")]);
+  expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  g.setConnection(LOST);
+  g.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  g.reconnect();
+  g.advance(STEP);
+  // One transition in flight at a time.
+  g.ack();
+  g.advance(STEP);
+  g.ack();
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual([
+    "1 queued>running",
+    `1 running>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+    `2 ${STOPPED_QUEUED}`,
+  ]);
+  expect(g.violations).toEqual([]);
+});
+
+test("a queued stop that waits for the pace or a rate_limited backoff is kept when another project opens, and goes once its project is open again", async () => {
+  // Waiting for the pace, behind the agent's running run.
+  const h = await started([run(1, "queued"), run(2, "queued")]);
+  expect(h.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  expect(h.sent).toHaveLength(1);
+  h.openProject(PROJECT_2);
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(1);
+  h.openProject(PROJECT_1);
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `2 ${STOPPED_QUEUED}`]);
+  h.ack();
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `2 ${STOPPED_QUEUED}`,
+    "1 running>completed",
+  ]);
+  expect(h.providerReads).toHaveLength(0);
+  expect(h.claude.calls).toHaveLength(1);
+  expect(h.violations).toEqual([]);
+
+  // Through the backoff of a rate_limited.
+  const g = await started([run(1, "queued"), run(2, "queued")]);
+  expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  g.advance(STEP);
+  expect(g.walk()).toEqual(["1 queued>running", `2 ${STOPPED_QUEUED}`]);
+  g.refuse("rate_limited");
+  g.openProject(PROJECT_2);
+  g.advance(RUN_SUPERVISOR_RETRY_DELAY_MS);
+  expect(g.sent).toHaveLength(2);
+  g.openProject(PROJECT_1);
+  g.advance(STEP);
+  expect(g.walk()).toEqual([
+    "1 queued>running",
+    `2 ${STOPPED_QUEUED}`,
+    `2 ${STOPPED_QUEUED}`,
+  ]);
+  g.ack();
+  g.advance(10 * STEP);
+  expect(g.sent).toHaveLength(3);
+  expect(g.runState(2)).toBe("cancelled");
+  expect(g.providerReads).toHaveLength(0);
+  expect(g.claude.calls).toHaveLength(1);
+  expect(g.violations).toEqual([]);
+
+  // A run that the supervisor holds stops also while another project is
+  // open: it is always a run that this device took on.
+  const f = await started();
+  f.openProject(PROJECT_2);
+  expect(f.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(f.claude.last.execution.signal.aborted).toBe(true);
+  f.advance(STEP);
+  expect(f.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  f.ack();
+  f.advance(10 * STEP);
+  expect(f.sent).toHaveLength(2);
+  expect(f.violations).toEqual([]);
+});
+
+test("a stop followed by close sends nothing more than the stop already on its way", async () => {
+  // A running run's stop that waits for the pace: none.
+  const h = await started();
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.supervisor.close();
+  expect(h.claude.last.execution.signal.aborted).toBe(true);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running"]);
+
+  // A queued run's stop that waits for the pace: none.
+  const g = await started([run(1, "queued"), run(2, "queued")]);
+  expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  g.supervisor.close();
+  g.advance(60_000);
+  expect(g.walk()).toEqual(["1 queued>running"]);
+  expect(g.runState(2)).toBe("queued");
+
+  // A stop on its way: it is the one, and its acknowledgement changes
+  // nothing more.
+  const f = await started();
+  expect(f.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  f.advance(STEP);
+  expect(f.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  f.supervisor.close();
+  f.ack();
+  f.advance(60_000);
+  expect(f.sent).toHaveLength(2);
+  expect(f.runState(1)).toBe("cancelled");
+
+  // A stop while the start is on its way: neither the executor nor the
+  // stop.
+  const e = new Harness({ runs: [run(1, "queued")] });
+  await e.answerProviders();
+  expect(e.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  e.supervisor.close();
+  e.ack();
+  e.advance(60_000);
+  expect(e.walk()).toEqual(["1 queued>running"]);
+  expect(e.claude.calls).toEqual([]);
+  for (const harness of [h, g, f, e]) {
+    expect(harness.violations).toEqual([]);
+  }
+});
+
+test("a sign-out while a stop waits owes the stop until the next sign-in and reload; another device drops it", async () => {
+  // A queued run's stop: it goes after the next sign-in and reload.
+  const h = await started([run(1, "queued"), run(2, "queued")]);
+  expect(h.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  h.setAccount(SIGNED_OUT);
+  h.setConnection(OFFLINE);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(1);
+  h.setAccount(accountStatus());
+  h.reconnect();
+  h.advance(STEP);
+  h.ackAndStep();
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 running>cancelled ${HOST_RUN_REASONS.signedOut}`,
+    `2 ${STOPPED_QUEUED}`,
+  ]);
+  expect(h.providerReads).toHaveLength(0);
+  expect(h.claude.calls).toHaveLength(1);
+  expect(h.violations).toEqual([]);
+
+  // A running run's stop: it goes as the stop, not as the sign-out.
+  const g = await started();
+  expect(g.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  g.setAccount(SIGNED_OUT);
+  g.setConnection(OFFLINE);
+  g.advance(60_000);
+  expect(g.sent).toHaveLength(1);
+  g.setAccount(accountStatus());
+  g.reconnect();
+  g.advance(STEP);
+  g.ack();
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  expect(g.violations).toEqual([]);
+
+  // Another device drops the waiting stop with every other transition:
+  // nothing is sent for the run.
+  const f = await started([run(1, "queued"), run(2, "queued")]);
+  expect(f.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  f.setAccount(accountStatus(OTHER_DEVICE_ID));
+  f.reload();
+  f.advance(60_000);
+  expect(f.walk()).toEqual(["1 queued>running"]);
+  expect(f.runState(2)).toBe("queued");
+  expect(f.claude.last.execution.signal.aborted).toBe(true);
+});
+
+test("an agent disabled while its stop waits: the held stop still goes, and the server's cancellation drops it", async () => {
+  // The activity shows the agent disabled while the run is still queued:
+  // the supervisor holds the stop, which goes.
+  const h = await started([run(1, "queued"), run(2, "queued")]);
+  expect(h.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  h.disabledAgents.add(AGENT_A);
+  h.changed();
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `2 ${STOPPED_QUEUED}`]);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(2);
+  expect(h.violations).toEqual([]);
+
+  // The server cancels the disabled agent's runs before the stop goes: its
+  // transition is the one, and the stop is dropped.
+  const g = await started([run(1, "queued"), run(2, "queued")]);
+  expect(g.supervisor.stop(runId(2))).toEqual({ outcome: "ok" });
+  g.disabledAgents.add(AGENT_A);
+  g.setRun(runId(1), "cancelled");
+  g.setRun(runId(2), "cancelled");
+  g.changed();
+  g.advance(10 * STEP);
+  expect(g.walk()).toEqual(["1 queued>running"]);
+  expect(g.claude.last.execution.signal.aborted).toBe(true);
+  expect(g.violations).toEqual([]);
+});
 
 test("close aborts every execution, sends nothing more, and stops listening", async () => {
   const h = await started();

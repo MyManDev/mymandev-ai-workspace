@@ -94,6 +94,7 @@ import { createGrantStore, signedInDevice } from "./permissions/grant-store.ts";
 import { createSystemEnforcementRecorder } from "./permissions/file-recorder-system.ts";
 import { registerProviderConnectionIpc } from "./provider-connection-ipc.ts";
 import { registerRunRequestIpc } from "./run-request-ipc.ts";
+import { registerRunStopIpc } from "./run-stop-ipc.ts";
 import {
   createAgentCreation,
   registerAgentCreationIpc,
@@ -775,6 +776,10 @@ function start(): void {
     log: (message) => console.info(message),
   });
   closables.add(runSupervisor);
+  // Stopping a run on this device from the agent panel (#35, third part):
+  // one strict channel with the run ID alone. The supervisor decides from
+  // what it holds whether the run is this device's to stop.
+  registerRunStopIpc(ipcMain, rendererUrl, { supervisor: runSupervisor });
 
   // The open project's chat (#27): its history, read over HTTP, its
   // `chat.message.created` events, and the person's messages, sent with the
