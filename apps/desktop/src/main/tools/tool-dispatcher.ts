@@ -132,7 +132,9 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  * Why a call was refused, a closed list:
  *
  * - `unknown_tool`: no tool has the name.
- * - `aborted`: the run's signal aborted before the call answered.
+ * - `aborted`: the run's signal aborted before the call answered, or the
+ *   person stopped the command of a `run_command` call with its stop button
+ *   (`shell-activity.ts`), which stops that one command and not the run.
  * - `denied`: the enforcement point denied the capability (`reason`: one of
  *   `ENFORCEMENT_DENIAL_REASONS`), or the check could not be made
  *   (`check_failed`).

@@ -1350,6 +1350,61 @@ code {
   font-size: var(--font-size-base);
 }
 
+/*
+ * The commands that run now (#36), at the top of the main area above
+ * whichever screen is shown, kept apart from that screen by its own space.
+ * It stays in view when a long screen scrolls, so a running command and its
+ * stop button are never scrolled away, and it takes at most a third of the
+ * window's height, scrolling inside itself beyond that, so that many
+ * commands never cover the screen they run over.
+ */
+.agent-commands {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  max-block-size: 33vh;
+  overflow-y: auto;
+  margin-block-end: var(--space-4);
+  padding-block-end: var(--space-2);
+  background: var(--color-background);
+  border-block-end: var(--border-width) solid var(--color-border);
+}
+
+.agent-commands .agent-runs-heading {
+  margin-block-start: 0;
+}
+
+/*
+ * The live region of the running commands: read by a screen reader, not
+ * shown, since the list itself shows what runs. It stays in the page and
+ * takes no room.
+ */
+.agent-commands-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/*
+ * The text of a command that runs now (#36). It is what the agent typed, so
+ * its line breaks and its runs of spaces are kept and only a long line
+ * wraps; it is set in the monospace family, because a shell command is read
+ * character by character.
+ */
+.agent-command {
+  margin: 0;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-small);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .agent-run-state {
   display: flex;
   align-items: center;

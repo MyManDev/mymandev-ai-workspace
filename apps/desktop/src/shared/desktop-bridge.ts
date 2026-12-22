@@ -59,6 +59,7 @@ import type {
   RunRequestResult,
   RunRequestView,
   RuntimeStatus,
+  ShellActivityView,
   SignOutResult,
   StartSignInOptions,
   StartSignInResult,
@@ -118,6 +119,8 @@ export interface DesktopBridge {
   readonly claimMarks: ClaimMarksBridge;
   /** The agent activity of the open project, and requesting a run. */
   readonly agents: AgentBridge;
+  /** The commands of the shell tool that run now, and stopping one. */
+  readonly shell: ShellBridge;
   /** The grants of the open project's agents, granting, and revoking. */
   readonly grants: GrantBridge;
   /** The chat of the open project. */
@@ -847,6 +850,46 @@ export interface AgentBridge {
     projectId: string,
     name: string,
   ) => Promise<CreateAgentResult>;
+}
+
+/**
+ * The commands of the shell tool that run on this device, and stopping one
+ * of them (#36). The renderer reads a handle, the command's text as the
+ * record of the action on the device keeps it, and a start time. No field
+ * other than the command's text holds a path of the device, and none names
+ * an agent, a run, or a process; the command's text is the agent's own text
+ * as recorded, cut to its first kibibyte, and can hold a path, a home
+ * folder, a token, or the content of a heredoc. The state is of the device,
+ * not of a project: it shows while any run of this device has a command
+ * running.
+ */
+export interface ShellBridge {
+  /** The commands that run now. */
+  readonly getState: () => Promise<ShellActivityView>;
+  /**
+   * Calls `listener` with the commands that run now and then after every
+   * start and every end. A state older than the last one delivered is
+   * dropped. `onError` is called when the main process refuses the
+   * subscription. Returns a function that ends the subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: ShellActivityView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Stops one running command after the person pressed its stop button, by
+   * the handle that the state carried, a string. The kill of the command's
+   * process tree is started and not awaited, and its tool call is answered
+   * the way every stopped command is; a command whose process has already
+   * exited is not killed and is answered as it ended. On Windows a program
+   * that the command left running after its own parent exited is not
+   * reached. The run carries on and may call the tool again, and no other
+   * command is touched. It answers false, and nothing happens, for the
+   * handle of a command that has ended, which is every press a moment too
+   * late and every second press of the same button: a handle is never given
+   * to a second command, so a late stop can never reach a later one.
+   */
+  readonly stopCommand: (id: string) => Promise<boolean>;
 }
 
 /**

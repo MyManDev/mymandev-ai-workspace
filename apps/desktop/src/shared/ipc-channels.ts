@@ -348,6 +348,28 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   createAgent: "agents:create",
   /**
+   * What the renderer may know of the commands of the shell tool that run
+   * on this device now (#36): a handle, the command's text as the record of
+   * the action keeps it, and the start time of each. No field other than
+   * the command's text holds a folder, which the agent's own text can; never
+   * an agent or a run.
+   */
+  getShellActivity: "shell:get-state",
+  /**
+   * The running commands. The calling frame then receives every later state
+   * on `EVENT_CHANNELS.shellActivityChanged`.
+   */
+  subscribeShellActivity: "shell:subscribe-state",
+  /**
+   * Stops one running command after the person pressed the stop button, by
+   * the handle that the state carried: the kill of its process tree is
+   * started, not awaited, unless its process has already exited, and its
+   * tool call is answered as a stopped command is. A handle that names no
+   * running command stops nothing, and the run itself is never cancelled
+   * here.
+   */
+  stopShellCommand: "shell:stop-command",
+  /**
    * What the renderer may know of the grants of the open project's agents
    * (#342), from this device's grant records: never an account or a host
    * device.
@@ -525,6 +547,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * frames that subscribed.
    */
   agentStateChanged: "agents:state-changed",
+  /**
+   * The commands of the shell tool that run on this device, after every
+   * start and every end, to the frames that subscribed (#36).
+   */
+  shellActivityChanged: "shell:state-changed",
   /**
    * The grants of the open project's agents after changes, at most one
    * every 50 ms, to the frames that subscribed (#342).

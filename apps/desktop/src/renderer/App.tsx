@@ -28,6 +28,7 @@ import type {
   ProviderConnectionsBridge,
   RepositoryBridge,
   RuntimeBridge,
+  ShellBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
@@ -37,6 +38,7 @@ import type {
 } from "../shared/ipc-contract.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
+import { RunningCommandsIndicator } from "./AgentPanel.tsx";
 import { initialAccountView, type AccountView } from "./account-view.ts";
 import { ChatScreen } from "./ChatScreen.tsx";
 import {
@@ -150,6 +152,8 @@ export interface AppProps {
   readonly ownJoinRequestActions?: OwnJoinRequestActionsBridge | undefined;
   /** The open project's agent activity from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
+  /** The commands of the shell tool that run on this device, from the preload script; undefined outside Electron. */
+  readonly shell?: ShellBridge | undefined;
   /** The grants of the open project's agents from the preload script; undefined outside Electron. */
   readonly grants?: GrantBridge | undefined;
   /** The open project's chat from the preload script; undefined outside Electron. */
@@ -197,6 +201,7 @@ export function App({
   ownJoinRequests,
   ownJoinRequestActions,
   agents,
+  shell,
   grants,
   chat,
   devices,
@@ -299,6 +304,12 @@ export function App({
         />
       )}
       <main className="shell-main">
+        {/*
+         * The commands that run on this device (#36), above whichever screen
+         * is shown, with a project open or not: while a command runs there
+         * is a visible indicator and a stop button on every screen.
+         */}
+        <RunningCommandsIndicator shell={shell} />
         <ScreenContent
           view={state.view}
           electronVersion={electronVersion}

@@ -8,6 +8,8 @@ import {
   AGENT_LIMITS,
   AGENT_RUN_STATES,
   AgentActivityViewSchema,
+  SHELL_ACTIVITY_LIMITS,
+  ShellActivityViewSchema,
   API_ORIGIN_STATES,
   GRANT_CAPABILITY_REFUSALS,
   GRANT_LIMITS,
@@ -210,6 +212,7 @@ test("the channel names and the contract cannot be changed at runtime", () => {
     AGENT_ACTIVITY_STATUSES,
     AGENT_ACTIVITY_PROBLEMS,
     AGENT_RUN_STATES,
+    SHELL_ACTIVITY_LIMITS,
     DEVICE_LIST_LIMITS,
     DEVICE_LIST_STATUSES,
     DEVICE_LIST_PROBLEMS,
@@ -338,7 +341,7 @@ const PROJECT_REPOSITORY_ACTION_CHANNELS: ReadonlySet<string> = new Set([
   INVOKE_CHANNELS.unlinkRepository,
 ]);
 
-test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, and the report of seen claims take no arguments and refuse any", () => {
+test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
   const channels = Object.entries(INVOKE_CONTRACT).filter(
     ([channel]) =>
       channel !== INVOKE_CHANNELS.unmountRepository &&
@@ -368,9 +371,10 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.removeProviderKey &&
       channel !== INVOKE_CHANNELS.requestRun &&
       channel !== INVOKE_CHANNELS.takeRunRequestOutcome &&
-      channel !== INVOKE_CHANNELS.createAgent,
+      channel !== INVOKE_CHANNELS.createAgent &&
+      channel !== INVOKE_CHANNELS.stopShellCommand,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 51);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 52);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [
@@ -3178,6 +3182,158 @@ test("a run request takes exactly a project ID, an agent ID, a provider connecti
   // One argument only.
   expect(args.safeParse([]).success).toBe(false);
   expect(args.safeParse([request, request]).success).toBe(false);
+});
+
+// The commands of the shell tool that run on this device (#36).
+
+const RUNNING_AT = "2026-12-22T10:00:00.000Z";
+
+const runningCommand = (id: string, command = "npm test") => ({
+  id,
+  command,
+  commandTruncated: false,
+  startedAt: RUNNING_AT,
+});
+
+test("a shell activity view holds a handle, the command's text, whether it was cut, and the start time, frozen, and drops every other key, so no folder, process ID, or output crosses (#36)", () => {
+  const view = ShellActivityViewSchema.parse({
+    revision: 3,
+    commands: [
+      runningCommand("1"),
+      { ...runningCommand("12", "echo one"), commandTruncated: true },
+    ],
+    moreCommands: 2,
+  });
+  expect(view).toEqual({
+    revision: 3,
+    commands: [
+      runningCommand("1"),
+      { ...runningCommand("12", "echo one"), commandTruncated: true },
+    ],
+    moreCommands: 2,
+  });
+
+  const stripped = ShellActivityViewSchema.parse({
+    revision: 0,
+    commands: [
+      {
+        ...runningCommand("1"),
+        folder: "/home/someone/code/web",
+        pid: 4242,
+        stdout: "a secret",
+        agentId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c1",
+      },
+    ],
+    moreCommands: 0,
+    runId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1",
+  });
+  expect(Object.keys(stripped).sort()).toEqual([
+    "commands",
+    "moreCommands",
+    "revision",
+  ]);
+  expect(Object.keys(stripped.commands[0] ?? {}).sort()).toEqual([
+    "command",
+    "commandTruncated",
+    "id",
+    "startedAt",
+  ]);
+
+  // The text may be empty, which says that no truthful beginning of the
+  // command can be shown; the renderer then says so.
+  expect(
+    ShellActivityViewSchema.safeParse({
+      revision: 1,
+      commands: [{ ...runningCommand("1"), command: "" }],
+      moreCommands: 0,
+    }).success,
+  ).toBe(true);
+});
+
+test("a malformed shell activity view is refused: a handle that is not a whole number, a command over the limit, a bad time, more commands than the limit, and a negative count (#36)", () => {
+  const good = {
+    revision: 1,
+    commands: [runningCommand("1")],
+    moreCommands: 0,
+  };
+  expect(ShellActivityViewSchema.safeParse(good).success).toBe(true);
+  for (const broken of [
+    { ...good, revision: -1 },
+    { ...good, revision: 1.5 },
+    { ...good, moreCommands: -1 },
+    { ...good, commands: [{ ...runningCommand("1"), id: "0" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "01" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "1.0" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "-1" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: 1 }] },
+    {
+      ...good,
+      commands: [
+        {
+          ...runningCommand("1"),
+          command: "a".repeat(SHELL_ACTIVITY_LIMITS.command + 1),
+        },
+      ],
+    },
+    {
+      ...good,
+      commands: [{ ...runningCommand("1"), commandTruncated: "yes" }],
+    },
+    { ...good, commands: [{ ...runningCommand("1"), startedAt: "yesterday" }] },
+    { ...good, commands: [{ ...runningCommand("1"), startedAt: null }] },
+    {
+      ...good,
+      commands: Array.from(
+        { length: SHELL_ACTIVITY_LIMITS.commands + 1 },
+        (_, index) => runningCommand(String(index + 1)),
+      ),
+    },
+    { ...good, commands: {} },
+    { revision: 1, commands: [runningCommand("1")] },
+  ]) {
+    expect(ShellActivityViewSchema.safeParse(broken).success).toBe(false);
+  }
+  // The event carries the same view as the two reads.
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.shellActivityChanged]).toBe(
+    ShellActivityViewSchema,
+  );
+  for (const channel of [
+    INVOKE_CHANNELS.getShellActivity,
+    INVOKE_CHANNELS.subscribeShellActivity,
+  ] as const) {
+    expect(INVOKE_CONTRACT[channel].result).toBe(ShellActivityViewSchema);
+  }
+});
+
+test("the stop of a running command takes exactly one handle and answers a boolean (#36)", () => {
+  const { args, result } = INVOKE_CONTRACT[INVOKE_CHANNELS.stopShellCommand];
+  expect(args.parse(["12"])).toEqual(["12"]);
+  for (const value of [
+    [],
+    ["1", "2"],
+    [undefined],
+    [null],
+    [1],
+    [""],
+    ["0"],
+    ["007"],
+    ["-1"],
+    ["1.5"],
+    [" 1"],
+    ["1 "],
+    ["1e3"],
+    ["abc"],
+    ["9".repeat(33)],
+    [{ id: "1" }],
+    [["1"]],
+    "1",
+  ]) {
+    expect(args.safeParse(value).success).toBe(false);
+  }
+  expect(result.parse(true)).toBe(true);
+  expect(result.parse(false)).toBe(false);
+  expect(result.safeParse("true").success).toBe(false);
 });
 
 test("an agent creation takes exactly the project ID and a name of 1 to 64 characters, and nothing that names a device, an owner, or a provider (#294)", () => {
