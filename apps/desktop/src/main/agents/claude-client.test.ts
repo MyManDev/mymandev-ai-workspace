@@ -23,9 +23,29 @@ import {
   PROVIDER_REQUEST_OPTIONS,
   providerFetchFrom,
   withProviderRequestOptions,
+  type ProviderFetch,
   type TextResourceFetch,
 } from "./provider-request.ts";
 import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
+
+/**
+ * The shared hardening is typed with `ProviderFetch`, written by hand because
+ * the shared module imports no SDK, and the client hands one to the SDK's own
+ * `fetch` option. The compiler checks that hand-off only while the two shapes
+ * are the same in both directions, and only while
+ * `AnthropicClientFactoryOptions.fetch` stays derived from the SDK. Both
+ * members below are `true` only while that holds; a widened or narrowed shape
+ * on either side fails this file's typecheck with the reason, instead of
+ * leaving a cast or a tidy-up to remove the check unnoticed.
+ */
+const SAME_SHAPE: [
+  NonNullable<ClaudeFetch> extends ProviderFetch ? true : false,
+  ProviderFetch extends NonNullable<ClaudeFetch> ? true : false,
+] = [true, true];
+
+test("the SDK's own fetch option and the shared ProviderFetch are the same shape, so the hand-off stays compiler-checked", () => {
+  expect(SAME_SHAPE).toEqual([true, true]);
+});
 
 const API_KEY = "sk-ant-api03-test-key-0000000000000000000000000000";
 

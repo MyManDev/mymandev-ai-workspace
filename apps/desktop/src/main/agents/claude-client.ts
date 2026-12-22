@@ -19,9 +19,11 @@
 // request, which goes to Anthropic's API with the run's key all the same.
 // The hardening that every provider adapter shares, the options of each
 // request and the session that sends it, is one copy in
-// `provider-request.ts`; this module only hands its `fetch` to the SDK's
-// client, and the SDK's own option type checks that hand-off
-// (`ClaudeFetch`).
+// `provider-request.ts`. This module is where that hardening is applied for
+// Claude: `createAnthropicClientFactory` wraps the `fetch` it was given, or
+// the global `fetch` it falls back to, in `withProviderRequestOptions` last,
+// and hands the result to the SDK's own `fetch` option, whose type checks the
+// hand-off (`ClaudeFetch`).
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
 // the SDK's error, whose message is the provider's text, never leaves this
 // module.
@@ -72,6 +74,12 @@ export interface AnthropicClientFactoryOptions {
    * `providerFetchFrom`, so that the system's proxy applies. Without it, the
    * global `fetch`. Either way, each request goes with
    * `PROVIDER_REQUEST_OPTIONS`.
+   *
+   * Its type stays the SDK's own, never `ProviderFetch`: that is what makes
+   * the compiler check the hand-off between the shared shape and this SDK's,
+   * in both directions. Typing it as `ProviderFetch` would read as a tidy-up
+   * and would quietly delete the check (`claude-client.test.ts` holds both
+   * directions so that it cannot).
    */
   readonly fetch?: ClaudeFetch;
 }

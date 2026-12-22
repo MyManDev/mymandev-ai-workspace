@@ -394,6 +394,11 @@ test("the host run supervisor registers the Claude executor, which gets the one 
   // `providerSessionFetch`.
   expect(ENTRY).not.toMatch(/\bnet\.fetch\(/);
   expect(ENTRY).not.toMatch(/defaultSession\.fetch\(/);
+  // Exactly one of each, and that is the point rather than a count to keep
+  // current: when a second provider adapter is wired, the adapters are meant
+  // to share this one session and this one hardened `fetch`, not to take a
+  // second of each. If this fails because a second adapter calls them again,
+  // share the value instead of allowing two.
   expect(ENTRY.match(/\bsession\.fromPartition\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bproviderSessionFetch\(/g)).toHaveLength(1);
   // The provider key store and the provider connection service are the

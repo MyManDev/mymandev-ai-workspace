@@ -38,6 +38,12 @@ export default defineConfig(
                 "openai/**",
                 "@openai/*",
                 "@openai/**",
+                // An adapter's client module is the nearest place a provider's
+                // wire types sit, and it imports that provider's SDK; reaching
+                // it from here would take those types in through the side door
+                // and make a cycle besides.
+                "./*-client.ts",
+                "../**/*-client.ts",
               ],
               message:
                 "This module is shared by every provider adapter and must stay off every provider's wire types. Declare what the adapters share in the provider-neutral shape of this module (AgentTool in agent-tools.ts, ProviderFetch in provider-request.ts), and map it to the provider's own shape in that adapter, where it builds the request.",

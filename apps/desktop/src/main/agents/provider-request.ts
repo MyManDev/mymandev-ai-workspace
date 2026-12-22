@@ -4,10 +4,20 @@
 // the same way; a second copy would be a second place where a redirect, a
 // session's credentials, or a cache can come back.
 //
-// Every request goes with `PROVIDER_REQUEST_OPTIONS` over whatever a provider
-// SDK or its caller set: no redirect is followed, no cookie or other
-// credential of a session goes with it, and no cache is read or written. In
-// production, the `fetch` is the one of an in-memory Electron session that
+// This module offers the hardening; it does not impose it. Both of its
+// producers, `providerSessionFetch` and `providerFetchFrom`, return a `fetch`
+// that is not hardened yet. `withProviderRequestOptions` is what puts
+// `PROVIDER_REQUEST_OPTIONS` over whatever a provider SDK or its caller set,
+// so that no redirect is followed, no cookie or other credential of a session
+// goes with the request, and no cache is read or written. Each adapter's
+// client factory must apply it last, over the `fetch` it was given and over
+// the global `fetch` it falls back to, as the Claude adapter's does
+// (`claude-client.ts`). A factory that takes a `fetch` from here and leaves
+// that call out sends its provider's requests unhardened, and no type and no
+// lint rule would catch it, so `provider-request.test.ts` holds every client
+// module of the adapters to the call.
+//
+// In production the `fetch` is the one of an in-memory Electron session that
 // only the requests to the provider use (`providerSessionFetch`), never the
 // default session's.
 //
