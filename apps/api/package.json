@@ -21,7 +21,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.17",
-    "@types/node": "24.19.4",
+    "@types/node": "24.19.5",
     "@types/ws": "8.18.2"
   }
 }
