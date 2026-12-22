@@ -544,8 +544,9 @@ const RUN_CONNECTIONS: ProviderConnectionListView = {
       kind: "claude",
       label: "Work laptop",
       createdAt: CREATED_AT,
-      status: "ready",
+      status: "accepted",
       model: "claude-sonnet-5-5",
+      checkedAt: CREATED_AT,
     },
   ],
 };

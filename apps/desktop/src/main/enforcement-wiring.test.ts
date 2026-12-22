@@ -373,19 +373,27 @@ test("the host run supervisor registers the Claude executor, which gets the one 
     "context: runContextBuilder,",
     "dispatcher: toolDispatcher,",
     "credentials: claudeCredentials,",
-    "client: createAnthropicClientFactory({",
+    "client: claudeClients,",
+    "postAnswer: createRunAnswerPoster(account),",
+  ]);
+  // The one client factory of the adapter, which a run's requests and the
+  // Account screen's key check (#32) share, so that there is one way to the
+  // provider and no second one to harden.
+  expect(
+    lines(callArguments("claudeClients", "createAnthropicClientFactory")),
+  ).toEqual([
     "fetch: providerFetchFrom(",
     "providerSessionFetch((partition) => session.fromPartition(partition)),",
     "),",
-    "}),",
-    "postAnswer: createRunAnswerPoster(account),",
   ]);
-  // The executor is the only user of the dispatcher and the builder, and
-  // of the credential loader: each is named where it is created and where
-  // the executor gets it.
+  expect(uses("claudeClients")).toBe(3);
+  // The executor is the only user of the dispatcher and the builder: each
+  // is named where it is created and where the executor gets it. The
+  // credential loader is also the key check's, so it is named once more
+  // (#32): the check reads a key the same way a run does.
   expect(uses("toolDispatcher")).toBe(2);
   expect(uses("runContextBuilder")).toBe(2);
-  expect(uses("claudeCredentials")).toBe(2);
+  expect(uses("claudeCredentials")).toBe(3);
   expect(uses("claudeExecutor")).toBe(2);
   expect(
     lines(callArguments("claudeCredentials", "createClaudeCredentialLoader")),

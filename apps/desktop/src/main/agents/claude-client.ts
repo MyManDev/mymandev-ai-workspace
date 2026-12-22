@@ -25,8 +25,14 @@
 // and hands the result to the SDK's own `fetch` option, whose type checks the
 // hand-off (`ClaudeFetch`).
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
-// the SDK's error, whose message is the provider's text, never leaves this
-// module.
+// the SDK's error, whose message is the provider's text, is never read for
+// anything but that code.
+//
+// The same client serves the key check of the Account screen (#32,
+// provider-connections/claude-check.ts): `readModel` is its one request,
+// with the checked connection's own key, through this same hardened path,
+// with a short timeout and no retry because a person is waiting. There is
+// therefore one way to the provider and no second one to harden.
 import Anthropic from "@anthropic-ai/sdk";
 import { withProviderRequestOptions } from "./provider-request.ts";
 
@@ -47,6 +53,20 @@ export const CLAUDE_MAX_RETRIES = 2;
  */
 export const CLAUDE_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
+/**
+ * The time that the key check's one request may take, in milliseconds. A
+ * person is waiting for it, so it is far shorter than a run's request
+ * (default until the Project Manager decides).
+ */
+export const CLAUDE_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
+
+/**
+ * The key check's request is not retried: a person pressed a button and is
+ * waiting, and a `429` or a `5xx` is itself the answer that the check could
+ * not be completed.
+ */
+export const CLAUDE_KEY_CHECK_MAX_RETRIES = 0;
+
 /** The Messages API as the executor uses it: one request, not streamed. */
 export interface ClaudeMessages {
   /**
@@ -59,8 +79,49 @@ export interface ClaudeMessages {
   ) => Promise<Anthropic.Message>;
 }
 
+/**
+ * The Models API as the key check uses it (#32): `GET /v1/models/{model}`,
+ * the cheapest request of this SDK that proves that the provider accepts a
+ * key. It is authenticated like every other request, sends no body, and
+ * runs no model: it consumes no tokens and is not billed. It names the
+ * chosen model too, and a `404` means that the provider does not offer
+ * that model to this key, so that case is told apart from a key that is
+ * refused. It does not establish that the key's account can pay for a
+ * request: billing and spend limits are checked when a billed request is
+ * sent. `client.messages.create` would prove that too, and be billed;
+ * `client.messages.countTokens` is not billed either but is a `POST` with
+ * a body. The answer's body is discarded: nothing of the provider's own
+ * text ever leaves the adapter.
+ */
+export interface ClaudeModelRead {
+  /**
+   * Reads one model of the key's organization. Resolves when the provider
+   * answered it; rejects with the SDK's error otherwise, which
+   * `claudeFailureOf` maps to a code. `signal` aborts it.
+   */
+  readonly readModel: (
+    model: string,
+    options: { readonly signal: AbortSignal },
+  ) => Promise<void>;
+}
+
 /** Builds the client of one run with its API key. */
 export type ClaudeClientFactory = (apiKey: string) => ClaudeMessages;
+
+/** Builds the client of one key check with the connection's API key. */
+export type ClaudeModelReadFactory = (apiKey: string) => ClaudeModelRead;
+
+/**
+ * The client that `createAnthropicClientFactory` builds: a run's requests
+ * and a key check's one request go through the same hardened client, so
+ * there is one path to the provider and no second one to harden.
+ */
+export type ClaudeProviderClient = ClaudeMessages & ClaudeModelRead;
+
+/** Builds the one client of a run or of a key check with its API key. */
+export type ClaudeProviderClientFactory = (
+  apiKey: string,
+) => ClaudeProviderClient;
 
 /** The `fetch` of the SDK's options. */
 export type ClaudeFetch = NonNullable<
@@ -108,8 +169,8 @@ const SILENT_LOGGER = Object.freeze({
  */
 export function createAnthropicClientFactory(
   options: AnthropicClientFactoryOptions = {},
-): ClaudeClientFactory {
-  return (apiKey: string): ClaudeMessages => {
+): ClaudeProviderClientFactory {
+  return (apiKey: string): ClaudeProviderClient => {
     const client = new Anthropic({
       apiKey,
       authToken: null,
@@ -130,6 +191,18 @@ export function createAnthropicClientFactory(
         params: Anthropic.MessageCreateParamsNonStreaming,
         request: { readonly signal: AbortSignal },
       ) => client.messages.create(params, { signal: request.signal }),
+      readModel: async (
+        model: string,
+        request: { readonly signal: AbortSignal },
+      ): Promise<void> => {
+        // The answer's body is read by the SDK and dropped here: the check
+        // needs only that the provider answered it.
+        await client.models.retrieve(model, null, {
+          signal: request.signal,
+          timeout: CLAUDE_KEY_CHECK_TIMEOUT_MS,
+          maxRetries: CLAUDE_KEY_CHECK_MAX_RETRIES,
+        });
+      },
     });
   };
 }

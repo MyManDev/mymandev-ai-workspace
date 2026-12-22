@@ -38,6 +38,7 @@ import type {
   ChatLoadOlderResultView,
   ChatSendResultView,
   ChatView,
+  CheckProviderConnectionResult,
   ClaimLoadResult,
   ClaimMarkSeenResult,
   ClaimMarksView,
@@ -241,7 +242,8 @@ function subscribeRevisions<T extends { readonly revision: number }>(
  * `providerConnections.register`, two strings in a new object of its own,
  * the ID of `providerConnections.remove`, a string, the ID and the API key
  * of `providerConnections.saveKey`, two strings in a new object of its own,
- * the ID of `providerConnections.removeKey`, a string, the four IDs of
+ * the ID of `providerConnections.removeKey`, a string, the ID of
+ * `providerConnections.check`, a string, the four IDs of
  * `agents.requestRun`, each a string, and its repository ID, a string or
  * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings, and the handle of `shell.stopCommand`, a string.
  * `account.startSignIn` passes on a fixed option of its own when the
@@ -1176,6 +1178,15 @@ export function createDesktopBridge(
           ) as Promise<RemoveProviderKeyResult>)
         : Promise.reject(
             new TypeError("removeKey needs a provider connection ID string."),
+          ),
+    check: (providerConnectionId: string) =>
+      typeof providerConnectionId === "string"
+        ? (ipc.invoke(
+            INVOKE_CHANNELS.checkProviderConnection,
+            providerConnectionId,
+          ) as Promise<CheckProviderConnectionResult>)
+        : Promise.reject(
+            new TypeError("check needs a provider connection ID string."),
           ),
   });
 

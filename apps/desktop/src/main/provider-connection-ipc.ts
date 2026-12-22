@@ -64,16 +64,18 @@ function itemView(entry: ProviderConnectionEntry): ProviderConnectionItemView {
     createdAt: entry.createdAt,
     status: entry.status,
     model: entry.model,
+    checkedAt: entry.checkedAt,
   });
 }
 
 /**
  * The frozen copy of the service's state that crosses IPC, with `revision`
  * as its revision. Each connection keeps its ID, kind, label, creation
- * time, status, and the model chosen for it on this device (#30) only: no
- * device, no account, no credential, and no field that the protocol adds
- * later. The list keeps the server's order and
- * is cut to `PROVIDER_CONNECTION_LIMITS.connections`.
+ * time, status, the model chosen for it on this device (#30), and when the
+ * check whose verdict the status reports answered (#32) only: no device, no
+ * account, no credential, and no field that the protocol adds later. The
+ * list keeps the server's order and is cut to
+ * `PROVIDER_CONNECTION_LIMITS.connections`.
  */
 export function providerConnectionListView(
   state: ProviderConnectionsState,
@@ -114,6 +116,7 @@ export interface ProviderConnectionIpcOptions {
     | "saveKey"
     | "setModel"
     | "removeKey"
+    | "checkConnection"
   >;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
@@ -143,10 +146,15 @@ export interface ProviderConnectionIpc {
  * key (#30, #31). Both channels take a model of either kind; whether the
  * model fits the connection's kind is the service's gate, not the
  * channel's.
- * `provider-connections:remove-key` takes one lowercase UUIDv7. The results
- * are parsed by the contract, so only fixed codes, a wait, and the
- * connections' IDs, kinds, labels, times, statuses, and models reach the
- * renderer: never a key. Call it before the first window loads.
+ * `provider-connections:remove-key` takes one lowercase UUIDv7, and so does
+ * `provider-connections:check`, which checks a connection's stored key
+ * against its provider (#32): the renderer names the connection and
+ * nothing else, and the main process sends the key and the model that are
+ * stored here. The results
+ * are parsed by the contract, so only fixed codes, a verdict, a wait, and
+ * the connections' IDs, kinds, labels, times, statuses, models, and check
+ * times reach the renderer: never a key, and never the provider's own text.
+ * Call it before the first window loads.
  */
 export function registerProviderConnectionIpc(
   ipc: IpcRegistry,
@@ -270,6 +278,19 @@ export function registerProviderConnectionIpc(
       // of its list.
       (_event, [providerConnectionId]) =>
         service.removeKey(providerConnectionId),
+    ),
+  );
+  ipc.handle(
+    INVOKE_CHANNELS.checkProviderConnection,
+    createInvokeHandler(
+      INVOKE_CHANNELS.checkProviderConnection,
+      appUrl,
+      // The contract checked the ID and refused anything beside it; the
+      // service accepts only a connection of its list, takes the key and
+      // the model from this device, and answers a verdict or a fixed
+      // refusal. The renderer sends no key and receives none.
+      (_event, [providerConnectionId]) =>
+        service.checkConnection(providerConnectionId),
     ),
   );
   const remove = service.onChange(changed);

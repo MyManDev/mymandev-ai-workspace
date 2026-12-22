@@ -7,6 +7,7 @@ import type {
   ChatLoadOlderResultView,
   ChatSendResultView,
   ChatView,
+  CheckProviderConnectionResult,
   ClaimLoadResult,
   ClaimMarkSeenResult,
   ClaimMarksView,
@@ -1124,4 +1125,15 @@ export interface ProviderConnectionsBridge {
   readonly removeKey: (
     providerConnectionId: string,
   ) => Promise<RemoveProviderKeyResult>;
+  /**
+   * Checks the stored key of a connection of this device against its
+   * provider (#32): the main process sends one request with the key and the
+   * model that are stored here and answers the verdict, which becomes the
+   * connection's status. The bridge passes on the ID, a string, and
+   * nothing else; no key crosses in either direction, and the result never
+   * holds the provider's own text.
+   */
+  readonly check: (
+    providerConnectionId: string,
+  ) => Promise<CheckProviderConnectionResult>;
 }

@@ -52,6 +52,7 @@ const READY: ProviderConnectionListView = {
       createdAt: AT,
       status: "credential_missing",
       model: null,
+      checkedAt: null,
     },
     {
       id: ID_2,
@@ -60,6 +61,7 @@ const READY: ProviderConnectionListView = {
       createdAt: AT,
       status: "unknown",
       model: null,
+      checkedAt: null,
     },
   ],
 };
@@ -124,7 +126,7 @@ function textOf(node: ReactNode): string {
 
 /** A text as `renderToString` escapes it. */
 function htmlText(text: string): string {
-  return text.replaceAll("'", "&#x27;");
+  return text.replaceAll("'", "&#x27;").replaceAll('"', "&quot;");
 }
 
 function recorder() {
@@ -145,6 +147,7 @@ function recorder() {
     onCancelModel: () => calls.push("cancelModel"),
     onRemoveKey: (row: ProviderConnectionRow) =>
       calls.push(`removeKey ${row.id}`),
+    onCheck: (row: ProviderConnectionRow) => calls.push(`check ${row.id}`),
     onConfirm: () => calls.push("confirm"),
     onCancel: () => calls.push("cancel"),
   };
@@ -228,7 +231,7 @@ test("the section lists each connection's label as text, its provider, when it w
   );
 });
 
-test('one hint above the list describes every status, so that "Ready" is not read as a provider that accepted the key', () => {
+test("one hint above the list says what a status means: what this device holds, and what the last check found", () => {
   const html = renderToString(content(known()));
   expect(html).toContain(
     `<p class="account-message" id="${PROVIDER_CONNECTION_STATUS_HINT_ID}">`,
@@ -241,9 +244,12 @@ test('one hint above the list describes every status, so that "Ready" is not rea
     2,
   );
   const hint = PROVIDER_CONNECTION_MESSAGES.statusHint;
-  expect(hint).toContain("Ready");
-  expect(hint).toContain("never that the provider accepts it");
-  expect(html).toContain("never that the provider accepts it");
+  expect(hint).toContain(
+    "what the provider answered the last time you checked its key",
+  );
+  // Nothing watches the provider: a verdict is as old as its check.
+  expect(hint).toContain("Nothing checks by itself");
+  expect(html).toContain(htmlText(hint));
   // No status, no hint.
   expect(
     renderToString(
@@ -448,6 +454,7 @@ test("a confirmed removal moves the focus to the title only once the connection 
     saveModel: () => Promise.resolve(),
     cancelModel: () => undefined,
     askRemoveKey: () => undefined,
+    check: () => Promise.resolve(),
     confirm: () => Promise.resolve(removed),
     cancel: () => undefined,
     follow: () => undefined,
@@ -484,6 +491,7 @@ test("the Account screen shows the section after the devices, also without the b
         saveKey: () => new Promise(() => undefined),
         setModel: () => new Promise(() => undefined),
         removeKey: () => new Promise(() => undefined),
+        check: () => new Promise(() => undefined),
       }}
     />,
   );
@@ -595,14 +603,15 @@ test("a ready connection offers to replace and remove its key, and the key quest
         kind: "claude",
         label: "Work",
         createdAt: AT,
-        status: "ready",
+        status: "not_checked",
         model: "claude-opus-5-5",
+        checkedAt: null,
       },
     ],
   });
   const html = renderToString(content(ready));
   expect(html).toContain(
-    `Ready<!-- -->. <!-- -->${htmlText(PROVIDER_CONNECTION_STATUS_TEXTS.ready.text)}`,
+    `Not checked<!-- -->. <!-- -->${htmlText(PROVIDER_CONNECTION_STATUS_TEXTS.not_checked.text)}`,
   );
   expect(html).toContain(">Replace the API key</button>");
   expect(html).toContain(">Remove the API key</button>");
@@ -636,21 +645,30 @@ test("a ready connection offers to replace and remove its key, and the key quest
  * beside a Codex connection with a key and a model of its own kind.
  */
 function claudeWithKey(
-  status: "ready" | "model_missing",
+  status: "not_checked" | "model_missing",
   model: "claude-opus-5-5" | null,
 ): ProviderConnectionSectionView {
   return known({
     revision: 5,
     status: "ready",
     connections: [
-      { id: ID_1, kind: "claude", label: "Work", createdAt: AT, status, model },
+      {
+        id: ID_1,
+        kind: "claude",
+        label: "Work",
+        createdAt: AT,
+        status,
+        model,
+        checkedAt: null,
+      },
       {
         id: ID_2,
         kind: "codex",
         label: "Home",
         createdAt: AT,
-        status: "ready",
+        status: "not_checked",
         model: "gpt-6.3-astra",
+        checkedAt: null,
       },
     ],
   });
@@ -787,7 +805,11 @@ test("the key form of a Claude connection asks for a model first: a required, la
 test("a Claude connection shows its model, and offers to change it without the key, or to choose one when its key has none", () => {
   const { calls, handlers } = recorder();
   const ready = renderToString(
-    content(claudeWithKey("ready", "claude-opus-5-5"), undefined, handlers),
+    content(
+      claudeWithKey("not_checked", "claude-opus-5-5"),
+      undefined,
+      handlers,
+    ),
   );
   expect(ready).toContain(
     '<dt>Model</dt><dd translate="no">Claude Opus 5.5</dd>',
@@ -823,7 +845,11 @@ test("a Claude connection shows its model, and offers to change it without the k
   expect(none).not.toContain("the model</button>");
 
   const elements = elementsOf(
-    content(claudeWithKey("ready", "claude-opus-5-5"), undefined, handlers),
+    content(
+      claudeWithKey("not_checked", "claude-opus-5-5"),
+      undefined,
+      handlers,
+    ),
   );
   elements
     .find(
@@ -842,7 +868,7 @@ test("the model form holds the select only, with no key field, and submits, canc
     modelFor: CLAUDE_TARGET,
     draftModel: "claude-opus-5-5",
   };
-  const view = claudeWithKey("ready", "claude-opus-5-5");
+  const view = claudeWithKey("not_checked", "claude-opus-5-5");
   const html = renderToString(content(view, open, handlers));
   expect(html).not.toContain('type="password"');
   expect(html).toContain(
@@ -889,4 +915,124 @@ test("the model form holds the select only, with no key field, and submits, canc
     )
     ?.props.onSubmit?.({ preventDefault: () => undefined });
   expect(calls).toEqual(["saveModel", "cancelModel"]);
+});
+
+// ---- The check of a key against its provider (#32) -------------------------
+
+const CHECKED_AT = "2026-12-22T10:00:00.000Z";
+
+test("a connection with a key and a model offers a check first, and a checked one shows when it was checked", () => {
+  const { calls, handlers } = recorder();
+  const checked = known({
+    revision: 6,
+    status: "ready",
+    connections: [
+      {
+        id: ID_1,
+        kind: "claude",
+        label: "Work",
+        createdAt: AT,
+        status: "key_refused",
+        model: "claude-opus-5-5",
+        checkedAt: CHECKED_AT,
+      },
+      {
+        id: ID_2,
+        kind: "codex",
+        label: "Home",
+        createdAt: AT,
+        status: "credential_missing",
+        model: null,
+        checkedAt: null,
+      },
+    ],
+  });
+  const html = renderToString(content(checked, undefined, handlers));
+  expect(html).toContain(
+    `Key refused<!-- -->. <!-- -->${htmlText(PROVIDER_CONNECTION_STATUS_TEXTS.key_refused.text)}`,
+  );
+  expect(html).toContain(
+    `<dt>Checked</dt><dd><time dateTime="${CHECKED_AT}">22 Dec 2026, 10:00</time></dd>`,
+  );
+  // One "Checked" for the one connection that a check decided, and one
+  // check button for the one connection with something to send.
+  expect(html.split("<dt>Checked</dt>")).toHaveLength(2);
+  expect(html.split(">Check the connection</button>")).toHaveLength(2);
+  expect(html).toContain(
+    '<div class="account-actions"><button type="button" class="panel-action" aria-describedby="provider-connection-label-0">Check the connection</button>',
+  );
+  const elements = elementsOf(content(checked, undefined, handlers));
+  for (const element of elements) {
+    if (
+      element.type === "button" &&
+      textOf(element) === "Check the connection"
+    ) {
+      element.props.onClick?.({ currentTarget: null });
+    }
+  }
+  expect(calls).toEqual([`check ${ID_1}`]);
+
+  // While an action runs the check does nothing.
+  const { calls: idle, handlers: quiet } = recorder();
+  const running = elementsOf(
+    content(
+      checked,
+      { ...IDLE_PROVIDER_CONNECTION_ACTIONS, running: true },
+      quiet,
+    ),
+  );
+  const button = running.find(
+    (element) =>
+      element.type === "button" && textOf(element) === "Check the connection",
+  );
+  expect(button?.props["aria-disabled"]).toBe("true");
+  button?.props.onClick?.({ currentTarget: null });
+  expect(idle).toEqual([]);
+});
+
+test("the handler of a check passes the row to the actions", async () => {
+  const checkedRows: string[] = [];
+  const controller: ProviderConnectionActions = {
+    editKind: () => undefined,
+    editLabel: () => undefined,
+    register: () => Promise.resolve(),
+    askRemove: () => undefined,
+    askKey: () => undefined,
+    editKey: () => undefined,
+    editModel: () => undefined,
+    saveKey: () => Promise.resolve(),
+    cancelKey: () => undefined,
+    askModel: () => undefined,
+    saveModel: () => Promise.resolve(),
+    cancelModel: () => undefined,
+    askRemoveKey: () => undefined,
+    check: (row) => {
+      checkedRows.push(row.id);
+      return Promise.resolve();
+    },
+    confirm: () => Promise.resolve(false),
+    cancel: () => undefined,
+    follow: () => undefined,
+  };
+  const handlers = providerConnectionHandlers(controller, () => undefined);
+  const row = describeProviderConnections(
+    known({
+      revision: 1,
+      status: "ready",
+      connections: [
+        {
+          id: ID_1,
+          kind: "claude",
+          label: "Work",
+          createdAt: AT,
+          status: "not_checked",
+          model: "claude-opus-5-5",
+          checkedAt: null,
+        },
+      ],
+    }),
+  ).rows![0]!;
+  handlers.onCheck(row);
+  await Promise.resolve();
+  expect(checkedRows).toEqual([ID_1]);
 });

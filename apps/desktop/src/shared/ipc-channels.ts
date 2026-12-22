@@ -480,6 +480,13 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   removeProviderConnection: "provider-connections:remove",
   /**
+   * Checks the stored key of a provider connection of this device against
+   * its provider (#32): one request with that key, whose verdict becomes
+   * the connection's status. The renderer sends the connection's ID only,
+   * and no key crosses in either direction.
+   */
+  checkProviderConnection: "provider-connections:check",
+  /**
    * Stores the API key of a provider connection of this device, encrypted
    * with the system's protection (#33). The renderer sends the key once;
    * no channel ever sends it back.
