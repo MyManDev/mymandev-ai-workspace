@@ -31,12 +31,16 @@ import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
 /**
  * The shared hardening is typed with `ProviderFetch`, written by hand because
  * the shared module imports no SDK, and the client hands one to the SDK's own
- * `fetch` option. The compiler checks that hand-off only while the two shapes
- * are the same in both directions, and only while
- * `AnthropicClientFactoryOptions.fetch` stays derived from the SDK. Both
- * members below are `true` only while that holds; a widened or narrowed shape
- * on either side fails this file's typecheck with the reason, instead of
- * leaving a cast or a tidy-up to remove the check unnoticed.
+ * `fetch` option, which the compiler checks at that call while
+ * `AnthropicClientFactoryOptions.fetch` stays derived from the SDK.
+ *
+ * These two members do not go through that option, which is the point: they
+ * assert the two shapes against each other directly, so retyping the option as
+ * a tidy-up cannot take the check away with it, and widening the shared shape
+ * to fit a second SDK fails here as well as at the call. A widened or narrowed
+ * shape on either side fails this file's typecheck with the reason. The
+ * typecheck is the guard; the assertion below is the record of it, and passes
+ * whatever the types say.
  */
 const SAME_SHAPE: [
   NonNullable<ClaudeFetch> extends ProviderFetch ? true : false,

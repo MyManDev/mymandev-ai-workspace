@@ -5,7 +5,6 @@
 // SDK's client applies it (`claude-client.test.ts`), and they stay as they
 // are; these are the tests of the one copy that every provider adapter calls.
 import { readdirSync, readFileSync } from "node:fs";
-import path from "node:path";
 import { expect, test } from "vitest";
 import {
   PROVIDER_SESSION_PARTITION,
@@ -76,23 +75,32 @@ test("the provider requests' session is an in-memory partition of its own, taken
 // client factory that leaves `withProviderRequestOptions` out sends its
 // provider's requests with redirects followed, a session's credentials
 // attached, and a cache in use. No type and no lint rule catches that
-// omission, so this guard reads the source of every adapter's client module
-// instead. It is why the next adapter cannot take a `fetch` from here and
-// forget the call.
+// omission, so this guard reads the source instead.
+//
+// It reads the modules it names, not every module it could find. A guard that
+// took whatever matched a name shape would cover a new adapter only by luck:
+// the one case it exists for, an adapter that leaves the call out, is also the
+// case where a module placed or named differently matches nothing and the
+// guard passes on the modules it already had. Naming them means an adapter
+// cannot be added without this list being changed, which is the moment to look
+// at it. Keep a client module next to this one and call it
+// `<provider>-client.ts`: the import boundary of `eslint.config.mjs` reads the
+// same shape.
+const CLIENT_MODULES = ["claude-client.ts"];
+
 test("every provider client module applies the request hardening to the fetch it builds its client with", () => {
   const here = new URL(".", import.meta.url);
-  const modules = readdirSync(here, { encoding: "utf8" }).filter(
-    (name) => name.endsWith("-client.ts") && !name.endsWith(".test.ts"),
-  );
-  // A guard that matched nothing would pass while guarding nothing.
-  expect(modules.length).toBeGreaterThan(0);
-  for (const name of modules) {
+  const found = readdirSync(here, { encoding: "utf8" })
+    .filter((name) => name.endsWith("-client.ts"))
+    .sort();
+  expect(found).toEqual(CLIENT_MODULES);
+  for (const name of CLIENT_MODULES) {
     const source = readFileSync(new URL(name, here), "utf8")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/\/\/[^\n]*/g, "");
     expect(
       /\bwithProviderRequestOptions\(/.test(source),
-      `${path.basename(name)} must wrap its fetch in withProviderRequestOptions`,
+      `${name} must wrap its fetch in withProviderRequestOptions`,
     ).toBe(true);
   }
 });

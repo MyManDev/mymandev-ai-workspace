@@ -14,8 +14,11 @@
 // the global `fetch` it falls back to, as the Claude adapter's does
 // (`claude-client.ts`). A factory that takes a `fetch` from here and leaves
 // that call out sends its provider's requests unhardened, and no type and no
-// lint rule would catch it, so `provider-request.test.ts` holds every client
-// module of the adapters to the call.
+// lint rule would catch it, so `provider-request.test.ts` holds each client
+// module it names to the call. An adapter's client module belongs next to that
+// test and is called `<provider>-client.ts`; both that guard and the import
+// boundary of `eslint.config.mjs` read that shape, so a module placed or named
+// otherwise is covered by neither.
 //
 // In production the `fetch` is the one of an in-memory Electron session that
 // only the requests to the provider use (`providerSessionFetch`), never the
