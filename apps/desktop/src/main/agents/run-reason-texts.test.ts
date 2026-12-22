@@ -11,6 +11,11 @@ import {
   CLAUDE_CREDENTIAL_SOURCE_FAILURES,
   CLAUDE_RUN_FAILURES,
 } from "./claude-executor.ts";
+import { CODEX_FAILURES } from "./codex-client.ts";
+import {
+  CODEX_CREDENTIAL_SOURCE_FAILURES,
+  CODEX_RUN_FAILURES,
+} from "./codex-executor.ts";
 import { RUN_ANSWER_POST_FAILURES } from "./run-answer.ts";
 import { RUN_CONTEXT_FAILURES } from "./run-context.ts";
 import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
@@ -18,9 +23,9 @@ import { HOST_RUN_REASONS } from "./run-supervisor.ts";
 
 /**
  * Every code that ends a run on this device: the host run supervisor's,
- * the run context's, and the Claude executor's, of the credential of its
- * connection, of a request to Claude, of the run itself, and of posting
- * the answer. A refusal that goes back to Claude during a run, such as
+ * the run context's, and the Claude and Codex executors', of the
+ * credential of their connection, of a request to their provider, of the
+ * run itself, and of posting the answer. A refusal that goes back to Claude during a run, such as
  * `tool_call_limit`, is no reason of a run and is not here.
  */
 const RUN_REASON_LISTS: Readonly<Record<string, readonly string[]>> = {
@@ -29,6 +34,9 @@ const RUN_REASON_LISTS: Readonly<Record<string, readonly string[]>> = {
   CLAUDE_CREDENTIAL_SOURCE_FAILURES,
   CLAUDE_FAILURES,
   CLAUDE_RUN_FAILURES,
+  CODEX_CREDENTIAL_SOURCE_FAILURES,
+  CODEX_FAILURES,
+  CODEX_RUN_FAILURES,
   RUN_ANSWER_POST_FAILURES,
 };
 
