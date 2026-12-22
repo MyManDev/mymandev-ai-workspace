@@ -455,7 +455,7 @@ export const DEVICE_KEY_PROBLEM_MESSAGES: Readonly<
   newer_format:
     "A newer version of the application stored the device key. Update the application to use it.",
   local_data_folder_missing:
-    "The device key cannot be stored, because the local application data folder of this system is not set.",
+    "The device key cannot be stored, because the local application data folder of this system is not set to a folder on a local drive.",
   failed: "The device key could not be read.",
 });
 
