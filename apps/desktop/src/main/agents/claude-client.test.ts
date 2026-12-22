@@ -16,17 +16,40 @@ import {
   ANTHROPIC_API_ORIGIN,
   CLAUDE_FAILURES,
   claudeFailureOf,
-  claudeFetchFrom,
   createAnthropicClientFactory,
-  PROVIDER_REQUEST_OPTIONS,
-  PROVIDER_SESSION_PARTITION,
-  providerSessionFetch,
-  withProviderRequestOptions,
   type ClaudeFetch,
-  type ProviderSession,
-  type TextResourceFetch,
 } from "./claude-client.ts";
+import {
+  PROVIDER_REQUEST_OPTIONS,
+  providerFetchFrom,
+  withProviderRequestOptions,
+  type ProviderFetch,
+  type TextResourceFetch,
+} from "./provider-request.ts";
 import { RUN_EXECUTOR_REASON_PATTERN } from "./run-executor.ts";
+
+/**
+ * The shared hardening is typed with `ProviderFetch`, written by hand because
+ * the shared module imports no SDK, and the client hands one to the SDK's own
+ * `fetch` option, which the compiler checks at that call while
+ * `AnthropicClientFactoryOptions.fetch` stays derived from the SDK.
+ *
+ * These two members do not go through that option, which is the point: they
+ * assert the two shapes against each other directly, so retyping the option as
+ * a tidy-up cannot take the check away with it, and widening the shared shape
+ * to fit a second SDK fails here as well as at the call. A widened or narrowed
+ * shape on either side fails this file's typecheck with the reason. The
+ * typecheck is the guard; the assertion below is the record of it, and passes
+ * whatever the types say.
+ */
+const SAME_SHAPE: [
+  NonNullable<ClaudeFetch> extends ProviderFetch ? true : false,
+  ProviderFetch extends NonNullable<ClaudeFetch> ? true : false,
+] = [true, true];
+
+test("the SDK's own fetch option and the shared ProviderFetch are the same shape, so the hand-off stays compiler-checked", () => {
+  expect(SAME_SHAPE).toEqual([true, true]);
+});
 
 const API_KEY = "sk-ant-api03-test-key-0000000000000000000000000000";
 
@@ -399,29 +422,7 @@ test("the real client starts no span and sends no trace header, also with OpenTe
   }
 });
 
-test("claudeFetchFrom passes a URL as its href, and every other resource and the request's options as they are", async () => {
-  const calls: { input: string | Request; init: RequestInit | undefined }[] =
-    [];
-  const textFetch: TextResourceFetch = async (input, init) => {
-    calls.push({ input, init });
-    return new Response("{}");
-  };
-  const fetch = claudeFetchFrom(textFetch);
-  const init: RequestInit = { method: "POST", body: "{}" };
-  const request = new Request(`${ANTHROPIC_API_ORIGIN}/v1/models`);
-  await fetch(new URL(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`), init);
-  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`, init);
-  await fetch(request);
-  expect(calls).toHaveLength(3);
-  expect(calls[0]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages?beta=true`);
-  expect(calls[0]?.init).toBe(init);
-  expect(calls[1]?.input).toBe(`${ANTHROPIC_API_ORIGIN}/v1/messages`);
-  expect(calls[1]?.init).toBe(init);
-  expect(calls[2]?.input).toBe(request);
-  expect(calls[2]?.init).toBeUndefined();
-});
-
-test("a client built with claudeFetchFrom sends each request through the given fetch to Anthropic's API with the run's key", async () => {
+test("a client built with providerFetchFrom sends each request through the given fetch to Anthropic's API with the run's key", async () => {
   const { fetch: recording, requests } = recordingFetch();
   const inputs: unknown[] = [];
   const textFetch: TextResourceFetch = (input, init) => {
@@ -429,7 +430,7 @@ test("a client built with claudeFetchFrom sends each request through the given f
     return recording(input, init);
   };
   const client = createAnthropicClientFactory({
-    fetch: claudeFetchFrom(textFetch),
+    fetch: providerFetchFrom(textFetch),
   })(API_KEY);
   await expect(
     client.create(PARAMS, { signal: new AbortController().signal }),
@@ -513,33 +514,4 @@ test("a client without a given fetch sends its requests with the global fetch, w
   }
   expect(inits).toHaveLength(1);
   expect(inits[0]).toMatchObject(PROVIDER_REQUEST_OPTIONS);
-});
-
-test("the provider requests' session is an in-memory partition of its own, taken once at the first request, and its fetch sends every request", async () => {
-  expect(PROVIDER_SESSION_PARTITION).not.toBe("");
-  expect(PROVIDER_SESSION_PARTITION.startsWith("persist:")).toBe(false);
-  const partitions: string[] = [];
-  const calls: { input: string | Request; init: RequestInit | undefined }[] =
-    [];
-  const ses: ProviderSession = {
-    fetch: async (input, init) => {
-      calls.push({ input, init });
-      return new Response("{}");
-    },
-  };
-  const fetch = providerSessionFetch((partition) => {
-    partitions.push(partition);
-    return ses;
-  });
-  // Nothing is taken from Electron before the first request: it gives a
-  // session only once the application is ready.
-  expect(partitions).toEqual([]);
-  const init: RequestInit = { method: "POST" };
-  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`, init);
-  await fetch(`${ANTHROPIC_API_ORIGIN}/v1/messages`);
-  expect(partitions).toEqual([PROVIDER_SESSION_PARTITION]);
-  expect(calls).toEqual([
-    { input: `${ANTHROPIC_API_ORIGIN}/v1/messages`, init },
-    { input: `${ANTHROPIC_API_ORIGIN}/v1/messages`, init: undefined },
-  ]);
 });

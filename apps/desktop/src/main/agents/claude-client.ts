@@ -17,16 +17,18 @@
 // (`credentialHeaders`), and an environment variable cannot replace the
 // run's key with another credential. Its other headers still go with the
 // request, which goes to Anthropic's API with the run's key all the same.
-// Every request goes with `PROVIDER_REQUEST_OPTIONS` over whatever the SDK
-// or its caller set: no redirect is followed, no cookie or other credential
-// of a session goes with it, and no cache is read or written. In
-// production, the `fetch` is the one of an in-memory Electron session that
-// only the requests to the provider use (`providerSessionFetch`), never the
-// default session's.
+// The hardening that every provider adapter shares, the options of each
+// request and the session that sends it, is one copy in
+// `provider-request.ts`. This module is where that hardening is applied for
+// Claude: `createAnthropicClientFactory` wraps the `fetch` it was given, or
+// the global `fetch` it falls back to, in `withProviderRequestOptions` last,
+// and hands the result to the SDK's own `fetch` option, whose type checks the
+// hand-off (`ClaudeFetch`).
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
 // the SDK's error, whose message is the provider's text, never leaves this
 // module.
 import Anthropic from "@anthropic-ai/sdk";
+import { withProviderRequestOptions } from "./provider-request.ts";
 
 /** Anthropic's API, set in code so that `ANTHROPIC_BASE_URL` is never read. */
 export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
@@ -69,88 +71,17 @@ export interface AnthropicClientFactoryOptions {
   /**
    * The `fetch` that the SDK uses, for example the `fetch` of the provider
    * requests' Electron session (`providerSessionFetch`) through
-   * `claudeFetchFrom`, so that the system's proxy applies. Without it, the
+   * `providerFetchFrom`, so that the system's proxy applies. Without it, the
    * global `fetch`. Either way, each request goes with
    * `PROVIDER_REQUEST_OPTIONS`.
+   *
+   * Its type stays the SDK's own, never `ProviderFetch`: that is what makes
+   * the compiler check the hand-off between the shared shape and this SDK's,
+   * in both directions. Typing it as `ProviderFetch` would read as a tidy-up
+   * and would quietly delete the check (`claude-client.test.ts` holds both
+   * directions so that it cannot).
    */
   readonly fetch?: ClaudeFetch;
-}
-
-/**
- * The options of every request to the provider, set over the SDK's and its
- * caller's, as the API calls of the device session set them
- * (`session/api-call.ts`): a redirect fails the request instead of taking
- * the key to another URL, no cookie or HTTP authentication of a session
- * goes with it (and a `401` asks for no login), and nothing is read from or
- * written to a cache.
- */
-export const PROVIDER_REQUEST_OPTIONS = Object.freeze({
-  redirect: "error",
-  credentials: "omit",
-  cache: "no-store",
-} as const satisfies RequestInit);
-
-/** `fetch` with `PROVIDER_REQUEST_OPTIONS` over the options of each request. */
-export function withProviderRequestOptions(
-  fetch: NonNullable<ClaudeFetch>,
-): NonNullable<ClaudeFetch> {
-  return (input, init) =>
-    fetch(input, { ...init, ...PROVIDER_REQUEST_OPTIONS });
-}
-
-/**
- * The partition of the Electron session that only the requests to the
- * provider use. It has no `persist:` prefix, so the session lives in memory
- * only: none of its cookies, cache, or HTTP authentication reaches the disk
- * or any other session, and the default session's never reach it. Like the
- * default session, it is given no proxy configuration (no `setProxy`), so
- * Electron takes the proxy settings of the operating system for it, unless
- * a command-line switch sets a proxy (Electron's `ProxyConfig`), which the
- * application never does.
- */
-export const PROVIDER_SESSION_PARTITION = "mymandev-provider-requests";
-
-/** The part of an Electron `Session` that `providerSessionFetch` uses. */
-export interface ProviderSession {
-  readonly fetch: TextResourceFetch;
-}
-
-/**
- * The `fetch` of the provider requests' session: `fromPartition` (Electron's
- * `session.fromPartition`) is called with `PROVIDER_SESSION_PARTITION` at
- * the first request, never before, because Electron gives a session only
- * once the application is ready, and its session is then kept for every
- * later request.
- */
-export function providerSessionFetch(
-  fromPartition: (partition: string) => ProviderSession,
-): TextResourceFetch {
-  let held: ProviderSession | null = null;
-  return (input, init) => {
-    held ??= fromPartition(PROVIDER_SESSION_PARTITION);
-    return held.fetch(input, init);
-  };
-}
-
-/**
- * A `fetch` that takes its resource as text or a `Request` only, such as
- * Electron's `net.fetch`, whose type does not take a `URL`.
- */
-export type TextResourceFetch = (
-  input: string | Request,
-  init?: RequestInit,
-) => Promise<Response>;
-
-/**
- * The SDK's `fetch` from `fetch`: a `URL` goes to it as its `href`, every
- * other resource and `init` as they are. The SDK builds each request's URL
- * as text, so this changes the type only.
- */
-export function claudeFetchFrom(
-  fetch: TextResourceFetch,
-): NonNullable<ClaudeFetch> {
-  return (input, init) =>
-    fetch(input instanceof URL ? input.href : input, init);
 }
 
 /**

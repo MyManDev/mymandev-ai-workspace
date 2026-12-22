@@ -345,7 +345,7 @@ test("the host run supervisor registers the Claude executor, which gets the one 
     "dispatcher: toolDispatcher,",
     "credentials: claudeCredentials,",
     "client: createAnthropicClientFactory({",
-    "fetch: claudeFetchFrom(",
+    "fetch: providerFetchFrom(",
     "providerSessionFetch((partition) => session.fromPartition(partition)),",
     "),",
     "}),",
@@ -379,8 +379,8 @@ test("the host run supervisor registers the Claude executor, which gets the one 
   for (const [name, module] of [
     ["createClaudeExecutor", "./agents/claude-executor.ts"],
     ["createAnthropicClientFactory", "./agents/claude-client.ts"],
-    ["claudeFetchFrom", "./agents/claude-client.ts"],
-    ["providerSessionFetch", "./agents/claude-client.ts"],
+    ["providerFetchFrom", "./agents/provider-request.ts"],
+    ["providerSessionFetch", "./agents/provider-request.ts"],
     ["createRunAnswerPoster", "./agents/run-answer.ts"],
     ["createRunExecutorRegistry", "./agents/run-executor.ts"],
     ["createClaudeCredentialLoader", "./provider-keys/credential.ts"],
@@ -394,6 +394,11 @@ test("the host run supervisor registers the Claude executor, which gets the one 
   // `providerSessionFetch`.
   expect(ENTRY).not.toMatch(/\bnet\.fetch\(/);
   expect(ENTRY).not.toMatch(/defaultSession\.fetch\(/);
+  // Exactly one of each, and that is the point rather than a count to keep
+  // current: when a second provider adapter is wired, the adapters are meant
+  // to share this one session and this one hardened `fetch`, not to take a
+  // second of each. If this fails because a second adapter calls them again,
+  // share the value instead of allowing two.
   expect(ENTRY.match(/\bsession\.fromPartition\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bproviderSessionFetch\(/g)).toHaveLength(1);
   // The provider key store and the provider connection service are the
