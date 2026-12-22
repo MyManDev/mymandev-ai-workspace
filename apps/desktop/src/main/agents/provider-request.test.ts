@@ -86,7 +86,7 @@ test("the provider requests' session is an in-memory partition of its own, taken
 // at it. Keep a client module next to this one and call it
 // `<provider>-client.ts`: the import boundary of `eslint.config.mjs` reads the
 // same shape.
-const CLIENT_MODULES = ["claude-client.ts"];
+const CLIENT_MODULES = ["claude-client.ts", "codex-client.ts"];
 
 test("every provider client module applies the request hardening to the fetch it builds its client with", () => {
   const here = new URL(".", import.meta.url);
