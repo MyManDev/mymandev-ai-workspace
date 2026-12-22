@@ -102,6 +102,7 @@ import {
   registerAgentCreationIpc,
 } from "./agent-creation-ipc.ts";
 import { createClaudeKeyCheck } from "./provider-connections/claude-check.ts";
+import { createCodexKeyCheck } from "./provider-connections/codex-check.ts";
 import { createProviderKeyCheckRegistry } from "./provider-connections/key-check.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
 import { createSystemProviderCheckStore } from "./provider-connections/system.ts";
@@ -553,26 +554,30 @@ function start(): void {
 
   // The one client factory of the Codex adapter (#31), built as the Claude
   // one is, over the same shared `fetch`: a client for the key of one run,
-  // every option of the SDK set in code, and `PROVIDER_REQUEST_OPTIONS` on
-  // every request.
+  // or for the key of one check of the Account screen (#32), every option
+  // of the SDK set in code, and `PROVIDER_REQUEST_OPTIONS` on every request.
   const codexClients = createOpenAIClientFactory({
     fetch: providerFetch,
   });
 
   // Checking a connection's key against its provider (#32, the Project
   // Manager's decision of 2026-12-22), one adapter for each kind: a kind
-  // without one here, as Codex is for now, answers `unsupported` and
-  // sends nothing. The Claude adapter reads the connection's credential
-  // with the loader below and sends the cheapest request that proves that
-  // the provider accepts the key. It is the connection owner's own
+  // without one here answers `unsupported` and sends nothing. The Claude
+  // and the Codex adapters each read the connection's credential with
+  // their kind's loader below and send the cheapest request that proves
+  // that the provider accepts the key. It is the connection owner's own
   // device-local setup action, not a `provider.use` action, so it asks the
   // enforcement point nothing; it is a request to the provider all the
-  // same, so it goes through the client factory above like a run's
-  // requests.
+  // same, so it goes through the client factory of its kind above like a
+  // run's requests.
   const checkProviderKey = createProviderKeyCheckRegistry({
     claude: createClaudeKeyCheck({
       credentials: (id) => claudeCredentials(id),
       client: claudeClients,
+    }),
+    codex: createCodexKeyCheck({
+      credentials: (id) => codexCredentials(id),
+      client: codexClients,
     }),
   });
 
@@ -738,7 +743,9 @@ function start(): void {
 
   // The API key and the model of a Codex connection for a run (#31), read
   // the same way, only for a connection that the provider connection
-  // service lists now as a Codex connection (`not_codex` otherwise).
+  // service lists now as a Codex connection (`not_codex` otherwise). The
+  // Codex key check above reads it as the Claude one reads its own loader,
+  // through a call that is made only when the person presses the button.
   const codexCredentials = createCodexCredentialLoader({
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),

@@ -27,6 +27,10 @@ import {
   createAnthropicClientFactory,
 } from "../agents/claude-client.ts";
 import {
+  type CodexFetch,
+  createOpenAIClientFactory,
+} from "../agents/codex-client.ts";
+import {
   WORKSPACE_ACTION_FAILURES,
   type WorkspaceActionFailure,
   type WorkspaceActionResult,
@@ -40,7 +44,10 @@ import type {
 } from "../api-reads.ts";
 import type { IpcFrame, IpcInvokeListener, StatusReceiver } from "../ipc.ts";
 import { registerProviderConnectionIpc } from "../provider-connection-ipc.ts";
-import { createClaudeCredentialLoader } from "../provider-keys/credential.ts";
+import {
+  createClaudeCredentialLoader,
+  createCodexCredentialLoader,
+} from "../provider-keys/credential.ts";
 import {
   ProviderKeyError,
   type ProviderKeyErrorCode,
@@ -62,6 +69,7 @@ import type {
   ProviderCheckStore,
 } from "./check-store.ts";
 import { createClaudeKeyCheck } from "./claude-check.ts";
+import { createCodexKeyCheck } from "./codex-check.ts";
 import {
   type CheckProviderKey,
   createProviderKeyCheckRegistry,
@@ -3244,6 +3252,144 @@ test("end to end, a 401 whose body repeats the key reaches no state, result, log
       JSON.stringify(consoleCalls),
     ].join("\n");
     for (const value of [SENTINEL_KEY, PROVIDER_TEXT, "authentication_error"]) {
+      expect(everything).not.toContain(value);
+    }
+  } finally {
+    harness?.service.close();
+    vi.restoreAllMocks();
+  }
+});
+
+test("end to end, a Codex connection's 401 whose body repeats the key reaches no state, result, log, record, or IPC answer", async () => {
+  const PROVIDER_TEXT = "Incorrect API key provided";
+  const requests: { method: string; url: string; auth: string | null }[] = [];
+  const fetch: CodexFetch = async (input, init) => {
+    requests.push({
+      method: init?.method ?? "GET",
+      url:
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url,
+      auth: new Headers(init?.headers).get("authorization"),
+    });
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `${PROVIDER_TEXT}: ${SENTINEL_KEY}`,
+          type: "invalid_request_error",
+          param: null,
+          code: "invalid_api_key",
+        },
+      }),
+      {
+        status: 401,
+        headers: {
+          "content-type": "application/json",
+          "x-request-id": `req_${SENTINEL_KEY}`,
+        },
+      },
+    );
+  };
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  let harness: Harness | null = null;
+  const credentials = createCodexCredentialLoader({
+    keys: {
+      read: (binding) => {
+        const file = keys.files.get(binding.providerConnectionId);
+        if (file === undefined || file.deviceId !== binding.deviceId) {
+          return Promise.reject(new ProviderKeyError("missing"));
+        }
+        return Promise.resolve({ key: file.key, model: file.model ?? null });
+      },
+    },
+    deviceId: () => DEVICE_ID,
+    connectionKind: (id) => harness?.service.connectionKind(id) ?? null,
+  });
+  const check = createProviderKeyCheckRegistry({
+    codex: createCodexKeyCheck({
+      credentials,
+      client: createOpenAIClientFactory({ fetch }),
+    }),
+  });
+  const checks = new FakeCheckStore();
+  const consoleCalls: unknown[] = [];
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      consoleCalls.push(args);
+    });
+  }
+  try {
+    harness = new Harness(accountStatus(), "connected", keys, {
+      check,
+      checks,
+    });
+    await harness.ready(
+      listOf(connection(CONNECTION_1, "Work laptop", "codex")),
+    );
+    await settle();
+
+    // The real IPC handler, called as the renderer calls it.
+    const appUrl = "http://localhost:5173/";
+    const handlers = new Map<string, IpcInvokeListener>();
+    const ipcErrors: unknown[] = [];
+    const ipc = registerProviderConnectionIpc(
+      { handle: (channel, listener) => handlers.set(channel, listener) },
+      appUrl,
+      {
+        service: harness.service,
+        scheduleTimer: () => () => undefined,
+        onError: (message, error) => ipcErrors.push([message, error]),
+      },
+    );
+    const appFrame: IpcFrame = {
+      url: appUrl,
+      parent: null,
+      detached: false,
+      isDestroyed: () => false,
+    };
+    const sender: StatusReceiver = {
+      mainFrame: appFrame,
+      isDestroyed: () => false,
+      send: () => undefined,
+      once: () => undefined,
+    };
+    const call = (channel: string, ...args: unknown[]) =>
+      handlers.get(channel)?.({ senderFrame: appFrame, sender }, ...args);
+
+    const result = await call(
+      INVOKE_CHANNELS.checkProviderConnection,
+      CONNECTION_1,
+    );
+    await settle();
+    expect(result).toEqual({ outcome: "ok", verdict: "key_refused" });
+    // One request, to OpenAI's Models API for the chosen model, with the
+    // key as its bearer credential, and no retry.
+    expect(requests).toEqual([
+      {
+        method: "GET",
+        url: `https://api.openai.com/v1/models/${CODEX_MODEL}`,
+        auth: `Bearer ${SENTINEL_KEY}`,
+      },
+    ]);
+    const view = await call(INVOKE_CHANNELS.getProviderConnections);
+    expect(statuses(harness)).toEqual(["key_refused"]);
+    ipc.close();
+
+    const everything = [
+      exposed(harness, result, view),
+      JSON.stringify(checks.writes),
+      JSON.stringify(checks.entries),
+      JSON.stringify(ipcErrors),
+      JSON.stringify(consoleCalls),
+    ].join("\n");
+    for (const value of [SENTINEL_KEY, PROVIDER_TEXT, "invalid_api_key"]) {
       expect(everything).not.toContain(value);
     }
   } finally {

@@ -33,9 +33,9 @@ import type { ProviderConnection } from "@mymandev/protocol";
  *   not billed, and the provider checks those when a run's request is.
  * - `key_refused`: the provider refused the key itself, or refused to let
  *   it do this (`provider_auth_failed`, `provider_forbidden` of
- *   `CLAUDE_FAILURES`). Another key is needed.
+ *   `CLAUDE_FAILURES` and `CODEX_FAILURES`). Another key is needed.
  * - `billing_problem`: the provider took the key and refused the request
- *   for the key's organization (`provider_billing`,
+ *   for the key's organization (`provider_billing`, and for Claude
  *   `provider_spend_limit`). The key is not the problem; a new key would
  *   not help. A check answers it only if the provider answers the check's
  *   own request with one of those codes, which is not established for
@@ -60,10 +60,11 @@ export type ProviderCheckVerdict = (typeof PROVIDER_CHECK_VERDICTS)[number];
 
 /**
  * Why an adapter sent no request, a closed list. These are the reasons of
- * the credential that a run reads (`CLAUDE_CREDENTIAL_FAILURES` of
- * provider-keys/credential.ts), under the names that the connection's own
- * status and the service's other refusals already use: the check invents no
- * second vocabulary for a condition that is named already.
+ * the credential that a run reads (`CLAUDE_CREDENTIAL_FAILURES` and
+ * `CODEX_CREDENTIAL_FAILURES` of provider-keys/credential.ts), under the
+ * names that the connection's own status and the service's other refusals
+ * already use: the check invents no second vocabulary for a condition that
+ * is named already.
  *
  * - `invalid`: the connection ID is not one.
  * - `not_signed_in`: no signed-in device, so no key can be opened.

@@ -303,7 +303,7 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
   claudeExecutor:
     "the Claude executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
   codexClients:
-    "the client factory holds nothing: each client it builds lives for one run",
+    "the client factory holds nothing: each client it builds lives for one run or one key check",
   codexCredentials:
     "the credential loader is a function that reads a key for one call",
   runAnswerPoster:
