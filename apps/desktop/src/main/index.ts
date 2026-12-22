@@ -41,6 +41,8 @@ import {
   providerSessionFetch,
 } from "./agents/provider-request.ts";
 import { createClaudeExecutor } from "./agents/claude-executor.ts";
+import { createOpenAIClientFactory } from "./agents/codex-client.ts";
+import { createCodexExecutor } from "./agents/codex-executor.ts";
 import { createRunAnswerPoster } from "./agents/run-answer.ts";
 import { createRunContextBuilder } from "./agents/run-context.ts";
 import { createRunExecutorRegistry } from "./agents/run-executor.ts";
@@ -103,7 +105,10 @@ import { createClaudeKeyCheck } from "./provider-connections/claude-check.ts";
 import { createProviderKeyCheckRegistry } from "./provider-connections/key-check.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
 import { createSystemProviderCheckStore } from "./provider-connections/system.ts";
-import { createClaudeCredentialLoader } from "./provider-keys/credential.ts";
+import {
+  createClaudeCredentialLoader,
+  createCodexCredentialLoader,
+} from "./provider-keys/credential.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
 import { registerProjectRepositoryIpc } from "./project-repository-ipc.ts";
 import { registerRepositoryIpc } from "./repository-ipc.ts";
@@ -520,29 +525,43 @@ function start(): void {
   });
   closables.add(grantIpc);
 
+  // The one `fetch` of every request to an AI provider (#30, #31): the
+  // `fetch` of an in-memory Electron session of their own
+  // (`PROVIDER_SESSION_PARTITION`, taken from Electron at the first request,
+  // once the application is ready), never the default session's, so that no
+  // cookie, cache, or HTTP authentication of the default session goes with
+  // them. It is Chromium's network stack, which follows the system's proxy
+  // settings, as the device session's requests do; `providerFetchFrom`
+  // adapts its type, which takes no `URL`. It is built once and shared by
+  // the client factory of each provider adapter below, so that there is one
+  // session and one way to the providers.
+  const providerFetch = providerFetchFrom(
+    providerSessionFetch((partition) => session.fromPartition(partition)),
+  );
+
   // The one client factory of the Claude adapter (#30), which holds no key
   // itself: it builds a client for the key of one run, or for the key of
   // one check of the Account screen (#32), with every option of the SDK set
-  // in code. The SDK's requests go through the `fetch` of an in-memory
-  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
-  // Electron at the first request, once the application is ready), never
-  // the default session's, so that no cookie, cache, or HTTP
-  // authentication of the default session goes with them. It is Chromium's
-  // network stack, which follows the system's proxy settings, as the device
-  // session's requests do; `providerFetchFrom` adapts its type, which takes no
-  // `URL`. The client forces on every request that no redirect is followed
-  // and that neither credentials nor a cache are used
-  // (`PROVIDER_REQUEST_OPTIONS`). There is one such factory, so there is
-  // one way to the provider and no second one to harden.
+  // in code, over the shared `fetch` above. The client forces on every
+  // request that no redirect is followed and that neither credentials nor a
+  // cache are used (`PROVIDER_REQUEST_OPTIONS`). There is one such factory
+  // per provider, so there is one way to each provider and no second one to
+  // harden.
   const claudeClients = createAnthropicClientFactory({
-    fetch: providerFetchFrom(
-      providerSessionFetch((partition) => session.fromPartition(partition)),
-    ),
+    fetch: providerFetch,
+  });
+
+  // The one client factory of the Codex adapter (#31), built as the Claude
+  // one is, over the same shared `fetch`: a client for the key of one run,
+  // every option of the SDK set in code, and `PROVIDER_REQUEST_OPTIONS` on
+  // every request.
+  const codexClients = createOpenAIClientFactory({
+    fetch: providerFetch,
   });
 
   // Checking a connection's key against its provider (#32, the Project
   // Manager's decision of 2026-12-22), one adapter for each kind: a kind
-  // without one here, as Codex is until #31, answers `unsupported` and
+  // without one here, as Codex is for now, answers `unsupported` and
   // sends nothing. The Claude adapter reads the connection's credential
   // with the loader below and sends the cheapest request that proves that
   // the provider accepts the key. It is the connection owner's own
@@ -717,6 +736,15 @@ function start(): void {
     connectionKind: (id) => providerConnections.connectionKind(id),
   });
 
+  // The API key and the model of a Codex connection for a run (#31), read
+  // the same way, only for a connection that the provider connection
+  // service lists now as a Codex connection (`not_codex` otherwise).
+  const codexCredentials = createCodexCredentialLoader({
+    keys: providerKeys,
+    deviceId: () => signedInDevice(account.status()),
+    connectionKind: (id) => providerConnections.connectionKind(id),
+  });
+
   // The executor of the runs of a Claude connection (#30): it builds the
   // run's context, reads the credential, calls Claude through the official
   // SDK, runs the tools through the dispatcher, and posts the final
@@ -729,19 +757,33 @@ function start(): void {
   // capability only while it is granted (decided on 2026-12-15). Its
   // requests go through the one hardened client factory above, which the
   // key check of the Account screen uses too.
+  const runAnswerPoster = createRunAnswerPoster(account);
   const claudeExecutor = createClaudeExecutor({
     context: runContextBuilder,
     dispatcher: toolDispatcher,
     credentials: claudeCredentials,
     client: claudeClients,
-    postAnswer: createRunAnswerPoster(account),
+    postAnswer: runAnswerPoster,
+  });
+
+  // The executor of the runs of a Codex connection (#31): the same context
+  // builder, the same tool dispatcher with its records, the same checks of
+  // `provider.use` and `repo.read`, the same tools by the same rule, and
+  // the same answer poster as the Claude executor, over the Codex client
+  // factory above. Every request sends `store: false`.
+  const codexExecutor = createCodexExecutor({
+    context: runContextBuilder,
+    dispatcher: toolDispatcher,
+    credentials: codexCredentials,
+    client: codexClients,
+    postAnswer: runAnswerPoster,
   });
 
   // The host run supervisor (#35, second part): it picks up the open
   // project's runs whose agent this device hosts and runs them with the
   // executor of their provider kind. Production registers the Claude
-  // executor (#30); a queued run of this device whose provider kind has no
-  // executor (Codex, until #31) fails with `no_executor`, and one whose
+  // executor (#30) and the Codex executor (#31); a queued run of this device
+  // whose provider kind has no executor fails with `no_executor`, and one whose
   // provider connection is not this device's with
   // `provider_connection_missing` (default 5 of 2026-11-24, default until
   // the Project Manager decides), a seeded run without one stays queued, and
@@ -768,7 +810,10 @@ function start(): void {
     connection,
     agents,
     grants: grantStore,
-    executors: createRunExecutorRegistry({ claude: claudeExecutor }),
+    executors: createRunExecutorRegistry({
+      claude: claudeExecutor,
+      codex: codexExecutor,
+    }),
     enforcement,
     beforeStart: createProviderUseStartCheck(enforcement),
     reservedAgentIds:

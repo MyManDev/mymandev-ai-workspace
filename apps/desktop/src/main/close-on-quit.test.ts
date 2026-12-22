@@ -302,6 +302,14 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
     "the credential loader is a function that reads a key for one call",
   claudeExecutor:
     "the Claude executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
+  codexClients:
+    "the client factory holds nothing: each client it builds lives for one run",
+  codexCredentials:
+    "the credential loader is a function that reads a key for one call",
+  runAnswerPoster:
+    "the answer poster is a function that posts one answer for one call",
+  codexExecutor:
+    "the Codex executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
   guardSession: "a function that guards a session",
 };
 
@@ -406,6 +414,22 @@ test("the entry point registers no will-quit listener of its own and adds every 
   expect(mainSource("./provider-keys/credential.ts")).toMatch(
     /export type LoadClaudeCredential = \(\n {2}providerConnectionId: string,\n\) => Promise<ClaudeCredentialResult>;/,
   );
+  expect(
+    declaredReturnType(
+      mainSource("./provider-keys/credential.ts"),
+      "createCodexCredentialLoader",
+    ),
+  ).toBe("LoadCodexCredential");
+  expect(mainSource("./provider-keys/credential.ts")).toMatch(
+    /export type LoadCodexCredential = \(\n {2}providerConnectionId: string,\n\) => Promise<CodexCredentialResult>;/,
+  );
+  // The answer poster is a function, with nothing to close.
+  expect(
+    declaredReturnType(
+      mainSource("./agents/run-answer.ts"),
+      "createRunAnswerPoster",
+    ),
+  ).toBe("RunAnswerPoster");
 
   // A creation or registration whose result is not kept returns nothing to
   // close. This covers every `create…(` or `register…(` call that is not a

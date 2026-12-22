@@ -59,9 +59,10 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
   /**
    * Requesting a run does not start it, and nothing here says that it
    * will run. The note names no provider: this device carries out a run
-   * of a Claude connection (#30) and fails one of a Codex connection
-   * with `no_executor` until #31, and a run can fail for other reasons
-   * too, so it says what a failure looks like instead.
+   * of a Claude connection (#30) and of a Codex connection (#31), a
+   * provider kind without an executor fails with `no_executor`, and a run
+   * can fail for other reasons too, so it says what a failure looks like
+   * instead.
    */
   note: "Requesting a run does not start it. The run waits in the queue until this device picks it up, and a run that this device cannot carry out fails with a reason in the agent activity, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.",
   continue: "Continue",

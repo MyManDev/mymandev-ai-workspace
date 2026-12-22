@@ -159,6 +159,8 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Failed because the AI provider connection is not one of the agent's device. Ask again with a connection of that device.",
     not_claude:
       "Failed because the AI provider connection is not a Claude connection. Ask again with a Claude connection.",
+    not_codex:
+      "Failed because the AI provider connection is not a Codex connection. Ask again with a Codex connection.",
     credential_missing: `Failed because no API key is saved for the AI provider connection. Add an API key ${AI_PROVIDERS} on the agent's device, then ask again.`,
     model_missing: `Failed because no model is chosen for the AI provider connection. Choose a model ${AI_PROVIDERS} on the agent's device, then ask again.`,
     unreadable: `Failed because the agent's device could not read the saved API key. Save the key again ${AI_PROVIDERS} on that device, then ask again.`,

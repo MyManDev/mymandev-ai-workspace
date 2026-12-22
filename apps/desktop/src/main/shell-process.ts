@@ -64,6 +64,7 @@
 // person that a command runs, which is a task of its own.
 import { execFile, spawn } from "node:child_process";
 import path from "node:path";
+import { isLocalDrivePath } from "./local-drive-path.ts";
 
 /** How a command ended, as the runner saw it. */
 export const SHELL_COMMAND_ENDS = Object.freeze([
@@ -262,41 +263,22 @@ export interface ShellProgram {
 }
 
 /**
- * Whether the value names a folder of a local drive, by its own full path:
- * the rule of `deviceKeyFolder` (`device-key/key-folder.ts`), which refuses
- * a root shorter than three characters, with the network roots refused as
- * well.
- *
- * - `\evil` and `C:` are absolute to `path.win32` and still depend on the
- *   current drive or the current folder, so `\evil\System32\cmd.exe` would
- *   resolve against whatever drive the process sits on.
- * - `\\server\share` and `\\?\UNC\server\share` would fetch the interpreter,
- *   and `taskkill.exe` with it, from a network share: a program off this
- *   machine would run the agent's text. `path.win32.parse` answers the whole
- *   `\\server\share` as the root of such a path, so the length test alone
- *   does not refuse it (the security review of 2026-12-18 read it as doing
- *   so); the refusal of a root that begins with a separator is what does.
- */
-function localSystemFolder(value: string): boolean {
-  if (!path.win32.isAbsolute(value)) {
-    return false;
-  }
-  const root = path.win32.parse(value).root;
-  return root.length >= 3 && !root.startsWith("\\") && !root.startsWith("/");
-}
-
-/**
  * Where Windows keeps `cmd.exe`, as `SYSTEMROOT` says, or the usual folder.
- * A value that is not the full path of a folder on a local drive is ignored,
- * so that no variable of the environment can choose the program that runs
- * the agent's text, which is this module's stated invariant.
+ * A value that is not the full path of a folder on a local drive
+ * (`isLocalDrivePath`) is ignored, so that no variable of the environment can
+ * choose the program that runs the agent's text, which is this module's
+ * stated invariant. `\evil` and `C:` would resolve against whatever drive or
+ * folder the process sits on, and `\\server\share` or
+ * `\\?\UNC\server\share` would fetch the interpreter, and `taskkill.exe`
+ * with it, from a network share: a program off this machine would run the
+ * agent's text.
  */
 function systemFolder(
   environment: Readonly<Record<string, string | undefined>>,
 ): string {
   for (const name of ["SYSTEMROOT", "WINDIR"]) {
     const value = environment[name];
-    if (value !== undefined && value !== "" && localSystemFolder(value)) {
+    if (value !== undefined && value !== "" && isLocalDrivePath(value)) {
       return value;
     }
   }

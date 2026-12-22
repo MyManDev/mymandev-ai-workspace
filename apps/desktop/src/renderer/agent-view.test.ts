@@ -480,6 +480,7 @@ test("every code of the host device has a sentence that says what to do", () => 
     "model_missing",
     "not_listed",
     "not_claude",
+    "not_codex",
     "not_signed_in",
     "invalid_connection",
     "unreadable",

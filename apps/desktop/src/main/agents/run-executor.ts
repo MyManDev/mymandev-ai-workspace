@@ -1,8 +1,9 @@
 // The executor interface of the host run supervisor (#35, second part): what
 // runs a run on this device, one implementation for each provider kind. The
 // provider adapters (#30 for Claude, #31 for Codex) implement it; `index.ts`
-// registers the Claude executor (`claude-executor.ts`), so a run of a Codex
-// connection still fails with `no_executor` until #31.
+// registers the Claude executor (`claude-executor.ts`) and the Codex executor
+// (`codex-executor.ts`), and a run of a provider kind without one fails with
+// `no_executor`.
 //
 // The supervisor (`run-supervisor.ts`) owns the run's lifecycle: it sends
 // `queued -> running` and starts the executor only after the server's
