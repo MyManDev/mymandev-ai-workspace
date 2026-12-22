@@ -126,6 +126,8 @@ import {
 } from "./repository-system.ts";
 import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
+import { createShellActivity } from "./shell-activity.ts";
+import { registerShellActivityIpc } from "./shell-activity-ipc.ts";
 import { createSystemShellRunner } from "./shell-process.ts";
 import { createGitTools } from "./tools/git-tools.ts";
 import {
@@ -240,6 +242,23 @@ function start(): void {
   // (`shell-process.ts`).
   const shellRunner = createSystemShellRunner();
   closables.add(shellRunner);
+
+  // What a person sees while one of those commands runs (#36, the Project
+  // Manager's decision: while a command runs there is a visible indicator
+  // and a stop button). The state is its own service, not the runner's: the
+  // runner owns the child processes, this owns what may be shown of them and
+  // what the stop button reaches. The shell tool reports each command to it
+  // and takes it out again when the call is answered, and the stop of one
+  // command aborts that command alone, which kills its process tree through
+  // the runner's own cancel path and leaves the run and every other command
+  // alone. It is registered here, before the first window loads, so that the
+  // renderer's first call finds its handler.
+  const shellActivity = createShellActivity({ now: () => new Date() });
+  closables.add(shellActivity);
+  const shellActivityIpc = registerShellActivityIpc(ipcMain, rendererUrl, {
+    activity: shellActivity,
+  });
+  closables.add(shellActivityIpc);
 
   // The account: the device key, the sign-in, and the device session (ADR
   // 0014). This instance holds the single-instance lock, so no other
@@ -651,7 +670,9 @@ function start(): void {
   // environment allows no protocol at all, and the one of the push alone,
   // which allows a transport (`createSystemGitPushRunner`). The shell tool
   // gets the one shell runner created above, which the account service's
-  // `stopLocalExecution` stops. They hold nothing that closes.
+  // `stopLocalExecution` stops, and the one shell activity, which shows the
+  // person the commands that run and carries the stop of one of them. They
+  // hold nothing that closes.
   // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();
@@ -664,7 +685,11 @@ function start(): void {
         pushRunner: createSystemGitPushRunner(),
         files: readToolFiles,
       }),
-      ...createShellTools({ runner: shellRunner, files: readToolFiles }),
+      ...createShellTools({
+        runner: shellRunner,
+        files: readToolFiles,
+        activity: shellActivity,
+      }),
     ]),
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
     recorder: enforcementRecorder,

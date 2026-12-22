@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AgentBridge } from "../shared/desktop-bridge.ts";
+import type { AgentBridge, ShellBridge } from "../shared/desktop-bridge.ts";
 import type { AgentView } from "../shared/ipc-contract.ts";
 import {
   AGENT_CREATE_MESSAGES,
@@ -16,6 +16,22 @@ import {
   type AgentPanelView,
   type RunRow,
 } from "./agent-view.ts";
+import {
+  announceRunningCommands,
+  describeMoreRunningCommands,
+  describeRunningCommands,
+  followRunningCommands,
+  initialRunningCommandsView,
+  NO_ANNOUNCEMENT,
+  NO_STOPPING,
+  RUNNING_COMMAND_MESSAGES,
+  runningCommandsControls,
+  stillStopping,
+  type RunningCommandRow,
+  type RunningCommandsAnnouncement,
+  type RunningCommandsControls,
+  type RunningCommandsView,
+} from "./shell-activity-view.ts";
 
 /**
  * The agents of the side panel: the open project's agents with their
@@ -117,6 +133,157 @@ export function AgentPanelContent({
         </>
       )}
     </>
+  );
+}
+
+/**
+ * The indicator of the commands of the shell tool that run on this device,
+ * for the shell itself (`App.tsx`), which renders it at the top of its main
+ * area on every screen: the commands are of the device, not of a project or
+ * a tab, and the Project Manager's decision is that while a command runs
+ * there is a visible indicator. It follows the bridge for as long as the
+ * shell is mounted, so its live region is mounted for as long as well.
+ */
+export function RunningCommandsIndicator({
+  shell,
+}: {
+  /** The running commands from the preload script; undefined outside Electron. */
+  readonly shell: ShellBridge | undefined;
+}) {
+  const { controls, announcement } = useRunningCommands(shell);
+  return (
+    <RunningCommands
+      controls={controls}
+      announcement={announcement}
+      format={agentTimeFormat()}
+    />
+  );
+}
+
+/**
+ * The commands of the shell tool that run on this device now, each with a
+ * button that stops it (#36). The section is absent while nothing runs, so a
+ * person sees it exactly while a command of theirs is running.
+ *
+ * What a screen reader hears is the live region before it, which is rendered
+ * whenever the bridge is there, also while nothing runs, so that it is
+ * mounted before the first command starts and stays after the last one
+ * ends: it holds one short sentence, "A command started." or "A command
+ * ended." (`announceRunningCommands`), and never the list, which is an
+ * ordinary list and is not read out on every change. The live region is not
+ * shown on the screen, where the list itself says what runs.
+ *
+ * A command's text is the agent's own input, so it takes its direction from
+ * its own content (`dir="auto"`); a text that cannot be shown truthfully is
+ * replaced by a fixed sentence and never by a guess. Each button is
+ * described by its own command's text (`aria-describedby`), not labelled
+ * with a copy of it, so a screen reader tells a column of buttons apart
+ * without reading a kibibyte of command for each one.
+ *
+ * After it was pressed, the button says so and stays focusable and does
+ * nothing (`aria-disabled`): the command leaving the list is the answer. A
+ * press for a command that ended a moment earlier is harmless whatever this
+ * component does, because the handle it sends names no running command in
+ * the main process and is never given to a later one
+ * (`shell-activity-view.ts`).
+ */
+export function RunningCommands({
+  controls,
+  announcement,
+  format,
+}: {
+  /** The running commands; none without the bridge. */
+  readonly controls: RunningCommandsControls | undefined;
+  /** What the live region says (`announceRunningCommands`). */
+  readonly announcement: RunningCommandsAnnouncement;
+  readonly format: Intl.DateTimeFormat;
+}) {
+  if (controls === undefined) {
+    return null;
+  }
+  const list = describeRunningCommands(controls.view, controls.stopping);
+  return (
+    <>
+      <p className="agent-commands-announcement" role="status">
+        <span key={announcement.count}>{announcement.text}</span>
+      </p>
+      {list === null ? null : (
+        <section
+          className="agent-commands"
+          aria-labelledby="running-commands-title"
+        >
+          <h3 className="agent-runs-heading" id="running-commands-title">
+            {RUNNING_COMMAND_MESSAGES.title}
+          </h3>
+          <p className="agent-note" id="running-commands-hint">
+            {RUNNING_COMMAND_MESSAGES.hint}
+          </p>
+          <ul
+            className="agent-run-list"
+            aria-labelledby="running-commands-title"
+          >
+            {list.rows.map((row) => (
+              <RunningCommandItem
+                key={row.id}
+                row={row}
+                format={format}
+                onStop={controls.onStop}
+              />
+            ))}
+          </ul>
+          {list.more === 0 ? null : (
+            <p className="agent-note">
+              {describeMoreRunningCommands(list.more)}
+            </p>
+          )}
+        </section>
+      )}
+    </>
+  );
+}
+
+function RunningCommandItem({
+  row,
+  format,
+  onStop,
+}: {
+  readonly row: RunningCommandRow;
+  readonly format: Intl.DateTimeFormat;
+  readonly onStop: (id: string) => void;
+}) {
+  const { command } = row;
+  const textId = `running-command-${row.id}`;
+  return (
+    <li className="agent-run" data-state="running">
+      {command === null ? (
+        <p className="agent-run-reason" id={textId}>
+          {RUNNING_COMMAND_MESSAGES.unknownCommand}
+        </p>
+      ) : (
+        <p className="agent-command" id={textId} dir="auto">
+          {command}
+        </p>
+      )}
+      {row.truncated ? (
+        <p className="agent-note">{RUNNING_COMMAND_MESSAGES.truncated}</p>
+      ) : null}
+      <p className="agent-run-time">
+        Started <Time timestamp={row.startedAt} format={format} />
+      </p>
+      <div className="account-actions">
+        <button
+          type="button"
+          className="panel-action"
+          aria-disabled={row.stopping ? "true" : undefined}
+          aria-describedby={textId}
+          onClick={() => onStop(row.id)}
+        >
+          {row.stopping
+            ? RUNNING_COMMAND_MESSAGES.stopping
+            : RUNNING_COMMAND_MESSAGES.stop}
+        </button>
+      </div>
+    </li>
   );
 }
 
@@ -336,6 +503,54 @@ function useAgentCreate(
         setForms,
         onOpenPermissions,
       );
+}
+
+/** The view of the running commands and what the live region says of it. */
+interface FollowedRunningCommands {
+  readonly view: RunningCommandsView;
+  readonly announcement: RunningCommandsAnnouncement;
+}
+
+/**
+ * Follows the commands that run on this device while the shell is mounted:
+ * the controls, or undefined without the bridge, and the announcement of the
+ * last change. The handles whose stop was pressed are kept beside the state
+ * and pruned with every state, so that no handle outlives the command it
+ * names (`stillStopping`).
+ */
+function useRunningCommands(bridge: ShellBridge | undefined): {
+  readonly controls: RunningCommandsControls | undefined;
+  readonly announcement: RunningCommandsAnnouncement;
+} {
+  const [followed, setFollowed] = useState((): FollowedRunningCommands => ({
+    view: initialRunningCommandsView(bridge !== undefined),
+    announcement: NO_ANNOUNCEMENT,
+  }));
+  const [stopping, setStopping] = useState(NO_STOPPING);
+  useEffect(
+    () =>
+      bridge === undefined
+        ? undefined
+        : followRunningCommands(bridge, (next) => {
+            setFollowed((held) => ({
+              view: next,
+              announcement: announceRunningCommands(
+                held.view,
+                next,
+                held.announcement,
+              ),
+            }));
+            setStopping((held) => stillStopping(held, next));
+          }),
+    [bridge],
+  );
+  return {
+    controls:
+      bridge === undefined
+        ? undefined
+        : runningCommandsControls(bridge, followed.view, stopping, setStopping),
+    announcement: followed.announcement,
+  };
 }
 
 /** Follows the agent activity while the panel is shown. */

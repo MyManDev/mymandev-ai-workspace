@@ -2742,6 +2742,84 @@ export const AgentActivityViewSchema = z.discriminatedUnion("status", [
 ]);
 export type AgentActivityView = z.infer<typeof AgentActivityViewSchema>;
 
+// The commands of the shell tool that run on this device, and the stop of
+// one of them (#36, the Project Manager's decision: while a command runs
+// there is a visible indicator and a stop button).
+
+/**
+ * Limits of the shell activity message: the number of running commands that
+ * one view carries, and the length of a command's text in characters (code
+ * points; zod counts them like the protocol's `LIMITS`). The main process
+ * sends the commands that started first within the limit and counts the
+ * ones it leaves out (`moreCommands`). A command's text is cut by the rule
+ * that the record of the action uses, the first kibibyte of its UTF-8
+ * (`MAX_RECORDED_COMMAND_BYTES` of
+ * `src/main/permissions/tool-action-record.ts`), and a text of at most that
+ * many bytes holds at most that many code points, so this length bounds it.
+ * The shared contract does not import the main process's modules, so the
+ * main process's tests check that the two numbers match.
+ */
+export const SHELL_ACTIVITY_LIMITS = Object.freeze({
+  commands: 64,
+  command: 1024,
+});
+
+/**
+ * The handle of one running command: a whole number as text, counted up
+ * from one in the main process, which never uses a number twice while the
+ * application runs. It is how a stop names the command it was pressed for,
+ * and the reason a stop can never reach another one: a handle that the
+ * state no longer carries names a command that has ended, and no later
+ * command is ever given that handle again. It is not a protocol ID, is not
+ * stored, and never leaves the device.
+ */
+export const ShellCommandIdSchema = z
+  .string()
+  .max(32, { abort: true })
+  .regex(/^[1-9][0-9]*$/, "Expected a shell command ID");
+export type ShellCommandId = z.infer<typeof ShellCommandIdSchema>;
+
+/** A command of the shell tool that runs on this device now. */
+export const RunningCommandViewSchema = z.object({
+  id: ShellCommandIdSchema,
+  /**
+   * The command's text, cut by the rule of the action's record
+   * (`SHELL_ACTIVITY_LIMITS.command`). It is empty when that rule refuses
+   * the text, which is the one case in which no truthful beginning of it
+   * can be shown; the renderer then says that the command cannot be shown
+   * instead of showing something else.
+   */
+  command: z.string().max(SHELL_ACTIVITY_LIMITS.command),
+  /** Whether `command` is only the beginning of the text that runs. */
+  commandTruncated: z.boolean(),
+  /** When the main process started the command. */
+  startedAt: TimestampSchema,
+});
+export type RunningCommandView = z.infer<typeof RunningCommandViewSchema>;
+
+/**
+ * What the renderer may know of the commands of the shell tool that run on
+ * this device: `{ revision, commands, moreCommands }`. It holds a handle,
+ * a command's text, and a time only: no repository folder, no agent, no
+ * run, and nothing of a command's output, which is never shown here and
+ * never recorded on the device.
+ */
+export const ShellActivityViewSchema = z.object({
+  /**
+   * Grows by one with every start and every end. A receiver keeps the view
+   * with the highest revision, like the runtime status.
+   */
+  revision: z.int().nonnegative(),
+  /** The running commands, the one that started first in front. */
+  commands: z
+    .array(RunningCommandViewSchema)
+    .max(SHELL_ACTIVITY_LIMITS.commands)
+    .readonly(),
+  /** How many running commands `commands` leaves out. */
+  moreCommands: z.int().nonnegative(),
+});
+export type ShellActivityView = z.infer<typeof ShellActivityViewSchema>;
+
 // Granting and revoking an agent's capabilities (#342).
 
 /**
@@ -4672,6 +4750,24 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: z.tuple([ProtocolIdSchema, NewAgentNameSchema]),
     result: CreateAgentResultSchema,
   }),
+  [INVOKE_CHANNELS.getShellActivity]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: ShellActivityViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeShellActivity]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: ShellActivityViewSchema,
+  }),
+  [INVOKE_CHANNELS.stopShellCommand]: Object.freeze({
+    /** The handle of a command that the state carried. */
+    args: z.tuple([ShellCommandIdSchema]),
+    /**
+     * True when a command of that handle was running and its stop was sent:
+     * the kill of its process tree is started and not awaited, and none is
+     * made once its process has exited by itself. False for any other handle.
+     */
+    result: z.boolean(),
+  }),
   [INVOKE_CHANNELS.getGrantState]: Object.freeze({
     args: NoArgumentsSchema,
     result: GrantsViewSchema,
@@ -4814,6 +4910,7 @@ export const EVENT_CONTRACT = Object.freeze({
   [EVENT_CHANNELS.claimStateChanged]: ClaimsViewSchema,
   [EVENT_CHANNELS.claimMarksChanged]: ClaimMarksViewSchema,
   [EVENT_CHANNELS.agentStateChanged]: AgentActivityViewSchema,
+  [EVENT_CHANNELS.shellActivityChanged]: ShellActivityViewSchema,
   [EVENT_CHANNELS.grantStateChanged]: GrantsViewSchema,
   [EVENT_CHANNELS.chatStateChanged]: ChatViewSchema,
   [EVENT_CHANNELS.deviceListChanged]: DeviceListViewSchema,

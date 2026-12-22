@@ -60,7 +60,7 @@ const status = (state: RuntimeStatus["state"], revision: number) => ({
   revision,
 });
 
-test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the agent, the grant, the chat, the device list, and the provider connection functions only, frozen", () => {
+test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the agent, the shell, the grant, the chat, the device list, and the provider connection functions only, frozen", () => {
   const bridge = createDesktopBridge("44.9.1", fakeIpc().ipc);
 
   expect(Object.keys(bridge).sort()).toEqual([
@@ -85,6 +85,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "providerConnections",
     "repositories",
     "runtime",
+    "shell",
     "workspaces",
   ]);
   expect(Object.keys(bridge.runtime).sort()).toEqual([
@@ -195,6 +196,11 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "subscribeState",
     "takeRunRequestOutcome",
   ]);
+  expect(Object.keys(bridge.shell).sort()).toEqual([
+    "getState",
+    "stopCommand",
+    "subscribeState",
+  ]);
   expect(Object.keys(bridge.grants).sort()).toEqual([
     "getState",
     "grant",
@@ -239,6 +245,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
   expect(Object.isFrozen(bridge.claims)).toBe(true);
   expect(Object.isFrozen(bridge.claimMarks)).toBe(true);
   expect(Object.isFrozen(bridge.agents)).toBe(true);
+  expect(Object.isFrozen(bridge.shell)).toBe(true);
   expect(Object.isFrozen(bridge.grants)).toBe(true);
   expect(Object.isFrozen(bridge.chat)).toBe(true);
   expect(Object.isFrozen(bridge.devices)).toBe(true);
@@ -261,6 +268,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
     ...Object.values(bridge.agents),
+    ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
     ...Object.values(bridge.chat),
     ...Object.values(bridge.devices),
@@ -292,6 +300,7 @@ test("no part of the bridge is the ipc object or a generic invoke", () => {
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
     ...Object.values(bridge.agents),
+    ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
     ...Object.values(bridge.chat),
     ...Object.values(bridge.devices),
@@ -657,6 +666,31 @@ test("the project repository subscription delivers the state and every newer one
   await settle();
   expect(errors).toBe(1);
   expect(reported).toEqual(["A project repository callback failed."]);
+});
+
+test("the shell functions call their own channels, the stop with the handle alone, and a handle that is not a string is refused without being named", async () => {
+  const fake = fakeIpc();
+  const bridge = createDesktopBridge("44.9.1", fake.ipc);
+
+  const answers = [
+    bridge.shell.getState(),
+    bridge.shell.stopCommand("7"),
+    (bridge.shell.stopCommand as (id: unknown) => Promise<boolean>)(7),
+  ];
+  fake.answers.forEach((answer, index) => answer.resolve(index === 1));
+
+  await expect(Promise.all([answers[0], answers[1]])).resolves.toEqual([
+    false,
+    true,
+  ]);
+  await expect(answers[2]).rejects.toThrow(TypeError);
+  await expect(answers[2]).rejects.toThrow(
+    "stopCommand needs a command handle string.",
+  );
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.getShellActivity, args: [] },
+    { channel: INVOKE_CHANNELS.stopShellCommand, args: ["7"] },
+  ]);
 });
 
 const AGENT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819341";

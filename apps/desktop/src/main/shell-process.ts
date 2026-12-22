@@ -215,7 +215,9 @@ export interface ShellRunner {
   ): Promise<ShellOutcome>;
   /**
    * Kills the process tree of every command that runs now, and answers each
-   * of their calls `aborted`. The entry point wires it to the account
+   * of their calls `aborted`; a command whose process has exited and whose
+   * call is still waiting on its output is answered as it ended, with no
+   * kill (`RunningCommand`). The entry point wires it to the account
    * service's `stopLocalExecution`, which a revoked device triggers
    * (ADR 0014).
    */
@@ -360,7 +362,11 @@ function failed(failure: ShellFailure): ShellOutcome {
 
 /** A command that the runner has started and that has not answered yet. */
 interface RunningCommand {
-  /** Kills the tree and answers the call `aborted`. */
+  /**
+   * Kills the tree and answers the call `aborted`, unless the process has
+   * exited already: then it does nothing, and the call is answered as the
+   * command ended.
+   */
   readonly stop: () => void;
 }
 
@@ -393,6 +399,12 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       let taken = 0;
       let truncated = false;
       let settled = false;
+      /**
+       * Whether the process itself has exited, as `onExit` or `onClose` said.
+       * Kept as its own flag, not inferred from the timers, because a stop
+       * reads it (`entry.stop`).
+       */
+      let exited = false;
       /** The bound that killed the tree, while the close is awaited. */
       let killedBy: ShellCommandEnd | undefined;
       let cancelTimeout: () => void = () => undefined;
@@ -445,7 +457,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
        * the call open.
        */
       const killAtBound = (end: ShellCommandEnd) => {
-        if (settled || killedBy !== undefined) {
+        if (settled || exited || killedBy !== undefined) {
           return;
         }
         killedBy = end;
@@ -457,7 +469,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       };
       const entry: RunningCommand = {
         stop: () => {
-          if (settled) {
+          // Once the process has exited, a stop - the person's, the run's
+          // cancellation, or `stopAll` - neither kills nor changes the answer:
+          // the call is answered as the command ended, by the drain, the close,
+          // or the grace that is already running. Killing then would name a
+          // process ID that the system may have reaped and handed to another
+          // process (on Windows `taskkill /t /f` would take that process's
+          // tree), and answering `aborted` would throw away the output of a
+          // command that ran to its end, which the model might then run again.
+          if (settled || exited) {
             return;
           }
           killTree();
@@ -481,6 +501,13 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
           taken += left;
         }
         truncated = true;
+        // Output that passes the bound while the exit's drain runs is cut
+        // all the same, but nothing is killed: the process has exited, and
+        // its process ID may already name another process. The command ran
+        // to its end, so it answers as one whose output was cut.
+        if (exited) {
+          return;
+        }
         killAtBound("output_limit");
       };
 
@@ -526,19 +553,24 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         answer(killedBy, null);
       };
       child.onExit((exitCode) => {
+        exited = true;
         if (settled) {
           return;
         }
-        // The process is gone, so no bound can be reached any more; what is
-        // left is to read the output it wrote before it went
-        // (`SHELL_EXIT_DRAIN_MS`). A close inside the window answers first.
+        // The process is gone, so its wall clock stops and nothing is killed
+        // any more; what is left is to read the output it wrote before it
+        // went (`SHELL_EXIT_DRAIN_MS`), which the output bound still cuts.
+        // A close inside the window answers first.
         cancelTimeout();
         cancelDrain();
         cancelDrain = scheduleTimer(() => {
           answerEnd(exitCode);
         }, SHELL_EXIT_DRAIN_MS);
       });
-      child.onClose(answerEnd);
+      child.onClose((exitCode) => {
+        exited = true;
+        answerEnd(exitCode);
+      });
       // The abort listener above is added right after the start, which is
       // synchronous: no abort can fall between the two, so none is missed
       // (a listener added to a signal that already aborted is never called).

@@ -9,6 +9,7 @@ import type {
   DeviceListBridge,
   GrantBridge,
   ProviderConnectionsBridge,
+  ShellBridge,
   InvitationActionsBridge,
   InvitationsBridge,
   JoinRequestActionsBridge,
@@ -89,6 +90,7 @@ import type {
   RunRequestOutcome,
   RunRequestResult,
   RunRequestView,
+  ShellActivityView,
   RuntimeStatus,
   SignOutResult,
   StartSignInOptions,
@@ -243,7 +245,7 @@ function subscribeRevisions<T extends { readonly revision: number }>(
  * the ID of `providerConnections.removeKey`, a string, the ID of
  * `providerConnections.check`, a string, the four IDs of
  * `agents.requestRun`, each a string, and its repository ID, a string or
- * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings.
+ * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings, and the handle of `shell.stopCommand`, a string.
  * `account.startSignIn` passes on a fixed option of its own when the
  * renderer asks for another browser, and `workspaces.select` and
  * `workspaces.openProject` when it asks to discard the chat messages that
@@ -912,6 +914,35 @@ export function createDesktopBridge(
           ),
   });
 
+  // Only the handle of a running command goes on, a string that the main
+  // process looks up among the commands that run now; a handle it does not
+  // find stops nothing. The error names no value.
+  const shell: ShellBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(
+        INVOKE_CHANNELS.getShellActivity,
+      ) as Promise<ShellActivityView>,
+    subscribeState: (
+      listener: (state: ShellActivityView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeShellActivity,
+        EVENT_CHANNELS.shellActivityChanged,
+        "A running command callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    stopCommand: (id: string) =>
+      typeof id === "string"
+        ? (ipc.invoke(INVOKE_CHANNELS.stopShellCommand, id) as Promise<boolean>)
+        : Promise.reject(
+            new TypeError("stopCommand needs a command handle string."),
+          ),
+  });
+
   // Only the IDs and a new object with the fields of a grant go on;
   // the main process checks each value. Another value is refused here
   // without naming it.
@@ -1178,6 +1209,7 @@ export function createDesktopBridge(
     claims,
     claimMarks,
     agents,
+    shell,
     grants,
     chat,
     devices,

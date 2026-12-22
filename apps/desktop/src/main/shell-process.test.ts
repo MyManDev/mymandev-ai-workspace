@@ -464,6 +464,104 @@ test("an abort kills the tree and answers aborted, and a signal that already abo
   expect(harness.calls).toHaveLength(1);
 });
 
+test("a stop after the process exited, before the answer, kills nothing and answers the command as it ended", async () => {
+  // The person's stop reaches the runner as an abort of the command's own
+  // signal (`tools/shell-tools.ts`).
+  const child = childDouble();
+  const harness = setup([child]);
+  const stopping = new AbortController();
+  const running = harness.runner.run(
+    "/repo",
+    "npm test",
+    LIMITS,
+    stopping.signal,
+  );
+  child.writeOut("passed");
+  // The process ran to its end by itself; its output is still being read.
+  child.exit(0);
+  stopping.abort();
+  // Its process ID may already belong to another process: nothing is killed.
+  expect(harness.killed).toEqual([]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 0,
+    stdout: "passed",
+    stderr: "",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("output that passes the bound after the process exited is cut, kills nothing, and answers the command as it ended", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const running = harness.runner.run("/repo", "build", LIMITS);
+  child.writeOut("0123456789");
+  child.exit(0);
+  // 16 bytes is the bound: the chunk that passes it arrives in the drain.
+  child.writeErr("abcdefghij");
+  // Its process ID may already belong to another process: nothing is killed.
+  expect(harness.killed).toEqual([]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 0,
+    stdout: "0123456789",
+    stderr: "abcdef",
+    truncated: true,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("a run's abort after the process exited, before the answer, kills nothing and answers the command as it ended", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const run = new AbortController();
+  const running = harness.runner.run("/repo", "make", LIMITS, run.signal);
+  child.writeErr("warning");
+  child.exit(2);
+  run.abort();
+  // `stopAll`, which a revoked device and the quit call, is the same stop.
+  harness.runner.stopAll();
+  expect(harness.killed).toEqual([]);
+  child.close(2);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 2,
+    stdout: "",
+    stderr: "warning",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("a stop in the grace after a bound kill, once the process exited, kills nothing more and answers the bound", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const stopping = new AbortController();
+  const running = harness.runner.run("/repo", "noisy", LIMITS, stopping.signal);
+  child.writeOut("0123456789abcdefghij");
+  expect(harness.killed).toEqual([4242]);
+  // The kill took the process; the grace and the drain are both running.
+  child.exit(null);
+  stopping.abort();
+  expect(harness.killed).toEqual([4242]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: null,
+    stdout: "0123456789abcdef",
+    stderr: "",
+    truncated: true,
+    end: "output_limit",
+  });
+  expect(harness.killed).toEqual([4242]);
+});
+
 test("stopAll kills the tree of every command that runs and answers each of them aborted", async () => {
   const first = childDouble(11);
   const second = childDouble(22);

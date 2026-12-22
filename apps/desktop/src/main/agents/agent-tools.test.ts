@@ -409,6 +409,23 @@ test("the system prompt of a request with no tool names none and holds no rule o
   );
 });
 
+test("the system prompt says that an aborted command was the person's stop only when run_command is offered", () => {
+  // A run's own cancellation ends the loop before the model reads an answer,
+  // so the model reads `aborted` from run_command only after a person's stop.
+  const rule =
+    "A command that answers as aborted was stopped by the person: never run it again unless the person asks.";
+  expect(agentSystemPrompt([{ name: SHELL_TOOL_NAMES.runCommand }])).toContain(
+    rule,
+  );
+  expect(
+    agentSystemPrompt([
+      { name: READ_TOOL_NAMES.readFile },
+      { name: GIT_TOOL_NAMES.push },
+    ]),
+  ).not.toContain("aborted");
+  expect(agentSystemPrompt([])).not.toContain("aborted");
+});
+
 test("the system prompt of the tools that every request offers names each of them", () => {
   const prompt = agentSystemPrompt(ALWAYS_OFFERED);
 

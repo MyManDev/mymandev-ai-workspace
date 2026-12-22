@@ -227,7 +227,9 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   // read tools, the five write tools on the file system that can write, the
   // four Git tools with the two runners, the second of which is the only one
   // that allows a transport, for the push, and the shell tool with the one
-  // shell runner, which the account service stops.
+  // shell runner, which the account service stops, and the one shell
+  // activity, which shows the person the commands that run and carries the
+  // stop of one of them.
   expect(dispatcher).toEqual([
     "registry: createToolRegistry([",
     "...createReadTools({ files: readToolFiles }),",
@@ -237,7 +239,11 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
     "pushRunner: createSystemGitPushRunner(),",
     "files: readToolFiles,",
     "}),",
-    "...createShellTools({ runner: shellRunner, files: readToolFiles }),",
+    "...createShellTools({",
+    "runner: shellRunner,",
+    "files: readToolFiles,",
+    "activity: shellActivity,",
+    "}),",
     "]),",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
     "recorder: enforcementRecorder,",
@@ -334,6 +340,29 @@ test("the one shell runner starts every command of the shell tool, and the accou
     ENTRY.indexOf("const toolDispatcher = "),
   );
   expect(uses("shellRunner")).toBe(4);
+});
+
+test("the one shell activity shows the commands of the shell tool and carries the stop of one of them: the tool reports to it, the renderer reads it through its own channels, and it reaches the runner through nothing but the tool", () => {
+  expect(ENTRY).toMatch(
+    /\n {2}const shellActivity = createShellActivity\(\{ now: \(\) => new Date\(\) \}\);\n {2}closables\.add\(shellActivity\);\n/,
+  );
+  expect(ENTRY.match(/\bcreateShellActivity\(/g)).toHaveLength(1);
+  expect(imports("createShellActivity", "./shell-activity.ts")).toBe(true);
+  expect(ENTRY).toMatch(
+    /\n {2}const shellActivityIpc = registerShellActivityIpc\(ipcMain, rendererUrl, \{\n {4}activity: shellActivity,\n {2}\}\);\n {2}closables\.add\(shellActivityIpc\);\n/,
+  );
+  expect(ENTRY.match(/\bregisterShellActivityIpc\(/g)).toHaveLength(1);
+  expect(imports("registerShellActivityIpc", "./shell-activity-ipc.ts")).toBe(
+    true,
+  );
+  // The activity is created before the dispatcher that gives it to the tool,
+  // and it is used by exactly those two places and nowhere else: it never
+  // holds the runner, and the runner never holds it.
+  expect(ENTRY.indexOf("const shellActivity = ")).toBeLessThan(
+    ENTRY.indexOf("const toolDispatcher = "),
+  );
+  expect(uses("shellActivity")).toBe(4);
+  expect(uses("shellActivityIpc")).toBe(2);
 });
 
 test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {

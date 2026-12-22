@@ -135,12 +135,21 @@
 // which a program that the command left behind can hold open for as long as
 // it lives.
 //
+// What a person sees. The tool reports every command it is about to run to
+// the shell activity (`../shell-activity.ts`) and takes it out again when
+// the call is answered, whichever way it ended, so that the indicator shows
+// exactly the commands that run. The stop button of one command aborts that
+// command alone: the tool gives the runner a signal of its own for each
+// command, which follows the run's signal and which the stop aborts as well,
+// so the stop takes the runner's existing cancel path - the process tree is
+// killed - and the call is answered `aborted`, as every stopped command is.
+// The run is not cancelled by it and carries on; cancelling a run is #35.
+//
 // What this tool does not do: it starts no second process of its own, takes
 // no working folder, no environment, no argument list, and no input stream
-// from the agent, answers no process ID, and shows nothing to the person.
-// The visible indicator of a running command, and the IPC channel that
-// carries it, are a task of their own.
+// from the agent, and answers no process ID.
 import * as z from "zod";
+import type { ShellActivity, ShellCommandHandle } from "../shell-activity.ts";
 import type {
   ShellLimits,
   ShellOutcome,
@@ -312,6 +321,14 @@ export interface ShellToolOptions {
    */
   readonly maxAnswerBytes?: number;
   /**
+   * What a person is shown while a command runs (`createShellActivity`), and
+   * what the stop button of one command reaches. Without it a command runs
+   * exactly as before and nothing is shown; the entry point always wires it
+   * (`enforcement-wiring.test.ts`), and the tests that are about a command's
+   * bounds or its answer leave it out.
+   */
+  readonly activity?: Pick<ShellActivity, "start">;
+  /**
    * The platform whose interpreter will run the command, `process.platform`
    * by default. It decides one input rule: a command of several lines is
    * refused on Windows (`commandSchema`).
@@ -356,7 +373,7 @@ function answerOf(
  * after both.
  */
 export function createShellTools(options: ShellToolOptions): readonly Tool[] {
-  const { runner, files } = options;
+  const { runner, files, activity } = options;
   const limits = options.limits ?? SHELL_TOOL_RUN_LIMITS;
   const platform = options.platform ?? process.platform;
   const maxAnswerBytes =
@@ -375,12 +392,33 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
     if (context.signal.aborted) {
       return ABORTED;
     }
-    const outcome = await runner.run(
-      checked.root,
-      input.command,
-      limits,
-      context.signal,
-    );
+    // One signal for this command alone. It follows the run's signal, so
+    // every cancel of the run still kills the process tree in the same tick,
+    // and the stop button of this one command aborts it as well, which takes
+    // the runner's own cancel path and leaves every other command running.
+    const stopping = new AbortController();
+    const onRunAbort = () => {
+      stopping.abort();
+    };
+    context.signal.addEventListener("abort", onRunAbort, { once: true });
+    let shown: ShellCommandHandle | undefined;
+    let outcome: ShellOutcome;
+    try {
+      // Inside the `try`, so that a start that throws still has its
+      // listener removed from the run's signal by the `finally`.
+      shown = activity?.start(input.command, onRunAbort);
+      outcome = await runner.run(
+        checked.root,
+        input.command,
+        limits,
+        stopping.signal,
+      );
+    } finally {
+      // The command is no longer running, however it ended, so the indicator
+      // drops it and the listener is removed with it.
+      context.signal.removeEventListener("abort", onRunAbort);
+      shown?.end();
+    }
     if (outcome.ok) {
       // Both folders: the one the resolution named, which the dispatcher's
       // own rule knows, and its real path, which is the command's working

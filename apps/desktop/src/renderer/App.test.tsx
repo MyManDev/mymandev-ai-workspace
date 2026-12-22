@@ -20,6 +20,7 @@ import type {
   ProjectRepositoriesBridge,
   RepositoryBridge,
   RuntimeBridge,
+  ShellBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import {
@@ -2457,4 +2458,36 @@ test("the home screen offers Go to Account only while no device is signed in, wi
   expect(render({ initialWorkspaceState: undefined })).not.toContain(
     "Go to Account",
   );
+});
+
+// The indicator of the running commands (#36) is the shell's own, at the top
+// of its main area, so that it is there on every screen: with no project
+// open, on a project's screens, and whichever tab the side panel shows. The
+// elements of the indicator are tested in `AgentPanel.test.tsx`; here, where
+// no effect runs, its live region stands for it.
+
+test("the indicator of the running commands is in the main area on every screen, and not in the side panel", () => {
+  const shell: ShellBridge = {
+    getState: () => Promise.reject(new Error("not called")),
+    subscribeState: () => () => undefined,
+    stopCommand: () => Promise.resolve(false),
+  };
+  const region =
+    '<main class="shell-main"><p class="agent-commands-announcement" role="status"><span></span></p>';
+  for (const initialView of [
+    { screen: "home" },
+    { screen: "account" },
+    { screen: "people" },
+    { screen: "chat", projectId: "project-b", panel: "agents" },
+    { screen: "tasks", projectId: "project-a", panel: "repositories" },
+  ] as const) {
+    const html = render({ shell, initialView });
+    expect(html, initialView.screen).toContain(region);
+    expect(
+      html.match(/agent-commands-announcement/g),
+      initialView.screen,
+    ).toHaveLength(1);
+  }
+  // Without the bridge there is nothing to follow, and nothing is rendered.
+  expect(render()).not.toContain("agent-commands-announcement");
 });

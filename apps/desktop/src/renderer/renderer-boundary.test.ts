@@ -570,6 +570,7 @@ test("the checks read every renderer source and no test", () => {
     "./repository-view.ts",
     "./runtime-status.ts",
     "./screens.ts",
+    "./shell-activity-view.ts",
     "./SwitchQuestion.tsx",
     "./workspace-view.ts",
   ]) {

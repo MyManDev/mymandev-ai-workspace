@@ -7,8 +7,13 @@ import {
   type AgentActivityView,
   type AgentRunStateView,
   type AgentRunView,
+  type ShellActivityView,
 } from "../shared/ipc-contract.ts";
-import { AgentPanelContent, type AgentCreateControls } from "./AgentPanel.tsx";
+import {
+  AgentPanelContent,
+  RunningCommands,
+  type AgentCreateControls,
+} from "./AgentPanel.tsx";
 import {
   AGENT_CREATE_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
@@ -21,6 +26,13 @@ import {
   RUN_STATE_LABELS,
   type AgentPanelView,
 } from "./agent-view.ts";
+import {
+  describeMoreRunningCommands,
+  NO_ANNOUNCEMENT,
+  NO_STOPPING,
+  RUNNING_COMMAND_MESSAGES,
+  type RunningCommandsAnnouncement,
+} from "./shell-activity-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
 const PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b1";
@@ -712,4 +724,145 @@ test("the hook keeps every project's form in one state and hands its setter to t
   expect(code).toContain(
     "const create = useAgentCreate(agents, projectId, onOpenPermissions);",
   );
+});
+
+// The indicator of the commands that run on this device and its stop
+// button (#36). The logic is tested in `shell-activity-view.test.ts`; these
+// read the elements.
+
+const RUNNING_AT = "2026-11-06T08:00:00.000Z";
+
+function runningCommands(
+  rows: readonly {
+    readonly id: string;
+    readonly command: string;
+    readonly commandTruncated?: boolean;
+  }[],
+  moreCommands = 0,
+): ShellActivityView {
+  return {
+    revision: 1,
+    commands: rows.map((row) => ({
+      id: row.id,
+      command: row.command,
+      commandTruncated: row.commandTruncated ?? false,
+      startedAt: RUNNING_AT,
+    })),
+    moreCommands,
+  };
+}
+
+function renderCommands(
+  state: ShellActivityView,
+  stopping: ReadonlySet<string> = NO_STOPPING,
+  announcement: RunningCommandsAnnouncement = NO_ANNOUNCEMENT,
+): string {
+  return renderToString(
+    <RunningCommands
+      controls={{
+        view: { kind: "known", state },
+        stopping,
+        onStop: () => undefined,
+      }}
+      announcement={announcement}
+      format={TOKYO_TIMES}
+    />,
+  );
+}
+
+/** The live region of the indicator, with `text` in it. */
+function liveRegion(text = ""): string {
+  return `<p class="agent-commands-announcement" role="status"><span>${text}</span></p>`;
+}
+
+test("the indicator shows each running command with its text, its start time, and a stop button that its own command describes", () => {
+  const html = renderCommands(
+    runningCommands([
+      { id: "1", command: "npm run build" },
+      { id: "2", command: "git status", commandTruncated: true },
+    ]),
+  );
+  expect(html).toContain(RUNNING_COMMAND_MESSAGES.title);
+  expect(html).toContain(RUNNING_COMMAND_MESSAGES.hint);
+  expect(html).toContain("npm run build");
+  expect(html).toContain("git status");
+  expect(html).toContain(RUNNING_COMMAND_MESSAGES.truncated);
+  expect(html).toContain(`<time dateTime="${RUNNING_AT}">`);
+  expect(html).toContain(SHOWN_TIMES[CREATED_AT]);
+  // One button per command, each described by that command's own text.
+  expect(html.match(/<button/g)).toHaveLength(2);
+  expect(html).toContain('aria-describedby="running-command-1"');
+  expect(html).toContain('aria-describedby="running-command-2"');
+  expect(html).not.toContain("aria-disabled");
+  expect(html.match(/>Stop<\/button>/g)).toHaveLength(2);
+});
+
+test("the indicator is gone while no command runs, leaving its empty live region mounted, and is nothing without the bridge", () => {
+  expect(renderCommands(runningCommands([]))).toBe(liveRegion());
+  expect(
+    renderToString(
+      <RunningCommands
+        controls={undefined}
+        announcement={NO_ANNOUNCEMENT}
+        format={TOKYO_TIMES}
+      />,
+    ),
+  ).toBe("");
+  expect(
+    renderToString(
+      <RunningCommands
+        controls={{
+          view: { kind: "pending" },
+          stopping: NO_STOPPING,
+          onStop: () => undefined,
+        }}
+        announcement={NO_ANNOUNCEMENT}
+        format={TOKYO_TIMES}
+      />,
+    ),
+  ).toBe(liveRegion());
+});
+
+test("the live region holds the short announcement and never the list, which is an ordinary list", () => {
+  const html = renderCommands(
+    runningCommands([
+      { id: "1", command: "npm run build" },
+      { id: "2", command: "npm test" },
+    ]),
+    NO_STOPPING,
+    { text: "A command started.", count: 2 },
+  );
+  // The region comes first and says the one sentence.
+  expect(html.startsWith(liveRegion("A command started."))).toBe(true);
+  expect(html.match(/role="status"/g)).toHaveLength(1);
+  expect(html).toContain(
+    '<ul class="agent-run-list" aria-labelledby="running-commands-title">',
+  );
+  // After the last command ended, the region stays and says so.
+  expect(
+    renderCommands(runningCommands([]), NO_STOPPING, {
+      text: "A command ended.",
+      count: 3,
+    }),
+  ).toBe(liveRegion("A command ended."));
+});
+
+test("a button that was pressed says so and does nothing, and stays focusable", () => {
+  const html = renderCommands(
+    runningCommands([
+      { id: "1", command: "sleep 100" },
+      { id: "2", command: "npm test" },
+    ]),
+    new Set(["1"]),
+  );
+  expect(html).toContain(RUNNING_COMMAND_MESSAGES.stopping);
+  expect(html.match(/aria-disabled="true"/g)).toHaveLength(1);
+  expect(html).not.toContain('disabled=""');
+});
+
+test("a command whose text cannot be shown says so and is still stoppable, and the commands left out are counted", () => {
+  const html = renderCommands(runningCommands([{ id: "1", command: "" }], 2));
+  expect(html).toContain(RUNNING_COMMAND_MESSAGES.unknownCommand);
+  expect(html).toContain(describeMoreRunningCommands(2));
+  expect(html.match(/<button/g)).toHaveLength(1);
 });

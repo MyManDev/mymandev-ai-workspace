@@ -5,11 +5,12 @@
 // `shell-tools-system.test.ts` runs real commands.
 import { closeSync, openSync, readSync } from "node:fs";
 import type { AgentId, RepositoryId } from "@mymandev/protocol";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import * as z from "zod";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import { MAX_RECORDED_COMMAND_BYTES } from "../permissions/tool-action-record.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
+import { createShellActivity } from "../shell-activity.ts";
 import type { ShellLimits, ShellOutcome } from "../shell-process.ts";
 import type { ToolFileStat } from "./read-tools.ts";
 import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
@@ -118,6 +119,45 @@ function filesDouble(
   });
 }
 
+/**
+ * The shell activity, as the tool reports to it: it notes every command and
+ * keeps each one's stop, which the test calls the way the stop button does.
+ */
+function activityDouble() {
+  const started: { readonly id: string; readonly command: string }[] = [];
+  const ended: string[] = [];
+  const stops = new Map<string, () => void>();
+  let next = 1;
+  return Object.freeze({
+    started,
+    ended,
+    running: () => [...stops.keys()],
+    /** Presses the stop button of `id`; false when no command carries it. */
+    press(id: string): boolean {
+      const stop = stops.get(id);
+      if (stop === undefined) {
+        return false;
+      }
+      stops.delete(id);
+      stop();
+      return true;
+    },
+    start(command: string, stop: () => void) {
+      const id = String(next);
+      next += 1;
+      started.push({ id, command });
+      stops.set(id, stop);
+      return {
+        id,
+        end: () => {
+          stops.delete(id);
+          ended.push(id);
+        },
+      };
+    },
+  });
+}
+
 function setup(
   options: {
     readonly outcome?: ShellOutcome;
@@ -129,12 +169,15 @@ function setup(
   } = {},
 ) {
   const runner = runnerDouble(options.outcome ?? ended());
+  const runAbort = new AbortController();
+  const activity = activityDouble();
   const tools = createShellTools({
     runner: runner.runner,
     files: filesDouble(
       { [FOLDER]: FOLDER_STAT, ...options.stats },
       options.failing ?? false,
     ),
+    activity,
     // The platform decides one input rule only, which the test names where
     // it covers it; every other test reads the tool as it is on Linux.
     platform: options.platform ?? "linux",
@@ -147,8 +190,9 @@ function setup(
     context: {
       folder: FOLDER,
       folderIdentity: options.identity ?? IDENTITY,
-      signal: options.signal ?? new AbortController().signal,
+      signal: options.signal ?? runAbort.signal,
     } satisfies ToolRunContext,
+    activity,
   };
 }
 
@@ -208,7 +252,7 @@ test("the bounds are ten minutes and 256 KiB, and they are what one command is g
   });
 });
 
-test("a command runs in the real path of the repository's folder, with the run's signal", async () => {
+test("a command runs in the real path of the repository's folder, with a signal of its own that follows the run's", async () => {
   const harness = setup();
   expect(await call(harness, { command: "npm test" })).toEqual({
     ok: true,
@@ -223,7 +267,12 @@ test("a command runs in the real path of the repository's folder, with the run's
   expect(harness.runner.calls).toHaveLength(1);
   expect(harness.runner.calls[0]?.cwd).toBe(REAL_FOLDER);
   expect(harness.runner.calls[0]?.command).toBe("npm test");
-  expect(harness.runner.calls[0]?.signal).toBe(harness.context.signal);
+  // The signal is the command's own, so that the stop of one command leaves
+  // the others and the run alone; it follows the run's signal, which the
+  // abort test below drives while the command is still running.
+  const signal = harness.runner.calls[0]?.signal;
+  expect(signal).toBeDefined();
+  expect(signal).not.toBe(harness.context.signal);
 });
 
 test("a folder that is not the one the link recorded starts nothing", async () => {
@@ -1022,4 +1071,312 @@ test("the dispatcher's own ceiling is out of reach from this tool, whatever a co
     );
   }
   expect(run.records[2]).toMatchObject({ result: "ok" });
+});
+
+// What a person sees while a command runs, and the stop button (#36). The
+// activity is reported to by the tool itself; the stop goes through the
+// runner's own cancel path, so the process tree is killed and the call is
+// answered the way every stopped command is.
+
+test("a command is reported while it runs and is taken out again when its call is answered, however it ended", async () => {
+  const harness = setup();
+  expect(harness.activity.started).toEqual([]);
+
+  expect(await call(harness, { command: "npm test" })).toMatchObject({
+    ok: true,
+  });
+  expect(harness.activity.started).toEqual([{ id: "1", command: "npm test" }]);
+  expect(harness.activity.ended).toEqual(["1"]);
+  expect(harness.activity.running()).toEqual([]);
+
+  // A command that the runner could not start is taken out as well.
+  const failed = setup({ outcome: { ok: false, failure: "spawn" } });
+  expect(await call(failed, { command: "nope" })).toEqual({
+    ok: false,
+    code: "shell_failed",
+    reason: "failed",
+  });
+  expect(failed.activity.started).toHaveLength(1);
+  expect(failed.activity.running()).toEqual([]);
+});
+
+test("a call that the folder check refuses reports nothing: only a command that reaches the runner is shown", async () => {
+  const swapped = setup({ identity: { dev: "7", ino: "12" } });
+  expect(await call(swapped)).toMatchObject({
+    ok: false,
+    code: "path_refused",
+  });
+  expect(swapped.activity.started).toEqual([]);
+
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = setup({ signal: controller.signal });
+  expect(await call(aborted)).toEqual({ ok: false, code: "aborted" });
+  expect(aborted.activity.started).toEqual([]);
+});
+
+/** A runner that answers only when the command's own signal aborts. */
+function waitingRunner() {
+  const calls: ShellCall[] = [];
+  let killed = 0;
+  return {
+    calls,
+    killed: () => killed,
+    runner: Object.freeze({
+      run: (
+        cwd: string,
+        command: string,
+        limits: ShellLimits,
+        signal?: AbortSignal,
+      ) => {
+        calls.push({ cwd, command, limits, signal });
+        return new Promise<ShellOutcome>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              // What the real runner does on an abort: it kills the whole
+              // process tree and answers the call `aborted`.
+              killed += 1;
+              resolve({ ok: false, failure: "aborted" });
+            },
+            { once: true },
+          );
+        });
+      },
+      stopAll: () => undefined,
+      close: () => undefined,
+    }),
+  };
+}
+
+/** The tool with the real activity and a runner that waits for a stop. */
+function waiting() {
+  const runAbort = new AbortController();
+  const runner = waitingRunner();
+  const activity = createShellActivity({
+    now: () => new Date("2026-12-22T10:00:00.000Z"),
+  });
+  const tools = createShellTools({
+    runner: runner.runner,
+    files: filesDouble({ [FOLDER]: FOLDER_STAT }),
+    activity,
+    platform: "linux",
+  });
+  const tool = tools[0] as Tool;
+  const start = (command: string): Promise<ToolRunOutcome> => {
+    const parsed = tool.parse({ command });
+    if (!parsed.ok) {
+      throw new Error("invalid input");
+    }
+    return parsed.run({
+      folder: FOLDER,
+      folderIdentity: IDENTITY,
+      signal: runAbort.signal,
+    });
+  };
+  /** Waits until `count` commands are reported, after the folder check. */
+  const reported = async (count: number): Promise<void> => {
+    for (let turn = 0; turn < 50; turn += 1) {
+      if (activity.state().commands.length >= count) {
+        return;
+      }
+      await Promise.resolve();
+    }
+    throw new Error(
+      `Only ${String(activity.state().commands.length)} of ${String(count)} commands were reported.`,
+    );
+  };
+  return {
+    runner,
+    activity,
+    start,
+    reported,
+    /** Aborts the run, as the run supervisor does. */
+    abortRun: () => runAbort.abort(),
+    /** The run's own signal. */
+    runSignal: runAbort.signal,
+  };
+}
+
+/**
+ * A run's signal that notes the abort listeners added to it and removed from
+ * it, so that a test can see that none is left behind.
+ */
+function trackedRunSignal() {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const added = vi.spyOn(signal, "addEventListener");
+  const removed = vi.spyOn(signal, "removeEventListener");
+  return {
+    signal,
+    /** The abort listeners that were added and not removed again. */
+    left: (): unknown[] => {
+      const out = removed.mock.calls
+        .filter(([type]) => type === "abort")
+        .map(([, listener]) => listener);
+      return added.mock.calls
+        .filter(([type]) => type === "abort")
+        .map(([, listener]) => listener)
+        .filter((listener) => !out.includes(listener));
+    },
+    /** How many abort listeners were ever added. */
+    addedCount: (): number =>
+      added.mock.calls.filter(([type]) => type === "abort").length,
+  };
+}
+
+test("the per-command listener is removed from the run's signal once the command has ended", async () => {
+  const run = trackedRunSignal();
+  const harness = setup({ signal: run.signal });
+  expect(await call(harness, { command: "npm test" })).toMatchObject({
+    ok: true,
+  });
+  expect(run.addedCount()).toBe(1);
+  expect(run.left()).toEqual([]);
+
+  // The same for a command whose call was answered by a refusal.
+  const failedRun = trackedRunSignal();
+  const failed = setup({
+    outcome: { ok: false, failure: "spawn" },
+    signal: failedRun.signal,
+  });
+  await call(failed, { command: "nope" });
+  expect(failedRun.addedCount()).toBe(1);
+  expect(failedRun.left()).toEqual([]);
+});
+
+test("a start of the activity that throws leaves no listener on the run's signal and starts no command", async () => {
+  const run = trackedRunSignal();
+  const runner = runnerDouble();
+  const tools = createShellTools({
+    runner: runner.runner,
+    files: filesDouble({ [FOLDER]: FOLDER_STAT }),
+    activity: {
+      start: () => {
+        throw new Error("the activity failed");
+      },
+    },
+    platform: "linux",
+  });
+  const parsed = (tools[0] as Tool).parse({ command: "npm test" });
+  if (!parsed.ok) {
+    throw new Error("invalid input");
+  }
+  await expect(
+    parsed.run({
+      folder: FOLDER,
+      folderIdentity: IDENTITY,
+      signal: run.signal,
+    }),
+  ).rejects.toThrow("the activity failed");
+  expect(run.addedCount()).toBe(1);
+  expect(run.left()).toEqual([]);
+  expect(runner.calls).toEqual([]);
+});
+
+test("a person's stop of one command leaves the run's own signal unaborted", async () => {
+  const harness = waiting();
+  const first = harness.start("sleep 100");
+  const second = harness.start("npm test");
+  await harness.reported(2);
+
+  expect(harness.activity.stop("1")).toBe(true);
+  await expect(first).resolves.toEqual({ ok: false, code: "aborted" });
+  // The stop aborted the command's own signal, never the run's.
+  expect(harness.runSignal.aborted).toBe(false);
+  expect(harness.runner.calls[0]?.signal?.aborted).toBe(true);
+  expect(harness.runner.calls[1]?.signal?.aborted).toBe(false);
+
+  harness.abortRun();
+  await expect(second).resolves.toEqual({ ok: false, code: "aborted" });
+});
+
+test("the run's own abort still kills the process tree of every command it started and takes them out of the indicator", async () => {
+  const harness = waiting();
+  const first = harness.start("sleep 100");
+  const second = harness.start("npm test");
+  await harness.reported(2);
+
+  harness.abortRun();
+  await expect(first).resolves.toEqual({ ok: false, code: "aborted" });
+  await expect(second).resolves.toEqual({ ok: false, code: "aborted" });
+  expect(harness.runner.killed()).toBe(2);
+  expect(harness.activity.state().commands).toEqual([]);
+});
+
+test("the stop of one command kills its process tree and answers its call the way a stopped command is answered, and leaves every other command running", async () => {
+  const harness = waiting();
+  const first = harness.start("sleep 100");
+  const second = harness.start("npm test");
+  await harness.reported(2);
+  expect(harness.activity.state().commands.map((one) => one.command)).toEqual([
+    "sleep 100",
+    "npm test",
+  ]);
+
+  expect(harness.activity.stop("1")).toBe(true);
+  // The refusal that the dispatcher turns into the answer of a stopped
+  // command; the run itself is untouched.
+  await expect(first).resolves.toEqual({ ok: false, code: "aborted" });
+  expect(harness.runner.killed()).toBe(1);
+  expect(harness.activity.state().commands.map((one) => one.command)).toEqual([
+    "npm test",
+  ]);
+
+  expect(harness.activity.stop("2")).toBe(true);
+  await expect(second).resolves.toEqual({ ok: false, code: "aborted" });
+  expect(harness.runner.killed()).toBe(2);
+  expect(harness.activity.state().commands).toEqual([]);
+});
+
+test("a second stop of the same command, and a stop of one that has ended, kill nothing more", async () => {
+  const harness = waiting();
+  const running = harness.start("sleep 100");
+  await harness.reported(1);
+
+  expect(harness.activity.stop("1")).toBe(true);
+  expect(harness.activity.stop("1")).toBe(false);
+  await expect(running).resolves.toEqual({ ok: false, code: "aborted" });
+  expect(harness.runner.killed()).toBe(1);
+
+  // The next command carries the next handle, so the late stop of the first
+  // one cannot reach it.
+  const next = harness.start("npm test");
+  await harness.reported(1);
+  expect(harness.activity.stop("1")).toBe(false);
+  expect(harness.runner.killed()).toBe(1);
+  expect(harness.activity.stop("2")).toBe(true);
+  await expect(next).resolves.toEqual({ ok: false, code: "aborted" });
+  expect(harness.runner.killed()).toBe(2);
+});
+
+test("a command runs the same way without the activity: nothing is shown and nothing changes", async () => {
+  const runner = runnerDouble(ended({ stdout: "hi" }));
+  const tools = createShellTools({
+    runner: runner.runner,
+    files: filesDouble({ [FOLDER]: FOLDER_STAT }),
+    platform: "linux",
+  });
+  const tool = tools[0] as Tool;
+  const parsed = tool.parse({ command: "echo hi" });
+  if (!parsed.ok) {
+    throw new Error("invalid input");
+  }
+  expect(
+    await parsed.run({
+      folder: FOLDER,
+      folderIdentity: IDENTITY,
+      signal: new AbortController().signal,
+    }),
+  ).toEqual({
+    ok: true,
+    result: {
+      exitCode: 0,
+      stdout: "hi",
+      stderr: "",
+      truncated: false,
+      result: "exited",
+    },
+  });
+  expect(runner.calls).toHaveLength(1);
 });
