@@ -26,7 +26,15 @@ import {
   type DeviceAuthInput,
   DEVICE_SIGNATURE_PATTERN,
 } from "@mymandev/protocol";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "vitest";
 import { type KeyFileSystem, nodeKeyFileSystem } from "./atomic-file.ts";
 import { type DeviceKeyErrorCode, isDeviceKeyError } from "./errors.ts";
 import type { DeviceKeyProtection } from "./key-file.ts";
@@ -1348,15 +1356,16 @@ function newProtection(protection: DeviceKeyProtection) {
 
 /**
  * One Linux key file of each protection, made by the store itself with a
- * fake whose backend allows that protection, and the public key in it.
+ * fake whose backend allows that protection, and the public key in it. The
+ * files are made in folders under `parent`, the test's own folder by default.
  */
-async function linuxKeyFiles(fake: FakeSafeStorage) {
+async function linuxKeyFiles(fake: FakeSafeStorage, parent: string = root) {
   const files = {} as Record<
     DeviceKeyProtection,
     { content: string; publicKey: string }
   >;
   for (const protection of PROTECTIONS) {
-    const source = path.join(root, `source-${protection}`);
+    const source = path.join(parent, `source-${protection}`);
     fake.state.backend =
       protection === "system" ? "gnome_libsecret" : "basic_text";
     const key = await storeWith(fake, {
@@ -1604,9 +1613,28 @@ test("on Linux a pending replacement without a record records the weaker of its 
   expect(keys?.current.publicKey).toBe(files.passphrase.publicKey);
 });
 
-test("on Linux a damaged, unknown, or newer record refuses the key, fails closed, and is not replaced on its own", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
+// One test per record and key, so that no single test carries all sixteen
+// cases of real file input and output: as one test it took about 0.5 s on an
+// idle machine and timed out at 20.9 s under the load of a full suite run.
+describe("on Linux a damaged, unknown, or newer record refuses the key, fails closed, and is not replaced on its own", () => {
+  let fixtureRoot: string;
+  let fake: FakeSafeStorage;
+  let files: Awaited<ReturnType<typeof linuxKeyFiles>>;
+
+  // The key files are made once for all the cases, as they were when this
+  // was one test. Making them derives a passphrase key with scrypt and writes
+  // six files, each flushed to disk: the step that slows down most under
+  // load, so the hook keeps the 20 s that the single test had.
+  beforeAll(async () => {
+    fixtureRoot = await mkdtemp(path.join(tmpdir(), "mymandev-device-key-"));
+    fake = fakeSafeStorage();
+    files = await linuxKeyFiles(fake, fixtureRoot);
+  }, 20_000);
+
+  afterAll(async () => {
+    await rm(fixtureRoot, { recursive: true, force: true });
+  });
+
   const damaged: [string, DeviceKeyErrorCode][] = [
     ["damaged", "corrupt"],
     ["", "corrupt"],
@@ -1642,20 +1670,22 @@ test("on Linux a damaged, unknown, or newer record refuses the key, fails closed
   for (const [record, code] of damaged) {
     // Even a system-protected key, which no record could be above.
     for (const protection of ["system", "unprotected"] as const) {
-      const layout = {
-        [CURRENT_KEY_FILE]: files[protection].content,
-        [PROTECTION_RECORD_FILE]: record,
-      };
-      await layOut(layout);
-      const store = storeWith(fake, { platform: "linux" });
+      test(`the ${protection} key with the record ${JSON.stringify(record)} is refused as ${code}`, async () => {
+        const layout = {
+          [CURRENT_KEY_FILE]: files[protection].content,
+          [PROTECTION_RECORD_FILE]: record,
+        };
+        await layOut(layout);
+        const store = storeWith(fake, { platform: "linux" });
 
-      await expectRejection(() => store.status(), code);
-      await expectRejection(() => store.load(), code);
-      expect(store.keys()).toBeNull();
-      await expectFolder(layout);
+        await expectRejection(() => store.status(), code);
+        await expectRejection(() => store.load(), code);
+        expect(store.keys()).toBeNull();
+        await expectFolder(layout);
+      });
     }
   }
-}, 20_000);
+});
 
 test("on Linux a record that cannot be read rejects with the error and loads no key", async () => {
   const fake = fakeSafeStorage();
