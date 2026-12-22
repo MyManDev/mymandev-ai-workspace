@@ -53,7 +53,7 @@
 // - Checking a key against the provider (the Project Manager's decision of
 //   2026-12-22). `checkConnection` sends one request to the provider with
 //   the connection's own key, through the provider's adapter
-//   (key-check.ts, claude-check.ts), and records its verdict. It is the
+//   (key-check.ts, <kind>-check.ts), and records its verdict. It is the
 //   connection owner's own device-local setup action, not a `provider.use`
 //   action: `provider.use` governs an agent's use of a connection for a run
 //   (checked before `queued -> running`, D13, and again before every

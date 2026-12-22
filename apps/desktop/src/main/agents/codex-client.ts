@@ -18,10 +18,10 @@
 // (`webhookSecret`), `OPENAI_LOG` (`logLevel`, read only when that option is
 // absent or unparseable), and `OPENAI_CUSTOM_HEADERS`. Each of the first
 // seven is answered by the option in brackets. `adminAPIKey` is `null` as
-// defence in depth only: `responses.create` asks for the bearer scheme
-// alone (`__security: { bearerAuth: true }`), so the SDK never consults the
-// admin key for this call; only the calls that ask for the admin scheme,
-// which this module never makes, would send it. `OPENAI_CUSTOM_HEADERS` has
+// defence in depth only: `responses.create` and `models.retrieve` ask for the
+// bearer scheme alone (`__security: { bearerAuth: true }`), so the SDK never
+// consults the admin key for these calls; only the calls that ask for the
+// admin scheme, which this module never makes, would send it. `OPENAI_CUSTOM_HEADERS` has
 // no option that turns it off: the SDK parses it into headers that it merges
 // under the client's own `defaultHeaders`, which therefore win, so the
 // credential headers and the organization and project headers are set there
@@ -53,6 +53,13 @@
 // first reads the status and the API's code of the error, the second the
 // response's closed enums; neither reads a message, so the SDK's error and
 // the provider's text never leave this module.
+//
+// The same client serves the key check of the Account screen (#32,
+// provider-connections/codex-check.ts): `readModel` is its one request,
+// with the checked connection's own key, through this same hardened path,
+// with a short timeout and no retry because a person is waiting, as
+// `claude-client.ts` does for a Claude connection. There is therefore one
+// way to the provider and no second one to harden.
 import OpenAI from "openai";
 import { withProviderRequestOptions } from "./provider-request.ts";
 
@@ -78,6 +85,22 @@ export const CODEX_MAX_RETRIES = 2;
  */
 export const CODEX_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
+/**
+ * The time that the key check's one request may take, in milliseconds. A
+ * person is waiting for it, so it is far shorter than a run's request; the
+ * value of `CLAUDE_KEY_CHECK_TIMEOUT_MS` (default until the Project Manager
+ * decides).
+ */
+export const CODEX_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
+
+/**
+ * The key check's request is not retried: a person pressed a button and is
+ * waiting, and a `429` or a `5xx` is itself the answer that the check could
+ * not be completed. The `429` of an exhausted quota is not retried either,
+ * which the SDK would otherwise do for a run's request.
+ */
+export const CODEX_KEY_CHECK_MAX_RETRIES = 0;
+
 /** The Responses API as the executor uses it: one request, not streamed. */
 export interface CodexResponses {
   /**
@@ -92,8 +115,47 @@ export interface CodexResponses {
   ) => Promise<OpenAI.Responses.Response>;
 }
 
+/**
+ * The Models API as the key check uses it (#32): `GET /v1/models/{model}`,
+ * the cheapest request of this SDK that proves that the provider accepts a
+ * key, as `ClaudeModelRead` is for Claude. It is authenticated with the
+ * bearer scheme like every other request of this module, sends no body,
+ * and runs no model: it consumes no tokens. It names the chosen model too,
+ * and a `404` means that the provider does not offer that model to this
+ * key, so that case is told apart from a key that is refused. It does not
+ * establish that the key's account can pay for a request: quotas and
+ * billing are checked when a billed request is sent. The answer's body is
+ * discarded: nothing of the provider's own text ever leaves the adapter.
+ */
+export interface CodexModelRead {
+  /**
+   * Reads one model that the key may use. Resolves when the provider
+   * answered it; rejects with the SDK's error otherwise, which
+   * `codexFailureOf` maps to a code. `signal` aborts it.
+   */
+  readonly readModel: (
+    model: string,
+    options: { readonly signal: AbortSignal },
+  ) => Promise<void>;
+}
+
 /** Builds the client of one run with its API key. */
 export type CodexClientFactory = (apiKey: string) => CodexResponses;
+
+/** Builds the client of one key check with the connection's API key. */
+export type CodexModelReadFactory = (apiKey: string) => CodexModelRead;
+
+/**
+ * The client that `createOpenAIClientFactory` builds: a run's requests and
+ * a key check's one request go through the same hardened client, so there
+ * is one path to the provider and no second one to harden.
+ */
+export type CodexProviderClient = CodexResponses & CodexModelRead;
+
+/** Builds the one client of a run or of a key check with its API key. */
+export type CodexProviderClientFactory = (
+  apiKey: string,
+) => CodexProviderClient;
 
 /** The `fetch` of the SDK's options. */
 export type CodexFetch = NonNullable<
@@ -151,12 +213,12 @@ const SILENT_LOGGER = Object.freeze({
 
 /**
  * The factory of the real clients. Each call builds a new SDK client that
- * holds the key; nothing keeps it after the run.
+ * holds the key; nothing keeps it after the run or the key check.
  */
 export function createOpenAIClientFactory(
   options: OpenAIClientFactoryOptions = {},
-): CodexClientFactory {
-  return (apiKey: string): CodexResponses => {
+): CodexProviderClientFactory {
+  return (apiKey: string): CodexProviderClient => {
     const client = new OpenAI({
       apiKey,
       adminAPIKey: null,
@@ -178,6 +240,18 @@ export function createOpenAIClientFactory(
         params: OpenAI.Responses.ResponseCreateParamsNonStreaming,
         request: { readonly signal: AbortSignal },
       ) => client.responses.create(params, { signal: request.signal }),
+      readModel: async (
+        model: string,
+        request: { readonly signal: AbortSignal },
+      ): Promise<void> => {
+        // The answer's body is read by the SDK and dropped here: the check
+        // needs only that the provider answered it.
+        await client.models.retrieve(model, {
+          signal: request.signal,
+          timeout: CODEX_KEY_CHECK_TIMEOUT_MS,
+          maxRetries: CODEX_KEY_CHECK_MAX_RETRIES,
+        });
+      },
     });
   };
 }
@@ -207,7 +281,8 @@ export function createOpenAIClientFactory(
  * - `provider_unavailable`: `408` or another `5xx`, after the SDK's
  *   retries.
  * - `provider_timeout`: the request took longer than
- *   `CODEX_REQUEST_TIMEOUT_MS`.
+ *   `CODEX_REQUEST_TIMEOUT_MS`, or, for the key check's `readModel`, than
+ *   `CODEX_KEY_CHECK_TIMEOUT_MS`.
  * - `provider_unreachable`: the connection failed.
  * - `provider_request_invalid`: `400` or another `4xx`, the `409` that the
  *   SDK retries and the `422` of a request it parsed included. A prompt
@@ -258,8 +333,9 @@ export type CodexFailure = (typeof CODEX_FAILURES)[number];
 const INSUFFICIENT_QUOTA_CODE = "insufficient_quota";
 
 /**
- * The code of a failed request: `error` is what `CodexResponses.create`
- * rejected with, `signal` the run's signal. An abort of the run wins over
+ * The code of a failed request: `error` is what `CodexResponses.create` or
+ * `CodexModelRead.readModel` rejected with, `signal` the run's or the
+ * check's signal. An abort of the run wins over
  * any error. Never throws.
  */
 export function codexFailureOf(

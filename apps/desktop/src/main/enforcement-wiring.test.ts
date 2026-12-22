@@ -391,8 +391,8 @@ test("the host run supervisor registers the Claude and Codex executors, which ge
     /\bconst providerFetch = providerFetchFrom\(\n\s*providerSessionFetch\(\(partition\) => session\.fromPartition\(partition\)\),\n\s*\);/,
   );
   expect(uses("providerFetch")).toBe(3);
-  // The one client factory of each adapter, which a run's requests and,
-  // for Claude, the Account screen's key check (#32) share.
+  // The one client factory of each adapter, which a run's requests and
+  // the Account screen's key check (#32) share.
   expect(
     lines(callArguments("claudeClients", "createAnthropicClientFactory")),
   ).toEqual(["fetch: providerFetch,"]);
@@ -400,16 +400,16 @@ test("the host run supervisor registers the Claude and Codex executors, which ge
     lines(callArguments("codexClients", "createOpenAIClientFactory")),
   ).toEqual(["fetch: providerFetch,"]);
   expect(uses("claudeClients")).toBe(3);
-  expect(uses("codexClients")).toBe(2);
+  expect(uses("codexClients")).toBe(3);
   // The executors are the only users of the dispatcher and the builder:
   // each is named where it is created and where each executor gets it. The
-  // Claude credential loader is also the key check's, so it is named once
-  // more (#32): the check reads a key the same way a run does. The answer
-  // poster is created once and given to both executors.
+  // credential loader of each kind is also that kind's key check's, so it
+  // is named once more (#32): the check reads a key the same way a run
+  // does. The answer poster is created once and given to both executors.
   expect(uses("toolDispatcher")).toBe(3);
   expect(uses("runContextBuilder")).toBe(3);
   expect(uses("claudeCredentials")).toBe(3);
-  expect(uses("codexCredentials")).toBe(2);
+  expect(uses("codexCredentials")).toBe(3);
   expect(uses("claudeExecutor")).toBe(2);
   expect(uses("codexExecutor")).toBe(2);
   expect(uses("runAnswerPoster")).toBe(3);
@@ -481,6 +481,36 @@ test("the host run supervisor registers the Claude and Codex executors, which ge
   expect(ENTRY).toMatch(
     /\bconst providerConnections = createProviderConnectionService\(\{/,
   );
+});
+
+test("the key check of the Account screen has the Claude and the Codex adapters, each with its own kind's credential loader and client factory", () => {
+  // The key check of the Account screen (#32) has an adapter for each kind
+  // that a run has an executor for, and nothing else: the Claude check
+  // under `claude` and the Codex check under `codex`, each with its own
+  // kind's credential loader and its own kind's one client factory, so
+  // that a check reads a key and reaches its provider the way a run of
+  // that kind does.
+  expect(
+    lines(callArguments("checkProviderKey", "createProviderKeyCheckRegistry")),
+  ).toEqual([
+    "claude: createClaudeKeyCheck({",
+    "credentials: (id) => claudeCredentials(id),",
+    "client: claudeClients,",
+    "}),",
+    "codex: createCodexKeyCheck({",
+    "credentials: (id) => codexCredentials(id),",
+    "client: codexClients,",
+    "}),",
+  ]);
+  expect(ENTRY.match(/\bcreateClaudeKeyCheck\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateCodexKeyCheck\(/g)).toHaveLength(1);
+  for (const [name, module] of [
+    ["createProviderKeyCheckRegistry", "./provider-connections/key-check.ts"],
+    ["createClaudeKeyCheck", "./provider-connections/claude-check.ts"],
+    ["createCodexKeyCheck", "./provider-connections/codex-check.ts"],
+  ] as const) {
+    expect(imports(name, module), name).toBe(true);
+  }
 });
 
 test("the supervisor and its executor's parts come after every service that they use, so that the supervisor closes first at quit, and after the enforcement point and its recorder", () => {

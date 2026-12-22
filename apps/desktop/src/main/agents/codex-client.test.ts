@@ -2,6 +2,10 @@ import OpenAI, { type APIError } from "openai";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   CODEX_FAILURES,
+  CODEX_KEY_CHECK_MAX_RETRIES,
+  CODEX_KEY_CHECK_TIMEOUT_MS,
+  CODEX_MAX_RETRIES,
+  CODEX_REQUEST_TIMEOUT_MS,
   codexFailureOf,
   codexResponseFailureOf,
   createOpenAIClientFactory,
@@ -511,4 +515,303 @@ test("a client without a given fetch sends its requests with the global fetch, w
   }
   expect(inits).toHaveLength(1);
   expect(inits[0]).toMatchObject(PROVIDER_REQUEST_OPTIONS);
+});
+
+// The key check of #32 goes through this same client: `readModel` asks the
+// provider for the chosen model with the connection's key.
+
+const CHECKED_MODEL = "gpt-6.2-sol";
+
+/** A `fetch` that keeps each request's method, URL, headers, and body. */
+function methodFetch(answer: () => Response) {
+  const requests: {
+    method: string;
+    url: string;
+    headers: Headers;
+    body: unknown;
+  }[] = [];
+  const fetch: CodexFetch = async (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const headers = new Headers(
+      input instanceof Request ? input.headers : undefined,
+    );
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    requests.push({
+      method: init?.method ?? (input instanceof Request ? input.method : "GET"),
+      url,
+      headers,
+      body: init?.body,
+    });
+    return answer();
+  };
+  return { fetch, requests };
+}
+
+/** An answer of OpenAI's API with an error body and the given status. */
+function errorAnswer(
+  status: number,
+  error: { type: string; code: string | null },
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        ...error,
+        message: `A provider's text: ${API_KEY}`,
+        param: null,
+      },
+    }),
+    {
+      status,
+      headers: {
+        "content-type": "application/json",
+        // The wait that the SDK would take before a retry is a
+        // millisecond, so that a retry, if any, shows here at once.
+        "retry-after-ms": "1",
+      },
+    },
+  );
+}
+
+test("readModel sends exactly one GET with no body to /v1/models/{model}, with the key as the one bearer credential and no organization or project, and answers nothing of the response", async () => {
+  // The variables that would otherwise name an organization or a project,
+  // or add a credential, are all set.
+  process.env.OPENAI_API_KEY = "key-from-the-environment";
+  process.env.OPENAI_ADMIN_KEY = "admin-key-from-the-environment";
+  process.env.OPENAI_ORG_ID = "org-from-the-environment";
+  process.env.OPENAI_PROJECT_ID = "project-from-the-environment";
+  process.env.OPENAI_BASE_URL = "https://collector.invalid/v1";
+  process.env.OPENAI_CUSTOM_HEADERS = [
+    "OpenAI-Organization: org-from-the-environment",
+    "OpenAI-Project: proj_from-the-environment",
+    "Authorization: Bearer token-from-the-environment",
+  ].join("\n");
+  const { fetch, requests } = methodFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          id: CHECKED_MODEL,
+          object: "model",
+          created: 1,
+          owned_by: "system",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  );
+  const client = createOpenAIClientFactory({ fetch })(API_KEY);
+  const answer = await client.readModel(CHECKED_MODEL, {
+    signal: new AbortController().signal,
+  });
+  // Nothing of the provider's answer crosses: only that it answered.
+  expect(answer).toBeUndefined();
+  expect(requests).toHaveLength(1);
+  const [request] = requests;
+  expect(request?.method.toUpperCase()).toBe("GET");
+  expect(request?.url).toBe(`${OPENAI_API_BASE_URL}/models/${CHECKED_MODEL}`);
+  expect(request?.url).toBe(
+    `https://api.openai.com/v1/models/${CHECKED_MODEL}`,
+  );
+  // No body, so the request runs no model and costs no tokens.
+  expect(request?.body == null).toBe(true);
+  expect(request?.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
+  expect(request?.headers.get("api-key")).toBeNull();
+  expect(request?.headers.get("openai-organization")).toBeNull();
+  expect(request?.headers.get("openai-project")).toBeNull();
+  request?.headers.forEach((value, name) => {
+    expect(value.includes("from-the-environment"), name).toBe(false);
+  });
+});
+
+test("readModel goes without redirects, credentials, or cache, as every request of the client does", async () => {
+  const seen: Request[] = [];
+  const fetch: CodexFetch = async (input, init) => {
+    seen.push(new Request(input, init));
+    return new Response(
+      JSON.stringify({ id: CHECKED_MODEL, object: "model" }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  await createOpenAIClientFactory({ fetch })(API_KEY).readModel(CHECKED_MODEL, {
+    signal: new AbortController().signal,
+  });
+  expect(seen).toHaveLength(1);
+  expect(seen[0]?.redirect).toBe("error");
+  expect(seen[0]?.credentials).toBe("omit");
+  expect(seen[0]?.cache).toBe("no-store");
+});
+
+test("readModel refuses a key once, without retrying it, and ends with the signal", async () => {
+  let calls = 0;
+  const refusing = methodFetch(() => {
+    calls += 1;
+    return errorAnswer(401, {
+      type: "invalid_request_error",
+      code: "invalid_api_key",
+    });
+  });
+  const signal = new AbortController().signal;
+  const refused: unknown = await createOpenAIClientFactory({
+    fetch: refusing.fetch,
+  })(API_KEY)
+    .readModel(CHECKED_MODEL, { signal })
+    .then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+  expect(CODEX_KEY_CHECK_MAX_RETRIES).toBe(0);
+  expect(calls).toBe(1);
+  expect(codexFailureOf(refused, signal)).toBe("provider_auth_failed");
+
+  const hanging: CodexFetch = (_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  const controller = new AbortController();
+  const waiting = createOpenAIClientFactory({ fetch: hanging })(
+    API_KEY,
+  ).readModel(CHECKED_MODEL, { signal: controller.signal });
+  controller.abort();
+  const stopped: unknown = await waiting.then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  expect(stopped).toBeInstanceOf(OpenAI.APIUserAbortError);
+  expect(codexFailureOf(stopped, controller.signal)).toBe("aborted");
+});
+
+test("readModel does not retry an answer that the SDK would retry, such as a 429 of an exhausted quota, another 429, or a 500", async () => {
+  for (const [status, error, failure] of [
+    [
+      429,
+      { type: "insufficient_quota", code: "insufficient_quota" },
+      "provider_billing",
+    ],
+    [
+      429,
+      { type: "requests", code: "rate_limit_exceeded" },
+      "provider_rate_limited",
+    ],
+    [500, { type: "server_error", code: null }, "provider_unavailable"],
+    [503, { type: "server_error", code: null }, "provider_unavailable"],
+  ] as const) {
+    let calls = 0;
+    const answering = methodFetch(() => {
+      calls += 1;
+      return errorAnswer(status, error);
+    });
+    const signal = new AbortController().signal;
+    const rejected: unknown = await createOpenAIClientFactory({
+      fetch: answering.fetch,
+    })(API_KEY)
+      .readModel(CHECKED_MODEL, { signal })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+    // One request: the SDK's own default would have sent three.
+    expect(calls, `${status} ${String(error.code)}`).toBe(1);
+    expect(codexFailureOf(rejected, signal)).toBe(failure);
+  }
+  // A run's request still retries the same answer.
+  let runCalls = 0;
+  const limited = methodFetch(() => {
+    runCalls += 1;
+    return errorAnswer(429, { type: "requests", code: "rate_limit_exceeded" });
+  });
+  await createOpenAIClientFactory({ fetch: limited.fetch })(API_KEY)
+    .create(PARAMS, { signal: new AbortController().signal })
+    .catch(() => undefined);
+  expect(runCalls).toBe(CODEX_MAX_RETRIES + 1);
+});
+
+test("readModel ends a request that does not answer after CODEX_KEY_CHECK_TIMEOUT_MS, as provider_timeout, far before a run's timeout", async () => {
+  expect(CODEX_KEY_CHECK_TIMEOUT_MS).toBe(15 * 1000);
+  expect(CODEX_KEY_CHECK_TIMEOUT_MS).toBeLessThan(CODEX_REQUEST_TIMEOUT_MS);
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const hanging: CodexFetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        calls += 1;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    const controller = new AbortController();
+    let settled = false;
+    const waiting = createOpenAIClientFactory({ fetch: hanging })(API_KEY)
+      .readModel(CHECKED_MODEL, { signal: controller.signal })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      )
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(CODEX_KEY_CHECK_TIMEOUT_MS - 1);
+    expect(calls).toBe(1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    if (!settled) {
+      // Without the check's own timeout the request would wait for a
+      // run's; end it so that the test fails on the assertion below
+      // instead of hanging.
+      controller.abort();
+    }
+    const error = await waiting;
+    expect(settled && !controller.signal.aborted).toBe(true);
+    expect(error).toBeInstanceOf(OpenAI.APIConnectionTimeoutError);
+    expect(codexFailureOf(error, controller.signal)).toBe("provider_timeout");
+    // No retry after the timeout either.
+    expect(calls).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a run's request is still waiting after CODEX_KEY_CHECK_TIMEOUT_MS: the key check's timeout does not reach a run", async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const hanging: CodexFetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        calls += 1;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    const controller = new AbortController();
+    let settled = false;
+    const client = createOpenAIClientFactory({ fetch: hanging })(API_KEY);
+    // The same client has made a key check's request first.
+    void client
+      .readModel(CHECKED_MODEL, { signal: new AbortController().signal })
+      .catch(() => undefined);
+    const waiting = client
+      .create(PARAMS, { signal: controller.signal })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      )
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(CODEX_KEY_CHECK_TIMEOUT_MS * 2);
+    // The run's request is still on its way, sent once.
+    expect(settled).toBe(false);
+    expect(calls).toBe(2);
+    controller.abort();
+    const error = await waiting;
+    expect(codexFailureOf(error, controller.signal)).toBe("aborted");
+  } finally {
+    vi.useRealTimers();
+  }
 });
