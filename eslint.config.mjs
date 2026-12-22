@@ -9,13 +9,19 @@ export default defineConfig(
   globalIgnores(["**/dist/", "**/out/", "**/coverage/"]),
   js.configs.recommended,
   tseslint.configs.recommended,
-  // The shared agent core (#31) holds the tools of a run, the rule of which
-  // capability offers which of them, and the system prompt, for every provider
-  // adapter. It must stay off every provider's wire types: an adapter maps a
-  // tool to its provider's own shape where it builds the request. The rule is
-  // here rather than in a comment, because part 2 adds the second adapter.
+  // The modules that every provider adapter shares: the agent core (#31), which
+  // holds the tools of a run, the rule of which capability offers which of
+  // them, and the system prompt; and the request hardening (#30), which holds
+  // the options of each request to a provider and the session that sends it.
+  // Both must stay off every provider's wire types: an adapter maps what it
+  // takes from them to its provider's own shape where it builds the request.
+  // The rule is here rather than in a comment, because part 2 adds the second
+  // adapter.
   {
-    files: ["**/src/main/agents/agent-tools.ts"],
+    files: [
+      "**/src/main/agents/agent-tools.ts",
+      "**/src/main/agents/provider-request.ts",
+    ],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -34,7 +40,7 @@ export default defineConfig(
                 "@openai/**",
               ],
               message:
-                "agent-tools.ts is shared by every provider adapter and must stay off every provider's wire types. Declare the tool as AgentTool here, and map it to the provider's own shape in that adapter, where it builds the request.",
+                "This module is shared by every provider adapter and must stay off every provider's wire types. Declare what the adapters share in the provider-neutral shape of this module (AgentTool in agent-tools.ts, ProviderFetch in provider-request.ts), and map it to the provider's own shape in that adapter, where it builds the request.",
             },
           ],
         },

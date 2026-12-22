@@ -35,11 +35,11 @@ import {
   createDevAgentSwitch,
   devAgentSwitchSettings,
 } from "./agents/dev-switch.ts";
+import { createAnthropicClientFactory } from "./agents/claude-client.ts";
 import {
-  claudeFetchFrom,
-  createAnthropicClientFactory,
+  providerFetchFrom,
   providerSessionFetch,
-} from "./agents/claude-client.ts";
+} from "./agents/provider-request.ts";
 import { createClaudeExecutor } from "./agents/claude-executor.ts";
 import { createRunAnswerPoster } from "./agents/run-answer.ts";
 import { createRunContextBuilder } from "./agents/run-context.ts";
@@ -660,7 +660,7 @@ function start(): void {
   // the default session's, so that no cookie, cache, or HTTP
   // authentication of the default session goes with them. It is Chromium's
   // network stack, which follows the system's proxy settings, as the device
-  // session's requests do; `claudeFetchFrom` adapts its type, which takes no
+  // session's requests do; `providerFetchFrom` adapts its type, which takes no
   // `URL`. The client forces on every request that no redirect is followed
   // and that neither credentials nor a cache are used
   // (`PROVIDER_REQUEST_OPTIONS`).
@@ -669,7 +669,7 @@ function start(): void {
     dispatcher: toolDispatcher,
     credentials: claudeCredentials,
     client: createAnthropicClientFactory({
-      fetch: claudeFetchFrom(
+      fetch: providerFetchFrom(
         providerSessionFetch((partition) => session.fromPartition(partition)),
       ),
     }),
