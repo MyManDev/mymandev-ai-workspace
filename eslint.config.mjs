@@ -11,8 +11,9 @@ export default defineConfig(
   tseslint.configs.recommended,
   // The modules that every provider adapter shares: the agent core (#31), which
   // holds the tools of a run, the rule of which capability offers which of
-  // them, and the system prompt; and the request hardening (#30), which holds
-  // the options of each request to a provider and the session that sends it.
+  // them, and the system prompt; the request hardening (#30), which holds
+  // the options of each request to a provider and the session that sends it;
+  // and the steps of a run that both executors take the same way (#31).
   // Both must stay off every provider's wire types: an adapter maps what it
   // takes from them to its provider's own shape where it builds the request.
   // The rule is here rather than in a comment, because part 2 adds the second
@@ -21,6 +22,7 @@ export default defineConfig(
     files: [
       "**/src/main/agents/agent-tools.ts",
       "**/src/main/agents/provider-request.ts",
+      "**/src/main/agents/run-steps.ts",
     ],
     rules: {
       "no-restricted-imports": [

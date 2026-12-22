@@ -10,8 +10,11 @@ import {
 import type { SystemKeyProtection } from "../device-key/store.ts";
 import {
   CLAUDE_CREDENTIAL_FAILURES,
+  CODEX_CREDENTIAL_FAILURES,
   type ClaudeCredentialResult,
+  type CodexCredentialResult,
   createClaudeCredentialLoader,
+  createCodexCredentialLoader,
 } from "./credential.ts";
 import {
   PROVIDER_KEY_ERROR_CODES,
@@ -554,4 +557,217 @@ test("the loader's module never logs, and never imports Electron or anything of 
   // The type of a model is the contract's.
   const model: ClaudeModel = "claude-opus-5-5";
   expect(isClaudeModel(model)).toBe(true);
+});
+
+// The credential of a Codex connection (#31): the same steps as the Claude
+// loader's, for the kind `codex` and the Codex list, with `not_codex`.
+
+/** The provider connection service's answer for a listed Codex connection. */
+const listedCodex = () => "codex";
+
+/** Every Codex result, to check that no failure names the key. */
+function expectNoKeyInCodex(result: CodexCredentialResult): void {
+  if (!result.ok) {
+    expect(JSON.stringify(result)).not.toContain(SENTINEL_KEY);
+    expect(Object.keys(result)).toEqual(["ok", "reason"]);
+    expect(CODEX_CREDENTIAL_FAILURES).toContain(result.reason);
+  }
+}
+
+test("the Codex loader's reasons are the Claude loader's, with not_codex in the place of not_claude", () => {
+  expect([...CODEX_CREDENTIAL_FAILURES]).toEqual(
+    CLAUDE_CREDENTIAL_FAILURES.map((reason) =>
+      reason === "not_claude" ? "not_codex" : reason,
+    ),
+  );
+  expect(Object.isFrozen(CODEX_CREDENTIAL_FAILURES)).toBe(true);
+});
+
+test("loadCodexCredential returns the key and the model of a Codex connection, decrypting at each call, and a Claude model or none is model_missing", async () => {
+  const store = realStore();
+  let reads = 0;
+  const load = createCodexCredentialLoader({
+    keys: {
+      read: (binding) => {
+        reads += 1;
+        return store.read(binding);
+      },
+    },
+    deviceId: () => DEVICE_ID,
+    connectionKind: listedCodex,
+  });
+  for (const model of CODEX_MODELS) {
+    await store.save(
+      { deviceId: DEVICE_ID, providerConnectionId: CONNECTION },
+      SENTINEL_KEY,
+      model,
+    );
+    expect(await load(CONNECTION), model).toEqual({
+      ok: true,
+      apiKey: SENTINEL_KEY,
+      model,
+    });
+  }
+  expect(reads).toBe(CODEX_MODELS.length);
+  for (const model of [...CLAUDE_MODELS, null]) {
+    await store.save(
+      { deviceId: DEVICE_ID, providerConnectionId: CONNECTION },
+      SENTINEL_KEY,
+      model,
+    );
+    const result = await load(CONNECTION);
+    expect(result, String(model)).toEqual({
+      ok: false,
+      reason: "model_missing",
+    });
+    expectNoKeyInCodex(result);
+  }
+  // A model that this version does not offer, of the Codex shape.
+  const fake = createCodexCredentialLoader({
+    keys: {
+      read: () =>
+        Promise.resolve<ProviderCredential>({
+          key: SENTINEL_KEY,
+          model: "gpt-9-nova",
+        }),
+    },
+    deviceId: () => DEVICE_ID,
+    connectionKind: listedCodex,
+  });
+  expect(await fake(CONNECTION)).toEqual({
+    ok: false,
+    reason: "model_missing",
+  });
+});
+
+test("the Codex loader fails closed in the Claude loader's order: no key is read for an invalid ID, without a device, or for a connection that is not a listed Codex connection", async () => {
+  const store = realStore();
+  await store.save(
+    { deviceId: DEVICE_ID, providerConnectionId: CONNECTION },
+    SENTINEL_KEY,
+    "gpt-6.2-sol",
+  );
+  const asked: string[] = [];
+  function loaderWith(
+    deviceId: () => string | null,
+    connectionKind: (id: string) => string | null,
+  ) {
+    return createCodexCredentialLoader({
+      keys: {
+        read: (binding) => {
+          asked.push(`read:${binding.providerConnectionId}`);
+          return store.read(binding);
+        },
+      },
+      deviceId: () => {
+        asked.push("device");
+        return deviceId();
+      },
+      connectionKind: (id) => {
+        asked.push(`kind:${id}`);
+        return connectionKind(id);
+      },
+    });
+  }
+  const listed = loaderWith(() => DEVICE_ID, listedCodex);
+  expect(await listed("not-an-id")).toEqual({
+    ok: false,
+    reason: "invalid_connection",
+  });
+  expect(asked).toEqual([]);
+  expect(await loaderWith(() => null, listedCodex)(CONNECTION)).toEqual({
+    ok: false,
+    reason: "not_signed_in",
+  });
+  expect(asked).toEqual(["device"]);
+  asked.length = 0;
+  const refusals: [(id: string) => string | null, string][] = [
+    [() => null, "not_listed"],
+    [
+      () => {
+        throw new Error(`lookup failed ${SENTINEL_KEY}`);
+      },
+      "not_listed",
+    ],
+    [() => "claude", "not_codex"],
+    [() => "", "not_codex"],
+    [() => "Codex", "not_codex"],
+  ];
+  for (const [connectionKind, reason] of refusals) {
+    const result = await loaderWith(
+      () => DEVICE_ID,
+      connectionKind,
+    )(CONNECTION);
+    expect(result, reason).toEqual({ ok: false, reason });
+    expectNoKeyInCodex(result);
+  }
+  expect(asked.filter((entry) => entry.startsWith("read:"))).toEqual([]);
+  asked.length = 0;
+  expect(await listed(CONNECTION)).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: "gpt-6.2-sol",
+  });
+  expect(asked).toEqual([
+    "device",
+    `kind:${CONNECTION}`,
+    `read:${CONNECTION}`,
+    `kind:${CONNECTION}`,
+  ]);
+  // The Claude loader refuses the same Codex connection, and the Codex
+  // loader a Claude one: neither hands a key to the other kind's executor.
+  const claude = createClaudeCredentialLoader({
+    keys: store,
+    deviceId: () => DEVICE_ID,
+    connectionKind: listedCodex,
+  });
+  expect(await claude(CONNECTION)).toEqual({
+    ok: false,
+    reason: "not_claude",
+  });
+});
+
+test("for the Codex loader, a removal or a change of kind while the key is read withholds the key, and a failure of the store maps as for Claude", async () => {
+  for (const [later, reason] of [
+    [null, "not_listed"],
+    ["claude", "not_codex"],
+  ] as const) {
+    let kind: string | null = "codex";
+    let answer: (credential: ProviderCredential) => void = () => undefined;
+    const load = createCodexCredentialLoader({
+      keys: {
+        read: () =>
+          new Promise<ProviderCredential>((resolve) => {
+            answer = resolve;
+          }),
+      },
+      deviceId: () => DEVICE_ID,
+      connectionKind: () => kind,
+    });
+    const pending = load(CONNECTION);
+    await Promise.resolve();
+    kind = later;
+    answer({ key: SENTINEL_KEY, model: "gpt-6.2-sol" });
+    const result = await pending;
+    expect(result, String(later)).toEqual({ ok: false, reason });
+    expectNoKeyInCodex(result);
+  }
+  for (const [code, reason] of [
+    ["missing", "credential_missing"],
+    ["corrupt", "credential_missing"],
+    ["bound_elsewhere", "credential_missing"],
+    ["invalid_binding", "not_signed_in"],
+    ["unreadable", "unreadable"],
+  ] as const) {
+    const load = createCodexCredentialLoader({
+      keys: {
+        read: () => Promise.reject(new ProviderKeyError(code)),
+      },
+      deviceId: () => DEVICE_ID,
+      connectionKind: listedCodex,
+    });
+    const result = await load(CONNECTION);
+    expect(result, code).toEqual({ ok: false, reason });
+    expectNoKeyInCodex(result);
+  }
 });

@@ -1,10 +1,17 @@
 // The credential of a Claude connection for a run (#30, the Project
-// Manager's decisions of 2026-11-26): its API key and the model that the
-// person chose for it on this device, read from the provider key store when
-// a run starts. It is for the main process only: the executor that calls
-// the Claude API holds the key for that run and drops it. No result of a
-// failure holds the key, and this module never logs; a failure is one of
-// a closed list of reasons.
+// Manager's decisions of 2026-11-26), and of a Codex connection (#31): its
+// API key and the model that the person chose for it on this device, read
+// from the provider key store when a run starts. It is for the main process
+// only: the executor that calls the provider's API holds the key for that
+// run and drops it. No result of a failure holds the key, and this module
+// never logs; a failure is one of a closed list of reasons.
+//
+// There is one loader for each kind, built on the same steps
+// (`createKindCredentialLoader`): each refuses a connection of another kind
+// with its own reason (`not_claude`, `not_codex`) and a model outside its
+// own kind's closed list as `model_missing`, so that a Claude connection
+// never hands a key to the Codex executor, nor a Codex one to the Claude
+// executor.
 //
 // There is no default model. A key without a model of the closed list
 // (models.ts), such as a key stored before models were chosen, is
@@ -12,7 +19,7 @@
 // choose one.
 //
 // The loader fails closed: it opens a key only for a connection that the
-// provider connection service lists now, whose kind is `claude`, and whose
+// provider connection service lists now, whose kind is the loader's, and whose
 // removal the server did not confirm, and it asks again once the read
 // answered, so that a removal confirmed while the key was read still
 // withholds the key. A key file that outlived its connection, such as one
@@ -20,7 +27,12 @@
 // connection of another kind is never read for a run.
 import { isProviderKeyError } from "./errors.ts";
 import { checkConnectionId } from "./key-file.ts";
-import { type ClaudeModel, isClaudeModel } from "./models.ts";
+import {
+  type ClaudeModel,
+  type CodexModel,
+  isClaudeModel,
+  isCodexModel,
+} from "./models.ts";
 import type { ProviderKeyStore } from "./store.ts";
 
 /**
@@ -71,7 +83,43 @@ export type LoadClaudeCredential = (
   providerConnectionId: string,
 ) => Promise<ClaudeCredentialResult>;
 
-export interface ClaudeCredentialLoaderOptions {
+/**
+ * Why a Codex credential could not be loaded: the reasons of
+ * `CLAUDE_CREDENTIAL_FAILURES`, each with the same meaning, with
+ * `not_codex` in the place of `not_claude`: the connection is listed, but
+ * of another kind; nothing is read. `model_missing` is a key stored without
+ * a model of the closed list of Codex models.
+ */
+export const CODEX_CREDENTIAL_FAILURES = Object.freeze([
+  "invalid_connection",
+  "not_signed_in",
+  "not_listed",
+  "not_codex",
+  "credential_missing",
+  "model_missing",
+  "unreadable",
+] as const);
+export type CodexCredentialFailure = (typeof CODEX_CREDENTIAL_FAILURES)[number];
+
+/** A loaded Codex credential, or the reason why there is none; never a key in a failure. */
+export type CodexCredentialResult =
+  | {
+      readonly ok: true;
+      readonly apiKey: string;
+      readonly model: CodexModel;
+    }
+  | { readonly ok: false; readonly reason: CodexCredentialFailure };
+
+/**
+ * Loads the API key and the model of a Codex connection of this device.
+ * Decrypts the key file at each call; nothing is cached. Never rejects.
+ */
+export type LoadCodexCredential = (
+  providerConnectionId: string,
+) => Promise<CodexCredentialResult>;
+
+/** What a loader of either kind reads. */
+export interface ProviderCredentialLoaderOptions {
   /** The provider key store; only `read` is used. */
   readonly keys: Pick<ProviderKeyStore, "read">;
   /**
@@ -89,9 +137,11 @@ export interface ClaudeCredentialLoaderOptions {
   readonly connectionKind: (providerConnectionId: string) => string | null;
 }
 
-function failed(reason: ClaudeCredentialFailure): ClaudeCredentialResult {
-  return Object.freeze({ ok: false, reason });
-}
+export type ClaudeCredentialLoaderOptions = ProviderCredentialLoaderOptions;
+export type CodexCredentialLoaderOptions = ProviderCredentialLoaderOptions;
+
+/** The reasons that both kinds' loaders give alike. */
+type SharedCredentialFailure = Exclude<ClaudeCredentialFailure, "not_claude">;
 
 /**
  * The reason of a key store failure while a credential is read. The
@@ -99,7 +149,7 @@ function failed(reason: ClaudeCredentialFailure): ClaudeCredentialResult {
  * only come from the device ID: a device ID that is not one is no
  * signed-in device whose key can be opened.
  */
-function failureOf(error: unknown): ClaudeCredentialFailure {
+function failureOf(error: unknown): SharedCredentialFailure {
   if (isProviderKeyError(error, "invalid_binding")) {
     return "not_signed_in";
   }
@@ -124,31 +174,45 @@ function isConnectionId(providerConnectionId: string): boolean {
 }
 
 /**
- * The `loadClaudeCredential` of the main process: checks the connection ID,
- * the signed-in device, and that the connection is a listed Claude
- * connection, then reads the connection's key file for that device, checks
- * the connection's kind again once the read answered, and returns the key
- * and the model, or a fixed reason.
+ * The loader of the connections of `kind`: checks the connection ID, the
+ * signed-in device, and that the connection is a listed connection of
+ * `kind`, then reads the connection's key file for that device, checks the
+ * connection's kind again once the read answered, and returns the key and
+ * the model, or a fixed reason. A connection of another kind is
+ * `notKind`; a stored model that `isModel` refuses is `model_missing`.
  */
-export function createClaudeCredentialLoader(
-  options: ClaudeCredentialLoaderOptions,
-): LoadClaudeCredential {
+function createKindCredentialLoader<
+  Model extends string,
+  NotKind extends string,
+>(
+  options: ProviderCredentialLoaderOptions,
+  kind: string,
+  isModel: (value: unknown) => value is Model,
+  notKind: NotKind,
+): (
+  providerConnectionId: string,
+) => Promise<
+  | { readonly ok: true; readonly apiKey: string; readonly model: Model }
+  | { readonly ok: false; readonly reason: SharedCredentialFailure | NotKind }
+> {
   const { keys } = options;
+  const failed = (reason: SharedCredentialFailure | NotKind) =>
+    Object.freeze({ ok: false as const, reason });
 
-  /** Why the connection is not a listed Claude connection now, or null. */
+  /** Why the connection is not a listed connection of `kind` now, or null. */
   function kindRefusal(
     providerConnectionId: string,
-  ): "not_listed" | "not_claude" | null {
-    let kind: string | null;
+  ): "not_listed" | NotKind | null {
+    let listed: string | null;
     try {
-      kind = options.connectionKind(providerConnectionId);
+      listed = options.connectionKind(providerConnectionId);
     } catch {
-      kind = null;
+      listed = null;
     }
-    if (kind === null) {
+    if (listed === null) {
       return "not_listed";
     }
-    return kind === "claude" ? null : "not_claude";
+    return listed === kind ? null : notKind;
   }
 
   return async (providerConnectionId: string) => {
@@ -180,13 +244,48 @@ export function createClaudeCredentialLoader(
     if (after !== null) {
       return failed(after);
     }
-    if (!isClaudeModel(credential.model)) {
+    if (!isModel(credential.model)) {
       return failed("model_missing");
     }
     return Object.freeze({
-      ok: true,
+      ok: true as const,
       apiKey: credential.key,
       model: credential.model,
     });
   };
+}
+
+/**
+ * The `loadClaudeCredential` of the main process: checks the connection ID,
+ * the signed-in device, and that the connection is a listed Claude
+ * connection, then reads the connection's key file for that device, checks
+ * the connection's kind again once the read answered, and returns the key
+ * and the model, or a fixed reason.
+ */
+export function createClaudeCredentialLoader(
+  options: ClaudeCredentialLoaderOptions,
+): LoadClaudeCredential {
+  return createKindCredentialLoader(
+    options,
+    "claude",
+    isClaudeModel,
+    "not_claude",
+  );
+}
+
+/**
+ * The `loadCodexCredential` of the main process: the same steps as
+ * `createClaudeCredentialLoader` for a listed Codex connection and a model of
+ * the closed list of Codex models; a connection of another kind is
+ * `not_codex`.
+ */
+export function createCodexCredentialLoader(
+  options: CodexCredentialLoaderOptions,
+): LoadCodexCredential {
+  return createKindCredentialLoader(
+    options,
+    "codex",
+    isCodexModel,
+    "not_codex",
+  );
 }

@@ -907,8 +907,9 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
   }
   expect(RUN_REQUEST_MESSAGES.note).toContain("does not start it");
   // The note names no AI provider and calls none unsupported: a run of a
-  // Claude connection does run on this device (#30), while one of a Codex
-  // connection fails with its own reason until #31.
+  // Claude connection (#30) and one of a Codex connection (#31) run on this
+  // device, and a run of a kind without an executor fails with its own
+  // reason.
   expect(RUN_REQUEST_MESSAGES.note).not.toMatch(/\b(Claude|Codex)\b/u);
   expect(RUN_REQUEST_MESSAGES.note).not.toContain("does not support");
   expect(RUN_REQUEST_MESSAGES.note).toContain(

@@ -91,7 +91,6 @@
 // run with a repository, which is not a default but what the decision of
 // 2026-12-16 leaves (`SHELL_TOOLS`).
 import type Anthropic from "@anthropic-ai/sdk";
-import type { PermissionRequest } from "@mymandev/permissions";
 import type { ProviderConnectionId } from "@mymandev/protocol";
 import type {
   ToolCallAnswer,
@@ -111,7 +110,6 @@ import { claudeFailureOf, type ClaudeClientFactory } from "./claude-client.ts";
 import { chatAnswerBody, type RunAnswerPoster } from "./run-answer.ts";
 import {
   recheckRepositoryRead,
-  type RunContext,
   type RunContextBuilder,
 } from "./run-context.ts";
 import type {
@@ -119,6 +117,17 @@ import type {
   RunExecutionOutcome,
   RunExecutor,
 } from "./run-executor.ts";
+import {
+  checkedProviderUse,
+  fail,
+  fileListText,
+  jsonBytes,
+  providerUseRequest,
+  requestText,
+  RunFailure,
+  tokenCount,
+  untilAborted,
+} from "./run-steps.ts";
 
 /**
  * Why the credential of a connection is not usable, a closed list. The
@@ -361,48 +370,7 @@ export interface ClaudeExecutorOptions {
   readonly limits?: ClaudeRunLimits;
 }
 
-/** A failure of the run with its code; never leaves the executor. */
-class RunFailure extends Error {
-  readonly reason: string;
-
-  constructor(reason: string) {
-    super(reason);
-    this.reason = reason;
-  }
-}
-
-function fail(reason: string): never {
-  throw new RunFailure(reason);
-}
-
 const COMPLETED: RunExecutionOutcome = Object.freeze({ outcome: "completed" });
-
-/** The first message's block of the file list. */
-function fileListText(
-  repository: Extract<RunContext["repository"], { included: true }>,
-): string {
-  return [
-    `<repository_files truncated="${repository.truncated ? "true" : "false"}">`,
-    ...repository.files,
-    "</repository_files>",
-  ].join("\n");
-}
-
-/**
- * The first message's block of the request: `listed` while the file list
- * goes with it, false once a recheck of `repo.read` left it out.
- */
-function requestText(context: RunContext, listed: boolean): string {
-  const repository = context.repository;
-  const about = repository.included
-    ? listed
-      ? "The repository's files are listed above. You may read them with the tools."
-      : "The repository is no longer available to you; its tools answer as refused."
-    : repository.reason === "no_repository"
-      ? "This request has no repository."
-      : "The repository is not available to you.";
-  return [about, "<request>", context.message.body, "</request>"].join("\n");
-}
 
 /**
  * The tool result of a dispatcher's answer, as the Anthropic wire takes it:
@@ -461,18 +429,6 @@ function anthropicTool(offered: AgentTool): Anthropic.Tool {
   });
 }
 
-/** The UTF-8 size of `value`'s JSON text. */
-function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), "utf8");
-}
-
-/** A count of tokens as Claude reports it, or 0 for anything else. */
-function tokenCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? value
-    : 0;
-}
-
 /** The input tokens of one answer, cache reads and writes included. */
 function inputTokensOf(message: Anthropic.Message): number {
   const usage = message.usage;
@@ -506,57 +462,6 @@ function withoutThinking(
         (block) =>
           block.type !== "thinking" && block.type !== "redacted_thinking",
       );
-}
-
-/** The `provider.use` request of the run's agent on its connection. */
-function providerUseRequest(
-  execution: RunExecution,
-  providerConnectionId: ProviderConnectionId,
-): PermissionRequest {
-  return {
-    agentId: execution.run.agentId,
-    capability: "provider.use",
-    providerConnectionId,
-  } as PermissionRequest;
-}
-
-/**
- * `promise`, or a failure with `aborted` as soon as `signal` aborts, so
- * that the executor settles at once after an abort, also while a step that
- * does not take the signal still runs.
- */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    return Promise.reject(new RunFailure("aborted"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new RunFailure("aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error instanceof Error ? error : new Error("rejected"));
-      },
-    );
-  });
-}
-
-/** Whether an allowed check is the `provider.use` of the run's connection. */
-function checkedProviderUse(
-  request: PermissionRequest,
-  execution: RunExecution,
-  providerConnectionId: ProviderConnectionId,
-): boolean {
-  return (
-    request.capability === "provider.use" &&
-    request.agentId === execution.run.agentId &&
-    "providerConnectionId" in request &&
-    request.providerConnectionId === providerConnectionId
-  );
 }
 
 /** Reads the credential defensively. */

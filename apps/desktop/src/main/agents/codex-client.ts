@@ -1,11 +1,10 @@
 // The client of the Codex adapter (#31; the Project Manager's decision: the
 // official `openai` package, pinned exactly, a dependency of the desktop
 // only, as `@anthropic-ai/sdk` is held). It is the sibling of
-// `claude-client.ts`: the executor of a Codex run will talk to the provider
-// only through `CodexResponses`, so that its tests use a fake client and
-// never reach the network; `createOpenAIClientFactory` builds the real one
-// with the SDK. This pull request adds the client alone; the executor, the
-// credential, the registry entry, and the renderer are the next one.
+// `claude-client.ts`: the executor of a Codex run (`codex-executor.ts`)
+// talks to the provider only through `CodexResponses`, so that its tests use
+// a fake client and never reach the network; `createOpenAIClientFactory`
+// builds the real one with the SDK.
 //
 // The API key of a run reaches only the SDK's client of that run. The client
 // is built with every option that the SDK would otherwise read from the
