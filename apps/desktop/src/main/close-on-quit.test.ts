@@ -294,6 +294,10 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
     "the tool dispatcher keeps nothing between calls and has no close",
   runContextBuilder:
     "the run context builder keeps nothing between builds and has no close",
+  claudeClients:
+    "the client factory holds nothing: each client it builds lives for one run or one key check",
+  checkProviderKey:
+    "the key check is a function that sends one request for one call; the service it serves closes",
   claudeCredentials:
     "the credential loader is a function that reads a key for one call",
   claudeExecutor:

@@ -32,8 +32,9 @@ const ENTRY = Object.freeze({
   kind: "claude",
   label: "Work laptop",
   createdAt: AT,
-  status: "ready",
+  status: "accepted",
   model: "claude-sonnet-5-5",
+  checkedAt: AT,
 }) as unknown as ProviderConnectionsState["connections"][number];
 
 interface Timer {
@@ -110,6 +111,13 @@ function fakeService() {
             retryAfterMs: null,
           });
         },
+        checkConnection: (id: string) => {
+          calls.push(["checkConnection", id]);
+          return Promise.resolve({
+            outcome: "ok" as const,
+            verdict: "key_refused" as const,
+          });
+        },
       },
       scheduleTimer: (callback: () => void, delayMs: number) => {
         expect(delayMs).toBe(PROVIDER_CONNECTION_PUBLISH_INTERVAL_MS);
@@ -183,6 +191,7 @@ test("the provider connection channels are registered, and nothing else", () => 
       INVOKE_CHANNELS.saveProviderKey,
       INVOKE_CHANNELS.setProviderModel,
       INVOKE_CHANNELS.removeProviderKey,
+      INVOKE_CHANNELS.checkProviderConnection,
     ].sort(),
   );
 });
@@ -320,6 +329,15 @@ test("every handler refuses a foreign sender, and arguments outside the strict c
     [INVOKE_CHANNELS.removeProviderKey, ["not-an-id"]],
     [INVOKE_CHANNELS.removeProviderKey, [CONNECTION, SENTINEL_KEY]],
     [INVOKE_CHANNELS.removeProviderKey, [keyRequest]],
+    // A check carries the connection's ID and nothing else: never a key,
+    // never a model, never a request object.
+    [INVOKE_CHANNELS.checkProviderConnection, []],
+    [INVOKE_CHANNELS.checkProviderConnection, ["not-an-id"]],
+    [INVOKE_CHANNELS.checkProviderConnection, [CONNECTION.toUpperCase()]],
+    [INVOKE_CHANNELS.checkProviderConnection, [CONNECTION, SENTINEL_KEY]],
+    [INVOKE_CHANNELS.checkProviderConnection, [CONNECTION, CONNECTION]],
+    [INVOKE_CHANNELS.checkProviderConnection, [keyRequest]],
+    [INVOKE_CHANNELS.checkProviderConnection, [{ id: CONNECTION }]],
   ];
   for (const [channel, args] of [...refused, ...refusedKeys]) {
     const handler = handlers.get(channel)!;
@@ -340,6 +358,37 @@ test("every handler refuses a foreign sender, and arguments outside the strict c
     expect((thrown as Error).cause).toBeUndefined();
   }
   expect(fake.calls).toEqual([]);
+});
+
+test("a check reaches the service with the connection's ID alone, and answers a verdict without a key or a provider message", async () => {
+  const fake = fakeService();
+  const { call } = register(fake);
+  const answer = await call(INVOKE_CHANNELS.checkProviderConnection, [
+    CONNECTION,
+  ]);
+  expect(answer).toEqual({ outcome: "ok", verdict: "key_refused" });
+  expect(fake.calls).toEqual([["checkConnection", CONNECTION]]);
+
+  // A refusal crosses as its reason alone, with no wait beside it.
+  fake.options.service.checkConnection = () =>
+    Promise.resolve({
+      outcome: "refused",
+      reason: "busy",
+      retryAfterMs: null,
+      key: SENTINEL_KEY,
+      providerMessage: "401 invalid x-api-key",
+    } as unknown as { outcome: "ok"; verdict: "key_refused" });
+  const refusedAnswer = await call(INVOKE_CHANNELS.checkProviderConnection, [
+    CONNECTION,
+  ]);
+  expect(refusedAnswer).toEqual({
+    outcome: "refused",
+    reason: "busy",
+    retryAfterMs: null,
+  });
+  const crossed = JSON.stringify([answer, refusedAnswer]);
+  expect(crossed).not.toContain(SENTINEL_KEY);
+  expect(crossed).not.toContain("x-api-key");
 });
 
 test("a key reaches the service once with the connection's ID, and no result, state, or event ever carries it back", async () => {

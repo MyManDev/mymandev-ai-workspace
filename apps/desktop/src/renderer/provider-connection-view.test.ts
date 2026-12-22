@@ -12,6 +12,8 @@ import type {
   RemoveProviderConnectionResult,
 } from "../shared/ipc-contract.ts";
 import {
+  CHECK_PROVIDER_CONNECTION_REFUSALS,
+  PROVIDER_CHECK_VERDICT_VIEWS,
   PROVIDER_CONNECTION_LIST_PROBLEMS,
   PROVIDER_CONNECTION_STATUSES,
   PROVIDER_KEY_LIMITS,
@@ -26,9 +28,12 @@ import {
   SET_PROVIDER_MODEL_REFUSALS,
 } from "../shared/ipc-contract.ts";
 import {
+  CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES,
   CLAUDE_MODELS_OFFERED,
   CODEX_MODELS_OFFERED,
+  describeCheckProviderConnection,
   describeSetProviderModel,
+  PROVIDER_CHECK_VERDICT_MESSAGES,
   kindNeedsModel,
   modelsOffered,
   providerModelName,
@@ -84,6 +89,7 @@ function item(
     createdAt: AT,
     status: "credential_missing",
     model: null,
+    checkedAt: null,
     ...overrides,
   };
 }
@@ -197,6 +203,8 @@ test("the section says what it knows, lists the connections with their status, a
       statusName: "No API key",
       statusText: PROVIDER_CONNECTION_STATUS_TEXTS.credential_missing.text,
       keyAction: "enter",
+      mayCheck: false,
+      checkedAt: null,
       keyMayExist: false,
       needsModel: true,
       model: null,
@@ -213,6 +221,8 @@ test("the section says what it knows, lists the connections with their status, a
       statusName: "No API key",
       statusText: PROVIDER_CONNECTION_STATUS_TEXTS.credential_missing.text,
       keyAction: "enter",
+      mayCheck: false,
+      checkedAt: null,
       keyMayExist: false,
       // A Codex connection needs a model as well now (#31).
       needsModel: true,
@@ -234,11 +244,12 @@ test("the section says what it knows, lists the connections with their status, a
     expect(model.rows?.[0]?.statusName).toBe("Unknown");
     expect(model.signedIn).toBe(true);
   }
-  // A stored key is "Ready" and is replaced, an unknown one may exist.
+  // A stored key that nothing asked the provider about is "Not checked"
+  // and is replaced, an unknown one may exist.
   const keyed = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready" }),
+        item(ID_1, "Work", { status: "not_checked" }),
         item(ID_2, "Home", { status: "unknown" }),
       ],
     }),
@@ -246,17 +257,35 @@ test("the section says what it knows, lists the connections with their status, a
   expect(
     keyed.rows?.map((row) => [row.statusName, row.keyAction, row.keyMayExist]),
   ).toEqual([
-    ["Ready", "replace", true],
+    ["Not checked", "replace", true],
     ["Unknown", "enter", true],
   ]);
-  // No status claims that the provider accepts the key: none is checked
-  // with it.
-  for (const texts of Object.values(PROVIDER_CONNECTION_STATUS_TEXTS)) {
-    expect(texts.name).not.toMatch(/working|connected|valid|accepted/iu);
+  // Only a status that a check decided says what the provider answered: a
+  // stored key on its own claims nothing about it.
+  for (const status of [
+    "credential_missing",
+    "model_missing",
+    "not_checked",
+    "unknown",
+  ] as const) {
+    const texts = PROVIDER_CONNECTION_STATUS_TEXTS[status];
+    expect(texts.name).not.toMatch(/working|valid|accepted/iu);
     expect(texts.text).not.toMatch(/\bworks\b|is valid|was accepted/iu);
   }
-  expect(PROVIDER_CONNECTION_STATUS_TEXTS.ready.text).toContain(
-    "Whether the provider accepts it",
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.not_checked.text).toContain(
+    "the provider has not been asked whether it accepts it",
+  );
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).toContain(
+    "the provider accepted this key",
+  );
+  // The check's request is not billed, so `accepted` claims nothing of
+  // billing: it says that billing is checked when an agent runs, and it
+  // does not tell the person that nothing is left to do.
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).toContain(
+    "Billing is checked when an agent runs.",
+  );
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).not.toMatch(
+    /nothing to do/iu,
   );
 });
 
@@ -418,6 +447,10 @@ function fakeBridge() {
       },
       removeKey: (id: string) => {
         calls.push(`removeKey ${id}`);
+        return answer();
+      },
+      check: (id: string) => {
+        calls.push(`check ${id}`);
         return answer();
       },
     },
@@ -781,7 +814,7 @@ test("removing a key asks first and sends the listed ID once; the focus stays", 
     views.push(view),
   );
   const model = describeProviderConnections(
-    known({ connections: [item(ID_1, "Work", { status: "ready" })] }),
+    known({ connections: [item(ID_1, "Work", { status: "not_checked" })] }),
   );
   actions.follow(model);
   actions.askRemoveKey(model.rows![0]!);
@@ -914,11 +947,11 @@ test("a connection shows the model of its own kind, offers to change it once its
   const model = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
         item(ID_2, "Home", { status: "model_missing" }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "gpt-6.2-sol",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000104", "New", {}),
@@ -926,11 +959,11 @@ test("a connection shows the model of its own kind, offers to change it once its
         // person is asked to choose one of its own.
         item("0192f0a0-7b3c-7d4e-8f50-000000000105", "Crossed", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "claude-opus-5-5",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000106", "Crossed too", {
-          status: "ready",
+          status: "not_checked",
           model: "gpt-6.2-sol",
         }),
       ],
@@ -948,7 +981,7 @@ test("a connection shows the model of its own kind, offers to change it once its
     ]),
   ).toEqual([
     [
-      "Ready",
+      "Not checked",
       "replace",
       true,
       true,
@@ -957,10 +990,18 @@ test("a connection shows the model of its own kind, offers to change it once its
       "change",
     ],
     ["No model chosen", "replace", true, true, null, "None chosen", "choose"],
-    ["Ready", "replace", true, true, "gpt-6.2-sol", "GPT-6.2 Sol", "change"],
+    [
+      "Not checked",
+      "replace",
+      true,
+      true,
+      "gpt-6.2-sol",
+      "GPT-6.2 Sol",
+      "change",
+    ],
     ["No API key", "enter", false, true, null, "None chosen", null],
-    ["Ready", "replace", true, true, null, "None chosen", "change"],
-    ["Ready", "replace", true, true, null, "None chosen", "change"],
+    ["Not checked", "replace", true, true, null, "None chosen", "change"],
+    ["Not checked", "replace", true, true, null, "None chosen", "change"],
   ]);
   expect(PROVIDER_CONNECTION_STATUS_TEXTS.model_missing.text).toContain(
     "no model is chosen",
@@ -971,12 +1012,12 @@ test("a connection shows the model of its own kind, offers to change it once its
     known({
       connections: [
         item(ID_1, "Work", {
-          status: "ready",
+          status: "not_checked",
           model: "claude-unknown" as "claude-opus-5-5",
         }),
         item(ID_2, "Codex", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "gpt-unknown" as "gpt-6.2-sol",
         }),
       ],
@@ -1050,7 +1091,7 @@ test("a Claude key is never sent without a model: the person chooses one, nothin
     known({
       connections: [
         item(ID_1, "Work"),
-        item(ID_2, "Home", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_2, "Home", { status: "not_checked", model: "claude-opus-5-5" }),
       ],
     }),
   );
@@ -1103,7 +1144,7 @@ test("the model form changes the model of a stored key without the key, once, an
   const model = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
         item(ID_2, "Home", { status: "model_missing" }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
@@ -1185,7 +1226,7 @@ test("the model form closes when its connection leaves the list, loses its key, 
   const ready = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
       ],
     }),
   );
@@ -1212,4 +1253,139 @@ test("the model form closes when its connection leaves the list, loses its key, 
   );
   expect(views.at(-1)).toMatchObject({ modelFor: undefined, draftModel: "" });
   expect(fake.calls).toEqual([]);
+});
+
+// ---- The check of a key against its provider (#32) -------------------------
+
+const CHECKED_AT = "2026-12-22T10:00:00.000Z";
+
+test("every status names what to do about it, and only a checked connection offers a check and shows when it was checked", () => {
+  // Every status of the contract has a text, and no two share a name.
+  const names = PROVIDER_CONNECTION_STATUSES.map(
+    (status) => PROVIDER_CONNECTION_STATUS_TEXTS[status].name,
+  );
+  expect(new Set(names).size).toBe(PROVIDER_CONNECTION_STATUSES.length);
+  for (const status of PROVIDER_CONNECTION_STATUSES) {
+    const texts = PROVIDER_CONNECTION_STATUS_TEXTS[status];
+    expect(texts.name, status).not.toBe("");
+    // An actionable sentence, and never a path, a key, or a provider's text.
+    expect(texts.text, status).toMatch(/\.$/u);
+    expect(texts.text, status).not.toMatch(/[/\\]|sk-ant|x-api-key|\b4\d\d\b/u);
+  }
+
+  // A check is offered only where there is something to send, and the time
+  // is shown only for a status that a check decided.
+  const model = describeProviderConnections(
+    known({
+      connections: PROVIDER_CONNECTION_STATUSES.map((status, index) =>
+        item(`0192f0a0-7b3c-7d4e-8f50-00000000020${String(index)}`, status, {
+          status,
+          model: "claude-opus-5-5",
+          checkedAt: CHECKED_AT,
+        }),
+      ),
+    }),
+  );
+  expect(
+    model.rows?.map((row) => [row.status, row.mayCheck, row.checkedAt]),
+  ).toEqual([
+    // No key to send, and no model to send it with.
+    ["credential_missing", false, null],
+    ["model_missing", false, null],
+    ["not_checked", true, null],
+    ["accepted", true, CHECKED_AT],
+    ["key_refused", true, CHECKED_AT],
+    ["billing_problem", true, CHECKED_AT],
+    ["model_refused", true, CHECKED_AT],
+    ["check_failed", true, CHECKED_AT],
+    // Nothing is claimed while the connection is unknown.
+    ["unknown", false, null],
+  ]);
+});
+
+test("the sentence after a check says what the provider answered, or why nothing was sent, and never a key or a provider's text", () => {
+  for (const verdict of PROVIDER_CHECK_VERDICT_VIEWS) {
+    const sentence = describeCheckProviderConnection({
+      outcome: "ok",
+      verdict,
+    });
+    expect(sentence, verdict).toBe(
+      `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES[verdict]}`,
+    );
+  }
+  for (const reason of CHECK_PROVIDER_CONNECTION_REFUSALS) {
+    const sentence = describeCheckProviderConnection({
+      outcome: "refused",
+      reason,
+      retryAfterMs: null,
+    });
+    expect(sentence, reason).toBe(
+      `The connection was not checked. ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES[reason]}`,
+    );
+  }
+  const every = [
+    ...Object.values(PROVIDER_CHECK_VERDICT_MESSAGES),
+    ...Object.values(CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES),
+  ];
+  for (const message of every) {
+    expect(message).toMatch(/\.$/u);
+    expect(message).not.toMatch(/[/\\]|sk-ant|x-api-key|\b4\d\d\b/u);
+  }
+});
+
+test("a check sends the listed connection's ID alone, once, and keeps the verdict's sentence", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const model = describeProviderConnections(
+    known({
+      connections: [
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+        item(ID_2, "Home", { status: "credential_missing" }),
+      ],
+    }),
+  );
+  actions.follow(model);
+
+  // A connection with nothing to send is not checked at all.
+  await actions.check(model.rows![1]!);
+  expect(fake.calls).toEqual([]);
+
+  const checking = actions.check(model.rows![0]!);
+  expect(fake.calls).toEqual([`check ${ID_1}`]);
+  expect(views.at(-1)?.running).toBe(true);
+  // A second check while one runs sends nothing.
+  await actions.check(model.rows![0]!);
+  expect(fake.calls).toHaveLength(1);
+  fake.pending[0]?.resolve({ outcome: "ok", verdict: "key_refused" });
+  await checking;
+  expect(views.at(-1)).toEqual({
+    ...IDLE_PROVIDER_CONNECTION_ACTIONS,
+    message: `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES.key_refused}`,
+  });
+
+  // A refusal says why, and a call that failed on its way says so.
+  const refused = actions.check(model.rows![0]!);
+  fake.pending[1]?.resolve({
+    outcome: "refused",
+    reason: "busy",
+    retryAfterMs: null,
+  });
+  await refused;
+  expect(views.at(-1)?.message).toBe(
+    `The connection was not checked. ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES.busy}`,
+  );
+  const broken = actions.check(model.rows![0]!);
+  fake.pending[2]?.reject(new Error("the bridge is gone"));
+  await broken;
+  expect(views.at(-1)?.message).toBe(
+    `${"The connection was not checked."} ${PROVIDER_CONNECTION_NOT_SENT}`,
+  );
+
+  // A connection that left the list is not checked.
+  actions.follow(describeProviderConnections(known({ connections: [] })));
+  await actions.check(model.rows![0]!);
+  expect(fake.calls).toHaveLength(3);
 });

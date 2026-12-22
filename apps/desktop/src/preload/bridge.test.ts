@@ -2700,10 +2700,11 @@ test("the claim mark subscription delivers the marks and every newer state, with
   expect(refused).toBe(1);
 });
 
-test("the provider connection functions are their seven, and each calls its own channel with only its strings, never a credential beside them", async () => {
+test("the provider connection functions are their eight, and each calls its own channel with only its strings, never a credential beside them", async () => {
   const fake = fakeIpc();
   const bridge = createDesktopBridge("44.9.1", fake.ipc);
   expect(Object.keys(bridge.providerConnections).sort()).toEqual([
+    "check",
     "getState",
     "register",
     "remove",
@@ -2816,6 +2817,33 @@ test("the key functions pass on a new object with only the ID and the key, and t
   }
   for (const value of [7, null, { id }]) {
     await expect(removeKey(value)).rejects.toBeInstanceOf(TypeError);
+  }
+  expect(fake.invoked).toEqual([]);
+});
+
+test("the check passes on the connection ID alone, never a key beside it, and answers the verdict", async () => {
+  const fake = fakeIpc();
+  const bridge = createDesktopBridge("44.9.1", fake.ipc);
+  const id = "0192f0a0-7b3c-7d4e-8f50-000000000101";
+  const key = "FAKE-PROVIDER-KEY-SENTINEL-0123456789";
+  const check = bridge.providerConnections.check as unknown as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+  const checked = check(id, key);
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.checkProviderConnection, args: [id] },
+  ]);
+  expect(JSON.stringify(fake.invoked)).not.toContain(key);
+  fake.answers[0]?.resolve({ outcome: "ok", verdict: "accepted" });
+  await expect(checked).resolves.toEqual({
+    outcome: "ok",
+    verdict: "accepted",
+  });
+  fake.invoked.length = 0;
+  for (const value of [7, null, undefined, { id }, [id]]) {
+    const error = await check(value).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TypeError);
+    expect(String(error)).not.toContain(key);
   }
   expect(fake.invoked).toEqual([]);
 });

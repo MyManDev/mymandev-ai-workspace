@@ -3863,33 +3863,61 @@ export const PROVIDER_CONNECTION_LIMITS = Object.freeze({
 
 /**
  * The status of one connection, which the main process computes from a
- * closed list (#33, the Project Manager's decisions of 2026-11-25; it
- * replaces the `registered` of #32):
+ * closed list (#33, the Project Manager's decisions of 2026-11-25; #32,
+ * the decision of 2026-12-22, which replaced the `ready` of #33 with what
+ * the provider answered; `registered` of #32 is long gone). It is made of
+ * two things: what the key file on this device holds, and what the
+ * provider answered the last time the person checked the key. Every case is
+ * one that the person acts on differently.
  *
- * - `ready`: the server lists the connection, and a provider key file
- *   exists on this device and decrypts for this device and this
- *   connection. It does not say that the provider accepts the key: no
- *   provider is called.
  * - `credential_missing`: the server lists the connection, and this device
  *   holds no usable key for it: no key file, or one that is damaged or
- *   bound to another device or connection.
+ *   bound to another device or connection. Enter a key.
  * - `model_missing` (#30, the Project Manager's decision of 2026-11-26;
  *   #31 for a Codex connection): a connection whose key is stored and
  *   decrypts here, but without a model of its own kind's list: a key
  *   stored before models were chosen, a model that this version no longer
  *   offers, or a model of the other kind. There is no default model; the
  *   person chooses one.
+ * - `not_checked`: a key is stored with the model it needs, and no check of
+ *   it against the provider applies: it was never checked, the key was
+ *   stored or removed since, or another model was chosen. Check it.
+ * - `accepted`: the provider answered the last check with this key and this
+ *   model: it accepts the key and offers it that model. The check does not
+ *   cover billing or spend limits, which the provider checks when an agent
+ *   runs. It is the only status that says that the provider accepts the
+ *   key, and it says it of the moment of that check, which `checkedAt`
+ *   names.
+ * - `key_refused`: the provider refused the key itself, or refuses to let
+ *   it do this. Replace the key, or let it use the API at the provider.
+ * - `billing_problem`: the provider took the key and refused the request
+ *   for the key's organization: a billing problem, a spend limit, or an
+ *   organization that the provider put on hold. Fix that at the provider;
+ *   another key would not help. A check answers it only when the provider
+ *   answers the check's own request with one of those codes, which is not
+ *   established for that request.
+ * - `model_refused`: the provider does not offer the chosen model to this
+ *   key. Choose another model, not another key.
+ * - `check_failed`: the last check could not be completed and says nothing
+ *   about the key: the provider could not be reached, timed out, asked to
+ *   wait, or was overloaded. Check again.
  * - `unknown`: this device is offline, the last read of the list failed,
- *   or the key could not be checked (not yet, or the system could not
+ *   or the key file could not be checked (not yet, or the system could not
  *   decrypt it), so the connection is shown as it was last read.
  *
- * A status check is the person acting on their own device: it is never a
- * `provider.use` action and needs no grant.
+ * Checking a key against the provider is the connection owner's own
+ * device-local setup action: it is never a `provider.use` action and needs
+ * no capability and no grant.
  */
 export const PROVIDER_CONNECTION_STATUSES = Object.freeze([
   "credential_missing",
   "model_missing",
-  "ready",
+  "not_checked",
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "check_failed",
   "unknown",
 ] as const);
 export type ProviderConnectionStatusView =
@@ -3941,6 +3969,12 @@ export const ProviderConnectionItemSchema = z.object({
   createdAt: TimestampSchema,
   status: z.enum(PROVIDER_CONNECTION_STATUSES),
   model: z.enum(PROVIDER_MODEL_VIEWS).nullable(),
+  /**
+   * When the check whose verdict the status reports answered (#32), or
+   * null whenever no check decided the status, so that no time is ever
+   * shown beside a verdict that no longer holds.
+   */
+  checkedAt: TimestampSchema.nullable(),
 });
 export type ProviderConnectionItemView = z.infer<
   typeof ProviderConnectionItemSchema
@@ -4201,6 +4235,76 @@ export const SetProviderModelResultSchema = z.discriminatedUnion("outcome", [
 ]);
 export type SetProviderModelResult = z.infer<
   typeof SetProviderModelResultSchema
+>;
+
+/**
+ * What a completed check of a connection's key against its provider found
+ * (#32, the Project Manager's decision of 2026-12-22), a closed list. Each
+ * verdict becomes the connection's status of the same meaning:
+ * `accepted`, `key_refused`, `billing_problem`, `model_refused`, and
+ * `failed` (the status `check_failed`). No verdict holds the provider's own
+ * text, a response body, or a key.
+ */
+export const PROVIDER_CHECK_VERDICT_VIEWS = Object.freeze([
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "failed",
+] as const);
+export type ProviderCheckVerdictView =
+  (typeof PROVIDER_CHECK_VERDICT_VIEWS)[number];
+
+/**
+ * Why a check was refused, with nothing sent to the provider:
+ *
+ * - `invalid`: the ID is not one.
+ * - `not_signed_in`: no signed-in device, so no key can be opened.
+ * - `not_listed`: the connection is not in the list that the main process
+ *   holds, or the server confirmed its removal, also when that happened
+ *   while the provider answered.
+ * - `busy`: another check, another key action, or a registration or removal
+ *   of a connection is still running. One check runs at a time.
+ * - `unsupported`: this version has no adapter for the connection's kind,
+ *   so it can send nothing for it, as a queued run of such a kind has no
+ *   executor.
+ * - `credential_missing`, `model_missing`: as the statuses of the same
+ *   names; the check needs a key and the model it is used with.
+ * - `unreadable`: the key could not be read now, which may pass later.
+ * - `failed`: the check could not be made otherwise, for example because
+ *   it was ended by a close or a device change. Nothing was recorded.
+ */
+export const CHECK_PROVIDER_CONNECTION_REFUSALS = Object.freeze([
+  "invalid",
+  "not_signed_in",
+  "not_listed",
+  "busy",
+  "unsupported",
+  "credential_missing",
+  "model_missing",
+  "unreadable",
+  "failed",
+] as const);
+export type CheckProviderConnectionRefusal =
+  (typeof CHECK_PROVIDER_CONNECTION_REFUSALS)[number];
+
+/**
+ * The result of a check: `ok` with the verdict, or a fixed refusal without
+ * a wait. A check happens on this device, so its outcome is always known.
+ * Never a key, and never the provider's own text.
+ */
+export const CheckProviderConnectionResultSchema = z.discriminatedUnion(
+  "outcome",
+  [
+    z.object({
+      outcome: z.literal("ok"),
+      verdict: z.enum(PROVIDER_CHECK_VERDICT_VIEWS),
+    }),
+    createRefusedSchema(CHECK_PROVIDER_CONNECTION_REFUSALS),
+  ],
+);
+export type CheckProviderConnectionResult = z.infer<
+  typeof CheckProviderConnectionResultSchema
 >;
 
 /** The schemas of every invoke channel. */
@@ -4672,6 +4776,11 @@ export const INVOKE_CONTRACT = Object.freeze({
     /** The ID of a connection of the list. */
     args: z.tuple([ProtocolIdSchema]),
     result: RemoveProviderConnectionResultSchema,
+  }),
+  [INVOKE_CHANNELS.checkProviderConnection]: Object.freeze({
+    /** The connection's ID, and nothing else: no key and no model. */
+    args: z.tuple([ProtocolIdSchema]),
+    result: CheckProviderConnectionResultSchema,
   }),
   [INVOKE_CHANNELS.saveProviderKey]: Object.freeze({
     /** A connection ID, a key, and a model or null, and no other key. */

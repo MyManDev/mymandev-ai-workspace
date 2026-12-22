@@ -98,7 +98,10 @@ import {
   createAgentCreation,
   registerAgentCreationIpc,
 } from "./agent-creation-ipc.ts";
+import { createClaudeKeyCheck } from "./provider-connections/claude-check.ts";
+import { createProviderKeyCheckRegistry } from "./provider-connections/key-check.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
+import { createSystemProviderCheckStore } from "./provider-connections/system.ts";
 import { createClaudeCredentialLoader } from "./provider-keys/credential.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
 import { registerProjectRepositoryIpc } from "./project-repository-ipc.ts";
@@ -497,21 +500,62 @@ function start(): void {
   });
   closables.add(grantIpc);
 
+  // The one client factory of the Claude adapter (#30), which holds no key
+  // itself: it builds a client for the key of one run, or for the key of
+  // one check of the Account screen (#32), with every option of the SDK set
+  // in code. The SDK's requests go through the `fetch` of an in-memory
+  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
+  // Electron at the first request, once the application is ready), never
+  // the default session's, so that no cookie, cache, or HTTP
+  // authentication of the default session goes with them. It is Chromium's
+  // network stack, which follows the system's proxy settings, as the device
+  // session's requests do; `providerFetchFrom` adapts its type, which takes no
+  // `URL`. The client forces on every request that no redirect is followed
+  // and that neither credentials nor a cache are used
+  // (`PROVIDER_REQUEST_OPTIONS`). There is one such factory, so there is
+  // one way to the provider and no second one to harden.
+  const claudeClients = createAnthropicClientFactory({
+    fetch: providerFetchFrom(
+      providerSessionFetch((partition) => session.fromPartition(partition)),
+    ),
+  });
+
+  // Checking a connection's key against its provider (#32, the Project
+  // Manager's decision of 2026-12-22), one adapter for each kind: a kind
+  // without one here, as Codex is until #31, answers `unsupported` and
+  // sends nothing. The Claude adapter reads the connection's credential
+  // with the loader below and sends the cheapest request that proves that
+  // the provider accepts the key. It is the connection owner's own
+  // device-local setup action, not a `provider.use` action, so it asks the
+  // enforcement point nothing; it is a request to the provider all the
+  // same, so it goes through the client factory above like a run's
+  // requests.
+  const checkProviderKey = createProviderKeyCheckRegistry({
+    claude: createClaudeKeyCheck({
+      credentials: (id) => claudeCredentials(id),
+      client: claudeClients,
+    }),
+  });
+
   // This device's AI provider connections (#32): the list that the server
   // holds for this device, a status for each from a closed list, and
   // registering and removing one, one write at a time. Only metadata
   // reaches the server. Each connection's API key (#33) is entered on the
   // Account screen once and stored by the provider key store above; no
-  // channel sends it back, and its status says whether it decrypts here
-  // (`ready`) or is missing. A removal that the server confirmed deletes the
-  // key file. A removal tells the grant store, because the server revokes
-  // the connection's `provider.use` grants. The logs are fixed text, never
-  // a label, an ID, or a key.
+  // channel sends it back. Its status says what this device knows of the
+  // key file and what the provider answered the last time the person
+  // checked it; the verdicts are kept in the data folder, so that a status
+  // still says something after a restart. A removal that the server
+  // confirmed deletes the key file. A removal tells the grant store,
+  // because the server revokes the connection's `provider.use` grants. The
+  // logs are fixed text, never a label, an ID, or a key.
   const providerConnections = createProviderConnectionService({
     account,
     connection,
     grants: grantStore,
     keys: providerKeys,
+    check: checkProviderKey,
+    checks: createSystemProviderCheckStore(),
     log: (message) => console.info(message),
   });
   closables.add(providerConnections);
@@ -638,7 +682,9 @@ function start(): void {
   // slice), read from the provider key store at the run's start, only for a
   // connection that the provider connection service lists now as a Claude
   // connection, and only for the device signed in now. Nothing caches the
-  // key.
+  // key. The key check above reads the same loader, through a call that is
+  // made when the person presses the button and never while this starts,
+  // because the check needs the service that needs the loader.
   const claudeCredentials = createClaudeCredentialLoader({
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
@@ -654,25 +700,14 @@ function start(): void {
   // `check`. Which tools a request offers is decided the same way: before
   // each request the executor asks that `check` once for each of
   // `repo.write`, `git.commit`, and `git.push`, and offers the tools of a
-  // capability only while it is granted (decided on 2026-12-15). The SDK's requests go through the `fetch` of an in-memory
-  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
-  // Electron at the first request, once the application is ready), never
-  // the default session's, so that no cookie, cache, or HTTP
-  // authentication of the default session goes with them. It is Chromium's
-  // network stack, which follows the system's proxy settings, as the device
-  // session's requests do; `providerFetchFrom` adapts its type, which takes no
-  // `URL`. The client forces on every request that no redirect is followed
-  // and that neither credentials nor a cache are used
-  // (`PROVIDER_REQUEST_OPTIONS`).
+  // capability only while it is granted (decided on 2026-12-15). Its
+  // requests go through the one hardened client factory above, which the
+  // key check of the Account screen uses too.
   const claudeExecutor = createClaudeExecutor({
     context: runContextBuilder,
     dispatcher: toolDispatcher,
     credentials: claudeCredentials,
-    client: createAnthropicClientFactory({
-      fetch: providerFetchFrom(
-        providerSessionFetch((partition) => session.fromPartition(partition)),
-      ),
-    }),
+    client: claudeClients,
     postAnswer: createRunAnswerPoster(account),
   });
 
