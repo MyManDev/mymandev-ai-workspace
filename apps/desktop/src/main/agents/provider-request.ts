@@ -75,11 +75,21 @@ export function withProviderRequestOptions(
  * are not streamed.
  *
  * The answer is the one of the given `fetch`, with its body still to be read:
- * what is read here is a clone. When its body fails without an abort, an
- * answer fails again where the SDK reads it, and a refusal keeps its status
- * and its headers but loses its body: an SDK cancels the body of a refusal
- * before it sends the request again, and a failed body cannot be cancelled.
- * So the SDK decides what both mean.
+ * what is read here is a clone. When its body fails without an abort:
+ *
+ * - A good answer rejects with that failure, as a `fetch` does whose
+ *   connection is lost before the headers. The SDK then sends the request
+ *   again as often as after any lost connection, and says at the end that
+ *   the connection failed. Left to itself, the Anthropic SDK does so only
+ *   for a `TypeError`, which Electron's `fetch` does not give here, and the
+ *   OpenAI SDK never. An answer that was produced and lost is produced, and
+ *   may be paid, again (default until the Project Manager decides, #450).
+ * - A good answer that forbids another attempt (`x-should-retry: false`,
+ *   which both SDKs obey for a refusal) is returned, and fails again where
+ *   the SDK reads it, which then sends nothing again.
+ * - A refusal keeps its status and its headers but loses its body: an SDK
+ *   cancels the body of a refusal before it sends the request again, and a
+ *   failed body cannot be cancelled. So the SDK decides by the status.
  *
  * A refusal is waited for as well, also one after which the SDK sends the
  * request again: when its body stalls, the next attempt starts only once the
@@ -88,14 +98,19 @@ export function withProviderRequestOptions(
 export function withWholeAnswer(fetch: ProviderFetch): ProviderFetch {
   return async (input, init) => {
     const response = await fetch(input, init);
-    let failed = false;
     try {
       await response.clone().arrayBuffer();
-    } catch {
-      failed = true;
+    } catch (error) {
+      init?.signal?.throwIfAborted();
+      if (!response.ok) {
+        return new Response(null, response);
+      }
+      if (response.headers.get("x-should-retry") !== "false") {
+        throw error;
+      }
     }
     init?.signal?.throwIfAborted();
-    return failed && !response.ok ? new Response(null, response) : response;
+    return response;
   };
 }
 
