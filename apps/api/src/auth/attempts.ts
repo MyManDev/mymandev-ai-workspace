@@ -304,9 +304,10 @@ export class SignInCodes {
  * in API memory (#115). The webhook records every verified revocation here
  * before its transaction, also of a sender without an account, so that a
  * sign-in whose identity the API read earlier is refused even when it
- * creates the account. The lifetime covers an attempt and its sign-in code,
- * with a margin; at the cap the oldest entry leaves, and a restart drops
- * them all, like the attempts themselves.
+ * creates the account. A redelivery of a processed one is not recorded
+ * again. The lifetime covers an attempt and its sign-in code, with a margin;
+ * at the cap the oldest entry leaves, and a restart drops them all, like the
+ * attempts themselves.
  */
 export class RecentRevocations {
   readonly #bySubject = new Map<string, number>();
