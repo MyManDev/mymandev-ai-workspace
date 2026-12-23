@@ -6,6 +6,7 @@ import {
 import assert from "node:assert/strict";
 import { STATUS_CODES } from "node:http";
 import { connect } from "node:net";
+import { checkServerIdentity } from "node:tls";
 import { test, type TestContext } from "node:test";
 import { buildApp, type BuildAppOptions } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -258,6 +259,41 @@ test("logs never contain query strings, and errors with query data are redacted"
   assert.equal(plain.message, "plain");
   assert.equal(plain.code, "E_PLAIN");
   assert.equal(plain.statusCode, 500);
+});
+
+test("a network error is logged with its code and without the server's name or address", async () => {
+  const refused = await new Promise<Error>((resolve) => {
+    connect(1, "127.0.0.1").once("error", resolve);
+  });
+  // As Node.js makes it; a real lookup depends on the network's resolver.
+  const unknown = Object.assign(
+    new Error("getaddrinfo ENOTFOUND database.invalid"),
+    {
+      errno: -3008,
+      code: "ENOTFOUND",
+      syscall: "getaddrinfo",
+      hostname: "database.invalid",
+    },
+  );
+  const mismatch = checkServerIdentity("database.invalid", {
+    subject: { CN: "other.invalid" },
+    subjectaltname: "DNS:other.invalid",
+  } as Parameters<typeof checkServerIdentity>[1]);
+  assert.ok(mismatch);
+
+  for (const [error, code] of [
+    [refused, "ECONNREFUSED"],
+    [unknown, "ENOTFOUND"],
+    [mismatch, "ERR_TLS_CERT_ALTNAME_INVALID"],
+  ] as const) {
+    assert.match(error.message, /127\.0\.0\.1|\.invalid/u);
+    const wrapped = new Error(`failed: ${error.message}`, { cause: error });
+    for (const serialized of [serializeError(error), serializeError(wrapped)]) {
+      const text = JSON.stringify(serialized);
+      assert.doesNotMatch(text, /127\.0\.0\.1|\.invalid/u);
+      assert.ok(text.includes(code), text);
+    }
+  }
 });
 
 test("an ApiError answers with its code's fixed status, the status text, and the code", async (t) => {
