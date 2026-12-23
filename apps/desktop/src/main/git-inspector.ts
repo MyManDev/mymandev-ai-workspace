@@ -199,6 +199,12 @@ export function createGitInspector(
         case "git-unsupported":
           return refused(probe.failure);
         case "exit":
+          // Git ends with 128 when it refuses the folder. Any other code is
+          // no answer about the folder: Git itself stopped working, for
+          // example after an update whose license was not accepted yet.
+          if (probe.exitCode !== 128) {
+            return refused("git-unsupported");
+          }
           return refused(
             isUntrusted(probe.stderr) ? "untrusted" : "not-a-repository",
           );
