@@ -110,6 +110,12 @@ const SESSION_SIGNED_IN: DeviceSessionState = Object.freeze({
   account: SESSION_ACCOUNT,
 });
 
+/** The device record could not be read, so nothing is known of the device. */
+const UNREAD_RECORD: DeviceSessionState = Object.freeze({
+  kind: "unavailable",
+  reason: "record_unreadable",
+});
+
 const DEVICE_ITEM = Object.freeze({
   id: DEVICE_ID,
   label: "Mac",
@@ -358,6 +364,12 @@ function harness(
           state.sessionState = state.refreshTo;
         }
         return state.sessionState;
+      },
+      readRecordAgain: async () => {
+        state.log.push("session readRecordAgain");
+      },
+      close: () => {
+        state.log.push("session close");
       },
       signInStarted: () => {
         state.log.push("session signInStarted");
@@ -638,6 +650,10 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
   ] as const) {
     const h = harness();
     h.record = record;
+    if (record instanceof Error) {
+      // The session reads the same file.
+      h.sessionState = UNREAD_RECORD;
+    }
 
     await h.service.initialize();
 
@@ -645,6 +661,54 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
     expect(h.service.status().deviceKey).toBe("ready");
     expect(h.errors).toEqual(errors);
   }
+});
+
+test("a read of the record that fails after the session read it keeps the account of the device that is signed in", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const { account } = h.service.status();
+  expect(account.kind).toBe("signed_in");
+
+  h.record = new Error("EBUSY");
+  h.emit(UNREAD_RECORD);
+  await settle();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "unavailable",
+  });
+
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(h.service.status()).toMatchObject({ account, device: "signed_in" });
+
+  // Any other state asks the person for a sign-in, so nothing is claimed.
+  h.emit({ kind: "sign_in_required", account: SESSION_ACCOUNT });
+  await settle();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "sign_in_required",
+  });
+});
+
+test("a system resume lets the session read an unread record again, and the close ends its waits, also of a session that is created later", async () => {
+  const h = harness();
+  // Before the session exists, there is nothing to read again.
+  h.service.systemResumed();
+  await h.service.initialize();
+  h.log.length = 0;
+
+  h.service.systemResumed();
+  h.service.close();
+  expect(h.log).toEqual(["session readRecordAgain", "session close"]);
+
+  const early = harness();
+  early.service.close();
+  await early.service.initialize();
+  expect(early.log.slice(0, 3)).toEqual([
+    "load",
+    "session create",
+    "session close",
+  ]);
 });
 
 test("a pending key replacement and the API origin reach the status", async () => {

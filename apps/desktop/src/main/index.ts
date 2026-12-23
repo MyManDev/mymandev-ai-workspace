@@ -369,6 +369,7 @@ function start(): void {
         : console.error(message, error),
   });
   registerAccountIpc(ipcMain, rendererUrl, account);
+  closables.add(account);
 
   // The connection to the cloud API (#26): one WebSocket in the main process
   // while the account reports a signed-in device with a loaded key. The
@@ -1155,7 +1156,7 @@ function start(): void {
       // The key is loaded before anything uses it; the device session then
       // refreshes, which retries a pending removal or sign-out report.
       void account.initialize();
-      followSystemResume(connection);
+      followSystemResume(account, connection);
       showMainWindow();
       app.on("activate", showMainWindow);
     })

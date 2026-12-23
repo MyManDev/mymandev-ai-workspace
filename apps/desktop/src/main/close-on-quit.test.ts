@@ -282,7 +282,6 @@ const ENTRY = withoutComments(mainSource("./index.ts"));
  */
 const NOT_ADDED: Readonly<Record<string, string>> = {
   runtime: "stopRuntimeOnQuit stops it and holds back the first quit",
-  account: "the account service has no close",
   providerKeys:
     "the provider key store holds no file, timer, or listener open and has no close",
   enforcement: "the enforcement point keeps nothing and has no close",
@@ -372,11 +371,6 @@ test("the entry point registers no will-quit listener of its own and adds every 
   }
   // Each reason holds.
   expect(ENTRY).toMatch(/const runtime = createLocalRuntime\(/);
-  const accountService = /export interface AccountService \{[\s\S]*?\n\}/.exec(
-    mainSource("./account.ts"),
-  );
-  expect(accountService?.[0]).toMatch(/readonly status:/);
-  expect(accountService?.[0]).not.toMatch(/^\s*(?:readonly )?close\b/m);
   const enforcementPoint =
     /export interface PermissionEnforcement \{[\s\S]*?\n\}/.exec(
       mainSource("./permissions/enforcement.ts"),
