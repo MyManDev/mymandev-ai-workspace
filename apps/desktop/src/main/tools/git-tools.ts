@@ -284,7 +284,7 @@ function hasRejectedRef(stdout: string): boolean {
 }
 
 /** The code that a failed Git command answers. */
-function outcomeFailure(outcome: GitFailureOutcome): Failure {
+export function outcomeFailure(outcome: GitFailureOutcome): Failure {
   switch (outcome.failure) {
     case "git-missing":
     case "git-unsupported":
@@ -551,45 +551,57 @@ function namable(value: string): boolean {
   return parseRepositoryPath(value).ok;
 }
 
+/** The checked folder of `resolveGitFolder`, or why there is none. */
+export type GitFolder =
+  { readonly root: string; readonly dev: bigint } | Failure;
+
+/**
+ * The repository's folder for one call, held to the identity that the link
+ * recorded, the device that its files lie on, and Git's own view: the
+ * folder must be the top level of the working tree that Git finds when it
+ * starts there. The Git tools and the file list of a run's context
+ * (`tracked-files.ts`) both run Git only in a folder that passed it.
+ *
+ * The identity check reads the folder alone, so a `.git` that disappears
+ * between the check and the command would leave Git to discover an
+ * ancestor folder's repository instead, and a status would list that
+ * repository's paths, or a commit would land in it. `rev-parse
+ * --show-cdup` writes what Git walked up from `cwd` to reach the top
+ * level: nothing when the folder is the top level itself, and a relative
+ * path when Git found a repository above it, which is refused
+ * (`not_a_repository`), as a folder that is no repository at all is.
+ */
+export async function resolveGitFolder(
+  runner: GitRunner,
+  files: GitToolFileSystem,
+  context: ToolRunContext,
+): Promise<GitFolder> {
+  const checked = await resolveRepositoryRoot(files, context);
+  if (!("root" in checked)) {
+    return checked;
+  }
+  const cdup = await runner.run(
+    checked.root,
+    ["rev-parse", "--show-cdup"],
+    GIT_TOOL_GIT_LIMITS.query,
+    context.signal,
+  );
+  if (!cdup.ok) {
+    return outcomeFailure(cdup);
+  }
+  if (cdup.stdout.trim() !== "") {
+    return gitFailed("not_a_repository");
+  }
+  return { root: checked.root, dev: checked.dev };
+}
+
 export function createGitTools(options: GitToolOptions): readonly Tool[] {
   const { runner, pushRunner, files } = options;
   const pathApi = options.pathApi ?? path;
 
-  /**
-   * The repository's folder for this call, held to the identity that the
-   * link recorded, the device that its files lie on, and Git's own view: the
-   * folder must be the top level of the working tree that Git finds when it
-   * starts there.
-   *
-   * The identity check reads the folder alone, so a `.git` that disappears
-   * between the check and the command would leave Git to discover an
-   * ancestor folder's repository instead, and a status would list that
-   * repository's paths, or a commit would land in it. `rev-parse
-   * --show-cdup` writes what Git walked up from `cwd` to reach the top
-   * level: nothing when the folder is the top level itself, and a relative
-   * path when Git found a repository above it, which is refused
-   * (`not_a_repository`), as a folder that is no repository at all is.
-   */
-  async function repositoryFolder(
-    context: ToolRunContext,
-  ): Promise<{ readonly root: string; readonly dev: bigint } | Failure> {
-    const checked = await resolveRepositoryRoot(files, context);
-    if (!("root" in checked)) {
-      return checked;
-    }
-    const cdup = await git(
-      checked.root,
-      ["rev-parse", "--show-cdup"],
-      GIT_TOOL_GIT_LIMITS.query,
-      context,
-    );
-    if (!cdup.ok) {
-      return outcomeFailure(cdup);
-    }
-    if (cdup.stdout.trim() !== "") {
-      return gitFailed("not_a_repository");
-    }
-    return { root: checked.root, dev: checked.dev };
+  /** The repository's folder for this call (`resolveGitFolder`). */
+  function repositoryFolder(context: ToolRunContext): Promise<GitFolder> {
+    return resolveGitFolder(runner, files, context);
   }
 
   /** Runs one command of the read runner in the repository's folder. */

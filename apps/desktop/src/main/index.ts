@@ -147,6 +147,7 @@ import {
   createToolDispatcher,
   createToolRegistry,
 } from "./tools/tool-dispatcher.ts";
+import { createTrackedFilesLister } from "./tools/tracked-files.ts";
 import {
   createSystemWriteToolFileSystem,
   createWriteTools,
@@ -695,19 +696,22 @@ function start(): void {
   // runners of the same `git`: the one of every other command of the
   // desktop, whose environment allows no protocol at all, and the one of the
   // push alone, which allows a transport (`createSystemGitPushRunner`). The
-  // shell tool gets the one shell runner created above, which the account
-  // service's `stopLocalExecution` stops, and the one shell activity, which
-  // shows the person the commands that run and carries the stop of one of
-  // them. They hold nothing that closes.
+  // file list of a context asks Git with the first of the two, and walks the
+  // folder only where there is no Git repository to ask. The shell tool gets
+  // the one shell runner created above, which the account service's
+  // `stopLocalExecution` stops, and the one shell activity, which shows the
+  // person the commands that run and carries the stop of one of them. They
+  // hold nothing that closes.
   // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();
+  const gitRunner = createSystemGitRunner();
   const toolDispatcher = createToolDispatcher({
     registry: createToolRegistry([
       ...createReadTools({ files: readToolFiles }),
       ...createWriteTools({ files: writeToolFiles }),
       ...createGitTools({
-        runner: createSystemGitRunner(),
+        runner: gitRunner,
         pushRunner: createSystemGitPushRunner(),
         files: readToolFiles,
       }),
@@ -724,7 +728,11 @@ function start(): void {
   const runContextBuilder = createRunContextBuilder({
     account,
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
-    listFiles: createRepositoryWalkLister({ files: readToolFiles }),
+    listFiles: createTrackedFilesLister({
+      runner: gitRunner,
+      files: readToolFiles,
+      fallback: createRepositoryWalkLister({ files: readToolFiles }),
+    }),
     recorder: enforcementRecorder,
     now: () => new Date(),
   });

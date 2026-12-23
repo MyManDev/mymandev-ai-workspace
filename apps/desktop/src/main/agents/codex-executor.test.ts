@@ -580,7 +580,7 @@ test("the file list goes in its own part after repo.read was checked again, and 
   const [params] = h.requests;
   expect(firstMessageTexts(params)).toEqual([
     '<repository_files truncated="false">\nREADME.md\nsrc/main.ts\n</repository_files>',
-    "The repository's files are listed above. You may read them with the tools.\n<request>\nWhy does the build fail?\n</request>",
+    "The repository's files are listed above. A file that Git does not track yet can be missing from the list, and a deleted file can still be in it: list_directory shows a folder as it is now. You may read the files with the tools.\n<request>\nWhy does the build fail?\n</request>",
   ]);
   expect(toolNames(params)).toEqual(ALL_TOOL_NAMES_OFFERED);
   expect(params?.instructions).toBe(promptOf(params));
