@@ -1246,12 +1246,17 @@ export function createProviderConnectionActions(
         return false;
       }
       if (question.action === "removeKey") {
-        await run(
+        const done = await run(
           () => bridge.removeKey(question.id),
           describeRemoveProviderKey,
           PROVIDER_CONNECTION_NOT_DONE_MESSAGES.removeKey,
           (result) => result.outcome === "ok",
         );
+        // Without its key, the connection has no model to change. While the
+        // status is `unknown`, no state says so.
+        if (done && view.modelFor?.id === question.id) {
+          show(CLOSED_FORMS);
+        }
         return false;
       }
       return run(
@@ -1295,12 +1300,16 @@ export function createProviderConnectionActions(
         show(CLOSED_FORMS);
       }
       // The model form ends once its connection is gone or no longer has a
-      // stored key whose model can change.
+      // stored key whose model can change. `unknown` does not say that the
+      // key is gone, only that the device is offline, for example, and
+      // storing a model needs no server.
       const modelFor = view.modelFor;
       if (
         modelFor !== undefined &&
         next.rows?.some(
-          (row) => row.id === modelFor.id && row.modelAction !== null,
+          (row) =>
+            row.id === modelFor.id &&
+            (row.modelAction !== null || row.status === "unknown"),
         ) !== true
       ) {
         show(CLOSED_FORMS);
