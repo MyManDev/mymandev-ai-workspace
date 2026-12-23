@@ -46,9 +46,9 @@
 //   lands before the record is recorded as `aborted`; one that lands right
 //   after it still fails the build, although the record says `ok` (the list
 //   was ready for the context). A walk that is not recorded never reaches
-//   the context (fail closed, default until the Project Manager decides):
-//   the repository is left out (`unavailable`). A denial is recorded by the
-//   enforcement point, and a run without a repository has no walk.
+//   the context (fail closed, default until the Project Manager decides,
+//   #450): the repository is left out (`unavailable`). A denial is recorded
+//   by the enforcement point, and a run without a repository has no walk.
 // - After the build. Once the list settled, a change of the grants no longer
 //   reaches it: the executor calls `recheckRepositoryRead` right before
 //   every provider request that carries the list, also on later turns, and

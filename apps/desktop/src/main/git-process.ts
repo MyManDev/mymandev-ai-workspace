@@ -120,9 +120,9 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * reachable by an agent today; it is what the push trusts, and the read
  * commands trust none of it, because they allow no transport at all.
  *
- * PENDING DECISION (Project Manager, raised by the security review of the
- * Git tools): whether to refuse a push when the repository-local scope sets
- * `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
+ * PENDING DECISION (Project Manager, #450, raised by the security review of
+ * the Git tools): whether to refuse a push when the repository-local scope
+ * sets `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
  * `credential.helper`, `remote.<remote>.pushurl`, or any
  * `url.*.pushInsteadOf`. The cost is that a per-repository deploy key, a
  * common and legitimate setup, would be refused with them. Nothing of the
