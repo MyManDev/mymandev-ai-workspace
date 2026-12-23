@@ -109,6 +109,17 @@ export const KEYS_REFUSED_MAX_AGE_MS = 24 * 60 * 60_000;
 export const DEVICE_LIST_MAX_ANSWER_BYTES = 1024 * 1024;
 
 /**
+ * The wait before a device record that could not be read, for example because
+ * another program held the file for a moment, is read again. It doubles with
+ * each failed read in a row up to `RECORD_RETRY_MAX_MS` and then goes on with
+ * that wait, because one read of a small file costs little and the device
+ * stays offline until one succeeds. Defaults until the Project Manager
+ * decides (#450).
+ */
+export const RECORD_RETRY_BASE_MS = 1_000;
+export const RECORD_RETRY_MAX_MS = 60_000;
+
+/**
  * Why a call of the session failed:
  *
  * - `api_origin_unset`, `api_origin_invalid`: see `resolveApiOrigin`.
@@ -216,7 +227,9 @@ export interface SessionAccount {
  * - `key_lost`: the record's device has no usable key on this installation
  *   (see the failure `key_lost`). The record and its account are kept; the
  *   next GitHub sign-in registers a new device that names this one.
- * - `unavailable`: the record cannot be read or the key store failed.
+ * - `unavailable`: the record cannot be read or the key store failed. A
+ *   record that could not be read is read again after a wait
+ *   (`RECORD_RETRY_BASE_MS`); a corrupt one is not.
  * - `key_not_loaded`: the key needs its passphrase.
  * - `signed_in`: a record and a loaded key; the API is asked as needed.
  * - `signed_out`: the person signed out (P-65); `reportPending` while the
@@ -351,6 +364,17 @@ export interface DeviceSession {
    * long as a request.
    */
   readonly refresh: () => Promise<DeviceSessionState>;
+  /**
+   * Reads the record, the keys, and the sign-out marker again now, instead
+   * of after the wait, when the last read of the record failed. Unlike
+   * `refresh` it forgets nothing and sends no request. It does nothing while
+   * the record is known, corrupt, or gone, and after `revoked` and `removed`.
+   * It runs after the use of the key that runs, and concurrent callers share
+   * it. `signInStarted` calls it too. Never rejects.
+   */
+  readonly readRecordAgain: () => Promise<void>;
+  /** Ends the waits for another read of the record, for the quit. */
+  readonly close: () => void;
   /**
    * Call before `start` of the sign-in flow. Until `signInFinished`, a
    * pending key replacement is not resolved, because the sign-in may still
@@ -512,6 +536,8 @@ type Facts =
       readonly keyError?: DeviceKeyErrorCode;
       /** Whether a sign-out marker exists (`signOutMarked`). */
       readonly signedOut?: boolean;
+      /** The read of the record failed, so a later one may find a record. */
+      readonly recordUnread?: true;
     }
   | {
       readonly kind: "key_not_loaded";
@@ -681,6 +707,12 @@ export function createDeviceSession(
   let lastFacts: Facts | null = null;
   let settleSequence = 0;
   let publishedSequence = 0;
+  /** The failed reads of the record in a row that `settle` published. */
+  let failedRecordReads = 0;
+  let cancelRecordRetry: (() => void) | null = null;
+  /** The read of `readRecordAgain` that concurrent callers share. */
+  let readingRecordAgain: Promise<void> | null = null;
+  let closed = false;
 
   /** The cached token; never leaves this closure. */
   let cached:
@@ -1018,8 +1050,67 @@ export function createDeviceSession(
       return current;
     }
     publishedSequence = sequence;
+    const wasUnread = recordUnread();
     lastFacts = facts;
-    return publish();
+    scheduleRecordRetry();
+    const state = publish();
+    if (wasUnread && signInsRunning > 0 && state.kind === "signed_in") {
+      // The device was signed in when this sign-in started, and
+      // `signInStarted` could not know it.
+      signedInAtSignIn = true;
+    }
+    return state;
+  }
+
+  /**
+   * Whether the last read of the record failed, so that the device may be as
+   * it was. A device that is gone needs no record.
+   */
+  function recordUnread(): boolean {
+    return (
+      gone === null &&
+      lastFacts?.kind === "missing" &&
+      lastFacts.recordUnread === true
+    );
+  }
+
+  function stopRecordRetry(): void {
+    cancelRecordRetry?.();
+    cancelRecordRetry = null;
+  }
+
+  /** Reads the record again after a wait while its last read failed. */
+  function scheduleRecordRetry(): void {
+    stopRecordRetry();
+    if (!recordUnread()) {
+      failedRecordReads = 0;
+      return;
+    }
+    if (closed) {
+      return;
+    }
+    const wait = Math.min(
+      RECORD_RETRY_MAX_MS,
+      RECORD_RETRY_BASE_MS * 2 ** failedRecordReads,
+    );
+    failedRecordReads += 1;
+    cancelRecordRetry = scheduleTimer(() => {
+      cancelRecordRetry = null;
+      void readRecordAgain();
+    }, wait);
+  }
+
+  function readRecordAgain(): Promise<void> {
+    // In the key queue, so that it reads what a mint, a sign-out, or a
+    // removal that runs leaves behind, which may be the record already.
+    readingRecordAgain ??= exclusive(async () => {
+      if (!closed && recordUnread()) {
+        await settle();
+      }
+    }).finally(() => {
+      readingRecordAgain = null;
+    });
+    return readingRecordAgain;
   }
 
   // ---- Files and keys ----------------------------------------------------
@@ -1074,7 +1165,11 @@ export function createDeviceSession(
     try {
       read = await deps.deviceRecords.read();
     } catch {
-      return { kind: "missing", reason: "record_unreadable" };
+      return {
+        kind: "missing",
+        reason: "record_unreadable",
+        recordUnread: true,
+      };
     }
     if (read.kind !== "record") {
       if (read.kind === "corrupt") {
@@ -2363,6 +2458,7 @@ export function createDeviceSession(
   function signInStarted(): void {
     signInsRunning += 1;
     signedInAtSignIn = current.kind === "signed_in";
+    void readRecordAgain();
   }
 
   async function signInFinished(
@@ -2444,6 +2540,11 @@ export function createDeviceSession(
       };
     },
     refresh,
+    readRecordAgain,
+    close: () => {
+      closed = true;
+      stopRecordRetry();
+    },
     signInStarted,
     signInFinished,
     authenticate,

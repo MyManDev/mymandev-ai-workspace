@@ -106,6 +106,8 @@ export type AccountSession = Pick<
   | "state"
   | "onChange"
   | "refresh"
+  | "readRecordAgain"
+  | "close"
   | "signInStarted"
   | "signInFinished"
   | "authenticate"
@@ -254,6 +256,13 @@ export interface AccountService {
    * Runs once; a later call resolves with the first one. Never rejects.
    */
   readonly initialize: () => Promise<void>;
+  /**
+   * The system woke up (`powerMonitor` `resume`): when the device record
+   * could not be read, the session reads it again now, not after its wait.
+   */
+  readonly systemResumed: () => void;
+  /** Ends the session's waits for another read of the record, for the quit. */
+  readonly close: () => void;
   /**
    * Starts a sign-in after the person's action: one at a time, only with a
    * key that is ready, and not within `SIGN_IN_START_COOLDOWN_MS` of the
@@ -759,6 +768,7 @@ export function createAccountService(
   let system: AccountSystem | null = null;
   let flow: Pick<SignInFlow, "start" | "reset"> | null = null;
   let session: AccountSession | null = null;
+  let closed = false;
   let initializing: Promise<void> | null = null;
   /** The action that runs; at most one at a time, besides an open attempt. */
   let operation:
@@ -934,7 +944,11 @@ export function createAccountService(
       return read.kind === "record" ? signedIn(read.record) : SIGNED_OUT;
     } catch {
       report("The device record could not be read.");
-      return SIGNED_OUT;
+      // The session holds the device as signed in only after it read the same
+      // record. Nothing would read the account again then, so the signed-in
+      // device would stay offline until the next start.
+      const state = session?.state();
+      return state?.kind === "signed_in" ? signedIn(state.account) : SIGNED_OUT;
     }
   }
 
@@ -1162,6 +1176,9 @@ export function createAccountService(
     try {
       const created = opened.createSession();
       session = created;
+      if (closed) {
+        created.close();
+      }
       created.onChange(sessionChanged);
       const state = created.state();
       device = deviceStateOf(state);
@@ -2295,6 +2312,13 @@ export function createAccountService(
         }),
       );
       return initializing;
+    },
+    systemResumed: () => {
+      void session?.readRecordAgain();
+    },
+    close: () => {
+      closed = true;
+      session?.close();
     },
     startSignIn,
     cancelSignIn,
