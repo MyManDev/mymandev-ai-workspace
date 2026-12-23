@@ -77,7 +77,7 @@
 // settles at once with `aborted`, which the supervisor ignores. A post that
 // was already sent may still be stored by the server.
 //
-// Defaults until the Project Manager decides (#30): the limits' values, the
+// Defaults until the Project Manager decides (#450): the limits' values, the
 // estimate of a request's tokens and its scale from the previous request's
 // reported input, the tool results that count as content,
 // system prompt's text, the shape of the first message, requests that are
@@ -216,7 +216,7 @@ export interface ClaudeRunLimits {
 }
 
 /**
- * The limits (defaults until the Project Manager decides): 8 requests,
+ * The limits (defaults until the Project Manager decides, #450): 8 requests,
  * 16,000 output tokens each (the size that a request that is not streamed
  * finishes well within the SDK's timeout), 400,000 tokens over the run,
  * 10 tool calls of one answer and 40 over the run, and 256 KiB of tool
@@ -233,7 +233,7 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
 
 /**
  * The bytes of a request's JSON body that the estimate counts as one input
- * token (default until the Project Manager decides): a conservative upper
+ * token (default until the Project Manager decides, #450): a conservative upper
  * bound, as the security review asked. Claude's tokenizers give about 3 to
  * 4 bytes of English or code per token, the tokenizer of the newer models
  * (Claude Opus 4.7 and later, every model of the closed list) up to a third
@@ -254,7 +254,7 @@ export const CLAUDE_ESTIMATE_BYTES_PER_TOKEN = 3;
 /**
  * Tokens added to each estimate for what the API adds to a request, such as
  * the system prompt of tool use (a few hundred tokens), with room to spare
- * (default until the Project Manager decides).
+ * (default until the Project Manager decides, #450).
  */
 export const CLAUDE_ESTIMATE_OVERHEAD_TOKENS = 1_000;
 
