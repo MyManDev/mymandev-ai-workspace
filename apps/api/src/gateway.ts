@@ -1349,7 +1349,7 @@ export async function sweepConnections(
 }
 
 /** Error codes of what a client did on its socket, not failures of the server. */
-const CLIENT_SOCKET_ERROR = /^(?:WS_ERR_[A-Z_]+|ECONNRESET|EPIPE)$/u;
+const CLIENT_SOCKET_ERROR = /^(?:WS_ERR_[A-Z0-9_]+|ECONNRESET|EPIPE)$/u;
 
 /**
  * The error handler of the WebSocket plugin. The WebSocket library reports
