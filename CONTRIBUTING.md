@@ -61,7 +61,7 @@ One thing is not ready yet: contributions need a contributor license agreement, 
    git push -u origin fix/short-description
    ```
 
-6. **Wait for the checks.** Until a contribution of yours has been merged, GitHub starts them only after a maintainer has allowed it, also after each new push. They include a build of the desktop application, which `npm run check` does not make.
+6. **Wait for the checks.** Until a contribution of yours has been merged, GitHub starts them only after a maintainer has allowed it. They include a build of the desktop application, which `npm run check` does not make.
 7. **Keep the branch in place.** Do not rebase or force-push a branch that you have pushed. Take in new changes with `git fetch upstream` and `git merge upstream/develop`.
 
 The Project Manager decides about priorities, assignments, architecture, merges, and releases, for team members and for everybody else. Every rule in this document holds for all contributors, including the one on AI attribution.
