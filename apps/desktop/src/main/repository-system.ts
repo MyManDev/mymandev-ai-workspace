@@ -17,6 +17,7 @@ import {
 } from "./git-process.ts";
 import {
   createRepositoryService,
+  type FolderIdentity,
   type RepositoryService,
 } from "./repositories.ts";
 import { watchRepository } from "./repository-watcher.ts";
@@ -42,6 +43,22 @@ export async function isDirectory(folder: string): Promise<boolean> {
     return (await stat(folder)).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/**
+ * The device and the file number of `folder`, null when there is no folder, or
+ * undefined when the folder cannot be read. A file system may give a new
+ * folder the number of a deleted one, so a replacement is noticed in most
+ * cases, not in all.
+ */
+export async function folderIdentity(folder: string): Promise<FolderIdentity> {
+  try {
+    const info = await stat(folder, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}` : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
   }
 }
 
@@ -92,6 +109,7 @@ export function createSystemRepositoryService(
     pathApi: path,
     caseInsensitivePaths: process.platform === "win32",
     newMountId: randomUUID,
+    identityOf: folderIdentity,
     onError,
   });
 }
