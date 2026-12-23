@@ -63,6 +63,9 @@ git config core.hooksPath .githooks
 ```
 
 The Identity Guard workflow runs the same checks on pull requests and on pushes to develop and main.
+It also checks the title and the description of a pull request, again after every edit.
+
+The hook and the workflow take their rules for attribution from `scripts/check-attribution.sh`.
 
 ## Ownership
 
