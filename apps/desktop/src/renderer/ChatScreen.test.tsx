@@ -3,7 +3,7 @@
 // returned elements and invoke their event handlers.
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type {
   AgentActivityView,
   ChatPendingView,
@@ -26,6 +26,7 @@ import {
 } from "./run-request-view.ts";
 import {
   CHAT_MESSAGES,
+  chatTimeFormat,
   CHAT_PROBLEM_MESSAGES,
   EMPTY_COMPOSER,
   formatChatTime,
@@ -267,7 +268,7 @@ test("each message shows its author's name and kind, its time, and its body as t
     '<li class="message" data-author-kind="member"><p class="message-meta">' +
       '<span class="message-author" dir="auto">Ada</span>' +
       '<span class="message-kind">Person</span>' +
-      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT)}</time>` +
+      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT, chatTimeFormat())}</time>` +
       '</p><p class="message-body" id="message-body-0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" dir="auto">Hello</p></li>',
   );
   expect(html).toContain(
@@ -275,6 +276,23 @@ test("each message shows its author's name and kind, its time, and its body as t
   );
   // The oldest first, in the main process's order.
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
+});
+
+test("the times follow the system's time zone, also when it changes while the application is open", () => {
+  try {
+    for (const timeZone of ["Asia/Tokyo", "America/New_York"]) {
+      vi.stubEnv("TZ", timeZone);
+      const system = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+      expect(render()).toContain(
+        `dateTime="${CREATED_AT}">${system.format(new Date(CREATED_AT))}</time>`,
+      );
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("markup in a name or a body is text, and a body keeps its line breaks", () => {

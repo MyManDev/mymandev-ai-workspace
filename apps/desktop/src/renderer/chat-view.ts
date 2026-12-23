@@ -307,18 +307,26 @@ export function describeOlder(lists: ChatLists): string | undefined {
   }
 }
 
-const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
+/**
+ * The format of the messages' times: the date and the time in the person's
+ * locale and time zone, for example "Nov 6, 2026, 9:30 AM". The screen makes
+ * a new one for each render, so that a changed time zone of the system shows
+ * at the next change.
+ */
+export function chatTimeFormat(): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+}
 
 /**
- * The time of a message in the person's locale and time zone, for example
- * "Nov 6, 2026, 9:30 AM". A timestamp that is not a date stays as it is.
+ * The time of a message in `format`. A timestamp that is not a date stays as
+ * it is.
  */
 export function formatChatTime(
   timestamp: string,
-  format: Intl.DateTimeFormat = TIME_FORMAT,
+  format: Intl.DateTimeFormat,
 ): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);

@@ -11,7 +11,7 @@ The chat screen ([`src/renderer/ChatScreen.tsx`](../src/renderer/ChatScreen.tsx)
   - `loading`, and a chat of another project, so that another project's messages never appear;
   - `unavailable` with a fixed sentence per problem, with what was loaded before; with nothing loaded, only the problem shows;
   - `ready` without messages shows "No messages yet.".
-- **Messages.** The oldest first, each with its author's name, its kind ("Person" or "Agent"), and its time in a `<time>` element, in the person's locale and time zone. A body is rendered as text with `dir="auto"`, and keeps its line breaks (`white-space: pre-wrap`).
+- **Messages.** The oldest first, each with its author's name, its kind ("Person" or "Agent"), and its time in a `<time>` element, in the person's locale and time zone; after a change of the system's time zone, the times follow at the screen's next change. A body is rendered as text with `dir="auto"`, and keeps its line breaks (`white-space: pre-wrap`).
 - **Waiting messages.** Below the messages, in the order written: "Waiting for the connection" and Discard, "Sending…" without a button, and "Not sent" with a fixed sentence for the reason, Retry, and Discard. Each button is described by its message's body. The next state shows what followed.
 - **Older messages.** "Load older messages" while `available`; while `loading` it stays focusable and does nothing (`aria-disabled`). `none` says "This is the start of the chat." and `not_shown` that older messages are not shown. Why the last older page did not load and the answer `too_soon` share one status paragraph; a newer state clears the answer.
 - **Left out.** Notes count the older messages and the later waiting messages that the view leaves out (`moreMessages`, `morePending`).
