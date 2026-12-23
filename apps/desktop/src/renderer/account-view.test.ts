@@ -367,6 +367,10 @@ test("a start refused with a time says that it cannot start until then, and that
   });
   expect(describeLastOutcome(plain, at + 60_000)).toEqual(refusal);
   for (const code of SIGN_IN_OUTCOME_CODES) {
+    if (code === "signed_in") {
+      // Shown only while the device is signed in, see below.
+      continue;
+    }
     const outcome = { code };
     expect(describeLastOutcome({ ...IDLE, lastOutcome: outcome }, now)).toEqual(
       describeOutcome(outcome, now),
@@ -379,6 +383,46 @@ test("a start refused with a time says that it cannot start until then, and that
   expect(
     describeLastOutcome({ ...refused, signIn: { kind: "starting" } }, now),
   ).toBeUndefined();
+});
+
+test("the outcome of a sign-in that succeeded is shown only while the device is signed in", () => {
+  const now = Date.parse("2026-11-06T10:00:00.000Z");
+  const outcome = { code: "signed_in" } as const;
+  const signedIn: AccountStatus = {
+    ...IDLE,
+    account: {
+      kind: "signed_in",
+      login: "octocat",
+      displayName: "The Octocat",
+      deviceId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3",
+      signInExpiresAt: "2026-12-02T10:00:00.000Z",
+    },
+    device: "signed_in",
+    lastOutcome: outcome,
+  };
+  expect(describeLastOutcome(signedIn, now)).toEqual({
+    role: "status",
+    text: SIGN_IN_OUTCOME_MESSAGES.signed_in,
+  });
+
+  // The device state can change after the sign-in, for example when the
+  // server asks for a new one; the outcome does not change with it.
+  expect(
+    DEVICE_STATES.filter(
+      (device) =>
+        describeLastOutcome({ ...signedIn, device }, now) !== undefined,
+    ),
+  ).toEqual(["signed_in"]);
+  // After a removal, the status holds no account either.
+  for (const device of ["removed", "revoked"] as const) {
+    expect(
+      describeLastOutcome(
+        { ...signedIn, account: { kind: "signed_out" }, device },
+        now,
+      ),
+      device,
+    ).toBeUndefined();
+  }
 });
 
 /** A clock whose time the test sets and whose timers fire when the test says so. */
