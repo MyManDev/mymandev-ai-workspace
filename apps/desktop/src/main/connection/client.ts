@@ -129,6 +129,17 @@ const RECONNECTABLE_STOPS: ReadonlySet<ConnectionStopReason> = new Set([
 ]);
 
 /**
+ * Whether a sign-in of the device that succeeds ends a stop with `reason`,
+ * also while the device stays signed in (`signInSucceeded`): every one but
+ * `update_required`, which the server's protocol version causes. The session
+ * moves a refused device out of the signed-in state, but not when it could
+ * not read the device's record.
+ */
+function endsWithSignIn(reason: ConnectionStopReason | null): boolean {
+  return reason !== null && reason !== "update_required";
+}
+
+/**
  * A stop of `RECONNECTABLE_STOPS` that ended because its device was no
  * longer eligible (#215), with that device (#217). When the same device is
  * eligible again and no new sign-in came between (`signedInAgain`), the
@@ -461,9 +472,9 @@ export function createConnectionClient(
   /** A reconnectable stop that ended with its device, while that device is not eligible. */
   let remembered: RememberedStop | null = null;
   /**
-   * Whether a sign-in ran since the current stop of `RECONNECTABLE_STOPS`
-   * began, while it holds and while it is remembered: a sign-in that
-   * already ran when the stop came counts too.
+   * Whether a sign-in ran since the current stop began (`endsWithSignIn`),
+   * while it holds and while it is remembered: a sign-in that already ran
+   * when the stop came counts too.
    */
   let signInSeen = false;
   /** Whether the last account status showed a sign-in that runs. */
@@ -1103,9 +1114,7 @@ export function createConnectionClient(
     const previous = target;
     target = next;
     signingIn = status.signIn.kind !== "idle";
-    const reconnectableStop =
-      remembered !== null || (latch !== null && RECONNECTABLE_STOPS.has(latch));
-    if (reconnectableStop && signingIn) {
+    if (signingIn && (remembered !== null || endsWithSignIn(latch))) {
       signInSeen = true;
     }
     if (next !== null && next !== previous) {
@@ -1131,13 +1140,14 @@ export function createConnectionClient(
       }
     } else if (
       next !== null &&
-      latch !== null &&
-      RECONNECTABLE_STOPS.has(latch) &&
+      endsWithSignIn(latch) &&
       signInSucceeded(signInSeen, status)
     ) {
       // A sign-in of this device succeeded while the stop held (#217). It
       // replaced the key, so a copy that another installation used stops
       // working (ADR 0014), and "The key is in use there" no longer holds.
+      // A refusal was about the key or the sign-in before it; a revoked
+      // device cannot sign in again.
       // A sign-in that was cancelled or failed keeps the stop.
       latch = null;
     }
