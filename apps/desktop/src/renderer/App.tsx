@@ -41,6 +41,7 @@ import { AccountScreen } from "./AccountScreen.tsx";
 import { RunningCommandsIndicator } from "./AgentPanel.tsx";
 import { initialAccountView, type AccountView } from "./account-view.ts";
 import { ChatScreen } from "./ChatScreen.tsx";
+import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
   type ClaimMarksScreenView,
   followClaimMarks,
@@ -102,6 +103,7 @@ import {
   homeSignIn,
   IDLE_HOME_SIGN_IN_START,
   initialWorkspacePanelView,
+  noDeviceSignedIn,
   type HomeSignIn,
   type HomeSignInStartView,
   type SwitchQuestion,
@@ -214,11 +216,14 @@ export function App({
   const [state, dispatch] = useReducer(shellReducer, initialView, (view) =>
     createShellState(initialWorkspaceState?.projects ?? [], view),
   );
+  // The composer of each project's chat, which outlives the chat screen.
+  const [chatDrafts] = useState(createChatDrafts);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
     initialWorkspaceState,
     dispatch,
     isProjectView(state.view) ? state.view.projectId : null,
+    chatDrafts.sessionEnded,
   );
   const runtimeView = useRuntimeView(runtime);
   const connectionView = useConnectionView(connection);
@@ -328,6 +333,7 @@ export function App({
           account={account}
           accountView={accountView}
           chat={chat}
+          chatDrafts={chatDrafts}
           devices={devices}
           providerConnections={providerConnections}
           agents={agents}
@@ -382,6 +388,7 @@ function ScreenContent({
   account,
   accountView,
   chat,
+  chatDrafts,
   devices,
   providerConnections,
   agents,
@@ -415,6 +422,8 @@ function ScreenContent({
   /** The account status that the shell follows, for the join screen. */
   readonly accountView: AccountView;
   readonly chat: ChatBridge | undefined;
+  /** The composer of each project, which outlives the chat screen. */
+  readonly chatDrafts: ChatDrafts;
   readonly devices: DeviceListBridge | undefined;
   readonly providerConnections: ProviderConnectionsBridge | undefined;
   /** For the permission screen (#342) and the chat's run request (#35). */
@@ -479,12 +488,14 @@ function ScreenContent({
     case "about":
       return <AboutScreen electronVersion={electronVersion} />;
     case "chat":
-      // Each project gets its own screen, so no draft moves to another one.
+      // Each project gets its own screen, so no run form moves to another
+      // one; the drafts keep each project's composer.
       return (
         <ChatScreen
           key={view.projectId}
           chat={chat}
           projectId={view.projectId}
+          drafts={chatDrafts}
           agents={agents}
           providerConnections={providerConnections}
           projectRepositories={projectRepositories}
@@ -513,12 +524,15 @@ function ScreenContent({
  * project to the main process at the start and after every change,
  * switches workspaces, and asks the person before a switch while chat
  * messages wait to be sent. The logic is in `createWorkspaceSidebar`.
+ * `onSignedOut` is called with every state without a signed-in device as it
+ * arrives, because a render can skip a state that the next one follows.
  */
 function useWorkspaces(
   workspaces: WorkspaceBridge | undefined,
   initialState: WorkspaceView | undefined,
   dispatch: Dispatch<ShellAction>,
   openProjectId: string | null,
+  onSignedOut: () => void,
 ): {
   readonly sidebar: WorkspaceSidebar;
   readonly question: {
@@ -543,11 +557,16 @@ function useWorkspaces(
         : createWorkspaceSidebar(
             workspaces,
             dispatch,
-            setView,
+            (next) => {
+              if (noDeviceSignedIn(next)) {
+                onSignedOut();
+              }
+              setView(next);
+            },
             setMessage,
             setQuestion,
           ),
-    [workspaces, dispatch],
+    [workspaces, dispatch, onSignedOut],
   );
 
   useEffect(() => controller?.start(), [controller]);

@@ -2,7 +2,7 @@
 
 ## Chat screen
 
-The chat screen ([`src/renderer/ChatScreen.tsx`](../src/renderer/ChatScreen.tsx); #27) shows the open project's chat from `window.desktop.chat` ([IPC contract](ipc-contract.md#ipc-contract)). The main process holds the chat and sends the messages; the screen shows its state and passes the person's actions on. Each project gets its own screen, so a draft never moves to another project.
+The chat screen ([`src/renderer/ChatScreen.tsx`](../src/renderer/ChatScreen.tsx); #27) shows the open project's chat from `window.desktop.chat` ([IPC contract](ipc-contract.md#ipc-contract)). The main process holds the chat and sends the messages; the screen shows its state and passes the person's actions on. Each project gets its own screen, and the shell keeps the text of each project's composer above it, so a draft never moves to another project.
 
 - **Structure.** `ChatScreen` is a thin hook around the pure `ChatScreenContent`. The logic is in [`chat-view.ts`](../src/renderer/chat-view.ts): `createChatScreen` subscribes and carries out the actions, and `describeChatScreen` turns a view into texts and lists. The tests drive both without a DOM.
 - **States.** One `role="status"` paragraph, always rendered, has a fixed text for each state:
@@ -19,6 +19,10 @@ The chat screen ([`src/renderer/ChatScreen.tsx`](../src/renderer/ChatScreen.tsx)
   - It is disabled while the shown project is not the main process's open project, which is also the case without a signed-in device.
   - The text goes to `send` as it is, and stays read-only until the answer. It is cleared only when the send is accepted. A text longer than the bridge takes (64,000 characters, `CHAT_LIMITS.sendText`) shows the `too_long` sentence at once, because the bridge would refuse it before the main process sees it; a failed call keeps "The message could not be sent. Try again.".
   - A refusal keeps the text and shows a fixed sentence for its reason, which the next change of the text clears.
+- **Drafts.** The shell keeps the composer of each project (`createChatDrafts`), because the chat screen leaves the page with every other screen and project. So the text is still there when the person comes back from another screen or project, and after "Keep the message" in the question before a switch.
+  - An answer that comes after the person left the chat changes the composer of the project that the message was for: an accepted message leaves it, and a refused or failed one is there with its sentence. A person who comes back before the answer finds the text read-only, so nothing is sent twice.
+  - The texts are only in the renderer's memory, never on the disk or in the main process. All of them end with a workspace state of `signed_out`, also when the next state follows at once, because another account on this device can see the same project; an answer that comes later is dropped. [`open-after-create.test.ts`](../src/renderer/open-after-create.test.ts) checks this with the real `App`. They also end when the page reloads and when the application quits.
+  - A project that the person can no longer open, for example an archived one, keeps its text until then, and shows it again only when the project can be opened again.
 - **Run with agent.** The person's own messages offer a run request (see [Run request from the chat](#run-request-from-the-chat)).
 
 ## Run request from the chat

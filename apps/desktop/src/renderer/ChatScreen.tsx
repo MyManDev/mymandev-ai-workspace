@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref,
+} from "react";
 import type {
   AgentBridge,
   ChatBridge,
@@ -18,10 +25,10 @@ import {
   describeChatScreen,
   describeMorePending,
   describeOlder,
-  EMPTY_COMPOSER,
   formatChatTime,
   initialChatScreenView,
   type ChatComposer,
+  type ChatDrafts,
   type ChatLists,
   type ChatScreenController,
   type ChatScreenView,
@@ -49,6 +56,7 @@ import {
 export function ChatScreen({
   chat,
   projectId,
+  drafts,
   agents,
   providerConnections,
   projectRepositories,
@@ -57,6 +65,8 @@ export function ChatScreen({
   readonly chat: ChatBridge | undefined;
   /** The project that the shell shows. */
   readonly projectId: string;
+  /** The composer of each project, which the shell keeps. */
+  readonly drafts: ChatDrafts;
   /**
    * The agent activity and the run request (#35); without it, no message
    * offers "Run with agent".
@@ -72,7 +82,7 @@ export function ChatScreen({
 }) {
   return (
     <ChatScreenContent
-      {...useChatScreen(chat)}
+      {...useChatScreen(chat, projectId, drafts)}
       run={useRunRequest(
         agents,
         providerConnections,
@@ -729,18 +739,21 @@ function useRunRequest(
 /** Follows the chat while the screen is shown, and carries out the person's actions. */
 function useChatScreen(
   chat: ChatBridge | undefined,
+  projectId: string,
+  drafts: ChatDrafts,
 ): Omit<ChatScreenContentProps, "projectId"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
   );
-  const [composer, setComposer] = useState(EMPTY_COMPOSER);
+  const kept = () => drafts.composer(projectId);
+  const composer = useSyncExternalStore(drafts.subscribe, kept, kept);
   const [olderNotice, setOlderNotice] = useState<string | undefined>(undefined);
   const controller = useMemo(
     () =>
       chat === undefined
         ? undefined
-        : createChatScreen(chat, setView, setComposer, setOlderNotice),
-    [chat],
+        : createChatScreen(chat, projectId, drafts, setView, setOlderNotice),
+    [chat, projectId, drafts],
   );
   useEffect(() => controller?.start(), [controller]);
   return { view, composer, olderNotice, actions: controller };
