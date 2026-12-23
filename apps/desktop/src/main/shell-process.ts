@@ -63,6 +63,7 @@
 // bounds and answer (`tools/shell-tools.ts`), and anything that shows a
 // person that a command runs, which is a task of its own.
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { isLocalDrivePath } from "./local-drive-path.ts";
 
@@ -252,6 +253,8 @@ export interface ShellRunnerOptions {
   readonly environment: Readonly<Record<string, string | undefined>>;
   /** `process.platform` by default. */
   readonly platform?: NodeJS.Platform;
+  /** Whether there is a file at a path; `existsSync` by default. */
+  readonly fileExists?: (file: string) => boolean;
   /** `setTimeout` by default. */
   readonly scheduleTimer?: ScheduleTimer;
 }
@@ -362,6 +365,7 @@ interface RunningCommand {
  */
 export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
   const platform = options.platform ?? process.platform;
+  const fileExists = options.fileExists ?? existsSync;
   const scheduleTimer =
     options.scheduleTimer ??
     ((callback: () => void, delayMs: number) => {
@@ -523,7 +527,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         take(stderr, chunk);
       });
       child.onError((error) => {
-        settle(failed(error.code === "ENOENT" ? "shell_unavailable" : "spawn"));
+        // The system gives the same error for a folder that no process can
+        // start in: one that is gone, or whose path is too long for Windows.
+        settle(
+          failed(
+            error.code === "ENOENT" && !fileExists(program.file)
+              ? "shell_unavailable"
+              : "spawn",
+          ),
+        );
       });
       /** The answer of a process that is over, by itself or at a bound. */
       const answerEnd = (exitCode: number | null) => {
@@ -663,6 +675,12 @@ export function createSystemShellRunner(
         detached: spawnOptions.detached,
         windowsVerbatimArguments: spawnOptions.windowsVerbatimArguments,
       });
+      // An `error` that nothing listens to ends the application, and the
+      // streams fail, too, when Windows cannot start a process in its folder.
+      // The process itself says how the command ended.
+      for (const stream of [child.stdout, child.stderr]) {
+        stream?.on("error", () => undefined);
+      }
       const chunks =
         (listener: (chunk: Buffer) => void) => (chunk: Buffer | string) => {
           listener(typeof chunk === "string" ? Buffer.from(chunk) : chunk);

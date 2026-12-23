@@ -32,6 +32,7 @@ export const GIT_KILL_GRACE_MS = 5_000;
 /** One output stream of a Git process. */
 interface GitOutput {
   on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  on(event: "error", listener: (error: ExecFileError) => void): unknown;
   pause(): unknown;
   destroy(): unknown;
 }
@@ -114,6 +115,8 @@ export function createGitExecFile(
     const child = spawn(file, args, { cwd, env, shell, windowsHide, detached });
     /** Why the command was stopped, once it was. */
     let stopped: ExecFileError | undefined;
+    /** Why the output could not be read to its end, once it could not. */
+    let unread: ExecFileError | null = null;
     let exited = false;
     let answered = false;
     let cancelGrace: () => void = () => undefined;
@@ -135,6 +138,11 @@ export function createGitExecFile(
           );
         }
         left -= chunk.length;
+      });
+      // An `error` that nothing listens to ends the application, and the
+      // streams fail, too, when Windows cannot start a process in its folder.
+      stream?.on("error", (error) => {
+        unread ??= error;
       });
       return chunks;
     };
@@ -210,7 +218,7 @@ export function createGitExecFile(
       answer(
         stopped ??
           (exitCode === 0
-            ? null
+            ? unread
             : execError("The command failed.", {
                 code: exitCode,
                 killed: false,
