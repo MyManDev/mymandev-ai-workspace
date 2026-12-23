@@ -1,8 +1,8 @@
 // The chat timeline of one project (#27): the messages that the desktop
 // holds, oldest first, and the person's own messages that the server has not
-// stored yet. A pure model: no I/O, no timers, and no IPC. A later service
-// of the main process loads the history, sends and resends the messages, and
-// calls these functions; nothing calls them yet.
+// stored yet. A pure model: no I/O, no timers, and no IPC. The chat service
+// of the main process (`service.ts`) loads the history, sends and resends
+// the messages, and uses this model.
 //
 // Every function returns frozen values and never changes its arguments. A
 // function that changes nothing returns the same timeline object, so a

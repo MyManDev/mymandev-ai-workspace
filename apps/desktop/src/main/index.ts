@@ -352,13 +352,14 @@ function start(): void {
       );
     },
     // ADR 0014: a revoked device stops local execution. The local runtime
-    // is a placeholder that executes nothing yet (runtime.ts), so there is
+    // is a placeholder that executes nothing (runtime.ts), so there is
     // nothing to stop; stopping it would only leave it stopped with no way
     // back after the next sign-in. What does execute is the shell of an
     // agent's run (#36, third slice): every command that runs now is killed
     // here, with the whole process tree it started, and its tool call is
-    // answered as aborted. Agent execution stops its own work here when it
-    // has some.
+    // answered as aborted. The host run supervisor aborts its runs itself,
+    // when the account status names no signed-in device or the connection
+    // closes.
     stopLocalExecution: () => shellRunner.stopAll(),
     providerKeys,
     onError: (message, error) =>
@@ -683,21 +684,21 @@ function start(): void {
   // The tools of a run (#36: the read tools `list_directory` and
   // `read_file`, the five write tools, the four Git tools, wired into
   // the one registry on 2026-12-15, `edit_file` added to it on 2026-12-16,
-  // and the shell tool `run_command` on 2026-12-17) and the context of a run (#34), for the
-  // Claude executor below. They read the repository's folder through the
-  // file system functions of `node:fs`, the write tools through the one
-  // that can also write, resolve a repository to its folder through the
-  // repository links above for each call, and record to the enforcement
-  // point's own recorder with the wall clock: every allowed tool call, the
-  // action of a write or a commit before it is taken, and every walk of a
-  // context's file list (#37, #366). The Git tools get two runners of the
-  // same `git`: the one of every other command of the desktop, whose
-  // environment allows no protocol at all, and the one of the push alone,
-  // which allows a transport (`createSystemGitPushRunner`). The shell tool
-  // gets the one shell runner created above, which the account service's
-  // `stopLocalExecution` stops, and the one shell activity, which shows the
-  // person the commands that run and carries the stop of one of them. They
-  // hold nothing that closes.
+  // and the shell tool `run_command` on 2026-12-17) and the context of a
+  // run (#34), for the Claude and the Codex executor below. They read the
+  // repository's folder through the file system functions of `node:fs`, the
+  // write tools through the one that can also write, resolve a repository to
+  // its folder through the repository links above for each call, and record to
+  // the enforcement point's own recorder with the wall clock: every allowed
+  // tool call, the action of a write or a commit before it is taken, and
+  // every walk of a context's file list (#37, #366). The Git tools get two
+  // runners of the same `git`: the one of every other command of the
+  // desktop, whose environment allows no protocol at all, and the one of the
+  // push alone, which allows a transport (`createSystemGitPushRunner`). The
+  // shell tool gets the one shell runner created above, which the account
+  // service's `stopLocalExecution` stops, and the one shell activity, which
+  // shows the person the commands that run and carries the stop of one of
+  // them. They hold nothing that closes.
   // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();
@@ -792,9 +793,9 @@ function start(): void {
   // executor (#30) and the Codex executor (#31); a queued run of this device
   // whose provider kind has no executor fails with `no_executor`, and one whose
   // provider connection is not this device's with
-  // `provider_connection_missing` (default 5 of 2026-11-24, default until
-  // the Project Manager decides), a seeded run without one stays queued, and
-  // the runs that a restart, a crash, or a lost connection interrupted are
+  // `provider_connection_missing` (default 5 of 2026-11-24, accepted by
+  // the Project Manager on 2026-11-25), a seeded run without one stays queued,
+  // and the runs that a restart, a crash, or a lost connection interrupted are
   // reported `failed`. An executor checks each action with the enforcement
   // point, and every change of the grants re-checks the held actions. Before
   // each `queued -> running`, the run's agent must hold `provider.use` on the

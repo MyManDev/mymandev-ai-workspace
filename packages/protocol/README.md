@@ -576,7 +576,7 @@ Decided by the Project Manager on 2026-11-25 (#35), who approved the defaults of
 - The limits and their values: 10 unfinished runs for each agent, and 100 new runs for each agent within 24 hours.
 - No idempotency key: the same request sent again creates a second run, so the desktop never sends it again on its own. No correlation ID either: linking a retry to its first run waits for the task that adds retries.
 
-An agent is created with `POST /projects/:projectId/agents` since #294 (see "Agent creation and disabling"), and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"). The desktop registers, lists, and removes this device's provider connections on its Account screen since #32 but creates no agent yet. The development seed's runs have neither a provider connection nor an input message.
+An agent is created with `POST /projects/:projectId/agents` since #294 (see "Agent creation and disabling"), and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"). The desktop registers, lists, and removes this device's provider connections on its Account screen since #32 and creates an agent in its agent panel. The development seed's runs have neither a provider connection nor an input message.
 
 ## Run answers
 
