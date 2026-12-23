@@ -46,7 +46,8 @@
 // in CI on the next pull request and on a developer's machine at the next
 // check, and so does the source that a build or a development run loads.
 // What the list does cover is named below. Still outside it, and an open
-// question for the Project Manager (the desktop README, "Write deny list"):
+// question for the Project Manager (`apps/desktop/docs/tool-execution.md`,
+// "Write deny list", "Decided on 2026-12-14, and what is still open"):
 // `.gitattributes`, `tsconfig*.json`, `conftest.py`, `sitecustomize.py`,
 // `setup.py`, `pyproject.toml`, `Cargo.toml`, and `gradlew`. Reading the
 // change before a commit or a push is the control that does hold.

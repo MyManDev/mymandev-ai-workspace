@@ -19,7 +19,7 @@
 //   `conflict`, and the person can retry it (the Project Manager's decisions
 //   of 2026-11-05 on #27). A message that shows as not sent, or that is
 //   being sent, does not hold the line, so the server can store a later
-//   message first; see the README.
+//   message first; see `apps/desktop/docs/projects-and-chat.md#chat-service`.
 // - The messages that wait belong to the account, the device, the workspace,
 //   and the project. They are dropped without asking on a sign-out, on a
 //   change of the account or the device, when the membership ends, and

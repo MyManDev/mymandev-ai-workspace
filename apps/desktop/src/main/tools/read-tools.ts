@@ -26,7 +26,7 @@
 //    (`other_device`), and so must the file or folder itself: a mount of
 //    another file system (another device) inside the repository is refused.
 //    A bind mount from the same file system keeps its device and is not
-//    seen (README, "Mounts").
+//    seen (`apps/desktop/docs/tool-execution.md`, "Mounts").
 // 5. The change times of these folders, and of a folder to list, must be
 //    settled: older than the start of the call by more than the steps of
 //    the file system's clock (`READ_TOOL_SETTLING`). Otherwise the call
@@ -78,8 +78,9 @@
 // above the repository for exactly the open (`read_file` on Windows, macOS,
 // and Linux without `/proc`) or the listing (`list_directory` on every
 // system); and a mount placed on a folder for exactly one listing changes
-// no change time (`list_directory`). See the README ("TOCTOU") for these
-// cases and the assumptions about the file system and its clock.
+// no change time (`list_directory`). See
+// `apps/desktop/docs/tool-execution.md` ("TOCTOU") for these cases and the
+// assumptions about the file system and its clock.
 //
 // No answer holds an absolute path: an answer names the path that the tool
 // got and the names in a folder, never the folder of the repository.
