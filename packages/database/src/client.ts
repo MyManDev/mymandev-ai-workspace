@@ -55,6 +55,37 @@ export function checkDatabaseUrl(
 }
 
 /**
+ * Keeps a connection that ends while its client is lent out, for example to a
+ * transaction, from stopping the process. The pool takes its own "error"
+ * listener off a client that it hands out, so without this one Node would
+ * throw the event as an uncaught exception. The error itself is left out
+ * here: the statement that waits rejects, and so does every later one.
+ * The broken client is given back at once, so that its place in the pool is
+ * free also when nobody gives it back: Drizzle runs BEGIN before the block
+ * that releases the client. The holder's own release then does nothing; it
+ * would throw for a client that was given back already.
+ */
+function keepFromThrowing(pool: pg.Pool): void {
+  const lent = new WeakSet<pg.PoolClient>();
+  pool.on("acquire", (client) => {
+    lent.add(client);
+  });
+  pool.on("release", (_error, client) => {
+    lent.delete(client);
+  });
+  pool.on("connect", (client) => {
+    client.on("error", () => {
+      if (!lent.has(client)) {
+        return;
+      }
+      const release = client.release.bind(client);
+      client.release = () => undefined;
+      release(true);
+    });
+  });
+}
+
+/**
  * Creates a connection pool. Check the URL with checkDatabaseUrl first.
  * pg waits forever for a connection by default, so the pool sets a connection
  * timeout; the statement and idle-in-transaction timeouts are sent to the
@@ -63,6 +94,8 @@ export function checkDatabaseUrl(
  * throws an "error" event without a listener as an uncaught exception. The
  * pool has already discarded the broken client, so the listener only calls
  * onPoolError, without the error, whose message can contain the host.
+ * A client that a transaction holds is not idle, and the pool does not listen
+ * to it: keepFromThrowing does.
  */
 export function createDatabase(
   connectionString: string,
@@ -79,6 +112,7 @@ export function createDatabase(
     statement_timeout: options.statementTimeoutMs ?? 30_000,
     idle_in_transaction_session_timeout: 60_000,
   });
+  keepFromThrowing(pool);
   const { onPoolError } = options;
   pool.on("error", () => {
     onPoolError?.();

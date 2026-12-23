@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { once } from "node:events";
+import net from "node:net";
+import { test, type TestContext } from "node:test";
 import { sql } from "drizzle-orm";
 import pg from "pg";
 import { checkDatabaseUrl, createDatabase } from "./client.ts";
@@ -75,6 +77,162 @@ test("an error on the pool of createDatabase calls onPoolError and is not thrown
   } finally {
     await connection.close();
     await silent.close();
+  }
+});
+
+/** A message of the PostgreSQL protocol, from the server. */
+function message(type: string, body: Buffer): Buffer {
+  const length = Buffer.alloc(4);
+  length.writeInt32BE(body.length + 4);
+  return Buffer.concat([Buffer.from(type), length, body]);
+}
+
+const READY = message("Z", Buffer.from("I"));
+const SESSION = Buffer.concat([message("R", Buffer.alloc(4)), READY]);
+
+/**
+ * A server that opens a session for everyone, without a password, and answers
+ * every simple query as done, without rows. `onQuery` can take a query over:
+ * with true, the server does not answer it. Returns the URL of the server.
+ */
+async function fakeServer(
+  t: TestContext,
+  onQuery: (text: string, socket: net.Socket) => boolean,
+): Promise<string> {
+  const server = net.createServer((socket) => {
+    let started = false;
+    let received = Buffer.alloc(0);
+    socket.on("error", () => undefined);
+    socket.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      for (;;) {
+        // The startup message has no type byte.
+        const head = started ? 1 : 0;
+        if (received.length < head + 4) {
+          return;
+        }
+        const end = head + received.readInt32BE(head);
+        if (received.length < end) {
+          return;
+        }
+        const type = started ? received.toString("latin1", 0, 1) : "";
+        const text = received.toString("utf8", head + 4, end - 1);
+        received = received.subarray(end);
+        if (!started) {
+          started = true;
+          socket.write(SESSION);
+        } else if (type === "Q" && !onQuery(text, socket)) {
+          const done = message("C", Buffer.from("DONE\0"));
+          socket.write(Buffer.concat([done, READY]));
+        }
+      }
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return `postgresql://user@127.0.0.1:${address.port}/unused`;
+}
+
+for (const statement of ["begin", "select 1", "commit"]) {
+  test(`a connection that ends at "${statement}" of a transaction rejects it, and the pool goes on`, async (t) => {
+    // Without a listener on the client that the transaction holds, the end of
+    // the connection is an uncaught exception, which fails this test.
+    let ended = 0;
+    const url = await fakeServer(t, (text, socket) => {
+      if (text !== statement || ended > 0) {
+        return false;
+      }
+      ended += 1;
+      socket.destroy();
+      return true;
+    });
+    let poolErrors = 0;
+    const connection = createDatabase(url, {
+      max: 1,
+      onPoolError: () => {
+        poolErrors += 1;
+      },
+    });
+    try {
+      const run = () =>
+        connection.db.transaction((tx) => tx.execute(sql`select 1`));
+      await assert.rejects(run());
+      assert.equal(ended, 1);
+      // The pool has one place: the broken client did not keep it.
+      await run();
+      await run();
+      // The transaction rejected; the pool has nothing of its own to report.
+      assert.equal(poolErrors, 0);
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+test("a connection that ends at a query outside a transaction rejects it, and the pool goes on", async (t) => {
+  // The pool gives the client of a query back itself when it breaks, after
+  // keepFromThrowing did: a second release would throw.
+  let ended = 0;
+  const url = await fakeServer(t, (_text, socket) => {
+    if (ended > 0) {
+      return false;
+    }
+    ended += 1;
+    socket.destroy();
+    return true;
+  });
+  let poolErrors = 0;
+  const connection = createDatabase(url, {
+    max: 1,
+    onPoolError: () => {
+      poolErrors += 1;
+    },
+  });
+  try {
+    await assert.rejects(connection.db.execute(sql`select 1`));
+    assert.equal(ended, 1);
+    await connection.db.execute(sql`select 1`);
+    assert.equal(poolErrors, 0);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("a connection that ends between two statements of a transaction rejects the next one", async (t) => {
+  let next = "";
+  const sockets: net.Socket[] = [];
+  const url = await fakeServer(t, (_text, socket) => {
+    sockets.push(socket);
+    return false;
+  });
+  const connection = createDatabase(url, { max: 1 });
+  try {
+    await assert.rejects(
+      connection.db.transaction(async (tx) => {
+        await tx.execute(sql`select 1`);
+        const pool: unknown = Reflect.get(connection.db, "$client");
+        assert.ok(pool instanceof pg.Pool);
+        // The broken client leaves the pool before the next statement.
+        const removed = once(pool, "remove");
+        sockets.at(-1)?.destroy();
+        await removed;
+        next = await tx.execute(sql`select 2`).then(
+          () => "resolved",
+          () => "rejected",
+        );
+        throw new Error("The transaction stops here");
+      }),
+    );
+    // Out here, because the transaction would reject with a failed assertion.
+    assert.equal(next, "rejected");
+    await connection.db.transaction((tx) => tx.execute(sql`select 3`));
+  } finally {
+    await connection.close();
   }
 });
 
