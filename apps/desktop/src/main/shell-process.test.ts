@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import {
   createShellRunner,
   createSystemKillProcessTree,
+  endOfRunningKills,
   SHELL_COMMAND_ENDS,
   SHELL_EXIT_DRAIN_MS,
   SHELL_KILL_GRACE_MS,
@@ -646,3 +647,19 @@ test("the system's kill of a process tree never throws for a process that is gon
   // A process ID that no system hands out.
   expect(() => kill(2_147_483_600)).not.toThrow();
 });
+
+test("a kill of a process tree counts as running until the system has carried it out, and then no more", async () => {
+  const kill = createSystemKillProcessTree();
+  // The kill of the test before this one.
+  await endOfRunningKills();
+  expect(endOfRunningKills()).toBeUndefined();
+  // A process ID that no system hands out, so the kill fails.
+  const ended = kill(2_147_483_600);
+  const running = endOfRunningKills();
+  // On Windows `taskkill` is a process of its own; elsewhere the kill is over
+  // with the call.
+  expect(running !== undefined).toBe(process.platform === "win32");
+  await ended;
+  await running;
+  expect(endOfRunningKills()).toBeUndefined();
+}, 60_000);

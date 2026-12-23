@@ -1,6 +1,7 @@
-// Runs the system `git` for repository inspection (ADR 0016): through
-// `execFile`, never a shell, with a fixed executable path, a minimal
-// environment, a timeout, and an output limit. git-inspector.ts chooses the
+// Runs the system `git` for repository inspection (ADR 0016): never through a
+// shell, with a fixed executable path, a minimal environment, a timeout, and
+// an output limit. git-exec.ts starts it in the place of Node.js's `execFile`,
+// and ends it with everything that it started. git-inspector.ts chooses the
 // read-only commands of the inspection; the Git tools of an agent's run
 // (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
 // and run with the same protections.
@@ -433,6 +434,10 @@ export interface GitRunner {
 }
 
 export interface GitRunnerOptions {
+  /**
+   * Starts Git. In the application it is `createGitExecFile`, whose stops end
+   * the commands that Git started too; Node.js's own ends Git alone.
+   */
   readonly execFile: ExecFileFunction;
   /** The environment from `buildGitEnvironment`. */
   readonly environment: Readonly<Record<string, string>>;

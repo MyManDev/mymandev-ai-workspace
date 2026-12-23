@@ -135,7 +135,7 @@ import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
 import { createShellActivity } from "./shell-activity.ts";
 import { registerShellActivityIpc } from "./shell-activity-ipc.ts";
-import { createSystemShellRunner } from "./shell-process.ts";
+import { createSystemShellRunner, endOfRunningKills } from "./shell-process.ts";
 import { createGitTools } from "./tools/git-tools.ts";
 import {
   createReadTools,
@@ -189,8 +189,10 @@ function start(): void {
   let mainWindow: BrowserWindow | undefined;
 
   // The local runtime starts when the application is ready and stops before
-  // it quits. The handlers are registered before the first window loads, so
-  // that the renderer's first call finds them.
+  // it quits. The quit also waits until the commands of Git and of the shell
+  // that it kills have ended (`endOfRunningKills`). The handlers are
+  // registered before the first window loads, so that the renderer's first
+  // call finds them.
   const runtime = createLocalRuntime({
     onError: (message, error) => console.error(message, error),
   });
@@ -198,16 +200,16 @@ function start(): void {
     console.info(`The local runtime is ${status.state}.`);
   });
   registerRuntimeIpc(ipcMain, rendererUrl, runtime);
-  stopRuntimeOnQuit(app, runtime);
+  stopRuntimeOnQuit(app, runtime, { endOfKills: endOfRunningKills });
 
   // Every service and IPC registration below that ends at quit is added to
   // this list right after it is created, and closes with the list's one
   // `will-quit` listener in the reverse order (close-on-quit.ts): an IPC
   // registration before its service, and a service before the services that
   // it uses. The listener comes after the runtime's, which holds back the
-  // first quit until the runtime has stopped; the list closes in that first
-  // `will-quit`, once. A close that throws is reported with fixed text, and
-  // the rest still close.
+  // first quit until the runtime has stopped and the commands that this list
+  // kills have ended; the list closes in that first `will-quit`, once. A close
+  // that throws is reported with fixed text, and the rest still close.
   const closables = closeOnQuit(app, (message, error) =>
     console.error(message, error),
   );
