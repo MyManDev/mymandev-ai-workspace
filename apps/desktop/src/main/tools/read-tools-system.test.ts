@@ -770,7 +770,7 @@ test("through the dispatcher, no answer and no record holds the temporary folder
     const call = calls[index];
     const answer = answers[index];
     expect(entry).toMatchObject({
-      version: 1,
+      version: 2,
       kind: "tool_call_allowed",
       tool: call?.tool,
       capability: "repo.read",

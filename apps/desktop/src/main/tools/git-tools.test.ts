@@ -1382,6 +1382,39 @@ function dispatched(harness: Harness) {
   return { dispatcher, context, records, resolutions, checks };
 }
 
+test("a commit of a file whose name holds a format character happens, and its action's record holds the name escaped", async () => {
+  const harness = setup();
+  // A Persian file name with the zero-width non-joiner (Project Manager
+  // decision of 2026-12-23): no longer refused with `record_failed`.
+  const name = "docs/\u0646\u0627\u0645\u0647\u200c\u0647\u0627.md";
+  readyToCommit(harness, [changed(".M", name)]);
+  const run = dispatched(harness);
+  expect(
+    await run.dispatcher.call(run.context, "git_commit", {
+      message: "docs: add a letter",
+      paths: [name],
+    }),
+  ).toEqual({
+    ok: true,
+    tool: "git_commit",
+    result: { commit: SHA, branch: "main", paths: [name] },
+  });
+  // Git got the name as it is, the character included.
+  const commit = harness.read.call("commit");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual(["--", name]);
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(run.records[0]).toMatchObject({
+    tool: "git_commit",
+    subjectKind: "path",
+    subject: "docs/\u0646\u0627\u0645\u0647<200C>\u0647\u0627.md",
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+});
+
 test("a message that attributes the commit to an AI runs no Git command and records no action", async () => {
   const harness = setup();
   readyToCommit(harness);

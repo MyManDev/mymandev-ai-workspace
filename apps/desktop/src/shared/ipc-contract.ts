@@ -2800,10 +2800,14 @@ export const RunningCommandViewSchema = z.object({
   id: ShellCommandIdSchema,
   /**
    * The command's text, cut by the rule of the action's record
-   * (`SHELL_ACTIVITY_LIMITS.command`). It is empty when that rule refuses
-   * the text, which is the one case in which no truthful beginning of it
-   * can be shown; the renderer then says that the command cannot be shown
-   * instead of showing something else.
+   * (`SHELL_ACTIVITY_LIMITS.command`). It is empty when no truthful
+   * beginning of it can be shown as it is: when the text holds a character
+   * that a reader would not see, which the record writes escaped while the
+   * command runs (Project Manager decision of 2026-12-23 on #36: the
+   * indicator does not show the escaped form), or when that rule refuses
+   * the text. The renderer then says that the command cannot be shown
+   * instead of showing something else, and the command can still be
+   * stopped.
    */
   command: z.string().max(SHELL_ACTIVITY_LIMITS.command),
   /** Whether `command` is only the beginning of the text that runs. */

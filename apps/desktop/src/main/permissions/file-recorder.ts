@@ -19,14 +19,21 @@
 //   closed vocabularies, times, and a tool call's path relative to the
 //   repository), a `ToolActionRecord` (tool-action-record.ts; IDs, closed
 //   vocabularies, a time, the subject of the action: a path relative to
-//   the repository, or at most 1 KiB of a command's text, and whether that
-//   text was cut), or a
+//   the repository, or at most 1 KiB of a command's text, whether that
+//   text was cut, and whether it is escaped), or a
 //   `ContextWalkRecord` (context-walk-record.ts; IDs, a result code, counts
 //   within the bounds of the file list, at least one folder, a flag, and a
-//   time) is refused, an unexpected field included. A tool call's path or an
-//   action's subject with a lone surrogate or a Unicode format character
-//   (`\p{Cf}`, the bidi overrides and the BOM included) is refused too; the
-//   dispatcher records such a path as null, and refuses the action.
+//   time) is refused, an unexpected field included. A tool call's path with
+//   a lone surrogate or a character that a reader would not see
+//   (`isInvisibleCharacter` of tool-action-record.ts: `\p{Cf}`, the bidi
+//   overrides and the BOM included, `\p{DI}`, and U+2028 and U+2029) is
+//   refused too, and the dispatcher records such a path as null. An action's
+//   subject is refused with a lone surrogate, and with such a character
+//   written as it is: a subject whose text holds one is written in the
+//   escaped form of `escapeSubjectText` and says so (`subjectEscaped`;
+//   Project Manager decisions of 2026-12-14 and 2026-12-23), and the
+//   recorder takes it only in exactly that form, by the set of its own
+//   engine's Unicode version.
 // - Versions (Project Manager decision of 2026-11-26). The version changes
 //   only when a field of an existing kind is added, removed, or changes its
 //   meaning. A new kind is added under the same version, and the lines of
@@ -36,8 +43,15 @@
 //   under the same version, and a reader accepts a value that it does not
 //   know. So `tool_call_allowed` (#37, Project Manager decision of
 //   2026-11-26), `context_walk` (#366), and `tool_action_started` (#36, #37,
-//   Project Manager decision of 2026-12-07) are lines of version 1, and the
-//   lines written before them keep their meaning.
+//   Project Manager decision of 2026-12-07) were added as lines of version
+//   1, and the lines written before them keep their meaning. The field
+//   `subjectEscaped` of `tool_action_started` (Project Manager decision of
+//   2026-12-23) raised the version to 2, for every line written since, of
+//   every kind. A line of version 1 stays readable: its fields are those of
+//   version 2 without `subjectEscaped`, and its subject is never escaped,
+//   since version 1 refused a format character, so a reader takes a missing
+//   `subjectEscaped` as false. A file may hold lines of both versions, and
+//   a reader tells them apart by `version` alone.
 // - Three series (Project Manager decisions of 2026-11-26 and 2026-12-14).
 //   The denials and the shell starts are written to
 //   `enforcement-<8 digits>.jsonl`, the allowed tool calls and the walks of
@@ -147,8 +161,12 @@ import {
   type EnforcementRecorder,
 } from "./enforcement.ts";
 import {
+  escapeSubjectText,
+  holdsInvisibleCharacter,
   MAX_RECORDED_COMMAND_BYTES,
   TOOL_ACTION_SUBJECT_KINDS,
+  type ToolActionSubjectKind,
+  unescapeSubjectText,
 } from "./tool-action-record.ts";
 import {
   isRecordablePathText,
@@ -159,8 +177,17 @@ import {
 /** The folder of the record files, inside the local data folder. */
 export const ENFORCEMENT_RECORD_FOLDER = "enforcement-records";
 
-/** The format version of a line; the first field of every line. */
-export const ENFORCEMENT_RECORD_FORMAT_VERSION = 1;
+/**
+ * The format version of a line; the first field of every line. Version 2
+ * (Project Manager decision of 2026-12-23) adds `subjectEscaped` to
+ * `tool_action_started`, and widens the characters that make a tool
+ * call's path null from `\p{Cf}` to the set of `INVISIBLE_CHARACTER`.
+ * Apart from that, the lines of every other kind are those of version 1,
+ * with the new number. A line of version 1 may therefore hold a
+ * default-ignorable character or a line or paragraph separator as it is,
+ * in an action's subject or a tool call's path.
+ */
+export const ENFORCEMENT_RECORD_FORMAT_VERSION = 2;
 
 /**
  * The bounds of the records: the bytes of one file and the number of files
@@ -186,19 +213,27 @@ export interface EnforcementRecordLimits {
  * file holds at most 2 MiB as well, and the newest 20 files are kept, so the
  * series takes at most 40 MiB; all three take at most 60 MiB. No tool call,
  * refused attempt, walk, or denial can rotate an action away, only later
- * actions: about 100,000 short ones (a line of about 400 bytes), about
- * 12,000 writes with the longest paths of CJK characters (about 3,450
- * bytes), or about 6,400 of the longest lines (about 6,500 bytes), a command
- * of control characters or a path of line separators (U+2028), which the
- * line writes as 6 bytes each. The dispatcher records an action before the
- * write deny list runs, so a write that the list refuses, which changes
- * nothing, still counts. A line holds at most 8 KiB, so that a tool call's
- * record holds the longest path that a tool takes
+ * actions: about 100,000 short ones (a line of about 420 bytes), about
+ * 12,000 writes with the longest paths of CJK characters (about 3,480
+ * bytes), or about 6,400 of the longest lines (about 6,570 bytes), a command
+ * of control characters, or a path of line separators (U+2028) or of format
+ * characters, which the line writes as 6 bytes each, a path's characters in
+ * their escaped form (`escapeSubjectText`). The dispatcher records an
+ * action before the write deny list runs, so a write that the list refuses,
+ * which changes nothing, still counts. A line holds at most 8 KiB, so that
+ * an action's record holds the longest path that a tool takes
  * (`MAX_REPOSITORY_PATH_LENGTH`, 1,024 UTF-16 code units, at most 6 bytes
- * each as the line writes them), and an action's record the longest command
- * text that it holds (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most
- * 6 bytes each as the line writes them); a denial or a shell start is about
- * 300 bytes.
+ * each as the line writes them) and the longest command text that it holds
+ * (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most 6 bytes each as the
+ * line writes them). Escaping does not lengthen the longest line: a
+ * command's bound counts its escapes, and an escaped path spends at most 6
+ * bytes on a UTF-16 code unit, as JSON does on a control character. A tool
+ * call's line is shorter, about 3,470 bytes at most: its path holds no
+ * character that the line writes longer than 3 bytes, since the lexical
+ * path rules refuse the control characters, `"`, and the backslash, and a
+ * path with a character that a reader would not see, U+2028 and U+2029
+ * included, is recorded as null. A denial or a shell start is about 300
+ * bytes.
  */
 export const ENFORCEMENT_RECORD_LIMITS: EnforcementRecordLimits = Object.freeze(
   {
@@ -517,31 +552,70 @@ const ShellStartLineSchema = z.strictObject({
  * A tool call's path: exactly a path that passes the lexical rules of
  * `parseRepositoryPath`, so relative to the repository, in POSIX form, and
  * never absolute, a drive, or a UNC path; and text that may be recorded
- * (`isRecordablePathText`: no lone surrogate, no format character).
+ * (`isRecordablePathText`: no lone surrogate, and no character that a
+ * reader would not see).
  */
-const RecordPathSchema = z.string().refine((value) => {
-  if (!isRecordablePathText(value)) {
-    return false;
-  }
-  const parsed = parseRepositoryPath(value);
-  return parsed.ok && parsed.path.text === value;
-});
+const RecordPathSchema = z
+  .string()
+  .refine((value) => isRecordablePathText(value) && passesPathRules(value));
 
 /**
- * A command's text as a record holds it: at most
+ * Whether a text is exactly a path that passes the lexical rules of
+ * `parseRepositoryPath`.
+ */
+function passesPathRules(text: string): boolean {
+  const parsed = parseRepositoryPath(text);
+  return parsed.ok && parsed.path.text === text;
+}
+
+/**
+ * A command's text as a record holds it, written as it is: at most
  * `MAX_RECORDED_COMMAND_BYTES` of UTF-8, and text that may be recorded
- * (`isRecordablePathText`: no lone surrogate, no format character). A
- * command may hold any other character, a line break included, which JSON
- * escapes.
+ * (`isRecordablePathText`: no lone surrogate, and no character that a
+ * reader would not see, which a subject holds only escaped). A command may
+ * hold any other character, a line break included, which JSON escapes.
  */
 const RecordCommandSchema = z
   .string()
   .min(1)
-  .refine(
-    (value) =>
-      isRecordablePathText(value) &&
-      Buffer.byteLength(value, "utf8") <= MAX_RECORDED_COMMAND_BYTES,
+  .refine((value) => isRecordablePathText(value) && fitsCommandBound(value));
+
+/** Whether a subject as written fits `MAX_RECORDED_COMMAND_BYTES`. */
+function fitsCommandBound(subject: string): boolean {
+  return Buffer.byteLength(subject, "utf8") <= MAX_RECORDED_COMMAND_BYTES;
+}
+
+/**
+ * Whether an escaped subject is valid for its kind (Project Manager
+ * decisions of 2026-12-14 and 2026-12-23): in the notation
+ * (`unescapeSubjectText`), and exactly the escaped form that the writer
+ * gives its decoded text (`escapeSubjectText`), so never a character of the
+ * escaped set or a `<` written as it is, and never an escape of another
+ * character or in another form. The check is the writer's, with the set of
+ * this engine's Unicode version, which is the version that escaped the
+ * subject; a reader decodes by the notation alone. A path is held to the
+ * lexical path rules in its decoded text, which must hold a character of
+ * the set, since only such a path is escaped. A command fits
+ * `MAX_RECORDED_COMMAND_BYTES` as written, and its decoded text holds a
+ * character of the set unless the subject was cut, since the character that
+ * made it escaped may lie beyond the cut.
+ */
+function isValidEscapedSubject(
+  kind: ToolActionSubjectKind,
+  subject: string,
+  truncated: boolean,
+): boolean {
+  const text = unescapeSubjectText(subject);
+  if (text === null || text === "" || escapeSubjectText(text) !== subject) {
+    return false;
+  }
+  if (kind === "path") {
+    return holdsInvisibleCharacter(text) && passesPathRules(text);
+  }
+  return (
+    fitsCommandBound(subject) && (truncated || holdsInvisibleCharacter(text))
   );
+}
 
 /**
  * An action that a tool is about to take (#36, #37, Project Manager decision
@@ -550,6 +624,9 @@ const RecordCommandSchema = z
  * or be null for a call that names no subject. `subjectTruncated` says
  * whether the subject is only the beginning of the text; only a command's
  * text is cut, so it must be false for a path subject and for no subject.
+ * `subjectEscaped` says whether the subject is written in the escaped form,
+ * which it then must be exactly (`isValidEscapedSubject`); it must be false
+ * for no subject.
  */
 const ToolActionLineSchema = z
   .strictObject({
@@ -559,6 +636,7 @@ const ToolActionLineSchema = z
     subjectKind: z.enum(TOOL_ACTION_SUBJECT_KINDS),
     subject: z.string().nullable(),
     subjectTruncated: z.boolean(),
+    subjectEscaped: z.boolean(),
     runId: RunIdSchema,
     agentId: AgentIdSchema,
     repositoryId: RepositoryIdSchema,
@@ -567,13 +645,20 @@ const ToolActionLineSchema = z
   })
   .refine((action) => {
     if (action.subject === null) {
-      return !action.subjectTruncated;
+      return !action.subjectTruncated && !action.subjectEscaped;
+    }
+    if (action.subjectKind === "path" && action.subjectTruncated) {
+      return false;
+    }
+    if (action.subjectEscaped) {
+      return isValidEscapedSubject(
+        action.subjectKind,
+        action.subject,
+        action.subjectTruncated,
+      );
     }
     if (action.subjectKind === "path") {
-      return (
-        !action.subjectTruncated &&
-        RecordPathSchema.safeParse(action.subject).success
-      );
+      return RecordPathSchema.safeParse(action.subject).success;
     }
     return RecordCommandSchema.safeParse(action.subject).success;
   });
@@ -725,6 +810,7 @@ export function enforcementRecordLine(
         subjectKind: record.subjectKind,
         subject: record.subject,
         subjectTruncated: record.subjectTruncated,
+        subjectEscaped: record.subjectEscaped,
         runId: record.runId,
         agentId: record.agentId,
         repositoryId: record.repositoryId,
@@ -758,7 +844,11 @@ export function enforcementRecordLine(
 
 /**
  * The JSON text of a line's fields, with U+2028 and U+2029 escaped as well,
- * so that no reader splits a line at them; it is still the same JSON.
+ * so that no reader splits a line at them; it is still the same JSON. Since
+ * the Project Manager's decision of 2026-12-23 no field of a valid record
+ * holds either of them as it is: the schemas refuse them in a tool call's
+ * path and in a subject written as it is, and an escaped subject writes
+ * them as `<2028>` and `<2029>`. So this is a second guard.
  */
 function lineText(fields: Record<string, unknown>): string {
   return JSON.stringify(fields).replace(/[\u2028\u2029]/gu, (separator) =>
