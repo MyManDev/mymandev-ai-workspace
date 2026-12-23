@@ -229,6 +229,11 @@ function start(): void {
         : await dialog.showOpenDialog(mainWindow, options),
     );
   });
+  // A folder that was replaced at its path may give its watcher no event, so
+  // the mounted folders are checked when the person comes back to a window.
+  app.on("browser-window-focus", () => {
+    void repositories.checkFolders();
+  });
   closables.add(repositories);
 
   // The shell of an agent's run (#36, third slice): the one runner that
@@ -740,7 +745,8 @@ function start(): void {
   // The API key and the model of a Claude connection for a run (#30, second
   // slice), read from the provider key store at the run's start, only for a
   // connection that the provider connection service lists now as a Claude
-  // connection, and only for the device signed in now. Nothing caches the
+  // connection, and only for the device signed in now. A run that starts
+  // before that service read its first list waits for it. Nothing caches the
   // key. The key check above reads the same loader, through a call that is
   // made when the person presses the button and never while this starts,
   // because the check needs the service that needs the loader.
@@ -748,6 +754,7 @@ function start(): void {
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
     connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
   });
 
   // The API key and the model of a Codex connection for a run (#31), read
@@ -759,6 +766,7 @@ function start(): void {
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
     connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
   });
 
   // The executor of the runs of a Claude connection (#30): it builds the
@@ -865,8 +873,9 @@ function start(): void {
   // Creating a workspace and a project (#95, D7) has one strict channel
   // each, and each sends one write of the allowlist with the account
   // service, once. A new workspace joins the list at once and is selected
-  // through the chat service's switch, which never drops waiting messages;
-  // a new project comes with its workspace event.
+  // through the chat service's switch, which never drops waiting messages,
+  // and an uncertain create loads the list again; a new project comes with
+  // its workspace event.
   registerCreationIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
@@ -918,7 +927,7 @@ function start(): void {
   // renderer once, in the answer of the create, and a pasted code goes on
   // in the body of a preview or an accept only: the main process never
   // keeps, logs, or publishes either. An accept loads the workspace list
-  // again.
+  // again, as does an answer that the account is a member already.
   registerInvitationActionsIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
@@ -972,10 +981,12 @@ function start(): void {
   closables.add(ownJoinRequestIpc);
   // The requester's actions (#95, D1) have one strict channel each, and
   // each is sent once. A create takes the account's display name when the
-  // screen gives none. Both load the own join requests again.
+  // screen gives none. Both load the own join requests again, and a create
+  // that answers that the account is a member already the workspace list.
   registerOwnJoinRequestActionsIpc(ipcMain, rendererUrl, {
     account,
     ownJoinRequests,
+    workspaces,
   });
 
   // The selected workspace's recent claims (#95, D8), for its owner and

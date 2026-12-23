@@ -7,21 +7,17 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type {
-  InvitationActionsBridge,
-  InvitationsBridge,
-} from "../shared/desktop-bridge.ts";
+import type { InvitationsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import {
-  createInvitationActions,
   describeInvitationQuestion,
   followInvitations,
-  IDLE_INVITATION_ACTIONS,
   initialInvitationsScreenView,
   INVITATION_ACTION_LABELS,
   INVITATION_MESSAGES,
   nextInvitationsChange,
   type InvitationActionRequest,
+  type InvitationActions,
   type InvitationActionsView,
   type InvitationCodeView,
   type InvitationRow,
@@ -629,20 +625,20 @@ function focusAfterAction(done: boolean, button: Element | null): void {
 }
 
 /**
- * The invitation actions of the screen (`createInvitationActions`) while it
- * is shown, which follow every view of the people and the invitations and
- * every reading of the clock `now`; undefined handlers without both
- * bridges. A question remembers the button that opened it, which the
- * dialogs give the focus back to; when a dialog closes after that button
- * left the page, the focus moves to the screen's title. After an action
- * that ran, also a refused or uncertain one, the focus moves there too once
- * its button left the page, with a state of the people or of the
- * invitations, and the focus fell to the page (`useTitleFocusAfterAction`,
- * #274).
+ * The invitation actions of the screen while it is shown: `controller`
+ * (`createInvitationActions`), which the shell holds with its view
+ * `actions`, follows every view of the people and the invitations and every
+ * reading of the clock `now`; undefined handlers without it. A question
+ * remembers the button that opened it, which the dialogs give the focus
+ * back to; when a dialog closes after that button left the page, the focus
+ * moves to the screen's title. After an action that ran, also a refused or
+ * uncertain one, the focus moves there too once its button left the page,
+ * with a state of the people or of the invitations, and the focus fell to
+ * the page (`useTitleFocusAfterAction`, #274).
  */
 export function useInvitationActions(
-  bridge: InvitationActionsBridge | undefined,
-  list: InvitationsBridge | undefined,
+  controller: InvitationActions | undefined,
+  actions: InvitationActionsView,
   people: PeopleScreenView,
   invitations: InvitationsScreenView,
   now: number,
@@ -652,14 +648,6 @@ export function useInvitationActions(
   /** Ends the sentence of the last action (#319); undefined without the bridges. */
   readonly clearMessage: (() => void) | undefined;
 } {
-  const [actions, setActions] = useState(IDLE_INVITATION_ACTIONS);
-  const controller = useMemo(
-    () =>
-      bridge === undefined || list === undefined
-        ? undefined
-        : createInvitationActions(bridge, list, setActions),
-    [bridge, list],
-  );
   useEffect(
     () => controller?.listChanged(people, invitations, now),
     [controller, people, invitations, now],

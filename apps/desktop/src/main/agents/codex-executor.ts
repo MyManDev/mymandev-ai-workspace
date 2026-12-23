@@ -860,8 +860,10 @@ export function createCodexExecutor(
         params = within;
       }
 
+      // The executor's own check, which no tool call makes: no call ID.
       const check = execution.check(
         providerUseRequest(execution, providerConnectionId),
+        undefined,
       );
       if (!check.allowed) {
         return fail(signal.aborted ? "aborted" : "provider_use_refused");

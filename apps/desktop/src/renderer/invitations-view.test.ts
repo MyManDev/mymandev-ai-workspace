@@ -1203,6 +1203,125 @@ async function createdAway(steps: PeopleScreenView[], answers: Answers = {}) {
 
 const THIRD_WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a5";
 
+/** What a screen that opens passes on first, before the first people and invitations. */
+const OPENING = [{ kind: "pending" }, { kind: "pending" }, NOW] as const;
+
+test("a create confirmed after the person left the screen says, once the screen shows its workspace again, that the code could not be shown, and never holds the code", async () => {
+  const create = pending<CreateInvitationResult>();
+  const { actions, views, last } = controllerWith({ create: create.answer });
+  actions.start(INVITE);
+  const done = actions.confirm();
+  actions.screenLeft();
+  create.resolve(CREATED);
+  expect(await done).toBe(false);
+  expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+
+  // The screen opens in another workspace, which says nothing.
+  actions.listChanged(...OPENING);
+  actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), listed(), NOW);
+  expect(last().message).toBeUndefined();
+  // Leaving it again, also more than once, keeps the sentence waiting.
+  actions.screenLeft();
+  actions.screenLeft();
+  actions.listChanged(...OPENING);
+  expect(last().message).toBeUndefined();
+  actions.listChanged(known(), listed(), NOW);
+  expect(last()).toEqual({
+    ...IDLE_INVITATION_ACTIONS,
+    message: INVITATION_CREATED_UNSEEN_MESSAGE,
+  });
+  // Once shown, leaving the screen ends it, and it never comes back.
+  actions.screenLeft();
+  expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+  actions.listChanged(known(), listed(), NOW);
+  expect(last().message).toBeUndefined();
+  expect(serialized(views)).not.toContain(CODE);
+  expect(serialized(views)).not.toContain(CODE.slice(5, 30));
+});
+
+test("a create confirmed after the person left the screen and came back says at once that the code could not be shown, and nothing else starts before its answer", async () => {
+  const create = pending<CreateInvitationResult>();
+  const { actions, views, last } = controllerWith({ create: create.answer });
+  actions.start(INVITE);
+  const done = actions.confirm();
+  actions.screenLeft();
+  actions.listChanged(...OPENING);
+  actions.listChanged(known(), listed(), NOW);
+  expect(last()).toEqual({ ...IDLE_INVITATION_ACTIONS, running: true });
+  actions.start(REVOKE);
+  expect(last().question).toBeUndefined();
+  create.resolve(CREATED);
+  expect(await done).toBe(false);
+  expect(last()).toEqual({
+    ...IDLE_INVITATION_ACTIONS,
+    message: INVITATION_CREATED_UNSEEN_MESSAGE,
+  });
+  expect(serialized(views)).not.toContain(CODE);
+});
+
+test("a sign-out while the screen is not shown ends the sentence of a code that could not be shown, before the create's answer and after it", async () => {
+  for (const answered of [false, true]) {
+    const create = pending<CreateInvitationResult>();
+    const { actions, views, last } = controllerWith({ create: create.answer });
+    actions.start(INVITE);
+    const done = actions.confirm();
+    actions.screenLeft();
+    if (answered) {
+      create.resolve(CREATED);
+      await done;
+    }
+    actions.sessionEnded();
+    create.resolve(CREATED);
+    expect(await done).toBe(false);
+    // The next session shows the same workspace.
+    actions.listChanged(...OPENING);
+    actions.listChanged(known(), listed(), NOW);
+    expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+    expect(serialized(views)).not.toContain(CODE);
+  }
+});
+
+test("leaving the screen ends the question, the code, and the sentence, as a switch does, and an answer on its way then shows nothing", async () => {
+  // An open question.
+  const asked = controllerWith({});
+  asked.actions.start(REVOKE);
+  asked.actions.screenLeft();
+  expect(asked.last()).toEqual(IDLE_INVITATION_ACTIONS);
+  expect(await asked.actions.confirm()).toBe(false);
+  expect(asked.calls).toEqual([]);
+
+  // An open code dialog: the person saw the code, so nothing is said later.
+  const created = controllerWith({ create: () => Promise.resolve(CREATED) });
+  created.actions.start(INVITE);
+  await created.actions.confirm();
+  expect(created.last().code?.code).toBe(CODE);
+  created.actions.screenLeft();
+  expect(created.last()).toEqual(IDLE_INVITATION_ACTIONS);
+  created.actions.listChanged(known(), listed(), NOW);
+  expect(created.last()).toEqual(IDLE_INVITATION_ACTIONS);
+
+  // A revocation and a refresh on their way.
+  const revoke = pending<RevokeInvitationResult>();
+  const load = pending<InvitationLoadResult>();
+  const { actions, last } = controllerWith({
+    revoke: revoke.answer,
+    load: load.answer,
+  });
+  const refreshing = actions.refresh();
+  actions.screenLeft();
+  load.resolve({ outcome: "refused", reason: "too_soon" });
+  await refreshing;
+  expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+  actions.listChanged(known(), listed(), NOW);
+  actions.start(REVOKE);
+  const done = actions.confirm();
+  actions.screenLeft();
+  actions.listChanged(known(), listed(), NOW);
+  revoke.resolve({ outcome: "ok" });
+  expect(await done).toBe(false);
+  expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+});
+
 test("a create confirmed after a switch away says, on its own workspace only, once it is shown again, that the code could not be shown, and never holds the code", async () => {
   expect(INVITATION_CREATED_UNSEEN_MESSAGE).toBe(
     "An invitation was created, but its code could not be shown. Invite the person again for a new code.",

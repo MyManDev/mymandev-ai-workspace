@@ -210,7 +210,7 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     provider_unreachable:
       "Failed because the agent's device could not reach the AI provider. Check that device's internet connection, then ask again.",
     provider_request_invalid:
-      "Failed because the AI provider refused the request, for example because it was too long for the model. Ask a narrower question, or choose another model.",
+      "Failed because the AI provider refused the request, for example because it was too long for the model or a spending limit set with the provider was reached. Ask a narrower question, choose another model, or check that limit.",
     provider_failed:
       "Failed because of an error at the AI provider. Ask again later.",
     // Posting the answer to the chat.

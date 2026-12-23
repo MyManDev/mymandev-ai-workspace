@@ -131,7 +131,7 @@ export interface CreationActionsOptions {
   readonly account: Pick<AccountService, "status" | "sendWorkspaceAction">;
   readonly workspaces: Pick<
     WorkspaceService,
-    "selectedWorkspaceId" | "addWorkspace"
+    "selectedWorkspaceId" | "addWorkspace" | "reloadList"
   >;
   /**
    * The chat service's switch wrapper (chat/service.ts): it selects the new
@@ -164,7 +164,8 @@ export interface CreationActionsOptions {
  *   sent: a workspace that the person selected meanwhile stays selected,
  *   and a waiting message is never dropped. Only the new workspace's ID and
  *   whether it was selected cross IPC; the account's person and its user ID
- *   stay here.
+ *   stay here. After an uncertain create, the list loads again, once
+ *   (`reloadList`), because the screen sends the person to it.
  * - A project goes only to the selected workspace, by the ID that the
  *   screen showed; another workspace is refused as `not_selected` before
  *   anything is sent. Nothing changes the projects here: the API sends
@@ -198,10 +199,16 @@ export function createCreationActions(
       } catch {
         // A fixed message: never the error, which might hold the name.
         onError("Creating a workspace could not be sent.");
+        workspaces.reloadList();
         return UNKNOWN;
       }
       if (!answer.ok) {
-        return failedResult(WORKSPACE_OUTCOMES, answer);
+        const result = failedResult(WORKSPACE_OUTCOMES, answer);
+        if (result.outcome === "unknown") {
+          // Nothing else reports a workspace that the API created.
+          workspaces.reloadList();
+        }
+        return result;
       }
       const { workspace, member } = answer.value;
       const added = workspaces.addWorkspace(

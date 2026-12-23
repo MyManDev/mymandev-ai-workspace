@@ -57,8 +57,9 @@ import {
 /**
  * Each reason why no credential was loaded and the refusal that the check
  * answers, as for a Claude connection: a connection of another kind cannot
- * be checked by this adapter (`unsupported`), and every other reason keeps
- * the loader's name.
+ * be checked by this adapter (`unsupported`), a list that is not known is a
+ * key that could not be read now (`unreadable`), and every other reason
+ * keeps the loader's name.
  */
 const CREDENTIAL_REFUSALS = {
   invalid_connection: "invalid",
@@ -68,6 +69,7 @@ const CREDENTIAL_REFUSALS = {
   credential_missing: "credential_missing",
   model_missing: "model_missing",
   unreadable: "unreadable",
+  credential_unavailable: "unreadable",
 } satisfies Record<CodexCredentialFailure, ProviderKeyCheckRefusal>;
 Object.freeze(CREDENTIAL_REFUSALS);
 

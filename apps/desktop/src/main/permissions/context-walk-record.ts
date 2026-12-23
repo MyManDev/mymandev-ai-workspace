@@ -2,8 +2,13 @@
 // of 2026-11-26: one record per walk): the `context_walk` kind of the
 // enforcement records, which the context builder (`agents/run-context.ts`)
 // makes and the recorder (`file-recorder.ts`) writes to the series of the
-// tool calls. It lives with the format of the records, as the record of a
-// tool call does (`tool-call-record.ts`); the builder imports it from here.
+// tool calls. Since #443 the list usually comes from the files that Git
+// tracks (`tools/tracked-files.ts`). A walk of the folder
+// (`tools/repository-files.ts`) answers only where no usable `git` is found
+// or the folder is not the top level of a Git working tree. Both are "the
+// walk" here, and a record does not say which of them it was. The record
+// lives with the format of the records, as the record of a tool call does
+// (`tool-call-record.ts`); the builder imports it from here.
 import type {
   AgentId,
   ProviderConnectionId,
@@ -24,7 +29,7 @@ import type {
  *   this device, or the resolution's answer threw while the builder read
  *   it; no lister ran.
  * - `timed_out`: the deadline came before the repository's folder was
- *   listed, or the lister did not answer at it.
+ *   listed or Git answered, or the lister did not answer at it.
  * - `list_failed`: the lister failed, threw, or answered another shape, or
  *   its answer threw while the builder read it.
  * - `list_refused`: the list broke a rule of the builder (a path that is
@@ -67,9 +72,13 @@ export interface ContextWalkRecord {
    */
   readonly files: number | null;
   /**
-   * The number of folders whose listing the walk read, the repository's
-   * folder included: at least 1 for `ok`, and at most
-   * `REPOSITORY_FILE_LIST_LIMITS.maxFolders`.
+   * The number of folders whose listing the walk of the folder read, the
+   * repository's folder included. For the files that Git tracks, the number
+   * of folders that hold the listed files, at any depth above them and with
+   * the repository's folder. At least 1 for `ok`, and at most
+   * `REPOSITORY_FILE_LIST_LIMITS.maxFolders`: the walk of the folder stops
+   * there and marks the list as cut, and the count for Git's files is only
+   * capped.
    */
   readonly folders: number | null;
   /** Whether the list ready for the context was cut. */

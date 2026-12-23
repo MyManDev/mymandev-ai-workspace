@@ -518,6 +518,16 @@ test("every code of the host device has a sentence that says what to do", () => 
   }
 });
 
+test("the sentence of a request that the provider refused names a prompt that is too long and a spending limit, and a step for each", () => {
+  // Claude answers both with a `400` without a code, the limit when the
+  // organization set it itself, so the app cannot tell them apart.
+  const text = RUN_HOST_MESSAGES.provider_request_invalid ?? "";
+  expect(text).toContain("too long for the model");
+  expect(text).toContain("Ask a narrower question");
+  expect(text).toContain("a spending limit set with the provider");
+  expect(text).toContain("check that limit");
+});
+
 test("the two checks of the use of a provider connection have sentences that a person can tell apart", () => {
   const denied = RUN_HOST_MESSAGES.provider_use_denied ?? "";
   const refused = RUN_HOST_MESSAGES.provider_use_refused ?? "";

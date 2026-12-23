@@ -336,6 +336,8 @@ class Harness {
     run: HeldRun;
     request: unknown;
     purpose: "check" | "recheck" | "offer";
+    /** The call's ID that a check got beside the request, when it got one. */
+    callId?: string;
   }[] = [];
   readonly timers: Timer[] = [];
   readonly logs: string[] = [];
@@ -416,8 +418,8 @@ class Harness {
           ? { enforcement: options.enforcement }
           : {
               enforcement: {
-                check: (held: HeldRun, request: unknown) =>
-                  this.decide(held, request, "check"),
+                check: (held: HeldRun, request: unknown, callId?: string) =>
+                  this.decide(held, request, "check", callId),
                 recheck: (held: HeldRun, request: unknown) =>
                   this.decide(held, request, "recheck"),
                 offer: (held: HeldRun, request: unknown) =>
@@ -464,8 +466,14 @@ class Harness {
     held: HeldRun,
     request: unknown,
     purpose: "check" | "recheck" | "offer",
+    callId?: string,
   ): EnforcementDecision {
-    this.enforcementCalls.push({ run: held, request, purpose });
+    this.enforcementCalls.push({
+      run: held,
+      request,
+      purpose,
+      ...(callId === undefined ? {} : { callId }),
+    });
     return this.enforcementAnswer === null
       ? { allowed: true, request: request as PermissionRequest }
       : { allowed: false, reason: this.enforcementAnswer };
@@ -1105,7 +1113,8 @@ test("an offering of an executor is decided by the enforcement point, holds noth
   // Once a held action is denied and the run is aborted, every offering
   // denies, as every check does.
   expect(
-    execution.check({ capability: "provider.use", agentId: AGENT_A }).allowed,
+    execution.check({ capability: "provider.use", agentId: AGENT_A }, undefined)
+      .allowed,
   ).toBe(true);
   h.enforcementAnswer = "no_grant";
   h.grantsChanged();
@@ -1137,7 +1146,7 @@ test("a lost grant aborts the run and reports it cancelled; an ended action is n
   const h = await started();
   const { execution } = h.claude.last;
   const request = { capability: "provider.use", agentId: AGENT_A };
-  const check = execution.check(request);
+  const check = execution.check(request, undefined);
   expect(check.allowed).toBe(true);
   expect(h.enforcementCalls).toHaveLength(1);
   expect(h.enforcementCalls[0]?.run).toBe(execution.run);
@@ -1161,7 +1170,7 @@ test("a lost grant aborts the run and reports it cancelled; an ended action is n
   );
   // Every check after the abort denies, and the late outcome is ignored.
   h.enforcementAnswer = null;
-  expect(execution.check(request)).toEqual({
+  expect(execution.check(request, undefined)).toEqual({
     allowed: false,
     reason: "check_failed",
   });
@@ -1173,7 +1182,7 @@ test("a lost grant aborts the run and reports it cancelled; an ended action is n
 
   // An action that ended is not checked again.
   const g = await started();
-  const ended = g.claude.last.execution.check(request);
+  const ended = g.claude.last.execution.check(request, undefined);
   if (!ended.allowed) {
     throw new Error("The check was denied");
   }
@@ -1185,7 +1194,7 @@ test("a lost grant aborts the run and reports it cancelled; an ended action is n
 
   // A denial of the sign-in reports signed_out.
   const f = await started();
-  f.claude.last.execution.check(request);
+  f.claude.last.execution.check(request, undefined);
   f.enforcementAnswer = "sign_in_invalid";
   f.grantsChanged();
   f.advance(STEP);
@@ -1193,6 +1202,53 @@ test("a lost grant aborts the run and reports it cancelled; an ended action is n
     `1 running>cancelled ${HOST_RUN_REASONS.signedOut}`,
   );
   expect(f.violations).toEqual([]);
+});
+
+test("an executor's check gives the enforcement point the call's ID beside the request, and the held action is the request alone: two calls of one request are re-checked once", async () => {
+  const h = await started();
+  const { execution } = h.claude.last;
+  const shell = {
+    capability: "terminal.execute",
+    agentId: AGENT_A,
+    repositoryId: REPOSITORY,
+  };
+  const callId = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const otherCallId = "9b2e7c1d-4f3a-4e5b-a6c7-d8e9f0a1b2c3";
+  const check = execution.check(shell, callId);
+  expect(check).toMatchObject({ allowed: true, request: shell });
+  // The same request for another call, with that call's ID.
+  expect(execution.check(shell, otherCallId)).toMatchObject({
+    allowed: true,
+    request: shell,
+  });
+  // A check that no tool call makes passes no ID, and none is given.
+  execution.check({ capability: "provider.use", agentId: AGENT_A }, undefined);
+  h.grantsChanged();
+  expect(h.enforcementCalls).toEqual([
+    { run: execution.run, request: shell, purpose: "check", callId },
+    {
+      run: execution.run,
+      request: shell,
+      purpose: "check",
+      callId: otherCallId,
+    },
+    {
+      run: execution.run,
+      request: { capability: "provider.use", agentId: AGENT_A },
+      purpose: "check",
+    },
+    // One re-check of the request that both calls hold: the ID is no part
+    // of a held action.
+    { run: execution.run, request: shell, purpose: "recheck" },
+    {
+      run: execution.run,
+      request: { capability: "provider.use", agentId: AGENT_A },
+      purpose: "recheck",
+    },
+  ]);
+  expect(JSON.stringify(h.logs)).not.toContain(callId);
+  expect(JSON.stringify(h.logs)).not.toContain(otherCallId);
+  expect(h.violations).toEqual([]);
 });
 
 test("a held terminal.execute is checked again with recheck only, and each denial while connected maps to its report", async () => {
@@ -1204,7 +1260,7 @@ test("a held terminal.execute is checked again with recheck only, and each denia
     agentId: AGENT_A,
     repositoryId: REPOSITORY,
   };
-  expect(h.claude.last.execution.check(shell).allowed).toBe(true);
+  expect(h.claude.last.execution.check(shell, undefined).allowed).toBe(true);
   for (let round = 0; round < 3; round += 1) {
     h.grantsChanged();
   }
@@ -1235,7 +1291,7 @@ test("a held terminal.execute is checked again with recheck only, and each denia
   );
   for (const [reason, report] of cases) {
     const g = await started();
-    g.claude.last.execution.check(shell);
+    g.claude.last.execution.check(shell, undefined);
     g.enforcementAnswer = reason;
     g.grantsChanged();
     expect(g.claude.last.execution.signal.aborted, reason).toBe(true);
@@ -1256,11 +1312,11 @@ test("the same request checked many times is held once, until each of its checks
   };
   // An executor that never calls end().
   for (let index = 0; index < 1_000; index += 1) {
-    execution.check(use);
+    execution.check(use, undefined);
   }
   const ends: (() => void)[] = [];
   for (let index = 0; index < 2; index += 1) {
-    const check = execution.check(read);
+    const check = execution.check(read, undefined);
     if (!check.allowed) {
       throw new Error("The check was denied");
     }
@@ -1328,9 +1384,9 @@ test("without an enforcement point, every check of an executor denies", async ()
   const h = new Harness({ runs: [run(1, "queued")], withoutEnforcement: true });
   await h.answerProviders();
   h.ack();
-  expect(h.claude.last.execution.check({ capability: "provider.use" })).toEqual(
-    { allowed: false, reason: "check_failed" },
-  );
+  expect(
+    h.claude.last.execution.check({ capability: "provider.use" }, undefined),
+  ).toEqual({ allowed: false, reason: "check_failed" });
 });
 
 test("a sign-out aborts the run at once and reports it cancelled after the next sign-in and reload", async () => {
@@ -2514,6 +2570,71 @@ test("wired: a grant revoked while the start is on its way stops the run before 
   expect(h.violations).toEqual([]);
 });
 
+test("wired: a shell start's record holds the call's ID that the executor's check passed, and a start without one is denied with record_failed", async () => {
+  const shellGrant = GrantRecordSchema.parse({
+    grant: {
+      id: "0192f0a0-7b3c-7d4e-8f50-0000000000aa",
+      projectId: PROJECT_1,
+      granteeAgentId: AGENT_A,
+      capability: "terminal.execute",
+      repositoryId: REPOSITORY,
+      grantedByUserId: USER_ID,
+      createdAt: new Date(AT).toISOString(),
+      expiresAt: null,
+      revokedAt: null,
+      revokedByUserId: null,
+    },
+    facts: {
+      agent: { id: AGENT_A, hostDeviceId: DEVICE_ID, disabledAt: null },
+      hostDevice: { id: DEVICE_ID, revokedAt: null },
+      project: { id: PROJECT_1, workspaceId: WS_A },
+      grantorMembership: {
+        workspaceId: WS_A,
+        userId: USER_ID,
+        removedAt: null,
+      },
+      providerConnection: null,
+    },
+  });
+  const { h, recorder } = wiredHarness({
+    runs: [run(1, "queued")],
+    records: [providerUseGrant(AGENT_A), shellGrant],
+  });
+  await h.answerProviders();
+  h.ack();
+  const { execution } = h.claude.last;
+  const shell = {
+    capability: "terminal.execute",
+    agentId: AGENT_A,
+    repositoryId: REPOSITORY,
+  };
+  const callId = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  expect(execution.check(shell, callId)).toMatchObject({ allowed: true });
+  expect(execution.check(shell, undefined)).toEqual({
+    allowed: false,
+    reason: "record_failed",
+  });
+  const records = recorder.records();
+  expect(records.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "denied",
+  ]);
+  expect(records[0]).toMatchObject({
+    kind: "shell_start_allowed",
+    callId,
+    runId: execution.run.runId,
+    agentId: AGENT_A,
+    repositoryId: REPOSITORY,
+  });
+  expect(records[1]).toMatchObject({
+    kind: "denied",
+    reason: "record_failed",
+    capability: "terminal.execute",
+  });
+  expect(records[1]).not.toHaveProperty("callId");
+  expect(h.violations).toEqual([]);
+});
+
 test("wired: a change of the grants re-checks a held action, and a revoked grant cancels the run", async () => {
   const { h, store, recorder } = wiredHarness({
     runs: [run(1, "queued")],
@@ -2527,7 +2648,7 @@ test("wired: a change of the grants re-checks a held action, and a revoked grant
     agentId: AGENT_A,
     providerConnectionId: CLAUDE_CONNECTION,
   };
-  expect(execution.check(use).allowed).toBe(true);
+  expect(execution.check(use, undefined).allowed).toBe(true);
   // A change that keeps the grant changes nothing.
   h.grantsChanged();
   expect(execution.signal.aborted).toBe(false);

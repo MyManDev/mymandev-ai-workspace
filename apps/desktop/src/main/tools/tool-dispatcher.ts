@@ -32,24 +32,27 @@
 // instance. A call refused before the check (`unknown_tool`, `aborted`) is not
 // recorded here, and a denial is recorded by the enforcement point.
 //
-// Every call that the check allowed gets an ID of its own (`callId`; #36,
-// Project Manager decision of 2026-12-23: a call ID links an action to its
-// call), made once for the call, before the dispatcher records anything of
-// it, by the dispatcher's own source of random IDs (`newCallId`,
-// `crypto.randomUUID` unless a test gives another), and never taken from
-// the AI provider's tool-use ID, whose form varies, which the provider
-// controls, and which need not be unique. Every record that the dispatcher
-// writes for the call carries it: its `tool_action_started` record and its
+// Every call that reaches the check gets an ID of its own (`callId`; #36,
+// Project Manager decisions of 2026-12-23: a call ID links an action to its
+// call, and a shell start to its call too), made once for the call,
+// immediately before the check, by the dispatcher's own source of random
+// IDs (`newCallId`, `crypto.randomUUID` unless a test gives another), and
+// never taken from the AI provider's tool-use ID, whose form varies, which
+// the provider controls, and which need not be unique. The check gets it as
+// an argument of its own, beside the request, so that the enforcement point
+// writes it in the `shell_start_allowed` record of an allowed `run_command`;
+// the request stays exactly the tool's capability for the run's agent and
+// repository. Every record that the dispatcher writes for an allowed call
+// carries it as well: its `tool_action_started` record and its
 // `tool_call_allowed` record, the `record_refused` one included, so that a
-// reader matches an action to its call by the ID, also for two calls of the
-// same tool in one run at once. A call refused before the check gets none
-// and leaves no line. A source that throws, or gives anything but an ID of
-// `TOOL_CALL_ID_PATTERN`, refuses the call with `record_failed`, and the
-// dispatcher records nothing of the call: no line can be written without
-// the ID. For `run_command`, the `shell_start_allowed` line that the check
-// already wrote stays without a call's line, as when the clock fails. The
-// lines that the enforcement point writes at the check, a denial and an
-// allowed shell start, carry no call ID: the check knows no call.
+// reader matches a shell start and an action to their call by the ID, also
+// for two calls of the same tool in one run at once. A call refused before
+// the check gets none and leaves no line. A denied call's ID is in no
+// record: its denial, the enforcement point's, holds none. A source that
+// throws, or gives anything but an ID of `TOOL_CALL_ID_PATTERN`, refuses
+// the call with `record_failed` before the check, so nothing of the call is
+// checked, recorded, or run: no line of an allowed call, a shell start's
+// included, can be written without the ID.
 //
 // A tool that acts on the device is recorded before it acts as well (#36 and
 // #37, Project Manager decision of 2026-12-07: a write or a shell start is
@@ -571,13 +574,13 @@ export interface ToolDispatcherOptions {
   readonly now: () => Date;
   /**
    * The source of the calls' IDs (`callId`), called once for every call
-   * that the check allowed, before the dispatcher records anything of it.
-   * Defaults to `crypto.randomUUID`; a test gives its own, as it gives the
-   * clock. A source that throws, or gives anything but an ID of
-   * `TOOL_CALL_ID_PATTERN`, refuses the call with `record_failed`: nothing
-   * of it runs, and the dispatcher records nothing of it. For
-   * `run_command`, the `shell_start_allowed` line that the check already
-   * wrote stays without a call's line, as when the clock fails.
+   * that reaches the check, immediately before it, so that the check, and
+   * every record of the call, gets the same ID. Defaults to
+   * `crypto.randomUUID`; a test gives its own, as it gives the clock. A
+   * source that throws, or gives anything but an ID of
+   * `TOOL_CALL_ID_PATTERN`, refuses the call with `record_failed` before the
+   * check: nothing of it is checked, recorded, or run, a shell start's
+   * record included.
    */
   readonly newCallId?: () => string;
 }
@@ -893,15 +896,31 @@ export function createToolDispatcher(
       return refuse("aborted");
     }
 
+    // The call's own ID, made once for it before the check: the check
+    // writes it in the record of an allowed shell start, and every record
+    // that the dispatcher writes of the call carries it, so that a reader
+    // matches a start's and an action's line to the call's line (#36,
+    // Project Manager decisions of 2026-12-23). Without an ID no line of
+    // the call can be written, so the call is refused before the check, and
+    // nothing of it is checked, recorded, or run.
+    const callId = callIdOf(newCallId);
+    if (callId === null) {
+      return refuse("record_failed");
+    }
+
     // Exactly the tool's capability, for the run's agent on the run's
-    // repository; the enforcement point takes both from the run again.
+    // repository; the enforcement point takes both from the run again. The
+    // call's ID goes beside the request, never in it.
     let decision: ReturnType<typeof check>;
     try {
-      decision = check({
-        agentId: run.agentId,
-        capability: tool.capability,
-        repositoryId: run.repositoryId,
-      });
+      decision = check(
+        {
+          agentId: run.agentId,
+          capability: tool.capability,
+          repositoryId: run.repositoryId,
+        },
+        callId,
+      );
     } catch {
       return refuse("denied", "check_failed");
     }
@@ -936,19 +955,6 @@ export function createToolDispatcher(
     ) {
       end();
       return refuse("denied", "check_failed");
-    }
-
-    // The call's own ID, made once for it before the dispatcher records
-    // anything of it: every record of the call carries it, so that a reader
-    // matches the action's line to the call's line (#36, Project Manager
-    // decision of 2026-12-23). Without an ID no line can be written, so the
-    // call is refused and the dispatcher records nothing of it, as with a
-    // clock without a valid time. A shell start's line, which the check
-    // already wrote, stays without a call's line.
-    const callId = callIdOf(newCallId);
-    if (callId === null) {
-      end();
-      return refuse("record_failed");
     }
 
     // From here on, the call is allowed: whatever it answers is recorded

@@ -34,6 +34,11 @@ const PROVIDER_CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000b";
 const OTHER_PROVIDER_CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000c";
 const GRANT_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000d";
 const OTHER_GRANT_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000e";
+/**
+ * The ID of a tool call, a UUID of version 4 in lower case, as the
+ * dispatcher makes it before the check.
+ */
+const CALL_ID = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 
 const NOW = Date.parse("2026-11-14T12:00:00.000Z");
 const CREATED_AT = "2026-11-14T10:00:00.000Z";
@@ -242,7 +247,7 @@ function expectDenied(
   reason: EnforcementDenialReason,
 ): void {
   const before = harness.records.length;
-  const decision = harness.enforcement.check(heldRun, raw);
+  const decision = harness.enforcement.check(heldRun, raw, undefined);
   expect(decision).toEqual({ allowed: false, reason });
   expect(Object.isFrozen(decision)).toBe(true);
   // Exactly one record, the denial.
@@ -273,7 +278,11 @@ test("the denial reasons are a closed list", () => {
 
 test("allows a request with an active grant and acts on the run's request", () => {
   const harness = setup({ records: [grant("repo.read")] });
-  const decision = harness.enforcement.check(RUN, request("repo.read"));
+  const decision = harness.enforcement.check(
+    RUN,
+    request("repo.read"),
+    undefined,
+  );
   expect(decision).toEqual({
     allowed: true,
     request: {
@@ -292,7 +301,9 @@ test("allows a request with an active grant and acts on the run's request", () =
 
 test("allows `provider.use` on the run's provider connection only", () => {
   const harness = setup({ records: [grant("provider.use")] });
-  expect(harness.enforcement.check(RUN, request("provider.use"))).toEqual({
+  expect(
+    harness.enforcement.check(RUN, request("provider.use"), undefined),
+  ).toEqual({
     allowed: true,
     request: {
       agentId: AGENT_ID,
@@ -308,13 +319,18 @@ test("allows `provider.use` on the run's provider connection only", () => {
   );
 });
 
-test("records an allowed start of `terminal.execute` with the agent, the repository, and the time", () => {
+test("records an allowed start of `terminal.execute` with the call's ID, the agent, the repository, and the time", () => {
   const harness = setup({ records: [grant("terminal.execute")] });
-  const decision = harness.enforcement.check(RUN, request("terminal.execute"));
+  const decision = harness.enforcement.check(
+    RUN,
+    request("terminal.execute"),
+    CALL_ID,
+  );
   expect(decision.allowed).toBe(true);
   expect(harness.records).toEqual([
     {
       kind: "shell_start_allowed",
+      callId: CALL_ID,
       runId: RUN_ID,
       agentId: AGENT_ID,
       repositoryId: REPOSITORY_ID,
@@ -328,19 +344,128 @@ test("records an allowed start of `terminal.execute` with the agent, the reposit
 test("denies an allowed shell start that cannot be recorded", () => {
   const harness = setup({ records: [grant("terminal.execute")] });
   harness.state.recorderThrows = true;
-  expect(harness.enforcement.check(RUN, request("terminal.execute"))).toEqual({
+  expect(
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+  ).toEqual({
     allowed: false,
     reason: "record_failed",
   });
   // Another capability does not need a record to be allowed.
   const read = setup({ records: [grant("repo.read")] });
   read.state.recorderThrows = true;
-  expect(read.enforcement.check(RUN, request("repo.read")).allowed).toBe(true);
+  expect(
+    read.enforcement.check(RUN, request("repo.read"), undefined).allowed,
+  ).toBe(true);
   // A denial that cannot be recorded still denies, without throwing.
   read.state.usable = false;
-  expect(read.enforcement.check(RUN, request("repo.read"))).toEqual({
+  expect(read.enforcement.check(RUN, request("repo.read"), undefined)).toEqual({
     allowed: false,
     reason: "store_unusable",
+  });
+});
+
+test("denies an allowed shell start without a call ID of the dispatcher's form with record_failed, and records no start", () => {
+  // The start's record cannot be written without the ID of its call, so
+  // the start is denied as when the recorder fails, and the recorder never
+  // sees a start without one (#36, Project Manager decision of 2026-12-23).
+  const malformed: unknown[] = [
+    undefined,
+    null,
+    "",
+    7,
+    CALL_ID.toUpperCase(),
+    `{${CALL_ID}}`,
+    `${CALL_ID}\n`,
+    ` ${CALL_ID}`,
+    CALL_ID.replaceAll("-", ""),
+    // A UUID of version 7, as the run's ID is, and one of version 4 with
+    // another variant.
+    RUN_ID,
+    "3f1c2d4e-5a6b-4c7d-ce9f-0a1b2c3d4e5f",
+    { toString: () => CALL_ID },
+    new String(CALL_ID),
+  ];
+  for (const callId of malformed) {
+    const harness = setup({ records: [grant("terminal.execute")] });
+    const decision = harness.enforcement.check(
+      RUN,
+      request("terminal.execute"),
+      callId as string,
+    );
+    expect(decision, String(callId)).toEqual({
+      allowed: false,
+      reason: "record_failed",
+    });
+    expect(Object.isFrozen(decision)).toBe(true);
+    // The denial alone, without an ID; the clock and the store read once.
+    expect(harness.records, String(callId)).toEqual([
+      denial("record_failed", "terminal.execute"),
+    ]);
+    expect(harness.calls.clock).toBe(1);
+    expect(harness.calls.store).toBe(1);
+  }
+  // Called without the argument, as a caller past the type would: the
+  // type requires it, so that a wrapper which drops it does not compile.
+  const bare = setup({ records: [grant("terminal.execute")] });
+  // @ts-expect-error A check without the call's ID argument.
+  expect(bare.enforcement.check(RUN, request("terminal.execute"))).toEqual({
+    allowed: false,
+    reason: "record_failed",
+  });
+  expect(bare.records).toEqual([denial("record_failed", "terminal.execute")]);
+});
+
+test("only an allowed start records the call's ID: every other check ignores it, and a denial never holds it", () => {
+  // Another capability is allowed with or without an ID, and records
+  // nothing.
+  const read = setup({ records: [grant("repo.read")] });
+  for (const callId of [CALL_ID, undefined, "not an ID"]) {
+    expect(
+      read.enforcement.check(RUN, request("repo.read"), callId),
+    ).toMatchObject({ allowed: true });
+  }
+  expect(read.records).toEqual([]);
+
+  // Denials of every stage, each with the ID passed: none holds it.
+  const harness = setup({ records: [grant("terminal.execute")] });
+  harness.enforcement.check(RUN, request("repo.write"), CALL_ID);
+  harness.enforcement.check(
+    RUN,
+    request("terminal.execute", { agentId: OTHER_AGENT_ID }),
+    CALL_ID,
+  );
+  harness.enforcement.check(RUN, { capability: PATH }, CALL_ID);
+  harness.state.usable = false;
+  harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID);
+  harness.state.usable = true;
+  // A start whose record the recorder kept but did not take: the start
+  // holds the ID, and the `record_failed` denial after it does not.
+  harness.state.recorderResult = () => 1;
+  harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID);
+  harness.state.recorderResult = null;
+  harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID);
+  expect(harness.records).toEqual([
+    denial("no_grant", "repo.write"),
+    denial("request_mismatch", "terminal.execute"),
+    denial("request_invalid", null),
+    denial("store_unusable", "terminal.execute"),
+    shellStart(),
+    denial("record_failed", "terminal.execute"),
+    shellStart(),
+  ]);
+  for (const entry of harness.records) {
+    expect("callId" in entry).toBe(entry.kind === "shell_start_allowed");
+  }
+  // The decision never holds the ID either: it is the run's request alone.
+  expect(
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+  ).toEqual({
+    allowed: true,
+    request: {
+      agentId: AGENT_ID,
+      capability: "terminal.execute",
+      repositoryId: REPOSITORY_ID,
+    },
   });
 });
 
@@ -406,10 +531,11 @@ test("recheck decides like check and records its denials, but never records a sh
   // check still records the start.
   const started = setup({ records: [grant("terminal.execute")] });
   started.enforcement.recheck(RUN, request("terminal.execute"));
-  started.enforcement.check(RUN, request("terminal.execute"));
+  started.enforcement.check(RUN, request("terminal.execute"), CALL_ID);
   expect(started.records).toEqual([
     {
       kind: "shell_start_allowed",
+      callId: CALL_ID,
       runId: RUN_ID,
       agentId: AGENT_ID,
       repositoryId: REPOSITORY_ID,
@@ -435,7 +561,9 @@ test("the shell is never offered, however the grant stands", () => {
   expect(harness.calls.clock).toBe(0);
   // The check of the same request still allows it and still records its
   // start: only the offering is closed.
-  expect(harness.enforcement.check(RUN, request("terminal.execute"))).toEqual({
+  expect(
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+  ).toEqual({
     allowed: true,
     request: {
       agentId: AGENT_ID,
@@ -543,7 +671,9 @@ test("a denied call still records its denial, where the offering of the same req
     expect(harness.records, capability).toEqual([]);
     // The call that the tool makes anyway is the action's own check, and it
     // records exactly the line it recorded before the offering existed.
-    expect(harness.enforcement.check(RUN, request(capability))).toEqual({
+    expect(
+      harness.enforcement.check(RUN, request(capability), undefined),
+    ).toEqual({
       allowed: false,
       reason: "no_grant",
     });
@@ -762,9 +892,9 @@ test("denies while the sign-in is not valid", () => {
   // One millisecond before its end, the sign-in is valid.
   harness.state.sessionThrows = false;
   harness.state.session = signedIn({ signInExpiresAt: iso(NOW + 1) });
-  expect(harness.enforcement.check(RUN, request("repo.read")).allowed).toBe(
-    true,
-  );
+  expect(
+    harness.enforcement.check(RUN, request("repo.read"), undefined).allowed,
+  ).toBe(true);
 });
 
 test("denies when the grant store is not usable, also with an active grant in it", () => {
@@ -847,55 +977,52 @@ test("reads the clock on every call, so a grant that expires between two calls d
     records: [grant("terminal.execute", { expiresAt: iso(expiresAt) })],
   });
   expect(
-    harness.enforcement.check(RUN, request("terminal.execute")).allowed,
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID)
+      .allowed,
   ).toBe(true);
   expect(harness.calls.clock).toBe(1);
 
   harness.state.nowMs = expiresAt - 1;
   expect(
-    harness.enforcement.check(RUN, request("terminal.execute")).allowed,
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID)
+      .allowed,
   ).toBe(true);
   expect(harness.calls.clock).toBe(2);
 
   harness.state.nowMs = expiresAt;
-  expect(harness.enforcement.check(RUN, request("terminal.execute"))).toEqual({
+  expect(
+    harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+  ).toEqual({
     allowed: false,
     reason: "no_grant",
   });
   expect(harness.calls.clock).toBe(3);
 
   expect(harness.records).toEqual([
-    {
-      kind: "shell_start_allowed",
-      runId: RUN_ID,
-      agentId: AGENT_ID,
-      repositoryId: REPOSITORY_ID,
-      at: iso(NOW),
-    },
-    {
-      kind: "shell_start_allowed",
-      runId: RUN_ID,
-      agentId: AGENT_ID,
-      repositoryId: REPOSITORY_ID,
-      at: iso(expiresAt - 1),
-    },
+    shellStart(),
+    shellStart(iso(expiresAt - 1)),
     denial("no_grant", "terminal.execute", iso(expiresAt)),
   ]);
 });
 
 test("reads the clock once on every path", () => {
   const harness = setup({ records: [grant("repo.read")] });
-  harness.enforcement.check(RUN, request("repo.read"));
-  harness.enforcement.check(RUN, null);
-  harness.enforcement.check(null as unknown as HeldRun, request("repo.read"));
+  harness.enforcement.check(RUN, request("repo.read"), undefined);
+  harness.enforcement.check(RUN, null, undefined);
+  harness.enforcement.check(
+    null as unknown as HeldRun,
+    request("repo.read"),
+    undefined,
+  );
   harness.state.usable = false;
-  harness.enforcement.check(RUN, request("repo.read"));
+  harness.enforcement.check(RUN, request("repo.read"), undefined);
   expect(harness.calls.clock).toBe(4);
 });
 
 test("never caches a decision", () => {
   const harness = setup({ records: [grant("repo.read")] });
-  const check = () => harness.enforcement.check(RUN, request("repo.read"));
+  const check = () =>
+    harness.enforcement.check(RUN, request("repo.read"), undefined);
   expect(check().allowed).toBe(true);
   harness.state.records = [grant("repo.read", { revoked: true })];
   expect(check()).toEqual({ allowed: false, reason: "no_grant" });
@@ -923,14 +1050,16 @@ test("reads the grant store once per check, with no input from the request", () 
       ? { usable: true, records: [grant("repo.read", { revoked: true })] }
       : { usable: true, records: [grant("repo.read")] };
   };
-  expect(harness.enforcement.check(RUN, request("repo.read"))).toEqual({
+  expect(
+    harness.enforcement.check(RUN, request("repo.read"), undefined),
+  ).toEqual({
     allowed: false,
     reason: "no_grant",
   });
   expect(harness.calls.store).toBe(1);
   harness.state.read = null;
-  harness.enforcement.check(RUN, request("repo.read"));
-  harness.enforcement.check(RUN, request("terminal.execute"));
+  harness.enforcement.check(RUN, request("repo.read"), undefined);
+  harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID);
   expect(harness.calls.store).toBe(3);
   expect(harness.calls.storeArgs).toEqual([[], [], []]);
 });
@@ -949,7 +1078,7 @@ test("ignores every field of the request beyond the capability, its agent, and i
     command: COMMAND,
     cwd: PATH,
   });
-  expect(harness.enforcement.check(RUN, raw)).toEqual({
+  expect(harness.enforcement.check(RUN, raw, undefined)).toEqual({
     allowed: true,
     request: {
       agentId: AGENT_ID,
@@ -985,11 +1114,17 @@ test("records only IDs, closed vocabularies, and times, never a path or a comman
   harness.enforcement.check(
     RUN,
     request("terminal.execute", { cwd: PATH, command: COMMAND }),
+    CALL_ID,
   );
-  harness.enforcement.check(RUN, { capability: COMMAND, repositoryId: PATH });
+  harness.enforcement.check(
+    RUN,
+    { capability: COMMAND, repositoryId: PATH },
+    undefined,
+  );
   harness.enforcement.check(
     RUN,
     request("terminal.execute", { repositoryId: PATH, command: COMMAND }),
+    undefined,
   );
   harness.enforcement.check(
     RUN,
@@ -997,15 +1132,22 @@ test("records only IDs, closed vocabularies, and times, never a path or a comman
       repositoryId: OTHER_REPOSITORY_ID,
       command: COMMAND,
     }),
+    undefined,
   );
   harness.enforcement.check(
     { ...RUN, repositoryId: PATH } as unknown as HeldRun,
     request("terminal.execute", { command: COMMAND }),
+    undefined,
   );
-  harness.enforcement.check(RUN, request("repo.write", { path: PATH }));
+  harness.enforcement.check(
+    RUN,
+    request("repo.write", { path: PATH }),
+    undefined,
+  );
   expect(harness.records).toEqual([
     {
       kind: "shell_start_allowed",
+      callId: CALL_ID,
       runId: RUN_ID,
       agentId: AGENT_ID,
       repositoryId: REPOSITORY_ID,
@@ -1019,6 +1161,7 @@ test("records only IDs, closed vocabularies, and times, never a path or a comman
   ]);
   const allowedKeys = new Set([
     "kind",
+    "callId",
     "reason",
     "capability",
     "runId",
@@ -1050,9 +1193,9 @@ test("takes the dependencies once, when it is created", () => {
     read: () => ({ usable: true, records: [] }),
   };
   mutable.thisDevice = () => OTHER_DEVICE_ID as never;
-  expect(harness.enforcement.check(RUN, request("repo.read")).allowed).toBe(
-    true,
-  );
+  expect(
+    harness.enforcement.check(RUN, request("repo.read"), undefined).allowed,
+  ).toBe(true);
   expect(Object.isFrozen(harness.enforcement)).toBe(true);
 });
 
@@ -1060,6 +1203,7 @@ test("takes the dependencies once, when it is created", () => {
 function shellStart(at: string = iso(NOW)): EnforcementRecord {
   return {
     kind: "shell_start_allowed",
+    callId: CALL_ID,
     runId: RUN.runId,
     agentId: RUN.agentId,
     repositoryId: RUN.repositoryId as RepositoryId,
@@ -1177,7 +1321,7 @@ test("denies a shell start when the recorder answers with anything but undefined
       const harness = setup({ records: [grant("terminal.execute")] });
       harness.state.recorderResult = result;
       expect(
-        harness.enforcement.check(RUN, request("terminal.execute")),
+        harness.enforcement.check(RUN, request("terminal.execute"), CALL_ID),
       ).toEqual({
         allowed: false,
         reason: "record_failed",
@@ -1200,13 +1344,17 @@ test("denies a shell start when the recorder answers with anything but undefined
         ...harness.dependencies,
         recorder: { record } as unknown as EnforcementRecorder,
       });
-      expect(enforcement.check(RUN, request("terminal.execute"))).toEqual({
+      expect(
+        enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+      ).toEqual({
         allowed: false,
         reason: "record_failed",
       });
       // A denial answered with a rejected promise still denies.
       harness.state.usable = false;
-      expect(enforcement.check(RUN, request("terminal.execute"))).toEqual({
+      expect(
+        enforcement.check(RUN, request("terminal.execute"), CALL_ID),
+      ).toEqual({
         allowed: false,
         reason: "store_unusable",
       });
@@ -1284,6 +1432,7 @@ test("uses only the parsed copy of the run", () => {
     harness.enforcement.check(
       proxy as unknown as HeldRun,
       request("repo.read"),
+      undefined,
     ),
   ).toEqual({
     allowed: true,
@@ -1417,7 +1566,9 @@ test("counts only records whose facts put the agent and its provider connection 
       grant("repo.read", { id: OTHER_GRANT_ID }),
     ],
   });
-  expect(mixed.enforcement.check(RUN, request("repo.read")).allowed).toBe(true);
+  expect(
+    mixed.enforcement.check(RUN, request("repo.read"), undefined).allowed,
+  ).toBe(true);
 });
 
 test("denies the whole check when a record is not plain data", () => {
@@ -1467,7 +1618,7 @@ test("passes the plain copies of the records to the check, not the store's objec
   });
   const record = { ...plain, facts: { ...plain.facts, agent: proxy } };
   const harness = setup({ records: [record as unknown as GrantRecord] });
-  expect(harness.enforcement.check(RUN, request("repo.read")).allowed).toBe(
-    true,
-  );
+  expect(
+    harness.enforcement.check(RUN, request("repo.read"), undefined).allowed,
+  ).toBe(true);
 });

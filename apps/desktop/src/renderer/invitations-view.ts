@@ -696,6 +696,18 @@ export interface InvitationActions {
     invitations: InvitationsScreenView,
     now: number,
   ) => void;
+  /**
+   * The shell no longer shows the screen, so its views end. It counts as a
+   * switch away: the question, the code, and the sentence go, and the
+   * code of a create that is on its way is dropped, which the create's
+   * workspace says once the screen shows it again.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * The account's session ended. The shell passes it on, because the
+   * screen's views, which show a sign-out too, end with the screen.
+   */
+  readonly sessionEnded: () => void;
 }
 
 /**
@@ -708,7 +720,8 @@ export interface InvitationActions {
  * that workspace says so once it is shown again
  * (`INVITATION_CREATED_UNSEEN_MESSAGE`), unless the session ended. A code
  * whose invitation the server revoked with the account's demotion is never
- * shown: the dialog opens, or stays open, without it (#266).
+ * shown: the dialog opens, or stays open, without it (#266). The shell
+ * holds the actions, so that they outlive the screen (`screenLeft`).
  */
 export function createInvitationActions(
   bridge: Pick<InvitationActionsBridge, "create" | "revoke">,
@@ -738,9 +751,10 @@ export function createInvitationActions(
    */
   let demotions = 0;
   /**
-   * Grows with every switch of the selected workspace, a drop of it, and a
-   * sign-out, so that an answer counts only when nothing of the kind
-   * happened while it was on its way, also a switch away and back.
+   * Grows with every switch of the selected workspace, a drop of it, a
+   * sign-out, and as the person leaves the screen, so that an answer counts
+   * only when nothing of the kind happened while it was on its way, also a
+   * switch away and back.
    */
   let selection = 0;
   /** Grows with every sign-out, so that nothing outlives the account's session. */
@@ -754,13 +768,39 @@ export function createInvitationActions(
   let refreshedAt: number | undefined;
   /**
    * The workspace whose confirmed create answered while another one was
-   * selected, until it is shown again: it then says that the code could not
-   * be shown. Only its ID is kept, never the code. The next action, a
-   * refresh, and a sign-out end it.
+   * selected or the screen was not shown, until it is shown again: it then
+   * says that the code could not be shown. Only its ID is kept, never the
+   * code. The next action, a refresh, and a sign-out end it.
    */
   let unseenIn: string | undefined;
   const show = () =>
     onView(Object.freeze({ running, message, question, code }));
+
+  /**
+   * Drops the question, the code, and the sentence, which belong to the
+   * workspace that they were about. Returns whether there was one.
+   */
+  function drop(): boolean {
+    const dropped =
+      question !== undefined || message !== undefined || code !== undefined;
+    question = undefined;
+    message = undefined;
+    code = undefined;
+    refreshedAt = undefined;
+    return dropped;
+  }
+
+  /** A sign-out ends everything, also the code of an open dialog. */
+  function endSession(): boolean {
+    if (!signedOut) {
+      signedOut = true;
+      selection += 1;
+      session += 1;
+    }
+    selected = null;
+    unseenIn = undefined;
+    return drop();
+  }
 
   async function run(
     request: InvitationActionRequest,
@@ -944,31 +984,13 @@ export function createInvitationActions(
         const { state } = people;
         const before = selected;
         if (state.status === "signed_out") {
-          // A sign-out ends everything, also the code of an open dialog.
-          if (!signedOut) {
-            signedOut = true;
-            selection += 1;
-            session += 1;
-          }
-          selected = null;
-          changed ||=
-            question !== undefined ||
-            message !== undefined ||
-            code !== undefined;
-          question = undefined;
-          message = undefined;
-          code = undefined;
-          refreshedAt = undefined;
-          unseenIn = undefined;
+          changed = endSession() || changed;
         } else {
           signedOut = false;
           selected = state.workspaceId;
           if (before !== undefined && before !== selected) {
             selection += 1;
-            question = undefined;
-            message = undefined;
-            code = undefined;
-            refreshedAt = undefined;
+            drop();
             if (unseenIn !== undefined && unseenIn === selected) {
               // The workspace of a create whose code was dropped is shown
               // again; only it says so.
@@ -997,6 +1019,18 @@ export function createInvitationActions(
         changed = true;
       }
       if (changed) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      selection += 1;
+      selected = null;
+      if (drop()) {
+        show();
+      }
+    },
+    sessionEnded: () => {
+      if (endSession()) {
         show();
       }
     },

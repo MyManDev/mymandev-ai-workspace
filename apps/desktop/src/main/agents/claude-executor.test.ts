@@ -14,6 +14,7 @@ import type {
   EnforcementRecord,
   HeldRun,
 } from "../permissions/enforcement.ts";
+import { TOOL_CALL_ID_PATTERN } from "../permissions/tool-call-record.ts";
 import type { GitRunner } from "../git-process.ts";
 import type { ShellRunner } from "../shell-process.ts";
 import { createGitTools, type GitToolFileSystem } from "../tools/git-tools.ts";
@@ -191,6 +192,8 @@ interface HarnessOptions {
 function harness(options: HarnessOptions = {}) {
   const controller = new AbortController();
   const checks: Record<string, unknown>[] = [];
+  /** The capability of each check, and the call ID it got beside it. */
+  const checkIds: { capability: string; callId: string | undefined }[] = [];
   /** Every request that was decided, with the entry point that asked. */
   const asked: { capability: string; purpose: "check" | "offer" }[] = [];
   const ends: string[] = [];
@@ -234,7 +237,14 @@ function harness(options: HarnessOptions = {}) {
     };
   };
 
-  const check = (request: unknown): RunActionCheck => {
+  const check = (
+    request: unknown,
+    callId: string | undefined,
+  ): RunActionCheck => {
+    checkIds.push({
+      capability: String((request as Record<string, unknown>)["capability"]),
+      callId,
+    });
     const decision = decide(request, "check");
     if (!decision.allowed) {
       return decision;
@@ -399,6 +409,7 @@ function harness(options: HarnessOptions = {}) {
   return {
     controller,
     checks,
+    checkIds,
     asked,
     ends,
     requests,
@@ -782,6 +793,232 @@ test("the tools of a request are decided again for the next one: a capability th
   expect(toolNames(back.requests[1])).toEqual(ALL_TOOL_NAMES_OFFERED);
 });
 
+/** The ID of a thinking block of these tests, or null for any other block. */
+function thinkingIdOf(block: Anthropic.ContentBlockParam): string | null {
+  return block.type === "thinking"
+    ? block.signature
+    : block.type === "redacted_thinking"
+      ? block.data
+      : null;
+}
+
+/**
+ * The thinking blocks of a request in their order, each with what its
+ * request holds before it: the system prompt, the tools, and every earlier
+ * block that is not a thinking block. Nothing else counts, `tool_choice`
+ * and `max_tokens` among it.
+ */
+function boundThinking(
+  params: Anthropic.MessageCreateParamsNonStreaming,
+): { id: string; prefix: string }[] {
+  const bound: { id: string; prefix: string }[] = [];
+  const before: unknown[] = [];
+  for (const { role, content } of params.messages) {
+    for (const block of typeof content === "string"
+      ? [{ type: "text" as const, text: content }]
+      : content) {
+      const id = thinkingIdOf(block);
+      if (id === null) {
+        before.push([role, block]);
+      } else {
+        const { system, tools } = params;
+        bound.push({ id, prefix: JSON.stringify([system, tools, before]) });
+      }
+    }
+  }
+  return bound;
+}
+
+/**
+ * A provider that applies Anthropic's prefix check of thinking blocks: a
+ * block that comes back is refused with a `400` when the system prompt, the
+ * tools, or an earlier message is not what it was when the block was made,
+ * and when the thinking block before it is another one than then. The
+ * oldest blocks may be left out.
+ */
+function bindingProvider(
+  reply: (index: number) => Anthropic.Message,
+): NonNullable<HarnessOptions["reply"]> {
+  const made = new Map<string, { prefix: string; previous: string | null }>();
+  return (index, params) => {
+    const sent = boundThinking(params);
+    for (const [position, { id, prefix }] of sent.entries()) {
+      const block = made.get(id);
+      const previous = sent[position - 1]?.id;
+      if (
+        block?.prefix !== prefix ||
+        (previous !== undefined && block.previous !== previous)
+      ) {
+        throw Anthropic.APIError.generate(
+          400,
+          {
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: "The block is bound to a different conversation.",
+            },
+          },
+          undefined,
+          new Headers(),
+        );
+      }
+    }
+    const message = reply(index);
+    const all = boundThinking({
+      ...params,
+      messages: [
+        ...params.messages,
+        { role: "assistant", content: message.content },
+      ],
+    });
+    for (const [position, { id, prefix }] of all.entries()) {
+      if (position >= sent.length) {
+        made.set(id, { prefix, previous: all[position - 1]?.id ?? null });
+      }
+    }
+    return message;
+  };
+}
+
+/** The messages of a request without their thinking blocks. */
+function messagesWithoutThinking(
+  params: Anthropic.MessageCreateParamsNonStreaming | undefined,
+) {
+  return params?.messages.map(({ role, content }) => ({
+    role,
+    content:
+      typeof content === "string"
+        ? content
+        : content.filter((block) => thinkingIdOf(block) === null),
+  }));
+}
+
+test("a request that offers other tools than the last one goes without the thinking of the earlier answers, which Claude binds to the tools and the system prompt, and with every other block; thinking that is still valid stays", async () => {
+  // Four answers that call a tool, each with a thinking block and a
+  // redacted one, and then the final answer to the last request, which
+  // allows no tool.
+  const reply = (index: number) =>
+    index === 4
+      ? FINAL
+      : answer(
+          [
+            { type: "thinking", thinking: "", signature: `t${index}` },
+            text("Let me look."),
+            { type: "redacted_thinking", data: `r${index}` },
+            toolUse(`toolu_${index}`, "read_file", { path: "src/main.ts" }),
+          ] as Block[],
+          "tool_use",
+        );
+  const runWith = async (deny: HarnessOptions["deny"], name: string) => {
+    const h = harness({
+      limits: { maxRequests: 5 },
+      ...(deny === undefined ? {} : { deny }),
+      reply: bindingProvider(reply),
+    });
+    await expect(h.start(), name).resolves.toEqual({ outcome: "completed" });
+    expect(h.requests, name).toHaveLength(5);
+    return h;
+  };
+  const thinkingOf = (h: Harness) =>
+    h.requests.map((params) => boundThinking(params).map(({ id }) => id));
+
+  const unchanged = await runWith(undefined, "no change");
+  expect(thinkingOf(unchanged)).toEqual([
+    [],
+    ["t0", "r0"],
+    ["t0", "r0", "t1", "r1"],
+    ["t0", "r0", "t1", "r1", "t2", "r2"],
+    ["t0", "r0", "t1", "r1", "t2", "r2", "t3", "r3"],
+  ]);
+
+  for (const [name, capability, denied, thinkingIds] of [
+    [
+      "a grant that ends before the second request",
+      "repo.write",
+      [2, 3, 4, 5],
+      [
+        [],
+        [],
+        ["t1", "r1"],
+        ["t1", "r1", "t2", "r2"],
+        ["t1", "r1", "t2", "r2", "t3", "r3"],
+      ],
+    ],
+    [
+      "a grant that is given before the third request",
+      "git.push",
+      [1, 2],
+      [[], ["t0", "r0"], [], ["t2", "r2"], ["t2", "r2", "t3", "r3"]],
+    ],
+    [
+      "a grant that ends and is given again",
+      "git.commit",
+      [3],
+      [[], ["t0", "r0"], [], [], ["t3", "r3"]],
+    ],
+    [
+      "a grant that ends before the last request",
+      "git.push",
+      [5],
+      [
+        [],
+        ["t0", "r0"],
+        ["t0", "r0", "t1", "r1"],
+        ["t0", "r0", "t1", "r1", "t2", "r2"],
+        [],
+      ],
+    ],
+  ] as const) {
+    // The capability is asked once per request, for what to offer.
+    const h = await runWith(
+      (request, count) =>
+        request.capability === capability &&
+        (denied as readonly number[]).includes(count)
+          ? "no_grant"
+          : null,
+      name,
+    );
+    expect(thinkingOf(h), name).toEqual(thinkingIds);
+    for (const [index, params] of h.requests.entries()) {
+      expect(messagesWithoutThinking(params), name).toEqual(
+        messagesWithoutThinking(unchanged.requests[index]),
+      );
+    }
+  }
+});
+
+test("the estimate of a request that offers other tools than the last one does not count the thinking that was left out of it", async () => {
+  const reply = (index: number) =>
+    index > 0
+      ? FINAL
+      : answer(
+          [
+            {
+              type: "thinking",
+              thinking: "",
+              signature: "s".repeat(30_000),
+            } as Block,
+            toolUse("toolu_1", "read_file", { path: "src/main.ts" }),
+          ],
+          "tool_use",
+          { input_tokens: 0, output_tokens: 0 },
+        );
+  // The run has room for the second request only without the signature,
+  // which is 10,000 estimated tokens alone.
+  const limits = { maxOutputTokens: 100, maxRunTokens: 10_000 };
+  const h = harness({
+    limits,
+    deny: (request, count) =>
+      request.capability === "repo.write" && count > 1 ? "no_grant" : null,
+    reply: bindingProvider(reply),
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests).toHaveLength(2);
+  // An ordinary request, which still allows tools, and not the last one.
+  expect(h.requests[1]).not.toHaveProperty("tool_choice");
+  expect(JSON.stringify(h.requests[1])).toContain("export {}");
+});
+
 test("the system prompt of a request says what the run may do, names the tools of that request, and holds the rule of each tool that it names", async () => {
   const granted = harness();
   await expect(granted.start()).resolves.toEqual({ outcome: "completed" });
@@ -979,6 +1216,24 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
     h.records.map((record) => (record as { result?: unknown }).result),
   ).toEqual(["ok", "not_found", "invalid_input", "path_refused"]);
   expect(firstMessageTexts(h.requests[1])).toHaveLength(2);
+  // Each tool call's check got the ID that the dispatcher made for the
+  // call, beside the request, and the call's record holds the same one.
+  // The executor's own checks, of provider.use and its recheck of
+  // repo.read before a request, got none (#36).
+  const callIds = h.records.map(
+    (record) => (record as { callId?: unknown }).callId,
+  );
+  for (const callId of callIds) {
+    expect(callId).toMatch(TOOL_CALL_ID_PATTERN);
+  }
+  expect(new Set(callIds).size).toBe(4);
+  expect(h.checkIds).toEqual([
+    { capability: "repo.read", callId: undefined },
+    { capability: "provider.use", callId: undefined },
+    ...callIds.map((callId) => ({ capability: "repo.read", callId })),
+    { capability: "repo.read", callId: undefined },
+    { capability: "provider.use", callId: undefined },
+  ]);
 });
 
 test("a tool call that the enforcement point denies runs nothing and is answered as denied", async () => {

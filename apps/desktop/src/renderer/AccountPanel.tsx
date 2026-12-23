@@ -64,7 +64,10 @@ const RENEWAL_PROMPT_ID = "sign-in-renewal";
  * runs and the panel offers one or the device is signed in, a fixed note
  * recommends two-factor authentication on GitHub (D6 on #95). The main process runs the sign-in and the
  * device session; the panel never sees a sign-in code, a key, or a token.
- * The account's devices are listed beside it (`DevicesSection.tsx`).
+ * The account's devices are listed beside it (`DevicesSection.tsx`). While
+ * an action runs, the buttons stay focusable and do nothing
+ * (`aria-disabled`), like the device actions there, so that a native dialog
+ * gives the focus back to the button that opened it.
  */
 export function AccountPanel({
   account,
@@ -279,7 +282,8 @@ function DeviceKeyNotice({
 
 /**
  * The passphrase of a device key (Linux). The field is cleared after every
- * attempt; the passphrase leaves the renderer only to the main process.
+ * attempt; the passphrase leaves the renderer only to the main process. It
+ * is read-only while an action runs, so that it keeps the focus.
  */
 function UnlockForm({
   busy,
@@ -289,6 +293,7 @@ function UnlockForm({
   readonly onUnlock: (passphrase: string) => void;
 }) {
   const [passphrase, setPassphrase] = useState("");
+  const field = useRef<HTMLInputElement>(null);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (passphrase === "" || busy) {
@@ -296,6 +301,8 @@ function UnlockForm({
     }
     onUnlock(passphrase);
     setPassphrase("");
+    // The empty field disables "Unlock", which may have the focus.
+    field.current?.focus();
   };
   return (
     <form
@@ -311,20 +318,22 @@ function UnlockForm({
         Passphrase
       </label>
       <input
+        ref={field}
         id="account-passphrase"
         className="account-input"
         type="password"
         autoComplete="off"
         spellCheck={false}
+        readOnly={busy}
         value={passphrase}
-        disabled={busy}
         onChange={(event) => setPassphrase(event.currentTarget.value)}
       />
       <div className="account-actions">
         <button
           type="submit"
           className="panel-action"
-          disabled={busy || passphrase === ""}
+          disabled={passphrase === ""}
+          aria-disabled={busy ? "true" : undefined}
         >
           Unlock
         </button>
@@ -360,7 +369,7 @@ function SignInActions(
     ? apiOriginProblem(status.apiOrigin)
     : undefined;
   // The sign-in is idle here, so this checks the key and the server address.
-  const signInDisabled = busy || !canStartSignIn(status);
+  const signInDisabled = !canStartSignIn(status);
   const signInDescription =
     originProblem === undefined ? undefined : "sign-in-unavailable";
   // D4 on #95: a renewal can start at any time while the device is signed
@@ -380,11 +389,11 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
+            aria-disabled={busy ? "true" : undefined}
             aria-describedby={
               renewalPrompt === undefined ? undefined : RENEWAL_PROMPT_ID
             }
-            onClick={props.onStartSignIn}
+            onClick={busy ? undefined : props.onStartSignIn}
           >
             {RENEW_SIGN_IN_LABEL}
           </button>
@@ -395,8 +404,9 @@ function SignInActions(
               type="button"
               className="panel-action"
               disabled={signInDisabled}
+              aria-disabled={busy ? "true" : undefined}
               aria-describedby={signInDescription}
-              onClick={props.onStartSignIn}
+              onClick={busy ? undefined : props.onStartSignIn}
             >
               Sign in with GitHub
             </button>
@@ -404,8 +414,9 @@ function SignInActions(
               type="button"
               className="panel-action"
               disabled={signInDisabled}
+              aria-disabled={busy ? "true" : undefined}
               aria-describedby={signInDescription}
-              onClick={props.onUseAnotherBrowser}
+              onClick={busy ? undefined : props.onUseAnotherBrowser}
             >
               Use another browser
             </button>
@@ -415,8 +426,8 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
-            onClick={props.onSignOut}
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onSignOut}
           >
             Sign out
           </button>
@@ -425,8 +436,8 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
-            onClick={props.onRemoveDevice}
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onRemoveDevice}
           >
             Remove this device
           </button>
@@ -435,8 +446,8 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
-            onClick={props.onForget}
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onForget}
           >
             This is not me
           </button>
@@ -477,8 +488,9 @@ function SignInProgress({
         <button
           type="button"
           className="panel-action"
-          disabled={busy || !anotherBrowserReady}
-          onClick={onUseAnotherBrowser}
+          disabled={!anotherBrowserReady}
+          aria-disabled={busy ? "true" : undefined}
+          onClick={busy ? undefined : onUseAnotherBrowser}
         >
           Use another browser
         </button>
@@ -486,8 +498,8 @@ function SignInProgress({
       <button
         type="button"
         className="panel-action"
-        disabled={busy}
-        onClick={onCancel}
+        aria-disabled={busy ? "true" : undefined}
+        onClick={busy ? undefined : onCancel}
       >
         Cancel
       </button>

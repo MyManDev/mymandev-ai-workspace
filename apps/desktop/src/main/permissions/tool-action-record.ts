@@ -15,11 +15,12 @@
 // added under format version 1, and the lines of the kinds before it did not
 // change. Its field `subjectEscaped` (Project Manager decision of
 // 2026-12-23 on #36 and #37) is a new field of an existing kind, which
-// raised the version to 2. Its field `callId` (Project Manager decision of
-// 2026-12-23 on #36), the ID of the call that the `tool_call_allowed` line
-// of the same call holds as well (`tool-call-record.ts`), joined version 2
-// before any release had written a line of version 2, so the version stayed
-// 2.
+// raised the version to 2. Its field `callId` (Project Manager decisions of
+// 2026-12-23 on #36), the ID of the call, which the `tool_call_allowed` line
+// of the same call holds as well (`tool-call-record.ts`), and so does the
+// `shell_start_allowed` line that the enforcement point writes for an
+// allowed `run_command` (`enforcement.ts`), joined version 2 before any
+// release had written a line of version 2, so the version stayed 2.
 import type {
   AgentId,
   Capability,
@@ -136,10 +137,12 @@ export interface ToolActionRecord {
   /**
    * The ID of the call that takes the action (`TOOL_CALL_ID_PATTERN` of
    * `tool-call-record.ts`), made by the dispatcher once for the call before
-   * this record. The `tool_call_allowed` record of the same call, written
-   * once the call has its answer, holds the same ID, so a reader matches
-   * an action to its call by it, also for two calls of one tool in one run
-   * at once, which the run and the tool cannot tell apart.
+   * the check, and so before this record. The `tool_call_allowed` record of
+   * the same call, written once the call has its answer, holds the same ID,
+   * and so does the `shell_start_allowed` record that the enforcement point
+   * writes at the check of an allowed `run_command`, so a reader matches an
+   * action and a shell start to their call by it, also for two calls of one
+   * tool in one run at once, which the run and the tool cannot tell apart.
    */
   readonly callId: string;
   /** The tool's name (`TOOL_NAME_PATTERN`). */

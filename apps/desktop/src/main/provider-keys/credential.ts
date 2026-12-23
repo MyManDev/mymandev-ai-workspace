@@ -25,6 +25,10 @@
 // withholds the key. A key file that outlived its connection, such as one
 // whose deletion failed after a confirmed removal, or the key of a
 // connection of another kind is never read for a run.
+//
+// A list that was not read yet says nothing about a connection: the loader
+// waits for it, for a bounded time (`listKnown`), instead of answering
+// `not_listed`, because a run fails for good with that answer.
 import { isProviderKeyError } from "./errors.ts";
 import { checkConnectionId } from "./key-file.ts";
 import {
@@ -53,6 +57,10 @@ import type { ProviderKeyStore } from "./store.ts";
  * - `unreadable`: the key could not be read now, which may pass later: the
  *   system could not decrypt it, the folder or the file could not be read,
  *   or a newer version of the application wrote it.
+ * - `credential_unavailable`: the provider connection service holds no list
+ *   of this device's connections yet, also after the wait for it, so
+ *   whether the connection is listed is not known; nothing is read. The
+ *   executors use this code for every credential that could not be loaded.
  */
 export const CLAUDE_CREDENTIAL_FAILURES = Object.freeze([
   "invalid_connection",
@@ -62,6 +70,7 @@ export const CLAUDE_CREDENTIAL_FAILURES = Object.freeze([
   "credential_missing",
   "model_missing",
   "unreadable",
+  "credential_unavailable",
 ] as const);
 export type ClaudeCredentialFailure =
   (typeof CLAUDE_CREDENTIAL_FAILURES)[number];
@@ -98,6 +107,7 @@ export const CODEX_CREDENTIAL_FAILURES = Object.freeze([
   "credential_missing",
   "model_missing",
   "unreadable",
+  "credential_unavailable",
 ] as const);
 export type CodexCredentialFailure = (typeof CODEX_CREDENTIAL_FAILURES)[number];
 
@@ -135,6 +145,14 @@ export interface ProviderCredentialLoaderOptions {
    * throw, which counts as a connection that is not listed.
    */
   readonly connectionKind: (providerConnectionId: string) => string | null;
+  /**
+   * Waits until the provider connection service holds a list of this
+   * device's connections, and answers whether it does; in production
+   * `listKnown` of that service, which bounds the wait. A rejection counts
+   * as a list that is not known. Without it, as in tests of the loader
+   * alone, `connectionKind` is asked at once.
+   */
+  readonly listKnown?: () => Promise<boolean>;
 }
 
 export type ClaudeCredentialLoaderOptions = ProviderCredentialLoaderOptions;
@@ -174,12 +192,13 @@ function isConnectionId(providerConnectionId: string): boolean {
 }
 
 /**
- * The loader of the connections of `kind`: checks the connection ID, the
- * signed-in device, and that the connection is a listed connection of
- * `kind`, then reads the connection's key file for that device, checks the
- * connection's kind again once the read answered, and returns the key and
- * the model, or a fixed reason. A connection of another kind is
- * `notKind`; a stored model that `isModel` refuses is `model_missing`.
+ * The loader of the connections of `kind`: checks the connection ID and the
+ * signed-in device, waits for a list of the connections that is not read
+ * yet, checks that the connection is a listed connection of `kind`, then
+ * reads the connection's key file for that device, checks the connection's
+ * kind again once the read answered, and returns the key and the model, or
+ * a fixed reason. A connection of another kind is `notKind`; a stored model
+ * that `isModel` refuses is `model_missing`.
  */
 function createKindCredentialLoader<
   Model extends string,
@@ -198,6 +217,24 @@ function createKindCredentialLoader<
   const { keys } = options;
   const failed = (reason: SharedCredentialFailure | NotKind) =>
     Object.freeze({ ok: false as const, reason });
+
+  /** The device signed in now, or null. */
+  function signedInNow(): string | null {
+    try {
+      return options.deviceId();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether a list of the connections is held, after the wait for it. */
+  async function listKnown(): Promise<boolean> {
+    try {
+      return options.listKnown === undefined || (await options.listKnown());
+    } catch {
+      return false;
+    }
+  }
 
   /** Why the connection is not a listed connection of `kind` now, or null. */
   function kindRefusal(
@@ -219,14 +256,15 @@ function createKindCredentialLoader<
     if (!isConnectionId(providerConnectionId)) {
       return failed("invalid_connection");
     }
-    let deviceId: string | null;
-    try {
-      deviceId = options.deviceId();
-    } catch {
-      deviceId = null;
-    }
+    const deviceId = signedInNow();
     if (deviceId === null) {
       return failed("not_signed_in");
+    }
+    if (!(await listKnown())) {
+      // A sign-out or another device ends the wait as well.
+      return failed(
+        signedInNow() === deviceId ? "credential_unavailable" : "not_signed_in",
+      );
     }
     const before = kindRefusal(providerConnectionId);
     if (before !== null) {

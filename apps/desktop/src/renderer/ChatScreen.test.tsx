@@ -11,7 +11,9 @@ import type {
   ProjectRepositoriesView,
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
+import type { ChatBridge } from "../shared/desktop-bridge.ts";
 import {
+  ChatScreen,
   ChatScreenContent,
   type ChatRunProps,
   type ChatScreenActions,
@@ -27,6 +29,7 @@ import {
 import {
   CHAT_MESSAGES,
   CHAT_PROBLEM_MESSAGES,
+  createChatDrafts,
   EMPTY_COMPOSER,
   formatChatTime,
   LOAD_OLDER_MESSAGES,
@@ -467,6 +470,37 @@ test("the form's submit sends instead of reloading the page, and a disabled comp
     keyEvent("Enter"),
   );
   expect(calls).toEqual(["send"]);
+});
+
+test("a chat screen that opens shows the text and the sentence kept for its project, and no other project's", () => {
+  const drafts = createChatDrafts();
+  drafts.setComposer(PROJECT, {
+    text: "A text for this project",
+    sending: false,
+    notice: SEND_REFUSAL_MESSAGES.too_many_pending,
+  });
+  const notCalled = () => Promise.reject(new Error("not called"));
+  const chat: ChatBridge = {
+    getState: notCalled,
+    subscribeState: () => () => undefined,
+    send: notCalled,
+    retry: notCalled,
+    discard: notCalled,
+    loadOlder: notCalled,
+  };
+  const screen = (projectId: string) =>
+    renderToString(
+      <ChatScreen chat={chat} projectId={projectId} drafts={drafts} />,
+    );
+
+  const html = screen(PROJECT);
+  expect(html).toContain(">A text for this project</textarea>");
+  expect(html).toContain(
+    `<p class="composer-status" id="composer-status" role="status">${SEND_REFUSAL_MESSAGES.too_many_pending}</p>`,
+  );
+  const other = screen(OTHER_PROJECT);
+  expect(other).toContain("></textarea>");
+  expect(other).not.toContain(SEND_REFUSAL_MESSAGES.too_many_pending);
 });
 
 test("the composer shows its text, is read-only while a send waits, and shows a refusal as a fixed text", () => {

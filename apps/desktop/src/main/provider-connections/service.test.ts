@@ -27,9 +27,18 @@ import {
   createAnthropicClientFactory,
 } from "../agents/claude-client.ts";
 import {
+  type ClaudeExecutorOptions,
+  createClaudeExecutor,
+} from "../agents/claude-executor.ts";
+import {
   type CodexFetch,
   createOpenAIClientFactory,
 } from "../agents/codex-client.ts";
+import {
+  type CodexExecutorOptions,
+  createCodexExecutor,
+} from "../agents/codex-executor.ts";
+import type { RunExecution } from "../agents/run-executor.ts";
 import {
   WORKSPACE_ACTION_FAILURES,
   type WorkspaceActionFailure,
@@ -47,6 +56,7 @@ import { registerProviderConnectionIpc } from "../provider-connection-ipc.ts";
 import {
   createClaudeCredentialLoader,
   createCodexCredentialLoader,
+  type ProviderCredentialLoaderOptions,
 } from "../provider-keys/credential.ts";
 import {
   ProviderKeyError,
@@ -59,6 +69,7 @@ import type {
   ProviderModel,
 } from "../provider-keys/models.ts";
 import type { ProviderKeyCheck } from "../provider-keys/store.ts";
+import { API_REQUEST_TIMEOUT_MS } from "../session/api-call.ts";
 import {
   RATE_LIMITED_RETRY_MS,
   WORKSPACE_RETRY_BASE_MS,
@@ -82,6 +93,7 @@ import {
 } from "./key-check.ts";
 import {
   createProviderConnectionService,
+  PROVIDER_LIST_WAIT_MS,
   type ProviderConnectionAccount,
   type ProviderConnectionConnection,
   type ProviderConnectionKeys,
@@ -1860,6 +1872,287 @@ test("a removal that the server confirms while the Claude credential loader read
   const result = await pending;
   expect(result).toEqual({ ok: false, reason: "not_listed" });
   expect(JSON.stringify(result)).not.toContain(SENTINEL_KEY);
+});
+
+// ---- A credential that is asked for before the first list (#30, #31) -----
+
+/**
+ * The credential loaders of a run over the harness's service and `keys`, as
+ * the entry point builds them, with the IDs of the key files they read.
+ */
+function runLoaders(
+  harness: Harness,
+  keys: FakeKeys,
+  deviceId: () => string | null = () => DEVICE_ID,
+) {
+  const reads: string[] = [];
+  const options: ProviderCredentialLoaderOptions = {
+    keys: {
+      read: (binding) => {
+        reads.push(binding.providerConnectionId);
+        const file = keys.files.get(binding.providerConnectionId);
+        return file === undefined || file.deviceId !== binding.deviceId
+          ? Promise.reject(new ProviderKeyError("missing"))
+          : Promise.resolve({ key: file.key, model: file.model ?? null });
+      },
+    },
+    deviceId,
+    connectionKind: (id) => harness.service.connectionKind(id),
+    listKnown: () => harness.service.listKnown(),
+  };
+  return {
+    reads,
+    claude: createClaudeCredentialLoader(options),
+    codex: createCodexCredentialLoader(options),
+  };
+}
+
+/** The keys of a Claude and of a Codex connection, each with its model. */
+function bothKeys(): FakeKeys {
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  keys.files.set(CONNECTION_2, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  return keys;
+}
+
+/** What `promise` gave, or `waiting` while it has not answered. */
+async function answerOf(promise: Promise<unknown>): Promise<unknown> {
+  await settle();
+  return Promise.race([promise, Promise.resolve("waiting")]);
+}
+
+/** Fires the one open timer of `delayMs`. */
+function fireTimer(harness: Harness, delayMs: number): void {
+  const due = harness.openTimers().filter((timer) => timer.delayMs === delayMs);
+  expect(due).toHaveLength(1);
+  for (const timer of due) {
+    timer.cancelled = true;
+    timer.callback();
+  }
+}
+
+test("a credential asked for before the first list was read waits for that list: a listed connection's key is read then, and one that the list does not hold is not_listed", async () => {
+  const keys = bothKeys();
+  const harness = new Harness(accountStatus(), "connected", keys);
+  const loaders = runLoaders(harness, keys);
+  const UNLISTED = "0192f0a0-7b3c-7d4e-8f50-000000000103";
+  // The first read is refused, and the next one waits for a minute.
+  await harness.answer(failure("rate_limited"));
+  const claude = loaders.claude(CONNECTION_1);
+  const codex = loaders.codex(CONNECTION_2);
+  const otherKind = loaders.claude(CONNECTION_2);
+  const unlisted = loaders.claude(UNLISTED);
+  for (const pending of [claude, codex, otherKind, unlisted]) {
+    expect(await answerOf(pending)).toBe("waiting");
+  }
+  expect(loaders.reads).toEqual([]);
+
+  fireTimer(harness, RATE_LIMITED_RETRY_MS);
+  await harness.ready(TWO);
+  expect(await claude).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: MODEL,
+  });
+  expect(await codex).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  expect(await otherKind).toEqual({ ok: false, reason: "not_claude" });
+  expect(await unlisted).toEqual({ ok: false, reason: "not_listed" });
+  expect(loaders.reads.sort()).toEqual([CONNECTION_1, CONNECTION_2]);
+  // Nothing of the waits is left.
+  expect(harness.openTimers()).toEqual([]);
+
+  // From now on the list is known: a failed read later changes nothing.
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  await harness.answer(failure("rate_limited"));
+  expect(await answerOf(loaders.claude(CONNECTION_1))).toMatchObject({
+    ok: true,
+  });
+  expect(await answerOf(loaders.claude(UNLISTED))).toEqual({
+    ok: false,
+    reason: "not_listed",
+  });
+});
+
+test("a wait for the first list covers the pause after rate_limited and one request, and then ends as credential_unavailable, with no key read", async () => {
+  const keys = bothKeys();
+  const harness = new Harness(accountStatus(), "connected", keys);
+  const loaders = runLoaders(harness, keys);
+  await harness.answer(failure("rate_limited"));
+  const claude = loaders.claude(CONNECTION_1);
+  const codex = loaders.codex(CONNECTION_2);
+  expect(await answerOf(claude)).toBe("waiting");
+  expect(PROVIDER_LIST_WAIT_MS).toBeGreaterThanOrEqual(
+    RATE_LIMITED_RETRY_MS + API_REQUEST_TIMEOUT_MS,
+  );
+  for (const timer of harness
+    .openTimers()
+    .filter((item) => item.delayMs === PROVIDER_LIST_WAIT_MS)) {
+    timer.cancelled = true;
+    timer.callback();
+  }
+  const unavailable = { ok: false, reason: "credential_unavailable" };
+  expect(await answerOf(claude)).toEqual(unavailable);
+  expect(await answerOf(codex)).toEqual(unavailable);
+  expect(loaders.reads).toEqual([]);
+  // The service's own retry goes on.
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([
+    RATE_LIMITED_RETRY_MS,
+  ]);
+});
+
+test("a wait for the first list ends at once when the device signs out, when another device signs in, and when the service closes, with no key read, and none begins while signed out or after the close", async () => {
+  /** The case, what ends the wait, its reason, and what the next one gets. */
+  const ends: [
+    string,
+    (harness: Harness) => string | null,
+    string,
+    false | "waiting",
+  ][] = [
+    [
+      "signed out",
+      (harness) => {
+        harness.setAccount(SIGNED_OUT);
+        return null;
+      },
+      "not_signed_in",
+      false,
+    ],
+    [
+      "another device",
+      (harness) => {
+        harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+        return OTHER_DEVICE_ID;
+      },
+      "not_signed_in",
+      "waiting",
+    ],
+    [
+      "closed",
+      (harness) => {
+        harness.service.close();
+        return DEVICE_ID;
+      },
+      "credential_unavailable",
+      false,
+    ],
+  ];
+  for (const [name, end, reason, next] of ends) {
+    const keys = bothKeys();
+    const harness = new Harness(accountStatus(), "connected", keys);
+    let device: string | null = DEVICE_ID;
+    const loaders = runLoaders(harness, keys, () => device);
+    const pending = loaders.claude(CONNECTION_1);
+    expect(await answerOf(pending), name).toBe("waiting");
+    device = end(harness);
+    expect(await answerOf(pending), name).toEqual({ ok: false, reason });
+    expect(harness.openTimers(), name).toEqual([]);
+    expect(loaders.reads, name).toEqual([]);
+
+    expect(await answerOf(harness.service.listKnown()), name).toBe(next);
+    expect(harness.openTimers(), name).toHaveLength(next === false ? 0 : 1);
+  }
+});
+
+test("a run of either executor that starts before the first list goes on once the list is read, and an abort during the wait ends it at once", async () => {
+  /** A run of the real executor of `kind`, whose client only takes the key. */
+  function startRun(
+    kind: "claude" | "codex",
+    loaders: ReturnType<typeof runLoaders>,
+    signal: AbortSignal,
+  ) {
+    const taken: string[] = [];
+    const options = {
+      context: {
+        build: async () => ({
+          ok: true,
+          context: {
+            message: { body: "Why does the build fail?" },
+            repository: { included: false, reason: "no_repository" },
+          },
+        }),
+      },
+      dispatcher: {},
+      client: (apiKey: string) => {
+        taken.push(apiKey);
+        throw new Error("This test sends no request.");
+      },
+      postAnswer: async () => ({ ok: true }),
+    };
+    const executor =
+      kind === "claude"
+        ? createClaudeExecutor({
+            ...options,
+            credentials: loaders.claude,
+          } as unknown as ClaudeExecutorOptions)
+        : createCodexExecutor({
+            ...options,
+            credentials: loaders.codex,
+          } as unknown as CodexExecutorOptions);
+    const outcome = executor.start({
+      run: {
+        providerConnectionId: kind === "claude" ? CONNECTION_1 : CONNECTION_2,
+      },
+      providerKind: kind,
+      signal,
+    } as unknown as RunExecution);
+    return { outcome, taken };
+  }
+
+  for (const kind of ["claude", "codex"] as const) {
+    const keys = bothKeys();
+    const harness = new Harness(accountStatus(), "connected", keys);
+    const loaders = runLoaders(harness, keys);
+    await harness.answer(failure("rate_limited"));
+    const controller = new AbortController();
+    const stopped = startRun(kind, loaders, controller.signal);
+    const run = startRun(kind, loaders, new AbortController().signal);
+    expect(await answerOf(stopped.outcome), kind).toBe("waiting");
+    expect(await answerOf(run.outcome), kind).toBe("waiting");
+
+    controller.abort();
+    expect(await answerOf(stopped.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "aborted",
+    });
+
+    fireTimer(harness, RATE_LIMITED_RETRY_MS);
+    await harness.ready(TWO);
+    // The run got as far as the client of its provider, with the key.
+    expect(await answerOf(run.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "provider_failed",
+    });
+    expect(run.taken, kind).toEqual([SENTINEL_KEY]);
+    expect(stopped.taken, kind).toEqual([]);
+
+    // A list that never came is not a connection that is not this device's.
+    const late = new Harness(accountStatus(), "connected", keys);
+    const lateRun = startRun(
+      kind,
+      runLoaders(late, keys),
+      new AbortController().signal,
+    );
+    await settle();
+    fireTimer(late, PROVIDER_LIST_WAIT_MS);
+    expect(await answerOf(lateRun.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "credential_unavailable",
+    });
+    expect(lateRun.taken, kind).toEqual([]);
+  }
 });
 
 // ---- The model of a connection, of its own kind (#30, #31) ---------------
