@@ -344,12 +344,17 @@ export interface AccountService {
    * device that the connection authenticated as (#26): `device_revoked`
    * deletes the key and stops local execution, and `sign_in_required` and
    * `auth_failed` keep the key until a sign-in. A refusal for a device that
-   * the installation no longer holds is ignored. Never rejects.
+   * the installation no longer holds is ignored, and so is a
+   * `sign_in_required` or an `auth_failed` about a key that a sign-in
+   * replaced. Answers `still_signed_in` only when the session says that the
+   * refusal is over, for such a key or because something ended it meanwhile,
+   * and the device is signed in, so that the connection may start again.
+   * Never rejects.
    */
   readonly deviceRefused: (
     code: DeviceRefusalCode,
     deviceId: DeviceId,
-  ) => Promise<void>;
+  ) => Promise<"still_signed_in" | undefined>;
   /**
    * Sends one read of the allowlist in `api-reads.ts` with the device
    * session, for the main process only (#27, #28); never for the renderer.
@@ -2131,13 +2136,17 @@ export function createAccountService(
   async function deviceRefused(
     code: DeviceRefusalCode,
     deviceId: DeviceId,
-  ): Promise<void> {
+  ): Promise<"still_signed_in" | undefined> {
     const held = session;
     if (held === null) {
-      return;
+      return undefined;
     }
     try {
-      sessionChanged(await held.deviceRefused(code, deviceId));
+      const { state, refusal } = await held.deviceRefused(code, deviceId);
+      sessionChanged(state);
+      return refusal !== "stands" && state.kind === "signed_in"
+        ? "still_signed_in"
+        : undefined;
     } catch {
       report("The device session could not apply the connection's refusal.");
       // ADR 0014: a revoked device stops local execution, also when the
@@ -2145,6 +2154,7 @@ export function createAccountService(
       if (code === "device_revoked" && device !== "revoked") {
         stopLocalExecution();
       }
+      return undefined;
     }
   }
 

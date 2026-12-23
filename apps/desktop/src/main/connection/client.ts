@@ -11,15 +11,16 @@
 // other code of the main process. It keeps the account and device of that
 // `auth.ok` for the socket's lifetime, and sends events only through
 // `sendAs`, which builds each event from the identity that the server binds
-// it to. It acts on each close reason as ADR 0014's table says, and backs off
-// between attempts. After `auth.ok` it closes the socket and connects again
-// when no message of any kind arrived for `CONNECTION_LIVENESS_BOUND_MS`
-// (#316); the server's `connection.heartbeat` keeps a live connection busy,
-// and the client passes it on to no one. After `auth.ok` it also drops a
-// well-formed server frame (#334) or event (#339) of a type that it does not
-// know, logs its type, and stays connected, so that a new server frame or
-// event type is additive; every other message that does not decode closes
-// the socket.
+// it to. It acts on each close reason as ADR 0014's table says, but connects
+// again after an `auth_failed` or a `sign_in_required` that was about a key
+// that the device replaced, and backs off between attempts. After `auth.ok`
+// it closes the socket and connects again when no message of any kind arrived
+// for `CONNECTION_LIVENESS_BOUND_MS` (#316); the server's
+// `connection.heartbeat` keeps a live connection busy, and the client passes
+// it on to no one. After `auth.ok` it also drops a well-formed server frame
+// (#334) or event (#339) of a type that it does not know, logs its type, and
+// stays connected, so that a new server frame or event type is additive;
+// every other message that does not decode closes the socket.
 //
 // The renderer gets the status only: fixed codes and a time. No frame,
 // nonce, signature, key, or user ID is logged or reaches the renderer. The
@@ -680,6 +681,21 @@ export function createConnectionClient(
     pump();
   }
 
+  /**
+   * The server holds a newer key of this device: reconnects with it, at
+   * once one time, and with a wait when it repeats before the connection
+   * was stable.
+   */
+  function reconnectWithNewKey(): void {
+    if (!keyReplacedReconnectUsed) {
+      keyReplacedReconnectUsed = true;
+      stopRetry();
+      pump();
+      return;
+    }
+    backOff("key_replaced");
+  }
+
   // ---- Socket events ------------------------------------------------------
 
   function opened(record: Live): void {
@@ -946,28 +962,39 @@ export function createConnectionClient(
     stopStable();
     log(`The connection to the API closed with code ${String(code)}.`);
     const deviceId = record.deviceId;
-    const refuse = (
+    const refuse = async (
       refusal: "auth_failed" | "device_revoked" | "sign_in_required",
-    ): void => {
-      if (deviceId !== null) {
-        // The session applies it for the device that the connection
-        // authenticated as; `device_revoked` deletes the key and stops
-        // local execution.
-        void account.deviceRefused(refusal, deviceId);
+    ): Promise<void> => {
+      if (deviceId === null) {
+        return;
+      }
+      // The session applies it for the device that the connection
+      // authenticated as; `device_revoked` deletes the key and stops
+      // local execution.
+      const answer = await account.deviceRefused(refusal, deviceId);
+      if (
+        answer === "still_signed_in" &&
+        refusal !== "device_revoked" &&
+        latch === refusal
+      ) {
+        // The refusal is over: it was about a key that a sign-in replaced,
+        // or something ended it meanwhile.
+        latch = null;
+        reconnectWithNewKey();
       }
     };
     switch (code) {
       case WS_CLOSE_CODES.auth_failed:
         stopWith("auth_failed");
-        refuse("auth_failed");
+        void refuse("auth_failed");
         return;
       case WS_CLOSE_CODES.device_revoked:
         stopWith("device_revoked");
-        refuse("device_revoked");
+        void refuse("device_revoked");
         return;
       case WS_CLOSE_CODES.sign_in_required:
         stopWith("sign_in_required");
-        refuse("sign_in_required");
+        void refuse("sign_in_required");
         return;
       case WS_CLOSE_CODES.connection_replaced:
         stopWith("connection_replaced");
@@ -976,15 +1003,7 @@ export function createConnectionClient(
         stopWith("protocol_violation");
         return;
       case WS_CLOSE_CODES.key_replaced:
-        if (!keyReplacedReconnectUsed) {
-          // The server holds a newer key of this device: reconnect at once,
-          // one time, with it.
-          keyReplacedReconnectUsed = true;
-          stopRetry();
-          pump();
-          return;
-        }
-        backOff("key_replaced");
+        reconnectWithNewKey();
         return;
       case WS_CLOSE_CODES.auth_timeout:
         backOff("timeout");
@@ -1148,12 +1167,13 @@ export function createConnectionClient(
       // connection of the previous device, and their reconnect would now be
       // refused, so the status becomes the one of no device. A refusal of
       // the server (`auth_failed`, `device_revoked`, `sign_in_required`)
-      // stays: the session moves the device to the refused state right after
-      // it, which makes it ineligible, and only a GitHub sign-in ends it, as
-      // its sentence says. `update_required` stays as well: the server's
-      // protocol version does not change with a sign-out, nor with a new
-      // device. The stop is remembered with its device, so that the same
-      // device's return without a new sign-in brings it back (#217); a
+      // stays, unless it was about a key that the device replaced
+      // (`socketClosed`): the session moves the device to the refused state
+      // right after it, which makes it ineligible, and only a GitHub sign-in
+      // ends it, as its sentence says. `update_required` stays as well: the
+      // server's protocol version does not change with a sign-out, nor with
+      // a new device. The stop is remembered with its device, so that the
+      // same device's return without a new sign-in brings it back (#217); a
       // sign-in seen while it held still counts (`signInSeen`).
       if (previous !== null) {
         remembered = { reason: latch, deviceId: previous };

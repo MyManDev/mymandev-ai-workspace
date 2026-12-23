@@ -67,6 +67,7 @@ import { WORKSPACE_READS } from "./api-reads.ts";
 import type {
   AuthorizedRequest,
   DeviceList,
+  DeviceRefusalResult,
   DeviceSessionState,
   SessionAccount,
   SessionResult,
@@ -276,7 +277,7 @@ interface Harness {
   refuseDevice: (
     code: string,
     deviceId: DeviceId,
-  ) => Promise<DeviceSessionState>;
+  ) => Promise<DeviceRefusalResult>;
   createSession: () => AccountSession;
 }
 
@@ -332,7 +333,10 @@ function harness(
     signChallenge: async () => ({ ok: true, value: AUTH_RESPONSE }),
     request: async () => ({ ok: true, value: WORKSPACE_LIST }),
     requests: [] as AuthorizedRequest<unknown>[],
-    refuseDevice: async () => SESSION_SIGNED_IN,
+    refuseDevice: async () => ({
+      state: SESSION_SIGNED_IN,
+      refusal: "stands",
+    }),
   } as unknown as Omit<Harness, "service">;
   const sessionListeners = new Set<(state: DeviceSessionState) => void>();
   state.emit = (next) => {
@@ -4328,7 +4332,7 @@ test("a close reason of the connection reaches the session for the connection's 
         : { kind: "sign_in_required", account: SESSION_ACCOUNT };
     // The session publishes the state, then answers with it.
     h.emit(next);
-    return next;
+    return { state: next, refusal: "stands" };
   };
   const seen: string[] = [];
   const original = h.refuseDevice;
@@ -4353,11 +4357,52 @@ test("a close reason of the connection reaches the session for the connection's 
   expect(h.stopped).toBe(1);
 });
 
+test("the answer to a refusal is still_signed_in only when the session says that the refusal is over and the device is signed in", async () => {
+  const h = harness();
+  // Without a session, nothing is known about the device.
+  await expect(
+    h.service.deviceRefused("auth_failed", DEVICE_ID),
+  ).resolves.toBeUndefined();
+  await h.service.initialize();
+
+  for (const [refusal, answer] of [
+    ["key_replaced", "still_signed_in"],
+    ["ended", "still_signed_in"],
+    // For example the record could not be read, and the state is the old one.
+    ["stands", undefined],
+  ] as const) {
+    h.refuseDevice = async () => ({ state: SESSION_SIGNED_IN, refusal });
+    await expect(
+      h.service.deviceRefused("auth_failed", DEVICE_ID),
+      refusal,
+    ).resolves.toBe(answer);
+  }
+
+  h.refuseDevice = () => Promise.reject(new Error("broken"));
+  await expect(
+    h.service.deviceRefused("auth_failed", DEVICE_ID),
+  ).resolves.toBeUndefined();
+  for (const refusal of ["stands", "ended"] as const) {
+    h.refuseDevice = async () => ({
+      state: { kind: "auth_failed", account: SESSION_ACCOUNT },
+      refusal,
+    });
+    await expect(
+      h.service.deviceRefused("auth_failed", DEVICE_ID),
+      refusal,
+    ).resolves.toBeUndefined();
+    expect(h.service.status().device).toBe("auth_failed");
+  }
+});
+
 test("a refusal that the session ignores changes nothing, and one that fails still stops local execution after device_revoked", async () => {
   const h = harness();
   await h.service.initialize();
   // Another device: the session keeps its state.
-  h.refuseDevice = async () => SESSION_SIGNED_IN;
+  h.refuseDevice = async () => ({
+    state: SESSION_SIGNED_IN,
+    refusal: "stands",
+  });
   await h.service.deviceRefused("device_revoked", OTHER_DEVICE_ID);
   expect(h.service.status().device).toBe("signed_in");
   expect(h.stopped).toBe(0);

@@ -317,6 +317,22 @@ export interface DeviceSessionDependencies {
   readonly onError?: (message: string) => void;
 }
 
+/** The answer to a refusal that arrived another way; see `deviceRefused`. */
+export interface DeviceRefusalResult {
+  /** The state after it. */
+  readonly state: DeviceSessionState;
+  /**
+   * - `key_replaced`: ignored, because a sign-in replaced the key that it
+   *   was about.
+   * - `ended`: applied, but something ended it before this answer, for
+   *   example the end of a sign-in or a token.
+   * - `stands`: nothing shows that it is over. It applies, or it is ignored
+   *   although the device may be refused: for another device, and when the
+   *   device record could not be read.
+   */
+  readonly refusal: "key_replaced" | "ended" | "stands";
+}
+
 export interface DeviceSession {
   /** The current state. */
   readonly state: () => DeviceSessionState;
@@ -473,12 +489,17 @@ export interface DeviceSession {
    * Applies a refusal that arrived another way, for example the close
    * reason of the WebSocket (#26), for the device that the connection
    * authenticated as. A refusal for another device, for example a late close
-   * of a connection of the device that this one replaced, is ignored.
+   * of a connection of the device that this one replaced, is ignored. So is
+   * an `auth_failed` or a `sign_in_required` when the installation no longer
+   * holds the key that signed the last `auth.response`: a sign-in replaced
+   * it, and the next connection asks the API about the new key. The answer
+   * says whether the refusal is over, because the state alone does not: it
+   * may still be `signed_in` when the refusal could not be applied.
    */
   readonly deviceRefused: (
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ) => Promise<DeviceSessionState>;
+  ) => Promise<DeviceRefusalResult>;
 }
 
 /** The marker as it applies to the keys now; `publicKeys` is null for a corrupt marker, which names every key. */
@@ -678,6 +699,13 @@ export function createDeviceSession(
   let epoch = 0;
   /** Every use of the key runs after the one before it has settled. */
   let keyQueue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * The public key that signed the last `auth.response`. The connection
+   * client has one connection at a time and reports the refusal of that one
+   * only, so a refusal in `deviceRefused` is about this key.
+   */
+  let connectionKey: string | null = null;
 
   /** The API's last refusal of the key; cleared by a token, a sign-in, or `refresh`. */
   let refusal: "sign_in_required" | "auth_failed" | null = null;
@@ -2255,13 +2283,13 @@ export function createDeviceSession(
       return failure("replacement_pending");
     }
     try {
-      return succeeded(
-        webSocketAuthResponse(facts.keys.current, {
-          audience: origin,
-          deviceId: facts.record.deviceId,
-          challenge,
-        }),
-      );
+      const response = webSocketAuthResponse(facts.keys.current, {
+        audience: origin,
+        deviceId: facts.record.deviceId,
+        challenge,
+      });
+      connectionKey = facts.keys.current.publicKey;
+      return succeeded(response);
     } catch (error) {
       return isDeviceKeyError(error)
         ? keyStoreFailure(error)
@@ -2361,23 +2389,40 @@ export function createDeviceSession(
   async function deviceRefused(
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ): Promise<DeviceSessionState> {
+  ): Promise<DeviceRefusalResult> {
+    const signer = connectionKey;
     const facts = await readFacts();
     if (
       (facts.kind !== "ready" && facts.kind !== "key_not_loaded") ||
       facts.record.deviceId !== deviceId
     ) {
       // Not this installation's device: a late close of a connection of a
-      // device that it no longer holds.
-      return current;
+      // device that it no longer holds. Or the record could not be read.
+      return { state: current, refusal: "stands" };
+    }
+    const held = deps.keyStore.keys();
+    if (
+      code !== "device_revoked" &&
+      signer !== null &&
+      held !== null &&
+      held.current.publicKey !== signer &&
+      held.previous?.publicKey !== signer
+    ) {
+      // The refusal is about a key that a sign-in replaced after the
+      // connection signed with it. `tryKeys` ignores a refusal as soon as
+      // the key was replaced; here one of the previous key applies while the
+      // device still holds that key. A revocation names the device, not the
+      // key.
+      return { state: current, refusal: "key_replaced" };
     }
     forgetTokens();
     if (code === "device_revoked") {
       await deviceGone("revoked");
-    } else {
-      refusal = code;
+      return { state: await settle(), refusal: "stands" };
     }
-    return settle();
+    refusal = code;
+    const state = await settle();
+    return { state, refusal: refusal === null ? "ended" : "stands" };
   }
 
   return Object.freeze({
