@@ -110,6 +110,7 @@ interface HostProps {
   readonly children?: ReactNode;
   readonly onClick?: () => void;
   readonly disabled?: boolean;
+  readonly "aria-disabled"?: string;
 }
 
 /**
@@ -184,15 +185,10 @@ test("signed out, the panel offers to sign in with GitHub, in the default browse
   ]);
 });
 
-test("the sign-in buttons are disabled while busy, while the key is not ready, and without a server address", () => {
-  for (const html of [
-    render({ busy: true }),
-    render({ view: known({ deviceKey: "corrupt" }) }),
-  ]) {
-    expect(html).toContain(
-      '<button type="button" class="panel-action" disabled="">Sign in with GitHub</button><button type="button" class="panel-action" disabled="">Use another browser</button>',
-    );
-  }
+test("the sign-in buttons are disabled while the key is not ready and without a server address", () => {
+  expect(render({ view: known({ deviceKey: "corrupt" }) })).toContain(
+    '<button type="button" class="panel-action" disabled="">Sign in with GitHub</button><button type="button" class="panel-action" disabled="">Use another browser</button>',
+  );
   for (const [apiOrigin, code] of [
     ["unset", "api_origin_unset"],
     ["invalid", "api_origin_invalid"],
@@ -204,6 +200,46 @@ test("the sign-in buttons are disabled while busy, while the key is not ready, a
     expect(html).toContain(
       `<p class="placeholder-note" id="sign-in-unavailable">${SIGN_IN_OUTCOME_MESSAGES[code]}</p>`,
     );
+  }
+});
+
+test("while an action runs, every action button of the panel stays focusable and does nothing, so that the focus stays on the pressed one through a native dialog, a cancel, and a refusal", () => {
+  for (const [view, labels] of [
+    [known({}), ["Sign in with GitHub", "Use another browser"]],
+    [known({ signIn: { kind: "starting" } }), ["Cancel"]],
+    [
+      known({
+        signIn: { kind: "waiting", pairingCode: "042137", opened: true },
+      }),
+      ["Use another browser", "Cancel"],
+    ],
+    [
+      { kind: "known", status: SIGNED_IN },
+      ["Renew the sign-in", "Sign out", "Remove this device", "This is not me"],
+    ],
+    [
+      { kind: "known", status: { ...SIGNED_IN, device: "removal_pending" } },
+      ["Remove this device", "This is not me"],
+    ],
+  ] as const) {
+    for (const busy of [true, false]) {
+      const buttons = elementsOf(
+        AccountPanelContent(props({ view, busy })),
+      ).filter((element) => element.type === "button");
+      expect(buttons.map((button) => textOf(button.props.children))).toEqual(
+        labels,
+      );
+      for (const button of buttons) {
+        const label = textOf(button.props.children);
+        expect(button.props.disabled ?? false, label).toBe(false);
+        expect(button.props["aria-disabled"], label).toBe(
+          busy ? "true" : undefined,
+        );
+      }
+      expect(clickEveryButton({ view, busy })).toEqual(
+        labels.map((label) => [label, busy ? [] : [expect.any(String)]]),
+      );
+    }
   }
 });
 
@@ -254,9 +290,6 @@ test("while the browser is open, the pairing code is shown prominently with a ca
     ["Use another browser", ["onUseAnotherBrowser"]],
     ["Cancel", ["onCancelSignIn"]],
   ]);
-  expect(render({ view, busy: true })).toContain(
-    '<button type="button" class="panel-action" disabled="">Use another browser</button><button type="button" class="panel-action" disabled="">Cancel</button>',
-  );
 });
 
 test("another browser is offered for a waiting sign-in only once the main process accepts a new start", () => {
@@ -361,7 +394,7 @@ test("This is not me asks the main process, which confirms in a native dialog, a
   ]);
   const busy = render({ view, busy: true });
   expect(busy).toContain(
-    '<button type="button" class="panel-action" disabled="">This is not me</button>',
+    '<button type="button" class="panel-action" aria-disabled="true">This is not me</button>',
   );
   // The renderer has no confirmation of its own.
   expect(busy).not.toContain("Remove from this installation");
@@ -517,6 +550,40 @@ test("a key that needs its passphrase shows a labelled password field and an unl
   // A key that is not loaded cannot sign out or remove the device.
   expect(signedIn).not.toContain(">Sign out</button>");
   expect(signedIn).not.toContain(">Remove this device</button>");
+});
+
+// The panel's source as text, for a part that needs a DOM to run.
+const SOURCES = import.meta.glob<string>(["./AccountPanel.tsx"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+/** `source` without its comments, with every run of white space as one space. */
+function wiringOf(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+}
+
+test("while the key is unlocked, the passphrase field is read-only and keeps the focus, and Unlock, which an empty field disables, gives it the focus, so that the next passphrase can be typed at once", () => {
+  const html = render({
+    view: known({ deviceKey: "passphrase_required" }),
+    busy: true,
+  });
+  expect(html).toContain(
+    '<input id="account-passphrase" class="account-input" type="password" autoComplete="off" spellCheck="false" readOnly="" value=""/>',
+  );
+  expect(html).toContain(
+    '<button type="submit" class="panel-action" disabled="" aria-disabled="true">Unlock</button>',
+  );
+  const code = wiringOf(SOURCES["./AccountPanel.tsx"] ?? "");
+  expect(code).toContain('if (passphrase === "" || busy) { return; }');
+  expect(code).toContain(
+    'onUnlock(passphrase); setPassphrase(""); field.current?.focus();',
+  );
+  expect(code).toContain('<input ref={field} id="account-passphrase"');
 });
 
 test("a key that cannot be used shows why", () => {
@@ -894,16 +961,10 @@ test("each state of the device offers its actions", () => {
       "This is not me",
     ]);
   }
-  // Every action waits while another one runs.
   const busy = render({
     view: { kind: "known", status: SIGNED_IN },
     busy: true,
   });
-  for (const label of ["Renew the sign-in", "Sign out", "Remove this device"]) {
-    expect(busy).toContain(
-      `<button type="button" class="panel-action" disabled="">${label}</button>`,
-    );
-  }
   expect(busy).not.toContain("Show devices");
   expect(busy).not.toContain("devices-title");
 });
@@ -958,7 +1019,7 @@ test("from day 25, 6 days before the end, a fixed sentence asks to renew the sig
       ["onStartSignIn"],
     ]);
     expect(render({ view, busy: true })).toContain(
-      '<button type="button" class="panel-action" disabled="" aria-describedby="sign-in-renewal">Renew the sign-in</button>',
+      '<button type="button" class="panel-action" aria-disabled="true" aria-describedby="sign-in-renewal">Renew the sign-in</button>',
     );
   }
   // The date and the time in the person's locale and time zone: an end at
