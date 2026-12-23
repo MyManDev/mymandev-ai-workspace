@@ -1696,8 +1696,15 @@ export function registerGateway(
 
       connections.addPending(socket, connectionId);
       const timer = setTimeout(() => {
-        if (context === null && open()) {
+        if (context !== null) {
+          return;
+        }
+        if (open()) {
           refuse("auth_timeout");
+        } else {
+          // The closing handshake runs, also one that the client began; it
+          // has to end by then too.
+          terminateSoon();
         }
       }, WS_AUTH_TIMEOUT_MS);
 
