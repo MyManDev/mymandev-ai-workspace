@@ -75,8 +75,10 @@ export interface ContextWalkRecord {
    * The number of folders whose listing the walk of the folder read, the
    * repository's folder included. For the files that Git tracks, the number
    * of folders that hold the listed files, at any depth above them and with
-   * the repository's folder. At least 1 for `ok`, and capped at
-   * `REPOSITORY_FILE_LIST_LIMITS.maxFolders`, which is no cut of the list.
+   * the repository's folder. At least 1 for `ok`, and at most
+   * `REPOSITORY_FILE_LIST_LIMITS.maxFolders`: the walk of the folder stops
+   * there and marks the list as cut, and the count for Git's files is only
+   * capped.
    */
   readonly folders: number | null;
   /** Whether the list ready for the context was cut. */
