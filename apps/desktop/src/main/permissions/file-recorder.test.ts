@@ -56,6 +56,7 @@ import {
   MAX_REPOSITORY_PATH_SEGMENT_LENGTH,
 } from "../tools/repository-path.ts";
 import {
+  DESTINATION_CAPABILITY,
   escapeSubjectText,
   MAX_RECORDED_COMMAND_BYTES,
   recordableSubject,
@@ -2780,6 +2781,23 @@ const COMMAND_ACTION_LINE =
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
+/** A push about to happen, with its remote and its ref (#36, 2026-12-23). */
+const PUSH_ACTION: ToolActionRecord = Object.freeze({
+  ...PATH_ACTION,
+  tool: "git_push",
+  capability: "git.push",
+  subject: ".",
+  destination: Object.freeze({ remote: "origin", ref: "refs/heads/main" }),
+}) as ToolActionRecord;
+
+const PUSH_ACTION_LINE =
+  `{"version":2,"kind":"tool_action_started","callId":"${CALL_ID}","tool":"git_push",` +
+  '"capability":"git.push","subjectKind":"path","subject":".",' +
+  '"subjectTruncated":false,"subjectEscaped":false,' +
+  '"destination":{"remote":"origin","ref":"refs/heads/main"},' +
+  `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
+  `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
+
 test("an action about to happen is one line of version 2, with its fields in a fixed order, in a file series of its own", () => {
   const { recorder, readActions, files } = setup();
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
@@ -2882,6 +2900,113 @@ test("an action outside its record type is refused, and nothing is written: cont
         ([key]) => key !== "subjectEscaped",
       ),
     ),
+  ];
+  for (const entry of refused) {
+    expect(
+      failureOf(() => recorder.record(entry as EnforcementRecord)),
+      JSON.stringify(entry),
+    ).toBe("record_invalid");
+  }
+  expect(spy.calls).toEqual([]);
+});
+
+test("a push's action is one line that holds its destination right after its subject, the remote's name before the ref, whatever the order given; no other line holds one", () => {
+  const { recorder, readActions } = setup();
+  expect(recorder.record(PUSH_ACTION)).toBeUndefined();
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(readActions(1)).toBe(`${PUSH_ACTION_LINE}\n${PATH_ACTION_LINE}\n`);
+  // The fields are written in their fixed order, the destination's too.
+  const reordered = Object.fromEntries(
+    Object.entries({
+      ...PUSH_ACTION,
+      destination: { ref: "refs/heads/main", remote: "origin" },
+    }).reverse(),
+  );
+  expect(enforcementRecordLine(reordered)?.line).toBe(PUSH_ACTION_LINE);
+  // A push's line is the only one with a destination: the line of a write,
+  // of a command, and of every other kind holds none.
+  for (const entry of [PATH_ACTION, COMMAND_ACTION, TOOL_CALL, DENIAL, START]) {
+    expect(enforcementRecordLine(entry)?.line).not.toContain("destination");
+  }
+  // The longest destination that a push takes is written whole and as it
+  // is: never cut and never escaped.
+  const longest = {
+    remote: `r${"e".repeat(99)}`,
+    ref: `refs/heads/${"b".repeat(230)}`,
+  };
+  expect(
+    enforcementRecordLine({ ...PUSH_ACTION, destination: longest })?.line,
+  ).toContain(`"destination":${JSON.stringify(longest)},`);
+  expect(DESTINATION_CAPABILITY).toBe("git.push");
+});
+
+test("a push's line without its destination, a destination on any other line, and a destination that a push would not take, a URL beside it included, are refused, and nothing is written", () => {
+  const spy = spyFileSystem();
+  const { recorder } = setup({ fileSystem: spy.fileSystem });
+  const pushTo = (destination: unknown) => ({ ...PUSH_ACTION, destination });
+  const refused: unknown[] = [
+    // A push's line always names its remote and its ref.
+    Object.fromEntries(
+      Object.entries(PUSH_ACTION).filter(([key]) => key !== "destination"),
+    ),
+    pushTo(undefined),
+    pushTo(null),
+    // No other line names a destination: not an action of another
+    // capability, not a tool call, a denial, a shell start, or a walk.
+    { ...PATH_ACTION, destination: PUSH_ACTION.destination },
+    { ...COMMAND_ACTION, destination: PUSH_ACTION.destination },
+    {
+      ...PATH_ACTION,
+      capability: "git.commit",
+      destination: PUSH_ACTION.destination,
+    },
+    { ...TOOL_CALL, destination: PUSH_ACTION.destination },
+    { ...DENIAL, destination: PUSH_ACTION.destination },
+    { ...START, destination: PUSH_ACTION.destination },
+    { ...WALK, destination: PUSH_ACTION.destination },
+    // The destination is the remote's name and the ref, and nothing else:
+    // never the remote's URL, which can hold a credential.
+    pushTo({
+      remote: "origin",
+      ref: "refs/heads/main",
+      url: "https://token@example.invalid/project.git",
+    }),
+    pushTo({
+      remote: "https://example.invalid/project.git",
+      ref: "refs/heads/main",
+    }),
+    pushTo({ remote: "origin" }),
+    pushTo({ ref: "refs/heads/main" }),
+    pushTo({}),
+    pushTo("origin refs/heads/main"),
+    pushTo(["origin", "refs/heads/main"]),
+    // Its own data only: no accessor, and nothing inherited.
+    pushTo({
+      get remote() {
+        return "origin";
+      },
+      ref: "refs/heads/main",
+    }),
+    pushTo(Object.create({ remote: "origin", ref: "refs/heads/main" })),
+    // A remote's name that the push would not take.
+    pushTo({ remote: "", ref: "refs/heads/main" }),
+    pushTo({ remote: "--upload-pack=touch x", ref: "refs/heads/main" }),
+    pushTo({ remote: `r${"e".repeat(100)}`, ref: "refs/heads/main" }),
+    pushTo({ remote: "orig\u200bin", ref: "refs/heads/main" }),
+    pushTo({ remote: "orig<200B>in", ref: "refs/heads/main" }),
+    pushTo({ remote: "orig in", ref: "refs/heads/main" }),
+    pushTo({ remote: "origin\n", ref: "refs/heads/main" }),
+    pushTo({ remote: 7, ref: "refs/heads/main" }),
+    // A ref that the push would not take.
+    pushTo({ remote: "origin", ref: "main" }),
+    pushTo({ remote: "origin", ref: "refs/tags/v1" }),
+    pushTo({ remote: "origin", ref: "refs/heads/a..b" }),
+    pushTo({ remote: "origin", ref: `refs/heads/${"b".repeat(231)}` }),
+    pushTo({ remote: "origin", ref: "refs/heads/ma\u200cin" }),
+    pushTo({ remote: "origin", ref: "refs/heads/ma<200C>in" }),
+    pushTo({ remote: "origin", ref: "refs/heads/main\u2028" }),
+    pushTo({ remote: "origin", ref: "refs/heads/caf\u00e9" }),
+    pushTo({ remote: "origin", ref: null }),
   ];
   for (const entry of refused) {
     expect(
@@ -3311,6 +3436,10 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
   const separators = escaped.ok ? escaped.subject : "";
   const longTool = "a".repeat(64);
   const controls = "\u0001".repeat(MAX_RECORDED_COMMAND_BYTES);
+  const longestDestination = {
+    remote: `r${"e".repeat(99)}`,
+    ref: `refs/heads/${"b".repeat(230)}`,
+  };
   const command = {
     ...COMMAND_ACTION,
     providerConnectionId: PROVIDER_CONNECTION_ID,
@@ -3355,12 +3484,35 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
       capability: "terminal.execute",
     }),
     shellStart: bytesOf(START),
+    // A push's line, which holds its destination: `origin` and
+    // `refs/heads/main`, and the longest that a push takes, 100 characters
+    // of a remote's name and 241 of a ref.
+    shortPush: bytesOf(PUSH_ACTION),
+    longestPush: bytesOf({ ...PUSH_ACTION, destination: longestDestination }),
+    longestPushLongTool: bytesOf({
+      ...PUSH_ACTION,
+      tool: longTool,
+      destination: longestDestination,
+    }),
+    // The longest action's line that the recorder takes, which no tool
+    // writes: a line of `git.push` with a tool name of 64 characters, the
+    // longest destination, and the longest command text as its subject,
+    // which no push has: a push's subject is the path `.`, and the registry
+    // holds every tool of `git.push` to a `path` subject.
+    longestOfAnyAction: bytesOf({
+      ...command,
+      tool: longTool,
+      capability: "git.push",
+      subject: controls,
+      destination: longestDestination,
+    }),
   };
   // `ENFORCEMENT_RECORD_LIMITS`, permissions.md, and tool-execution.md give
   // these, rounded: about 470, 1,490, 3,530, 6,620 and 6,670, a path of line
   // separators below the longest command, about 400 and 3,470 for a tool
-  // call and about 3,550 at most, about 320 to 335 for a denial, and about
-  // 270 for a shell start.
+  // call and about 3,550 at most, about 320 to 335 for a denial, about 270
+  // for a shell start, and about 520 for a push, about 890 at most, and
+  // about 7,040 for the longest line of `git.push` that the recorder takes.
   expect(sizes).toEqual({
     shortAction: 471,
     asciiPath: 1_487,
@@ -3375,7 +3527,21 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
     denial: 322,
     longestDenial: 334,
     shellStart: 273,
+    shortPush: 518,
+    longestPush: 838,
+    longestPushLongTool: 894,
+    longestOfAnyAction: 7_040,
   });
+  // A push's destination takes 37 bytes of its line and its two texts: 58
+  // bytes for `origin` and `refs/heads/main`, and 378 at most.
+  const destinationBytes = (destination: unknown) => {
+    const line = enforcementRecordLine({ ...PUSH_ACTION, destination })?.line;
+    const written = /"destination":\{[^}]*\},/.exec(line ?? "")?.[0] ?? "";
+    return Buffer.byteLength(written, "utf8");
+  };
+  expect(
+    [PUSH_ACTION.destination, longestDestination].map(destinationBytes),
+  ).toEqual([58, 378]);
   // The actions that the actions' series keeps: about 89,000 short ones,
   // 28,000 with the longest ASCII paths, 11,900 with the longest CJK paths,
   // and 6,300 of the longest lines.
@@ -3388,6 +3554,11 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
       sizes.separatorPath,
     ].map(actionsKept),
   ).toEqual([89_040, 28_200, 11_880, 6_320, 6_360]);
+  // And about 81,000 pushes, or 46,900 with the longest destination and a
+  // tool name of 64 characters.
+  expect([sizes.shortPush, sizes.longestPushLongTool].map(actionsKept)).toEqual(
+    [80_960, 46_900],
+  );
   // A file of the other two series: about 6,300 to 6,500 denials, 7,700
   // shell starts, or 5,100 tool calls.
   expect(
@@ -3398,8 +3569,13 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
       sizes.shortToolCall,
     ].map((bytes) => perFile(bytes, ENFORCEMENT_RECORD_LIMITS.maxFileBytes)),
   ).toEqual([6_512, 6_278, 7_681, 5_127]);
-  // The longest line of any kind leaves about 1,500 bytes of the bound.
-  expect(Math.max(...Object.values(sizes))).toBe(sizes.longestCommandLongTool);
+  // The longest line of any kind, of `git.push` with the longest
+  // destination, leaves about 1,150 bytes of the bound, and the longest line
+  // of any other capability about 1,500.
+  expect(Math.max(...Object.values(sizes))).toBe(sizes.longestOfAnyAction);
+  expect(
+    ENFORCEMENT_RECORD_LIMITS.maxRecordBytes - sizes.longestOfAnyAction,
+  ).toBe(1_152);
   expect(
     ENFORCEMENT_RECORD_LIMITS.maxRecordBytes - sizes.longestCommandLongTool,
   ).toBe(1_522);

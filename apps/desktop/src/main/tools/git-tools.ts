@@ -41,6 +41,19 @@
 //   `--force-with-lease`, `--delete`, `--all`, `--mirror`, and `--tags` are
 //   never passed. Nothing reads, writes, or stores a credential, and no
 //   credential helper is added or removed: Git finds the person's own.
+// - A push's record names the remote and the ref that it pushes to (Project
+//   Manager decision of 2026-12-23 on #36). The push reads the remote's name
+//   and the ref once, before its action is recorded (`preparePush`), the
+//   dispatcher writes both into the action's record (`destination`), and the
+//   push then names exactly those to Git (`runPush`), reading no
+//   configuration value again itself. Git resolves the remote's URL or URLs
+//   when it pushes, from the configuration at that moment, so the record
+//   does not tell a remote that kept its name and was pointed elsewhere: a
+//   change of a remote's URL settings, by a terminal command for example, is
+//   shown only by that command's own record (`ToolActionDestination`). A
+//   remote or a ref that the rules of `git-push-destination.ts` refuse is no
+//   upstream, so a destination is never recorded cut or escaped. The URL is
+//   read only to see that it is set, and is never answered or recorded.
 //
 // The Project Manager's decision of 2026-12-16: a commit that names paths
 // may name a path that Git does not track yet, so that an agent holding
@@ -117,12 +130,17 @@
 //   `url.<base>.pushInsteadOf` as the destination, which may be a
 //   configuration that came with a clone rather than one the person wrote.
 //   The three read commands trust none of it: they allow no transport at
-//   all. An agent cannot write `.git/config`, so none of it is reachable by
-//   an agent today. PENDING DECISION (Project Manager, raised by the
-//   security review): whether a push is refused when the repository-local
-//   scope sets any of those keys, at the cost of refusing a per-repository
-//   deploy key, which is a common and legitimate setup. Nothing is changed
-//   until that is decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
+//   all. The read, write, and Git tools of an agent cannot write
+//   `.git/config`: the path rules and the write deny list refuse `.git` at
+//   every depth, and these tools write no configuration value. A terminal
+//   command can, under `terminal.execute` (`shell-tools.ts`), as it can
+//   change any file that the person can, so a program named there can come
+//   from an agent's terminal command, as it can from a clone.
+//   PENDING DECISION (Project Manager, raised by the security review):
+//   whether a push is refused when the repository-local scope sets any of
+//   those keys, at the cost of refusing a per-repository deploy key, which
+//   is a common and legitimate setup. Nothing is changed until that is
+//   decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
 //
 // What an answer holds: plain JSON data with no absolute path and no
 // credential. Git's own text is never passed on. The one place where bytes
@@ -166,6 +184,7 @@ import {
 } from "../git-status.ts";
 import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
+import { isBranchRef, isPushDestination } from "./git-push-destination.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
   isMissing,
@@ -178,6 +197,7 @@ import { isDeniedWritePath } from "./write-deny-list.ts";
 import {
   defineTool,
   type Tool,
+  type ToolPrepared,
   type ToolRunContext,
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
@@ -334,41 +354,18 @@ function shown(text: string): string {
 /** A commit ID as Git writes it: 40 or 64 lowercase hexadecimal digits. */
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-/** A remote's name, as a push may name it on the command line. */
-const REMOTE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
-
 /**
- * A full ref under `refs/heads/`, which is the only kind a push of these
- * tools names: as `branch.<name>.merge` holds it, and as the push builds it
- * from the current branch. A ref outside `refs/heads/` is not a branch, so
- * `refs/tags/v1`, which would move a tag, is no upstream here.
+ * What a push resolved before its action is recorded (`preparePush`): the
+ * destination, which the record holds, and what the push runs with besides
+ * it. Frozen, so that the push reads the destination that was recorded.
  */
-const BRANCH_REF = /^refs\/heads\/[A-Za-z0-9@._\-/]{1,230}$/;
-
-/**
- * Whether the text is a full ref of a branch that Git would also accept.
- * `BRANCH_REF` holds the shape; the spellings below are the ones Git
- * refuses late, in the transport or in the remote, where this push would
- * already have run: a `..` anywhere, a component that begins or ends with a
- * dot, one that ends with `.lock`, an `@{` sequence, a component that is
- * the single character `@`, and an empty component (`//` or a trailing
- * slash).
- */
-function isBranchRef(ref: string): boolean {
-  if (!BRANCH_REF.test(ref) || ref.includes("..") || ref.includes("@{")) {
-    return false;
-  }
-  return ref
-    .slice("refs/heads/".length)
-    .split("/")
-    .every(
-      (part) =>
-        part !== "" &&
-        part !== "@" &&
-        !part.startsWith(".") &&
-        !part.endsWith(".") &&
-        !part.endsWith(".lock"),
-    );
+interface PushPrepared extends ToolPrepared {
+  /** The repository's checked folder (`resolveGitFolder`). */
+  readonly root: string;
+  /** The branch that `HEAD` is on. */
+  readonly branch: string;
+  /** The branch's own ref, which the push names for the local side. */
+  readonly localRef: string;
 }
 
 /**
@@ -1485,10 +1482,25 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     return name === "" ? null : name;
   }
 
-  async function push(
+  /**
+   * What a push reads before its action is recorded, and every refusal that
+   * comes before anything is pushed (#36, Project Manager decision of
+   * 2026-12-23: the record of a push holds its destination): the
+   * repository's checked folder, the branch that `HEAD` is on, and the
+   * destination that the branch's upstream configuration names, once the
+   * remote is found configured and the branch is not behind it. The
+   * dispatcher records the destination, and the push then runs with a
+   * frozen copy of this object (`runPush`), reading no configuration value
+   * again: the record names the remote and the ref that the push names to
+   * Git, which resolves the remote's URL or URLs itself when it pushes. A
+   * refusal here leaves only the call's record, which holds the refusal, as
+   * any refusal before an action's record does: nothing was about to be
+   * pushed.
+   */
+  async function preparePush(
     _input: unknown,
     context: ToolRunContext,
-  ): Promise<ToolRunOutcome> {
+  ): Promise<PushPrepared | Failure> {
     const folder = await repositoryFolder(context);
     if (!("root" in folder)) {
       return folder;
@@ -1522,9 +1534,12 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (remote === null || merge === null) {
       return gitFailed("no_upstream");
     }
-    if (!REMOTE_NAME.test(remote) || !isBranchRef(merge)) {
+    if (!isPushDestination(remote, merge)) {
       // A remote named like an option, or a ref that is not a branch ref:
       // the push does not run rather than guess what Git would make of it.
+      // The same rules bound what the record holds, so a destination that
+      // passes them is recorded whole and as it is, and one that does not
+      // is never recorded in part (`git-push-destination.ts`).
       return gitFailed("no_upstream");
     }
     // The name must be a remote that the repository configures, so that a
@@ -1555,7 +1570,31 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (context.signal.aborted) {
       return ABORTED;
     }
+    return Object.freeze({
+      ok: true,
+      destination: Object.freeze({ remote, ref: merge }),
+      root,
+      branch,
+      localRef,
+    } as const);
+  }
 
+  /**
+   * Pushes the branch to the remote and the ref that `preparePush` resolved
+   * and the dispatcher recorded, and names no other: no configuration value
+   * is read again here, so a change of the branch's upstream after the
+   * record changes neither. Git resolves the remote's URL or URLs when it
+   * pushes, which the record does not hold (`ToolActionDestination`).
+   */
+  async function runPush(
+    _input: unknown,
+    context: ToolRunContext,
+    prepared: PushPrepared,
+  ): Promise<ToolRunOutcome> {
+    if (context.signal.aborted) {
+      return ABORTED;
+    }
+    const { root, branch, localRef, destination } = prepared;
     const outcome = await pushRunner.run(
       root,
       [
@@ -1568,8 +1607,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         "--no-signed",
         "--no-follow-tags",
         "--recurse-submodules=no",
-        remote,
-        `${localRef}:${merge}`,
+        destination.remote,
+        `${localRef}:${destination.ref}`,
       ],
       GIT_TOOL_GIT_LIMITS.push,
       context.signal,
@@ -1598,8 +1637,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       ok: true,
       result: {
         branch: shown(branch),
-        remote: shown(remote),
-        ref: shown(merge),
+        remote: shown(destination.remote),
+        ref: shown(destination.ref),
         result: upToDate ? "up_to_date" : "pushed",
       },
     };
@@ -1645,7 +1684,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // A push covers whatever the commits hold, so its subject is the whole
       // repository.
       recordSubject: { kind: "path", of: () => "." },
-      run: push,
+      // The remote and the ref that the push names are resolved before the
+      // action is recorded, and the record holds them (Project Manager
+      // decision of 2026-12-23).
+      prepare: preparePush,
+      run: runPush,
     }),
   ]);
 }

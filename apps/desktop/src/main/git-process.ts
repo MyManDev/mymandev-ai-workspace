@@ -116,10 +116,14 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * programs that answer for a credential, and `remote.<remote>.pushurl` and
  * `url.<base>.pushInsteadOf` move the destination. A repository that was
  * cloned with such a configuration, or that a person set up that way, is
- * taken as it stands. An agent cannot write `.git/config` (`.git` is
- * refused for reading and for writing at every depth), so none of this is
- * reachable by an agent today; it is what the push trusts, and the read
- * commands trust none of it, because they allow no transport at all.
+ * taken as it stands. The read, write, and Git tools of an agent cannot
+ * write `.git/config` (`.git` is refused for reading and for writing at
+ * every depth, and the Git tools write no configuration value), but a
+ * terminal command can, under `terminal.execute`, as it can change any file
+ * that the person can, so a program named there can come from an agent's
+ * terminal command, as it can from a clone. It is what the push trusts, and
+ * the read commands trust none of it, because they allow no transport at
+ * all.
  *
  * PENDING DECISION (Project Manager, #450, raised by the security review of
  * the Git tools): whether to refuse a push when the repository-local scope
