@@ -443,6 +443,7 @@ const PROMOTE: PeopleActionRequest = {
   workspaceId: WORKSPACE,
   memberId: MEMBER,
   name: "Linus",
+  login: "octocat",
 };
 
 const REVOKE: InvitationActionRequest = {

@@ -133,12 +133,14 @@ test("the owner defines people, renames and removes unclaimed ones, removes any 
       workspaceId: WORKSPACE,
       memberId: UNCLAIMED,
       name: "Margaret",
+      login: null,
     },
     {
       kind: "remove",
       workspaceId: WORKSPACE,
       memberId: UNCLAIMED,
       name: "Margaret",
+      login: null,
       claimed: false,
     },
   ]);
@@ -200,6 +202,7 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
   expect(model.offer).toEqual({
     kind: "made",
     targetName: "Linus",
+    targetLogin: "octocat",
     expiresAt: EXPIRES_AT,
     withdraw: {
       kind: "withdraw",
@@ -213,7 +216,7 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
     Linus: ["promote", "remove"],
     Margaret: ["rename", "remove"],
   });
-  // A target that the screen does not list has no name.
+  // A target that the screen does not list has no name and no login.
   expect(
     describePeopleActions(
       known({
@@ -224,7 +227,69 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
       }),
       NOW,
     ).offer,
-  ).toMatchObject({ kind: "made", targetName: null });
+  ).toMatchObject({ kind: "made", targetName: null, targetLogin: null });
+});
+
+test("the questions about people with the same display name, and the owner's line of a live offer, carry each person's own GitHub login", () => {
+  const people = [
+    person(OWNER, "Ada", { role: "owner", login: "ada" }),
+    person(ADMIN, "Alice Smith", { role: "admin", login: "alice-smith" }),
+    person(MEMBER, "Alice Smith", { login: "a1ice-smith" }),
+    person(UNCLAIMED, "Alice Smith", {
+      claimed: false,
+      login: null,
+      verifiedAt: null,
+    }),
+  ];
+  const questions = (memberId: string) =>
+    Object.fromEntries(
+      (
+        describePeopleActions(known({ people }), NOW).personActions.get(
+          memberId,
+        ) ?? []
+      ).map((request) => {
+        const question = describePeopleActionQuestion(request);
+        return [
+          request.kind,
+          question === undefined
+            ? undefined
+            : { name: question.name, login: question.login },
+        ];
+      }),
+    );
+  const admin = { name: "Alice Smith", login: "alice-smith" };
+  const member = { name: "Alice Smith", login: "a1ice-smith" };
+  // Nobody claimed this person, so there is no login.
+  const unclaimed = { name: "Alice Smith", login: null };
+  expect(questions(ADMIN)).toEqual({
+    demote: admin,
+    offer: admin,
+    remove: admin,
+  });
+  expect(questions(MEMBER)).toEqual({
+    // A promotion asks nothing.
+    promote: undefined,
+    offer: member,
+    remove: member,
+  });
+  expect(questions(UNCLAIMED)).toEqual({
+    rename: unclaimed,
+    remove: unclaimed,
+  });
+
+  const offerTo = (memberId: string) =>
+    describePeopleActions(
+      known({ people, ownershipOffer: { memberId, expiresAt: EXPIRES_AT } }),
+      NOW,
+    ).offer;
+  expect(offerTo(ADMIN)).toMatchObject({
+    targetName: "Alice Smith",
+    targetLogin: "alice-smith",
+  });
+  expect(offerTo(MEMBER)).toMatchObject({
+    targetName: "Alice Smith",
+    targetLogin: "a1ice-smith",
+  });
 });
 
 test("only the offer's target may accept it, and only before it expires", () => {
@@ -286,6 +351,7 @@ test("a request is offered while the screen offers the same action on the same p
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   };
   expect(isOffered(model, remove)).toBe(true);
@@ -293,15 +359,17 @@ test("a request is offered while the screen offers the same action on the same p
     false,
   );
   expect(isOffered(model, { ...remove, memberId: FORMER })).toBe(false);
-  // The same person with another claim or name is another question.
+  // The same person with another claim, name, or login is another question.
   expect(isOffered(model, { ...remove, claimed: false })).toBe(false);
   expect(isOffered(model, { ...remove, name: "Linus T." })).toBe(false);
+  expect(isOffered(model, { ...remove, login: "linus" })).toBe(false);
   expect(
     isOffered(model, {
       kind: "rename",
       workspaceId: WORKSPACE,
       memberId: MEMBER,
       name: "Linus",
+      login: "octocat",
     }),
   ).toBe(false);
   // The person went away.
@@ -367,6 +435,7 @@ test("every destructive action, every role change except a promotion, and a rena
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "<i>Linus</i>",
+    login: "octocat",
   };
   expect(
     describePeopleActionQuestion({ kind: "remove", ...target, claimed: true }),
@@ -375,6 +444,7 @@ test("every destructive action, every role change except a promotion, and a rena
     text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
     confirm: "Remove",
     name: "<i>Linus</i>",
+    login: "octocat",
   });
   expect(
     describePeopleActionQuestion({ kind: "remove", ...target, claimed: false }),
@@ -408,6 +478,7 @@ test("every destructive action, every role change except a promotion, and a rena
     text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
     confirm: "Leave",
     name: "<b>Team</b>",
+    login: null,
   });
   expect(
     describePeopleActionQuestion({ kind: "accept", ...workspace }),
@@ -415,6 +486,7 @@ test("every destructive action, every role change except a promotion, and a rena
     title: "Accept the ownership of this workspace?",
     confirm: "Accept the ownership",
     name: "<b>Team</b>",
+    login: null,
   });
   expect(
     describePeopleActionQuestion({ kind: "promote", ...target }),
@@ -607,7 +679,12 @@ async function settle(): Promise<void> {
   }
 }
 
-const TARGET = { workspaceId: WORKSPACE, memberId: MEMBER, name: "Linus" };
+const TARGET = {
+  workspaceId: WORKSPACE,
+  memberId: MEMBER,
+  name: "Linus",
+  login: "octocat",
+};
 const IN_WORKSPACE = { workspaceId: WORKSPACE, workspaceName: "Team" };
 
 test("an action that asks first opens its question and sends nothing until it is confirmed, once, with its arguments", async () => {
@@ -839,6 +916,7 @@ test("a name is counted in characters (code points), as the contract and the pro
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
   });
   actions.editDialogDraft(TOO_WIDE_NAME);
   await actions.confirm();
@@ -857,6 +935,7 @@ test("a name is counted in characters (code points), as the contract and the pro
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: WIDE_NAME,
+    login: null,
   });
   await actions.confirm();
   expect(calls).toEqual([
@@ -1079,6 +1158,7 @@ test("editing a name ends the problem of the name as it was", async () => {
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
   });
   actions.editDialogDraft("");
   await actions.confirm();
@@ -1210,6 +1290,7 @@ test("an open Remove question ends when its person is claimed or renamed, so it 
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
     claimed: false,
   } as const;
   for (const change of [

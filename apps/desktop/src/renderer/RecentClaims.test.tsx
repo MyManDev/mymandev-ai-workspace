@@ -444,8 +444,8 @@ test("D9: Remove on a claim starts the people list's own removal with its button
     button.props.onClick?.({ currentTarget: "button" });
   }
   expect(handlers.calls).toEqual([
-    `people ${JSON.stringify({ kind: "remove", workspaceId: WORKSPACE, memberId: MEMBER, name: "Linus", claimed: true })} button`,
-    `people ${JSON.stringify({ kind: "remove", workspaceId: WORKSPACE, memberId: ADMIN, name: "Grace", claimed: true })} button`,
+    `people ${JSON.stringify({ kind: "remove", workspaceId: WORKSPACE, memberId: MEMBER, name: "Linus", login: "octocat", claimed: true })} button`,
+    `people ${JSON.stringify({ kind: "remove", workspaceId: WORKSPACE, memberId: ADMIN, name: "Grace", login: "octocat", claimed: true })} button`,
     "refresh",
   ]);
 });
@@ -513,6 +513,7 @@ test("D9: Remove on a claim opens the same question as the people list's removal
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   };
   const html = render({
@@ -522,7 +523,7 @@ test("D9: Remove on a claim opens the same question as the people list's removal
     },
   });
   expect(html).toContain(
-    '<h2 id="people-dialog-title">Remove this person?</h2><p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Linus</span></p>',
+    '<h2 id="people-dialog-title">Remove this person?</h2><p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Linus</span> <span class="person-login" translate="no">octocat</span></p>',
   );
 });
 
