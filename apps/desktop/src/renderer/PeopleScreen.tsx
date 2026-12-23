@@ -805,7 +805,10 @@ function PersonItem({
 }: {
   readonly person: PersonRow;
   readonly format: Intl.DateTimeFormat;
-  /** The ID of the name, by the person's place in the list, for its buttons. */
+  /**
+   * The ID of the name, by the person's place in the list, for its buttons;
+   * the login's ID follows from it.
+   */
   readonly nameId: string;
   readonly actions: RowActions | undefined;
   readonly invites: RowInvites | undefined;
@@ -813,6 +816,7 @@ function PersonItem({
   const { github } = person;
   const requests = actions?.requests.get(person.memberId);
   const acts = actions !== undefined && requests !== undefined;
+  const loginId = `${nameId}-login`;
   const invite = invites?.requests.get(person.memberId);
   // "Invite" comes first, in the same row as the people actions.
   const inviteButton =
@@ -854,7 +858,11 @@ function PersonItem({
       ) : (
         <p className="person-meta">
           {"GitHub "}
-          <span className="person-login" translate="no">
+          <span
+            className="person-login"
+            translate="no"
+            id={acts ? loginId : undefined}
+          >
             {github.login}
           </span>
           {", last verified "}
@@ -866,7 +874,7 @@ function PersonItem({
       {acts ? (
         <PersonActionButtons
           requests={requests}
-          describedBy={nameId}
+          describedBy={github === null ? nameId : `${nameId} ${loginId}`}
           inert={actions.inert}
           onStart={actions.onStart}
           leading={inviteButton}

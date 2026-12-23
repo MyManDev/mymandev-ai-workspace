@@ -31,9 +31,9 @@ export type PeopleActionKind =
 
 /**
  * An action that the screen offers, with what it needs: the selected
- * workspace's ID when the screen showed it, and the person's member ID and
- * display name for an action on a person. The IDs go only to the bridge;
- * the screen never shows them.
+ * workspace's ID when the screen showed it, and the person's member ID,
+ * display name, and GitHub login for an action on a person. The IDs go only
+ * to the bridge; the screen never shows them.
  */
 export type PeopleActionRequest =
   | {
@@ -41,12 +41,16 @@ export type PeopleActionRequest =
       readonly workspaceId: string;
       readonly memberId: string;
       readonly name: string;
+      /** The person's GitHub login; null for an unclaimed person. */
+      readonly login: string | null;
     }
   | {
       readonly kind: "remove";
       readonly workspaceId: string;
       readonly memberId: string;
       readonly name: string;
+      /** The person's GitHub login; null for an unclaimed person. */
+      readonly login: string | null;
       /** Whether an account claimed the person; it changes the question. */
       readonly claimed: boolean;
     }
@@ -118,6 +122,12 @@ export interface PeopleActionQuestion {
    * null.
    */
   readonly name: string | null;
+  /**
+   * The person's GitHub login, shown beside the name, because a name is not
+   * unique and can look like another person's (ADR 0014, "People and
+   * roles"); null for a workspace and for a person without one.
+   */
+  readonly login: string | null;
 }
 
 /**
@@ -134,6 +144,7 @@ export function describePeopleActionQuestion(
         text: "Enter the new name. Everyone in the workspace sees it.",
         confirm: "Save",
         name: request.name,
+        login: request.login,
       };
     case "remove":
       return request.claimed
@@ -142,12 +153,14 @@ export function describePeopleActionQuestion(
             text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
             confirm: "Remove",
             name: request.name,
+            login: request.login,
           }
         : {
             title: "Remove this unclaimed person?",
             text: "Their invitation, if there is one, stops working, and nobody can claim this person any more. They are listed as a former member.",
             confirm: "Remove",
             name: request.name,
+            login: request.login,
           };
     case "demote":
       return {
@@ -155,6 +168,7 @@ export function describePeopleActionQuestion(
         text: "They can no longer manage the workspace's people, and the invitations that they created and that are still open are revoked.",
         confirm: "Make member",
         name: request.name,
+        login: request.login,
       };
     case "offer":
       return {
@@ -162,6 +176,7 @@ export function describePeopleActionQuestion(
         text: "If they accept within 7 days, they become the owner and you become an admin. You can withdraw the offer until then.",
         confirm: "Offer ownership",
         name: request.name,
+        login: request.login,
       };
     case "accept":
       return {
@@ -169,6 +184,7 @@ export function describePeopleActionQuestion(
         text: "You become the owner, and the current owner becomes an admin.",
         confirm: "Accept the ownership",
         name: request.workspaceName,
+        login: null,
       };
     case "leave":
       return {
@@ -176,6 +192,7 @@ export function describePeopleActionQuestion(
         text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
         confirm: "Leave",
         name: request.workspaceName,
+        login: null,
       };
     case "promote":
     case "withdraw":
@@ -185,10 +202,14 @@ export function describePeopleActionQuestion(
 
 /** The live ownership offer as the screen shows it. */
 export type OwnershipOfferRow =
-  /** To the owner, who made it: the target's name, or null when not shown. */
+  /**
+   * To the owner, who made it: the target's name and GitHub login, or null
+   * when not shown.
+   */
   | {
       readonly kind: "made";
       readonly targetName: string | null;
+      readonly targetLogin: string | null;
       readonly expiresAt: string;
       readonly withdraw: PeopleActionRequest;
     }
@@ -249,6 +270,7 @@ function actionsOn(
     workspaceId,
     memberId: person.memberId,
     name: person.displayName,
+    login: person.login,
   };
   const requests: PeopleActionRequest[] = [];
   if (manager && !person.claimed) {
@@ -314,11 +336,13 @@ export function describePeopleActions(
   let offer: OwnershipOfferRow | null = null;
   if (ownershipOffer !== null && offerLive) {
     if (own.role === "owner") {
+      const target = active.find(
+        (person) => person.memberId === ownershipOffer.memberId,
+      );
       offer = {
         kind: "made",
-        targetName:
-          active.find((person) => person.memberId === ownershipOffer.memberId)
-            ?.displayName ?? null,
+        targetName: target?.displayName ?? null,
+        targetLogin: target?.login ?? null,
         expiresAt: ownershipOffer.expiresAt,
         withdraw: { kind: "withdraw", ...workspace },
       };
@@ -340,10 +364,11 @@ export function describePeopleActions(
 
 /**
  * Whether the screen still offers `request` as it is: the same action on
- * the same person in the same workspace, with the same name, and for a
- * removal the same claim. A question whose action went away or changed,
- * for example with the person, a claim, a new name, or an offer that
- * expired, closes, so that it never shows a text that is no longer true.
+ * the same person in the same workspace, with the same name and login, and
+ * for a removal the same claim. A question whose action went away or
+ * changed, for example with the person, a claim, a new name or login, or an
+ * offer that expired, closes, so that it never shows a text that is no
+ * longer true.
  */
 export function isOffered(
   model: PeopleActionsModel,
