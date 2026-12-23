@@ -40,6 +40,7 @@ import {
   type GrantFormView,
   type GrantSectionView,
 } from "./grant-view.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import type { PermissionCapability } from "./permission-view.ts";
 import {
   followProjectRepositories,
@@ -68,7 +69,12 @@ export interface GrantSectionHandlers {
   readonly onConfirm: (form: GrantFormView) => void;
   /** The person cancelled the confirmation: nothing is sent. */
   readonly onCancel: () => void;
-  readonly onRevoke: (agentId: string, grantId: string) => void;
+  /** "Revoke", with its button, for the focus once the grant's row leaves. */
+  readonly onRevoke: (
+    agentId: string,
+    grantId: string,
+    button: Element | null,
+  ) => void;
 }
 
 /** The ID of the sentence after an action, which a screen reader announces. */
@@ -91,7 +97,8 @@ export function grantAgentNoteId(index: number): string {
 /**
  * Where the hook puts the focus once a confirmation has closed
  * (`focusAfterConfirmation`): the form's "Grant" and the sentence after an
- * action.
+ * action, which takes it as well once the row of a revoked grant left the
+ * page.
  */
 export interface GrantSectionFocus {
   readonly submit: Ref<HTMLButtonElement>;
@@ -104,13 +111,15 @@ export interface GrantSectionFocus {
  * "Grant" sends only a capability without its own confirmation and asks
  * for the confirmation of one with it; only the confirmation of the grant
  * that the form shows sends it, with `confirmedHighestRisk`. `onEnded`
- * hears how the person ended a confirmation that waited, for the focus.
+ * hears how the person ended a confirmation that waited, and `onRevoking`
+ * the button of a revocation before it is sent, both for the focus.
  */
 export function grantSectionHandlers(
   current: GrantFormState,
   update: (change: (state: GrantFormState) => GrantFormState) => void,
   actions: Pick<GrantActions, "grant" | "revoke"> | undefined,
   onEnded: (end: ConfirmationEnd) => void = () => {},
+  onRevoking: (button: Element | null) => void = () => {},
 ): GrantSectionHandlers {
   return {
     onAgent: (agentId) =>
@@ -148,14 +157,20 @@ export function grantSectionHandlers(
         onEnded("cancelled");
       }
     },
-    onRevoke: (agentId, grantId) => {
+    onRevoke: (agentId, grantId, button) => {
       if (actions !== undefined) {
+        onRevoking(button);
         void actions.revoke(agentId, grantId);
       }
     },
   };
 }
 
+/**
+ * The form of an agent that this device may grant for. While an action
+ * runs, "Grant" stays focusable and does nothing (`aria-disabled`), so that
+ * the focus stays on it.
+ */
 function GrantForm({
   form,
   running,
@@ -181,7 +196,9 @@ function GrantForm({
       aria-labelledby="grant-title"
       onSubmit={(event) => {
         event.preventDefault();
-        handlers.onGrant(form.agentId, form);
+        if (!running) {
+          handlers.onGrant(form.agentId, form);
+        }
       }}
     >
       <label htmlFor="grant-capability">{GRANT_MESSAGES.capabilityLabel}</label>
@@ -261,7 +278,8 @@ function GrantForm({
       <button
         ref={submitRef}
         type="submit"
-        disabled={running || !form.ready || form.confirmation !== undefined}
+        disabled={!form.ready || form.confirmation !== undefined}
+        aria-disabled={running ? "true" : undefined}
       >
         {form.needsConfirmation
           ? GRANT_MESSAGES.submitConfirmation
@@ -414,7 +432,7 @@ export function GrantSectionContent({
   readonly view: GrantSectionView;
   readonly actions: GrantActionsView;
   readonly handlers: GrantSectionHandlers;
-  /** Where the hook puts the focus after a confirmation; optional, the hook passes it. */
+  /** Where the hook puts the focus after a confirmation or a revocation; optional, the hook passes it. */
   readonly focus?: GrantSectionFocus;
 }) {
   // The selected agent without a form is hosted on another device: the
@@ -494,6 +512,10 @@ export function GrantSectionContent({
   );
 }
 
+/**
+ * The selected agent's grants. While an action runs, "Revoke" stays
+ * focusable and does nothing (`aria-disabled`), like "Grant".
+ */
 function GrantList({
   agentId,
   view,
@@ -503,7 +525,7 @@ function GrantList({
   readonly agentId: string;
   readonly view: Extract<GrantSectionView, { kind: "form" }>;
   readonly running: boolean;
-  readonly onRevoke: (agentId: string, grantId: string) => void;
+  readonly onRevoke: GrantSectionHandlers["onRevoke"];
 }) {
   return (
     <>
@@ -533,9 +555,14 @@ function GrantList({
               <span className="grant-expiry">{grant.expiry}</span>{" "}
               <button
                 type="button"
-                disabled={running}
+                aria-disabled={running ? "true" : undefined}
                 aria-label={`${GRANT_MESSAGES.revoke} ${grant.capability} on ${grant.scope}`}
-                onClick={() => onRevoke(agentId, grant.grantId)}
+                onClick={
+                  running
+                    ? undefined
+                    : (event: { readonly currentTarget: Element | null }) =>
+                        onRevoke(agentId, grant.grantId, event.currentTarget)
+                }
               >
                 {GRANT_MESSAGES.revoke}
               </button>
@@ -767,6 +794,22 @@ export function PermissionGrants({
       resultRef.current?.focus();
     }
   });
+  // Once the row of the last revocation has left the page with its button,
+  // the focus goes to the sentence, while it fell to the page.
+  const revoked = useRef<Element | null>(null);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        revoked,
+        false,
+        actionsView.running,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      resultRef.current?.focus();
+    }
+  });
   // A confirmation that the section no longer shows ends, so that it does
   // not come back and take the focus once the form shows its grant again.
   const hidden =
@@ -782,9 +825,17 @@ export function PermissionGrants({
     <GrantSectionContent
       view={view}
       actions={actionsView}
-      handlers={grantSectionHandlers(form, setForm, actions, (end) => {
-        ended.current = end;
-      })}
+      handlers={grantSectionHandlers(
+        form,
+        setForm,
+        actions,
+        (end) => {
+          ended.current = end;
+        },
+        (button) => {
+          revoked.current = button;
+        },
+      )}
       focus={{ submit: submitRef, result: resultRef }}
     />
   );
