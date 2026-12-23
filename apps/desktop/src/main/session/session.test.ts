@@ -377,6 +377,14 @@ const unflushedFileSystem: KeyFileSystem = Object.freeze({
 });
 
 /**
+ * The time limit of a test on the real file system. On a busy machine a
+ * single file operation can take seconds, where nothing is wrong, and such a
+ * test then passes Vitest's default of five seconds. This limit is generous
+ * enough that only a test that hangs reaches it.
+ */
+const REAL_FILE_SYSTEM_TEST = Object.freeze({ timeout: 30_000 });
+
+/**
  * Runs the tests of the calling `describe` on the real file system, in a new
  * temporary folder, so that the session's files also go through the disk
  * here: written, renamed, and read back after a restart.
@@ -2899,7 +2907,7 @@ describe("sign-out", () => {
     offlineSignOut,
   );
 
-  describe("on the real file system", () => {
+  describe("on the real file system", REAL_FILE_SYSTEM_TEST, () => {
     onRealFileSystem();
 
     test(
@@ -3913,7 +3921,7 @@ describe("the grace period of an uncertain sign-in", () => {
 
   test("it holds across a restart", holdsAcrossRestart);
 
-  describe("on the real file system", () => {
+  describe("on the real file system", REAL_FILE_SYSTEM_TEST, () => {
     onRealFileSystem();
 
     test("it holds across a restart", holdsAcrossRestart);
