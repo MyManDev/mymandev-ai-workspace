@@ -1074,6 +1074,20 @@ test("the shell renders the project panel once, in one place, and without a key,
   );
 });
 
+test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+  const app = code.slice(
+    code.indexOf("export function App("),
+    code.indexOf("function ScreenContent("),
+  );
+  expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
+  expect(app).toContain("chatDrafts={chatDrafts}");
+  expect(code).toContain("drafts={chatDrafts}");
+});
+
 // The entry point's source, to check what it passes from `window.desktop`.
 const ENTRY_SOURCES = import.meta.glob<string>("./main.tsx", {
   query: "?raw",

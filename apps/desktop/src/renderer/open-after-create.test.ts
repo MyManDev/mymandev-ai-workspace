@@ -5,7 +5,8 @@
 // call, and a state change calls it again. The returned elements are not
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
-// button offered, the click, and the focus once the button leaves.
+// button offered, the click, and the focus once the button leaves. The last
+// test checks when `App` forgets the texts of the chat composers.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -327,6 +328,11 @@ function shell(bridge: WorkspaceBridge) {
       propsWith<{ view: { screen: string; projectId?: string } }>(
         "electronVersion",
       ).view,
+    /** The kept text of a project's chat composer, as its screen gets it. */
+    chatDrafts: () =>
+      propsWith<{ chatDrafts: import("./chat-view.ts").ChatDrafts }>(
+        "chatDrafts",
+      ).chatDrafts,
   };
 }
 
@@ -521,4 +527,44 @@ test("App moves the focus to the Workspaces heading when Open this project leave
   app.render();
   expect(app.creation().created).toBeUndefined();
   expect(focused).toEqual([WORKSPACES_HEADING_ID]);
+});
+
+test("App keeps the text of each project's chat through a switch of the workspace, and forgets all of them with a state without a signed-in device, also when the next state comes before App renders again", () => {
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge);
+  fake.publish(workspaceState());
+  app.render();
+  const texts = () =>
+    [PROJECT, NEW_PROJECT].map((id) => app.chatDrafts().composer(id).text);
+  const type = (projectId: string, text: string) =>
+    app
+      .chatDrafts()
+      .setComposer(projectId, { text, sending: false, notice: undefined });
+  type(PROJECT, "For the first project");
+  type(NEW_PROJECT, "For the second project");
+
+  fake.publish(
+    workspaceState({
+      status: "loading",
+      selectedWorkspaceId: WORKSPACE_B,
+      projects: [],
+    }),
+  );
+  app.render();
+  fake.publish(workspaceState());
+  app.render();
+  expect(texts()).toEqual(["For the first project", "For the second project"]);
+
+  // One render follows both states, so it shows only the second one.
+  fake.publish(
+    workspaceState({
+      status: "signed_out",
+      workspaces: [],
+      selectedWorkspaceId: null,
+      projects: [],
+    }),
+  );
+  fake.publish(workspaceState());
+  app.render();
+  expect(texts()).toEqual(["", ""]);
 });

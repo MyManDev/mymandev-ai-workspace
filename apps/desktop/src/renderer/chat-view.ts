@@ -342,7 +342,7 @@ export function composerKeyAction(key: {
     : "none";
 }
 
-/** The composer's state, which the screen's controller keeps. */
+/** The composer's state, which the drafts keep for each project. */
 export interface ChatComposer {
   readonly text: string;
   /** A send waits for its answer; the text cannot change meanwhile. */
@@ -357,11 +357,57 @@ export const EMPTY_COMPOSER: ChatComposer = Object.freeze({
   notice: undefined,
 });
 
+/** The composer of each project: see `createChatDrafts`. */
+export interface ChatDrafts {
+  /** The project's composer, or `EMPTY_COMPOSER` when none is kept. */
+  readonly composer: (projectId: string) => ChatComposer;
+  readonly setComposer: (projectId: string, composer: ChatComposer) => void;
+  /** Calls the listener after every change. Returns the function that ends it. */
+  readonly subscribe: (listener: () => void) => () => void;
+  /** The account's session ended: forgets the composers of all projects. */
+  readonly sessionEnded: () => void;
+}
+
+/**
+ * Keeps the composer of each project while the shell is mounted, so that a
+ * text outlives the chat screen, which leaves the page with every other
+ * screen and project. The texts are only in this page's memory: they end
+ * with the account's session, because another account on this device can
+ * see the same project, and with the page.
+ */
+export function createChatDrafts(): ChatDrafts {
+  const composers = new Map<string, ChatComposer>();
+  const listeners = new Set<() => void>();
+  const changed = () => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+  return Object.freeze({
+    composer: (projectId: string) => composers.get(projectId) ?? EMPTY_COMPOSER,
+    setComposer: (projectId: string, composer: ChatComposer) => {
+      composers.set(projectId, composer);
+      changed();
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    sessionEnded: () => {
+      composers.clear();
+      changed();
+    },
+  });
+}
+
 /** The chat part of the screen, apart from React: see `createChatScreen`. */
 export interface ChatScreenController {
   /**
    * Subscribes to the chat state. Returns the function that ends the
-   * subscription and drops the answers that are still open.
+   * subscription. A send that is still open then keeps its answer for the
+   * project's composer; an open answer about older messages is dropped.
    */
   readonly start: () => () => void;
   /** The person changed the text; ignored while a send waits. */
@@ -384,7 +430,10 @@ export interface ChatScreenController {
  *   `too_long` refusal at once, without a call. The text cannot change
  *   until the answer arrives. It is cleared only when the send is
  *   accepted; a refusal keeps it and shows the refusal as a fixed text,
- *   which the next change of the text clears.
+ *   which the next change of the text clears. The composer is the
+ *   project's in `drafts`, so all of this also holds when the person left
+ *   the chat before the answer, and came back before it. The end of the
+ *   account's session drops the answer.
  * - Retry and discard change nothing here: the next state shows what
  *   followed.
  * - Loading older messages shows the text of its answer, if any, until a
@@ -395,22 +444,20 @@ export function createChatScreen(
     ChatBridge,
     "subscribeState" | "send" | "retry" | "discard" | "loadOlder"
   >,
+  projectId: string,
+  drafts: ChatDrafts,
   onView: (view: ChatScreenView) => void,
-  onComposer: (composer: ChatComposer) => void,
   onOlderNotice: (notice: string | undefined) => void,
 ): ChatScreenController {
   let active = false;
-  let composer = EMPTY_COMPOSER;
   /** The revision of the last state, or -1 before the first one. */
   let revision = -1;
   /** The revision at which the older notice was set, or undefined. */
   let noticeRevision: number | undefined;
   let olderAsked = false;
 
-  const setComposer = (next: ChatComposer) => {
-    composer = next;
-    onComposer(next);
-  };
+  const setComposer = (next: ChatComposer) =>
+    drafts.setComposer(projectId, next);
   const setOlderNotice = (notice: string | undefined) => {
     noticeRevision = notice === undefined ? undefined : revision;
     onOlderNotice(notice);
@@ -435,15 +482,15 @@ export function createChatScreen(
       };
     },
     textChanged: (text: string) => {
-      if (!composer.sending) {
+      if (!drafts.composer(projectId).sending) {
         setComposer({ text, sending: false, notice: undefined });
       }
     },
     send: () => {
-      if (composer.sending) {
+      const { text, sending } = drafts.composer(projectId);
+      if (sending) {
         return;
       }
-      const { text } = composer;
       if (isOverSendLimit(text)) {
         // The bridge refuses it, and trying again would never help.
         setComposer({
@@ -453,30 +500,27 @@ export function createChatScreen(
         });
         return;
       }
-      setComposer({ text, sending: true, notice: undefined });
+      const sent = { text, sending: true, notice: undefined };
+      setComposer(sent);
+      const answered = (next: ChatComposer) => {
+        // Only the end of the session replaces the composer meanwhile.
+        if (drafts.composer(projectId) === sent) {
+          setComposer(next);
+        }
+      };
       chat.send(text).then(
-        (result) => {
-          if (active) {
-            setComposer(
-              result.outcome === "accepted"
-                ? EMPTY_COMPOSER
-                : {
-                    text,
-                    sending: false,
-                    notice: SEND_REFUSAL_MESSAGES[result.reason],
-                  },
-            );
-          }
-        },
-        () => {
-          if (active) {
-            setComposer({
-              text,
-              sending: false,
-              notice: CHAT_MESSAGES.sendFailed,
-            });
-          }
-        },
+        (result) =>
+          answered(
+            result.outcome === "accepted"
+              ? EMPTY_COMPOSER
+              : {
+                  text,
+                  sending: false,
+                  notice: SEND_REFUSAL_MESSAGES[result.reason],
+                },
+          ),
+        () =>
+          answered({ text, sending: false, notice: CHAT_MESSAGES.sendFailed }),
       );
     },
     retry: (eventId: string) => {
