@@ -936,6 +936,7 @@ test("with the real workspace service, the people of its view and of a claim cro
   const account: WorkspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData: ((name: string) => {
       switch (name) {
         case "listWorkspaces":
@@ -1064,6 +1065,7 @@ test("with the real workspace service, presence crosses from the snapshot and it
   const account: WorkspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData: ((name: string) => {
       switch (name) {
         case "listWorkspaces":

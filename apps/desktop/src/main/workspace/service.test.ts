@@ -16,10 +16,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import { MAX_BUFFERED_EVENTS } from "./resync.ts";
@@ -182,6 +183,9 @@ function failure(reason: WorkspaceReadFailure): WorkspaceReadResult<never> {
   return { ok: false, reason };
 }
 
+/** What the account service answers for a read that it never sent. */
+const HELD_BACK: WorkspaceReadResult<never> = workspaceReadHeldBack();
+
 /** A server frame, decoded as the connection client receives it. */
 function frame(input: Record<string, unknown>): ServerMessage {
   const decoded = decodeServerMessage({ protocolVersion: 0, ...input });
@@ -255,6 +259,7 @@ class Harness {
   accountStatus: AccountStatus;
   connectionStatus: ConnectionStatus = { state: "offline", revision: 0 };
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   /** The connection client's set of requested workspaces. */
@@ -280,6 +285,10 @@ class Harness {
       onStatusChange: (listener) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name, params) =>
         new Promise((resolve) => {
@@ -346,6 +355,13 @@ class Harness {
     } as ConnectionStatus;
     for (const listener of [...this.connectionListeners]) {
       listener(this.connectionStatus);
+    }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  resumeReads(): void {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
     }
   }
 
@@ -2638,6 +2654,169 @@ test("a failed reload of the workspace is retried with a backoff; events keep wa
   await h.answerReload(failure("unavailable"), ok(projectList([PROJECT_1])));
   h.fire(2_000);
   expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+});
+
+test("a list load that the account service held back is no failure: the list says that it loads, and loads as soon as reads go on", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toMatchObject({ status: "loading", workspaces: [] });
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.timers).toEqual([]);
+  expect(h.reads).toEqual([]);
+
+  // Held back again, for example by a second confirmation.
+  h.resumeReads();
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state.status).toBe("loading");
+  h.resumeReads();
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A)));
+  expect(h.state.workspaces.map(({ id }) => id)).toEqual([WS_A]);
+
+  // Nothing waits any more.
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("a list load that was held back keeps what was loaded, and a failure from before it, until reads go on", async () => {
+  const h = await withLiveWorkspace();
+  const shown = h.state;
+  expect(shown.status).toBe("ready");
+  h.service.reloadList();
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toBe(shown);
+  h.resumeReads();
+  await h.answer("listWorkspaces", failure("unavailable"));
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "unavailable",
+  });
+
+  // The retry is held back: the failure before it is still the last answer.
+  h.fire(2_000);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "unavailable",
+  });
+  expect(h.openTimers()).toEqual([]);
+  h.resumeReads();
+  // The held-back load counts as no failure in the backoff.
+  await h.answer("listWorkspaces", failure("unavailable"));
+  h.fire(4_000);
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+  expect(h.state.status).toBe("ready");
+});
+
+test("a load that was held back is not left waiting when reads went on before its answer arrived", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.resumeReads();
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A)));
+
+  h.receive(subscribed());
+  h.resumeReads();
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(h.reads).toEqual([]);
+  expect(h.timers).toEqual([]);
+});
+
+test("a reload of the workspace that was held back is no failure: the events keep waiting, and it reloads as soon as reads go on", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  expect(h.state).toMatchObject({ status: "loading", projects: [] });
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.service.gateLive(WS_A)).toBe(false);
+  expect(h.timers).toEqual([]);
+  h.receive(
+    event("workspace.project.created", { project: project(PROJECT_2) }),
+  );
+  // A reload that is asked for meanwhile waits with it.
+  expect(h.service.reload(WS_A)).toBe(true);
+  expect(h.reads).toEqual([]);
+
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(h.state.projects.map(({ id }) => id)).toEqual([PROJECT_1, PROJECT_2]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+
+  // A later reload keeps what was loaded.
+  h.service.reload(WS_A);
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  expect(h.state).toMatchObject({ status: "ready" });
+  expect(h.state.projects.map(({ id }) => id)).toEqual([PROJECT_1, PROJECT_2]);
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("a reload with one read that failed and one that was held back keeps the backoff of the failure", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  await h.answerReload(failure("rate_limited"), HELD_BACK);
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "rate_limited",
+  });
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.fire(60_000);
+  await h.answerReload(HELD_BACK, failure("failed"));
+  expect(h.state.problem).toBe("failed");
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.fire(4_000);
+
+  // Held back with an answer beside it: no failure, so no timer.
+  await h.answerReload(ok(workspaceView()), HELD_BACK);
+  expect(h.openTimers()).toEqual([]);
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+});
+
+test("a lost connection, a switch, and a sign-out end the wait of a load that was held back", async () => {
+  const h = await withLiveWorkspace();
+  h.service.reloadList();
+  h.service.reload(WS_A);
+  await h.answer("listWorkspaces", HELD_BACK);
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  h.setConnection("connecting");
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  // Offline, the next `connected` loads anyway.
+  h.setConnection("connecting");
+  await h.answer("listWorkspaces", HELD_BACK);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+
+  h.receive(subscribed());
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  h.service.select(WS_B);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+
+  h.service.reloadList();
+  await h.answer("listWorkspaces", HELD_BACK);
+  h.setAccount(SIGNED_OUT);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.service.close();
+  expect(h.resumeListeners.size).toBe(0);
 });
 
 test("projects of another workspace are refused", async () => {

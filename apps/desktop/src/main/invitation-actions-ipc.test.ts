@@ -1152,6 +1152,7 @@ test("an invitation code appears in exactly one create answer, and never in a pu
     account: {
       status: () => SIGNED_IN,
       onStatusChange: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readWorkspaceData,
     } as unknown as WorkspaceAccount,
     connection,

@@ -925,6 +925,7 @@ async function liveService(answered: () => Answer = createdWorkspace) {
   const workspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData,
   } as unknown as WorkspaceAccount;
   const connection = {

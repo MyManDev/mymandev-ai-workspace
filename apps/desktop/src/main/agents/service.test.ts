@@ -264,6 +264,7 @@ class Harness {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
       },
+      onReadsResumed: () => () => undefined,
       readWorkspaceData: (name, params) =>
         new Promise((resolve) => {
           this.reads.push({
