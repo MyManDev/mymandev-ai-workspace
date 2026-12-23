@@ -166,7 +166,8 @@ export function createAppProtocolHandler(
   rootDir: string,
   fs: AppFileSystem,
 ): (request: Request) => Promise<Response> {
-  let realRoot: Promise<string> | undefined;
+  /** Kept only once it resolved: a passing failure must not last. */
+  let realRoot: string | undefined;
   return async (request) => {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return emptyResponse(405);
@@ -176,11 +177,11 @@ export function createAppProtocolHandler(
       return emptyResponse(404);
     }
     try {
-      realRoot ??= fs.realpath(rootDir);
       const [root, realFile] = await Promise.all([
-        realRoot,
+        realRoot ?? fs.realpath(rootDir),
         fs.realpath(filePath),
       ]);
+      realRoot = root;
       if (!isInside(root, realFile)) {
         return emptyResponse(404);
       }

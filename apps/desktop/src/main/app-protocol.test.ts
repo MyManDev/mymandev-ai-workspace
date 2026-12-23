@@ -253,6 +253,27 @@ test("the handler compares real paths when the renderer directory itself is behi
   expect(fs.reads).toEqual([join(realRoot, "index.html")]);
 });
 
+test("the handler serves files again after the renderer directory could not be resolved once", async () => {
+  const fs = fakeFileSystem({ [join(ROOT, "index.html")]: "<!doctype html>" });
+  let rootFails = true;
+  const handle = createAppProtocolHandler(ROOT, {
+    ...fs,
+    realpath: (path) =>
+      path === ROOT && rootFails
+        ? Promise.reject(new Error("EBUSY"))
+        : fs.realpath(path),
+  });
+
+  const during = await handle(new Request("app://renderer/index.html"));
+  expect(during.status).toBe(404);
+  expect(fs.reads).toEqual([]);
+
+  rootFails = false;
+  const after = await handle(new Request("app://renderer/index.html"));
+  expect(after.status).toBe(200);
+  expect(await after.text()).toBe("<!doctype html>");
+});
+
 test("on the real file system, files inside are served and a linked directory outside is not", async () => {
   const base = await mkdtemp(join(tmpdir(), "mymandev-app-protocol-"));
   try {
