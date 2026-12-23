@@ -79,8 +79,9 @@ Object.freeze(CREDENTIAL_REFUSALS);
  *   this key.
  * - Everything else: the check could not be completed. A `400` or another
  *   `4xx` is this application's own request, not the key, except the codes
- *   of `ACCOUNT_CODE_VERDICTS`, and a wait, an overload, or an unreachable
- *   host says nothing either.
+ *   of `ACCOUNT_CODE_VERDICTS` and the `400` of a spend limit that the
+ *   organization set itself, which has no code to tell it by. A wait, an
+ *   overload, or an unreachable host says nothing either.
  */
 const REQUEST_VERDICTS = {
   aborted: null,
