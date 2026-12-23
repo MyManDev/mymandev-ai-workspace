@@ -1422,35 +1422,111 @@ test("on Linux a new key records the chosen protection, before its key file is w
   }
 });
 
-test("on Linux a key file whose protection is lower than the recorded choice is refused as corrupt, and nothing is deleted", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  let cases = 0;
-  for (const recorded of PROTECTIONS) {
-    for (const lower of PROTECTIONS) {
-      if (RANK[lower] >= RANK[recorded]) {
-        continue;
+// The tests in this block share one Linux key file of each protection.
+// Making them derives a passphrase key with scrypt and writes six files, each
+// flushed to disk: the step that slows down most under load. Made in each
+// test, it counted against every test's 5 s default. So the key files are
+// made once, in a hook with a limit of 20 s, and each test does only its own
+// file work.
+describe("on Linux, with one key file of each protection made once", () => {
+  let fixtureRoot: string;
+  let fake: FakeSafeStorage;
+  let files: Awaited<ReturnType<typeof linuxKeyFiles>>;
+  let initialState: FakeSafeStorage["state"];
+
+  beforeAll(async () => {
+    fixtureRoot = await mkdtemp(path.join(tmpdir(), "mymandev-device-key-"));
+    fake = fakeSafeStorage();
+    files = await linuxKeyFiles(fake, fixtureRoot);
+    initialState = structuredClone(fake.state);
+  }, 20_000);
+
+  // Each test starts with the fake as making the key files left it, and with
+  // no calls recorded, so a test that changes the fake changes it only for
+  // itself.
+  beforeEach(() => {
+    Object.assign(fake.state, structuredClone(initialState));
+    fake.calls.length = 0;
+  });
+
+  afterAll(async () => {
+    await rm(fixtureRoot, { recursive: true, force: true });
+  });
+
+  /** Each named key file with the content of the key of its protection. */
+  function keyFilesOf(
+    protections: Record<string, DeviceKeyProtection>,
+  ): Record<string, string> {
+    return Object.fromEntries(
+      Object.entries(protections).map(([name, protection]) => [
+        name,
+        files[protection].content,
+      ]),
+    );
+  }
+
+  describe("on Linux a key file whose protection is lower than the recorded choice is refused as corrupt, and nothing is deleted", () => {
+    const cases: {
+      recorded: DeviceKeyProtection;
+      lower: DeviceKeyProtection;
+      name: string;
+      keyFiles: Record<string, DeviceKeyProtection>;
+    }[] = [];
+    for (const recorded of PROTECTIONS) {
+      for (const lower of PROTECTIONS) {
+        if (RANK[lower] >= RANK[recorded]) {
+          continue;
+        }
+        cases.push(
+          {
+            recorded,
+            lower,
+            name: "as the current key",
+            keyFiles: { [CURRENT_KEY_FILE]: lower },
+          },
+          // A replacement that stopped between its two renames.
+          {
+            recorded,
+            lower,
+            name: "as the previous key alone",
+            keyFiles: { [PREVIOUS_KEY_FILE]: lower },
+          },
+          // A lower previous key next to a current key at the recorded level.
+          {
+            recorded,
+            lower,
+            name: "as the previous key next to a current key at the recorded level",
+            keyFiles: {
+              [CURRENT_KEY_FILE]: recorded,
+              [PREVIOUS_KEY_FILE]: lower,
+            },
+          },
+          // A lower current key next to a previous key at the recorded level.
+          {
+            recorded,
+            lower,
+            name: "as the current key next to a previous key at the recorded level",
+            keyFiles: {
+              [CURRENT_KEY_FILE]: lower,
+              [PREVIOUS_KEY_FILE]: recorded,
+            },
+          },
+        );
       }
-      const record = recordOf(recorded);
-      const layouts: Record<string, string>[] = [
-        { [CURRENT_KEY_FILE]: files[lower].content },
-        // A replacement that stopped between its two renames.
-        { [PREVIOUS_KEY_FILE]: files[lower].content },
-        // A lower previous key next to a current key at the recorded level.
-        {
-          [CURRENT_KEY_FILE]: files[recorded].content,
-          [PREVIOUS_KEY_FILE]: files[lower].content,
-        },
-        // A lower current key next to a previous key at the recorded level.
-        {
-          [CURRENT_KEY_FILE]: files[lower].content,
-          [PREVIOUS_KEY_FILE]: files[recorded].content,
-        },
-      ];
-      for (const keyFiles of layouts) {
-        const layout = { ...keyFiles, [PROTECTION_RECORD_FILE]: record };
+    }
+
+    test("every lower key is tried in every layout", () => {
+      // system > passphrase, system > unprotected, passphrase > unprotected.
+      expect(cases).toHaveLength(3 * 4);
+    });
+
+    for (const { recorded, lower, name, keyFiles } of cases) {
+      test(`the ${lower} key ${name}, with the record of ${recorded}`, async () => {
+        const layout = {
+          ...keyFilesOf(keyFiles),
+          [PROTECTION_RECORD_FILE]: recordOf(recorded),
+        };
         await layOut(layout);
-        fake.calls.length = 0;
         const store = storeWith(fake, { platform: "linux" });
 
         await expectRejection(() => store.status(), "corrupt");
@@ -1470,147 +1546,228 @@ test("on Linux a key file whose protection is lower than the recorded choice is 
         // Nothing is replaced, moved, or deleted on its own, the record
         // included.
         await expectFolder(layout);
-        cases += 1;
-      }
-    }
-  }
-  // system > passphrase, system > unprotected, passphrase > unprotected.
-  expect(cases).toBe(3 * 4);
-}, 20_000);
-
-test("on Linux a key file at or above the recorded choice is loaded, and a higher one raises the record", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  let cases = 0;
-  for (const recorded of PROTECTIONS) {
-    for (const stored of PROTECTIONS) {
-      if (RANK[stored] < RANK[recorded]) {
-        continue;
-      }
-      await layOut({
-        [CURRENT_KEY_FILE]: files[stored].content,
-        [PROTECTION_RECORD_FILE]: recordOf(recorded),
       });
-      const store = storeWith(fake, { platform: "linux" });
-
-      expect(await store.status()).toMatchObject({ protection: stored });
-      const keys = await store.load({ passphrase: PASSPHRASE });
-
-      expect(keys?.current.publicKey).toBe(files[stored].publicKey);
-      expect(await readRecord()).toBe(recordOf(stored));
-      cases += 1;
     }
-  }
-  expect(cases).toBe(6);
-}, 20_000);
-
-test("on Linux a key without a record, as on an installation from before the record, makes its protection the record once", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  for (const protection of PROTECTIONS) {
-    await layOut({ [CURRENT_KEY_FILE]: files[protection].content });
-    const store = storeWith(fake, { platform: "linux" });
-
-    // `status` reads only; it writes no record.
-    expect(await store.status()).toMatchObject({ protection });
-    expect(await readRecord()).toBeNull();
-    const keys = await store.load({ passphrase: PASSPHRASE });
-
-    expect(keys?.current.publicKey).toBe(files[protection].publicKey);
-    expect(await readRecord()).toBe(recordOf(protection));
-  }
-
-  // From then on a lower key file is refused.
-  await layOut({ [CURRENT_KEY_FILE]: files.passphrase.content });
-  await storeWith(fake, { platform: "linux" }).load({
-    passphrase: PASSPHRASE,
   });
-  expect(await readRecord()).toBe(recordOf("passphrase"));
-  await writeFile(
-    path.join(folder, CURRENT_KEY_FILE),
-    files.unprotected.content,
-  );
-  await expectRejection(
-    () => storeWith(fake, { platform: "linux" }).load(),
-    "corrupt",
-  );
-}, 20_000);
 
-test("on Linux a load that fails records nothing, and only a load whose keys opened records their protection", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  const failures: {
-    layout: Record<string, string>;
-    passphrase?: string;
-    failDecrypt?: boolean;
-    code: DeviceKeyErrorCode;
-    /** What the successful load afterwards records. */
-    recorded: DeviceKeyProtection;
-  }[] = [
-    {
-      layout: { [CURRENT_KEY_FILE]: files.passphrase.content },
-      code: "passphrase_required",
-      recorded: "passphrase",
-    },
-    {
-      layout: { [CURRENT_KEY_FILE]: files.passphrase.content },
-      passphrase: "wrong passphrase",
-      code: "wrong_passphrase",
-      recorded: "passphrase",
-    },
-    {
-      layout: { [CURRENT_KEY_FILE]: files.system.content },
-      failDecrypt: true,
-      code: "unreadable",
-      recorded: "system",
-    },
-    // The current key opens, and the previous one does not.
-    {
-      layout: {
-        [CURRENT_KEY_FILE]: files.system.content,
-        [PREVIOUS_KEY_FILE]: files.passphrase.content,
+  describe("on Linux a key file at or above the recorded choice is loaded, and a higher one raises the record", () => {
+    const cases: {
+      recorded: DeviceKeyProtection;
+      stored: DeviceKeyProtection;
+    }[] = [];
+    for (const recorded of PROTECTIONS) {
+      for (const stored of PROTECTIONS) {
+        if (RANK[stored] < RANK[recorded]) {
+          continue;
+        }
+        cases.push({ recorded, stored });
+      }
+    }
+
+    test("every key at or above every record is tried", () => {
+      expect(cases).toHaveLength(6);
+    });
+
+    for (const { recorded, stored } of cases) {
+      test(`the ${stored} key, with the record of ${recorded}`, async () => {
+        await layOut({
+          [CURRENT_KEY_FILE]: files[stored].content,
+          [PROTECTION_RECORD_FILE]: recordOf(recorded),
+        });
+        const store = storeWith(fake, { platform: "linux" });
+
+        expect(await store.status()).toMatchObject({ protection: stored });
+        const keys = await store.load({ passphrase: PASSPHRASE });
+
+        expect(keys?.current.publicKey).toBe(files[stored].publicKey);
+        expect(await readRecord()).toBe(recordOf(stored));
+      });
+    }
+  });
+
+  describe("on Linux a key without a record, as on an installation from before the record, makes its protection the record once", () => {
+    for (const protection of PROTECTIONS) {
+      test(`the ${protection} key`, async () => {
+        await layOut({ [CURRENT_KEY_FILE]: files[protection].content });
+        const store = storeWith(fake, { platform: "linux" });
+
+        // `status` reads only; it writes no record.
+        expect(await store.status()).toMatchObject({ protection });
+        expect(await readRecord()).toBeNull();
+        const keys = await store.load({ passphrase: PASSPHRASE });
+
+        expect(keys?.current.publicKey).toBe(files[protection].publicKey);
+        expect(await readRecord()).toBe(recordOf(protection));
+      });
+    }
+
+    test("from then on a lower key file is refused", async () => {
+      await layOut({ [CURRENT_KEY_FILE]: files.passphrase.content });
+      await storeWith(fake, { platform: "linux" }).load({
+        passphrase: PASSPHRASE,
+      });
+      expect(await readRecord()).toBe(recordOf("passphrase"));
+      await writeFile(
+        path.join(folder, CURRENT_KEY_FILE),
+        files.unprotected.content,
+      );
+      await expectRejection(
+        () => storeWith(fake, { platform: "linux" }).load(),
+        "corrupt",
+      );
+    });
+  });
+
+  describe("on Linux a load that fails records nothing, and only a load whose keys opened records their protection", () => {
+    const failures: {
+      name: string;
+      keyFiles: Record<string, DeviceKeyProtection>;
+      passphrase?: string;
+      failDecrypt?: boolean;
+      code: DeviceKeyErrorCode;
+      /** What the successful load afterwards records. */
+      recorded: DeviceKeyProtection;
+    }[] = [
+      {
+        name: "a passphrase key without a passphrase",
+        keyFiles: { [CURRENT_KEY_FILE]: "passphrase" },
+        code: "passphrase_required",
+        recorded: "passphrase",
       },
-      passphrase: "wrong passphrase",
-      code: "wrong_passphrase",
-      recorded: "passphrase",
-    },
-  ];
-  for (const { layout, passphrase, failDecrypt, code, recorded } of failures) {
-    await layOut(layout);
-    fake.state.failDecrypt = failDecrypt ?? false;
-    const store = storeWith(fake, { platform: "linux" });
-
-    await expectRejection(
-      () => store.load(passphrase === undefined ? {} : { passphrase }),
+      {
+        name: "a passphrase key with a wrong passphrase",
+        keyFiles: { [CURRENT_KEY_FILE]: "passphrase" },
+        passphrase: "wrong passphrase",
+        code: "wrong_passphrase",
+        recorded: "passphrase",
+      },
+      {
+        name: "a system key that cannot be decrypted",
+        keyFiles: { [CURRENT_KEY_FILE]: "system" },
+        failDecrypt: true,
+        code: "unreadable",
+        recorded: "system",
+      },
+      // The current key opens, and the previous one does not.
+      {
+        name: "a system key that opens next to a passphrase key that does not",
+        keyFiles: {
+          [CURRENT_KEY_FILE]: "system",
+          [PREVIOUS_KEY_FILE]: "passphrase",
+        },
+        passphrase: "wrong passphrase",
+        code: "wrong_passphrase",
+        recorded: "passphrase",
+      },
+    ];
+    for (const {
+      name,
+      keyFiles,
+      passphrase,
+      failDecrypt,
       code,
-    );
+      recorded,
+    } of failures) {
+      test(`${name} is refused as ${code}`, async () => {
+        const layout = keyFilesOf(keyFiles);
+        await layOut(layout);
+        fake.state.failDecrypt = failDecrypt ?? false;
+        const store = storeWith(fake, { platform: "linux" });
 
-    expect(await readRecord()).toBeNull();
-    await expectFolder(layout);
-    fake.state.failDecrypt = false;
+        await expectRejection(
+          () => store.load(passphrase === undefined ? {} : { passphrase }),
+          code,
+        );
+
+        expect(await readRecord()).toBeNull();
+        await expectFolder(layout);
+        fake.state.failDecrypt = false;
+        await store.load({ passphrase: PASSPHRASE });
+        expect(await readRecord()).toBe(recordOf(recorded));
+      });
+    }
+  });
+
+  test("on Linux a pending replacement without a record records the weaker of its two keys", async () => {
+    await layOut({
+      [CURRENT_KEY_FILE]: files.system.content,
+      [PREVIOUS_KEY_FILE]: files.passphrase.content,
+    });
+
+    const store = storeWith(fake, { platform: "linux" });
     await store.load({ passphrase: PASSPHRASE });
-    expect(await readRecord()).toBe(recordOf(recorded));
-  }
-}, 20_000);
 
-test("on Linux a pending replacement without a record records the weaker of its two keys", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  await layOut({
-    [CURRENT_KEY_FILE]: files.system.content,
-    [PREVIOUS_KEY_FILE]: files.passphrase.content,
+    expect(await readRecord()).toBe(recordOf("passphrase"));
+    // So the previous key can still become the current one again.
+    await store.abandonReplacement();
+    const keys = await storeWith(fake, { platform: "linux" }).load({
+      passphrase: PASSPHRASE,
+    });
+    expect(keys?.current.publicKey).toBe(files.passphrase.publicKey);
   });
 
-  const store = storeWith(fake, { platform: "linux" });
-  await store.load({ passphrase: PASSPHRASE });
+  test("on Linux a record that cannot be read rejects with the error and loads no key", async () => {
+    await layOut({
+      [CURRENT_KEY_FILE]: files.unprotected.content,
+      [PROTECTION_RECORD_FILE]: recordOf("unprotected"),
+    });
+    const fileSystem: KeyFileSystem = {
+      ...nodeKeyFileSystem,
+      readFile: async (file) => {
+        if (path.basename(file) === PROTECTION_RECORD_FILE) {
+          throw Object.assign(new Error("permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return nodeKeyFileSystem.readFile(file);
+      },
+    };
+    const store = storeWith(fake, { platform: "linux", fileSystem });
 
-  expect(await readRecord()).toBe(recordOf("passphrase"));
-  // So the previous key can still become the current one again.
-  await store.abandonReplacement();
-  const keys = await storeWith(fake, { platform: "linux" }).load({
-    passphrase: PASSPHRASE,
+    await expect(store.status()).rejects.toThrow("permission denied");
+    await expect(store.load()).rejects.toThrow("permission denied");
+    expect(store.keys()).toBeNull();
   });
-  expect(keys?.current.publicKey).toBe(files.passphrase.publicKey);
+
+  test('on Linux delete, as "This is not me" runs it, clears a refused key and its record, so that a new key of any protection can be made', async () => {
+    await layOut({
+      [CURRENT_KEY_FILE]: files.unprotected.content,
+      [PREVIOUS_KEY_FILE]: files.system.content,
+      [PROTECTION_RECORD_FILE]: recordOf("system"),
+    });
+    const unlinks: string[] = [];
+    const fileSystem: KeyFileSystem = {
+      ...nodeKeyFileSystem,
+      unlink: async (file) => {
+        unlinks.push(path.basename(file));
+        await nodeKeyFileSystem.unlink(file);
+      },
+    };
+    const store = storeWith(fake, { platform: "linux", fileSystem });
+    await expectRejection(() => store.load(), "corrupt");
+    await writeFile(
+      path.join(folder, `${PROTECTION_RECORD_FILE}.0123456789abcdef.tmp`),
+      "partial",
+    );
+    unlinks.length = 0;
+
+    await store.delete();
+
+    // The record goes after both key files.
+    expect(unlinks).toEqual([
+      PREVIOUS_KEY_FILE,
+      CURRENT_KEY_FILE,
+      PROTECTION_RECORD_FILE,
+      `${PROTECTION_RECORD_FILE}.0123456789abcdef.tmp`,
+    ]);
+    expect(await readdir(folder)).toEqual([]);
+    expect(await store.status()).toEqual({ protection: "none" });
+    await store.create({ kind: "unprotected", acceptsUnprotectedKey: true });
+    expect(await readRecord()).toBe(recordOf("unprotected"));
+    expect(
+      (await storeWith(fake, { platform: "linux" }).load())?.current.publicKey,
+    ).toBe(store.keys()?.current.publicKey);
+  });
 });
 
 // One test per record and key, so that no single test carries all sixteen
@@ -1687,31 +1844,6 @@ describe("on Linux a damaged, unknown, or newer record refuses the key, fails cl
   }
 });
 
-test("on Linux a record that cannot be read rejects with the error and loads no key", async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  await layOut({
-    [CURRENT_KEY_FILE]: files.unprotected.content,
-    [PROTECTION_RECORD_FILE]: recordOf("unprotected"),
-  });
-  const fileSystem: KeyFileSystem = {
-    ...nodeKeyFileSystem,
-    readFile: async (file) => {
-      if (path.basename(file) === PROTECTION_RECORD_FILE) {
-        throw Object.assign(new Error("permission denied"), {
-          code: "EACCES",
-        });
-      }
-      return nodeKeyFileSystem.readFile(file);
-    },
-  };
-  const store = storeWith(fake, { platform: "linux", fileSystem });
-
-  await expect(store.status()).rejects.toThrow("permission denied");
-  await expect(store.load()).rejects.toThrow("permission denied");
-  expect(store.keys()).toBeNull();
-});
-
 test("on Linux a record without a key file is ignored, and a new key replaces it", async () => {
   const fake = fakeSafeStorage({ backend: "basic_text" });
   for (const record of [recordOf("system"), "damaged"]) {
@@ -1728,48 +1860,6 @@ test("on Linux a record without a key file is ignored, and a new key replaces it
       (await storeWith(fake, { platform: "linux" }).load())?.current,
     ).toBeDefined();
   }
-});
-
-test('on Linux delete, as "This is not me" runs it, clears a refused key and its record, so that a new key of any protection can be made', async () => {
-  const fake = fakeSafeStorage();
-  const files = await linuxKeyFiles(fake);
-  await layOut({
-    [CURRENT_KEY_FILE]: files.unprotected.content,
-    [PREVIOUS_KEY_FILE]: files.system.content,
-    [PROTECTION_RECORD_FILE]: recordOf("system"),
-  });
-  const unlinks: string[] = [];
-  const fileSystem: KeyFileSystem = {
-    ...nodeKeyFileSystem,
-    unlink: async (file) => {
-      unlinks.push(path.basename(file));
-      await nodeKeyFileSystem.unlink(file);
-    },
-  };
-  const store = storeWith(fake, { platform: "linux", fileSystem });
-  await expectRejection(() => store.load(), "corrupt");
-  await writeFile(
-    path.join(folder, `${PROTECTION_RECORD_FILE}.0123456789abcdef.tmp`),
-    "partial",
-  );
-  unlinks.length = 0;
-
-  await store.delete();
-
-  // The record goes after both key files.
-  expect(unlinks).toEqual([
-    PREVIOUS_KEY_FILE,
-    CURRENT_KEY_FILE,
-    PROTECTION_RECORD_FILE,
-    `${PROTECTION_RECORD_FILE}.0123456789abcdef.tmp`,
-  ]);
-  expect(await readdir(folder)).toEqual([]);
-  expect(await store.status()).toEqual({ protection: "none" });
-  await store.create({ kind: "unprotected", acceptsUnprotectedKey: true });
-  expect(await readRecord()).toBe(recordOf("unprotected"));
-  expect(
-    (await storeWith(fake, { platform: "linux" }).load())?.current.publicKey,
-  ).toBe(store.keys()?.current.publicKey);
 });
 
 test("on Linux a delete that stops before the record leaves no key, and the next key replaces the record", async () => {
