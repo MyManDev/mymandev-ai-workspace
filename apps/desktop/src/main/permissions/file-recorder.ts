@@ -38,14 +38,18 @@
 //   2026-11-26), `context_walk` (#366), and `tool_action_started` (#36, #37,
 //   Project Manager decision of 2026-12-07) are lines of version 1, and the
 //   lines written before them keep their meaning.
-// - Two series (Project Manager decision of 2026-11-26). The denials and the
-//   shell starts are written to `enforcement-<8 digits>.jsonl`, and the
-//   allowed tool calls, the actions about to happen, and the walks of a
-//   run's context (#366) to
-//   `enforcement-tool-calls-<8 digits>.jsonl`, in the same folder. Each
-//   series has its own open file, numbering, rotation, size tracking, wait
-//   after failures, and logs, so that tool calls never rotate a denial or a
-//   shell start away.
+// - Three series (Project Manager decisions of 2026-11-26 and 2026-12-14).
+//   The denials and the shell starts are written to
+//   `enforcement-<8 digits>.jsonl`, the allowed tool calls and the walks of
+//   a run's context (#366) to `enforcement-tool-calls-<8 digits>.jsonl`, and
+//   the actions about to happen (#36, #37) to
+//   `enforcement-actions-<8 digits>.jsonl`, in the same folder. Each series
+//   has its own open file, numbering, rotation, limits, size tracking, wait
+//   after failures, and logs, so that tool calls never rotate a denial, a
+//   shell start, or an action away, and actions never rotate a denial or a
+//   shell start away. Files of the layout before the actions had a series of
+//   their own are left as they are: the action lines already in
+//   `enforcement-tool-calls-*` stay there, and go with that series' files.
 // - Append only. A file is opened in append mode and never truncated, and
 //   each record is written with one write call. A write that fails or is
 //   cut short drops the file; a file that does not end with "\n" is never
@@ -62,7 +66,7 @@
 // - Durability. The record of an allowed shell start, and of an action that
 //   a tool is about to take, is flushed to disk (`fsync`) before `record`
 //   returns, and so are the lines written before it in its file; then the
-//   open file of the other series is flushed too, ignoring an error, which
+//   open file of each other series is flushed too, ignoring an error, which
 //   never fails the action, and only when a line was written to it since its
 //   last flush, so that an action never pays for a flush of a file with
 //   nothing pending. Each flush is synchronous on the main process. Measured
@@ -78,13 +82,17 @@
 //   file is dropped or closed. Default until the Project Manager decides: a
 //   denial loop of a misbehaving executor, or the many reads of an agent,
 //   then do not flush once for every record on the main process.
-// - Rotation. A file holds at most `maxFileBytes`. A record that does not
-//   fit starts the next numbered file of its series, and only the newest
-//   `maxFiles` files of each series are kept: the older ones of that series
-//   are deleted. A closed file's content is never changed, and a file is
-//   never renamed. Defaults until the Project Manager decides: 2 MiB per file
-//   and 5 files for each series, so at most 10 MiB for each and 20 MiB
-//   together.
+// - Rotation. A file of the denials and shell starts or of the tool calls
+//   holds at most `maxFileBytes`, and a file of the actions at most
+//   `maxActionFileBytes`. A record that does not fit starts the next
+//   numbered file of its series, and only the newest `maxFiles` files of
+//   each of the first two series, and the newest `maxActionFiles` files of
+//   the actions, are kept: the older ones of that series are deleted. A
+//   closed file's content is never changed, and a file is never renamed.
+//   Defaults until the Project Manager decides: 2 MiB per file and 5 files
+//   for the denials and shell starts and for the tool calls, so at most
+//   10 MiB for each, and 2 MiB per file and 20 files for the actions, so at
+//   most 40 MiB for them, and 60 MiB together.
 // - Failure. A record that cannot be written, of any kind, makes `record`
 //   throw an `EnforcementRecordError` with a code from a closed list, so that
 //   the enforcement point denies an allowed shell start (`record_failed`),
@@ -95,7 +103,8 @@
 //   failures of its series in a row, a denial, a tool call, or a walk within
 //   `ENFORCEMENT_RECORD_RETRY_MS` of the last attempt fails at once with the
 //   last code, but a shell start and an action about to happen always try to
-//   write. A newest file that
+//   write, so no record of the actions' series ever waits. A failure of one
+//   series never fails or delays a record of another. A newest file that
 //   can never be appended to (a folder, a read-only file, a link, a file of
 //   another owner) is left as it is, and the next numbered file is started.
 //   It never throws anything else, and nothing it does can stop the main
@@ -154,30 +163,49 @@ export const ENFORCEMENT_RECORD_FOLDER = "enforcement-records";
 export const ENFORCEMENT_RECORD_FORMAT_VERSION = 1;
 
 /**
- * The bounds of the records: the bytes of one file, the number of files
- * kept, and the bytes of one line.
+ * The bounds of the records: the bytes of one file and the number of files
+ * kept, of the denials and shell starts and, each on its own, of the tool
+ * calls (`maxFileBytes`, `maxFiles`); the same of the actions about to
+ * happen, a series with limits of its own (`maxActionFileBytes`,
+ * `maxActionFiles`; Project Manager decision of 2026-12-14); and the bytes
+ * of one line, of any series (`maxRecordBytes`).
  */
 export interface EnforcementRecordLimits {
   readonly maxFileBytes: number;
   readonly maxFiles: number;
+  readonly maxActionFileBytes: number;
+  readonly maxActionFiles: number;
   readonly maxRecordBytes: number;
 }
 
 /**
- * The defaults until the Project Manager decides, for each of the two
- * series: a file holds at most 2 MiB, about 6,000 records, and the newest 5
- * files are kept, so each series takes at most 10 MiB, and both at most
- * 20 MiB. A line holds at most 8 KiB, so that a tool call's record holds the
- * longest path that a tool takes (`MAX_REPOSITORY_PATH_LENGTH`, 1,024 UTF-16
- * code units, at most 6 bytes each as the line writes them), and an action's
- * record the longest command text that it holds
- * (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most 6 bytes each as the
- * line writes them); a denial or a shell start is about 300 bytes.
+ * The defaults until the Project Manager decides. For the denials and shell
+ * starts, and for the tool calls, each on its own: a file holds at most
+ * 2 MiB, about 6,000 records, and the newest 5 files are kept, so each of
+ * the two series takes at most 10 MiB. For the actions about to happen: a
+ * file holds at most 2 MiB as well, and the newest 20 files are kept, so the
+ * series takes at most 40 MiB; all three take at most 60 MiB. No tool call,
+ * refused attempt, walk, or denial can rotate an action away, only later
+ * actions: about 100,000 short ones (a line of about 400 bytes), about
+ * 12,000 writes with the longest paths of CJK characters (about 3,450
+ * bytes), or about 6,400 of the longest lines (about 6,500 bytes), a command
+ * of control characters or a path of line separators (U+2028), which the
+ * line writes as 6 bytes each. The dispatcher records an action before the
+ * write deny list runs, so a write that the list refuses, which changes
+ * nothing, still counts. A line holds at most 8 KiB, so that a tool call's
+ * record holds the longest path that a tool takes
+ * (`MAX_REPOSITORY_PATH_LENGTH`, 1,024 UTF-16 code units, at most 6 bytes
+ * each as the line writes them), and an action's record the longest command
+ * text that it holds (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most
+ * 6 bytes each as the line writes them); a denial or a shell start is about
+ * 300 bytes.
  */
 export const ENFORCEMENT_RECORD_LIMITS: EnforcementRecordLimits = Object.freeze(
   {
     maxFileBytes: 2 * 1024 * 1024,
     maxFiles: 5,
+    maxActionFileBytes: 2 * 1024 * 1024,
+    maxActionFiles: 20,
     maxRecordBytes: 8 * 1024,
   },
 );
@@ -192,8 +220,8 @@ export const ENFORCEMENT_RECORD_FOLDER_MODE = 0o700;
  * After two failures of its series in a row, a denial, a tool call, or a
  * walk within this many milliseconds of the last attempt fails at once with
  * the last code, without touching the disk; a shell start and an action
- * about to happen always try to write. Default until the Project Manager
- * decides.
+ * about to happen always try to write, so the series of the actions never
+ * waits. Default until the Project Manager decides.
  */
 export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 
@@ -204,11 +232,19 @@ export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 const FILE_NAME = /^enforcement-(\d{8})\.jsonl$/u;
 
 /**
- * The name of a record file of the allowed tool calls, the actions about to
- * happen, and the walks of a run's context, a series of its own: its number,
- * exactly 8 digits.
+ * The name of a record file of the allowed tool calls and the walks of a
+ * run's context, a series of its own: its number, exactly 8 digits. Files
+ * written before the actions had a series of their own hold action lines
+ * too, which stay in them.
  */
 const TOOL_CALL_FILE_NAME = /^enforcement-tool-calls-(\d{8})\.jsonl$/u;
+
+/**
+ * The name of a record file of the actions about to happen, a series of its
+ * own (Project Manager decision of 2026-12-14): its number, exactly 8
+ * digits. None of the three patterns matches a name of another series.
+ */
+const ACTION_FILE_NAME = /^enforcement-actions-(\d{8})\.jsonl$/u;
 
 /** The highest file number; a later file fails with `open_failed`. */
 export const ENFORCEMENT_RECORD_MAX_SEQUENCE = 99_999_999;
@@ -222,11 +258,19 @@ export function enforcementRecordFileName(sequence: number): string {
 }
 
 /**
- * The name of record file number `sequence` of the allowed tool calls, 1 to
- * the highest number.
+ * The name of record file number `sequence` of the allowed tool calls and
+ * the walks, 1 to the highest number.
  */
 export function enforcementToolCallFileName(sequence: number): string {
   return `enforcement-tool-calls-${String(sequence).padStart(8, "0")}.jsonl`;
+}
+
+/**
+ * The name of record file number `sequence` of the actions about to happen,
+ * 1 to the highest number.
+ */
+export function enforcementActionFileName(sequence: number): string {
+  return `enforcement-actions-${String(sequence).padStart(8, "0")}.jsonl`;
 }
 
 /**
@@ -444,8 +488,8 @@ export interface FileEnforcementRecorderOptions {
 
 export interface FileEnforcementRecorder extends EnforcementRecorder {
   /**
-   * Flushes and closes the open file. Every later record fails with
-   * `recorder_closed`. It never throws.
+   * Flushes and closes the open file of each series. Every later record
+   * fails with `recorder_closed`. It never throws.
    */
   readonly close: () => void;
 }
@@ -742,17 +786,22 @@ interface Retry {
 }
 
 /**
- * A series of record files, with its own names, its own rotation and size
- * tracking, and its own state of failure: one for the denials and shell
- * starts, and one for the allowed tool calls, the actions about to happen,
- * and the walks of a run's context, so that tool calls never rotate a denial
- * or a shell start away.
+ * A series of record files, with its own names, its own limits, rotation
+ * and size tracking, and its own state of failure: one for the denials and
+ * shell starts, one for the allowed tool calls and the walks of a run's
+ * context, and one for the actions about to happen, so that tool calls
+ * never rotate a denial, a shell start, or an action away (Project Manager
+ * decisions of 2026-11-26 and 2026-12-14).
  */
 interface Series {
   /** The name of its file number `sequence`. */
   readonly fileName: (sequence: number) => string;
   /** The names of its files, with the number. */
   readonly pattern: RegExp;
+  /** The bytes of one of its files. */
+  readonly maxFileBytes: number;
+  /** The number of its files that are kept. */
+  readonly maxFiles: number;
   /** Its open file. */
   current: OpenFile | null;
   /** The code of its last failure, or null while its records are written. */
@@ -761,12 +810,15 @@ interface Series {
   retry: Retry | null;
   /**
    * Whether a line was written to its open file since that file was last
-   * flushed. A durable record of the other series flushes this one only
+   * flushed. A durable record of another series flushes this one only
    * then: a flush of a file with nothing pending costs a synchronous
    * `fsync` on the main process and changes nothing on disk.
    */
   dirty: boolean;
 }
+
+/** The three series, by name. */
+type SeriesName = "records" | "toolCalls" | "actions";
 
 /**
  * The kinds that are flushed to disk before `record` returns, so that the
@@ -775,8 +827,9 @@ interface Series {
  * a tool is about to take (#36, #37, Project Manager decision of
  * 2026-12-07). Each of them always tries to write, without the wait after
  * failures, since its action is refused when the record cannot be written.
- * The open file of the other series is then flushed as well, ignoring an
- * error, which never fails the action.
+ * The open files of the other two series are then flushed as well, each
+ * only when a line is pending in it, ignoring an error, which never fails
+ * the action.
  */
 const DURABLE_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
   "shell_start_allowed",
@@ -784,25 +837,33 @@ const DURABLE_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
 ] as const);
 
 /**
- * The kinds written to the series of the tool calls: an allowed tool call
- * (#37), an action that a tool is about to take (#36, #37), and a walk of a
- * run's context (#366). Every other kind goes to the series of the denials
- * and shell starts.
+ * The series of each kind, a table total over the kinds, so that a kind
+ * added later does not compile until it is given a series: the denials and
+ * the allowed shell starts of the enforcement point go to the series of the
+ * denials and shell starts; an allowed tool call (#37) and a walk of a run's
+ * context (#366) to the series of the tool calls; and an action that a tool
+ * is about to take (#36, #37) to a series of its own (Project Manager
+ * decision of 2026-12-14), so that no read traffic can rotate it away.
  */
-const TOOL_CALL_KINDS: ReadonlySet<EnforcementRecord["kind"]> = new Set([
-  "tool_call_allowed",
-  "tool_action_started",
-  "context_walk",
-] as const);
+const SERIES_OF_KIND: Readonly<Record<EnforcementRecord["kind"], SeriesName>> =
+  Object.freeze({
+    denied: "records",
+    shell_start_allowed: "records",
+    tool_call_allowed: "toolCalls",
+    context_walk: "toolCalls",
+    tool_action_started: "actions",
+  });
 
 /**
- * Whether a kind goes to the series of the tool calls. The text may be any
- * text, since an unvalidated record's `kind` is read before it is checked: a
- * text outside the kinds is simply not in the set, and goes to the denials
- * and shell starts, as every other kind does.
+ * The series of a kind. The text may be any text, since an unvalidated
+ * record's `kind` is read before it is checked: a text outside the kinds,
+ * a name of `Object.prototype` included, is not an own key of the table, and
+ * goes to the denials and shell starts.
  */
-function inToolCallSeries(kind: string): boolean {
-  return (TOOL_CALL_KINDS as ReadonlySet<string>).has(kind);
+function seriesNameOf(kind: string): SeriesName {
+  return Object.hasOwn(SERIES_OF_KIND, kind)
+    ? SERIES_OF_KIND[kind as EnforcementRecord["kind"]]
+    : "records";
 }
 
 /** The failures that come from the disk, after which a denial may wait. */
@@ -835,23 +896,46 @@ export function createFileEnforcementRecorder(
   const records: Series = {
     fileName: enforcementRecordFileName,
     pattern: FILE_NAME,
+    maxFileBytes: limits.maxFileBytes,
+    maxFiles: limits.maxFiles,
     current: null,
     failing: null,
     retry: null,
     dirty: false,
   };
-  /**
-   * The allowed tool calls, the actions about to happen, and the walks of a
-   * run's context.
-   */
+  /** The allowed tool calls and the walks of a run's context. */
   const toolCalls: Series = {
     fileName: enforcementToolCallFileName,
     pattern: TOOL_CALL_FILE_NAME,
+    maxFileBytes: limits.maxFileBytes,
+    maxFiles: limits.maxFiles,
     current: null,
     failing: null,
     retry: null,
     dirty: false,
   };
+  /** The actions about to happen, with limits of their own. */
+  const actions: Series = {
+    fileName: enforcementActionFileName,
+    pattern: ACTION_FILE_NAME,
+    maxFileBytes: limits.maxActionFileBytes,
+    maxFiles: limits.maxActionFiles,
+    current: null,
+    failing: null,
+    retry: null,
+    dirty: false,
+  };
+  const seriesByName: Readonly<Record<SeriesName, Series>> = Object.freeze({
+    records,
+    toolCalls,
+    actions,
+  });
+  /** Every series, in the order in which the others are flushed. */
+  const allSeries: readonly Series[] = Object.freeze([
+    records,
+    toolCalls,
+    actions,
+  ]);
   let closed = false;
 
   function report(message: string): void {
@@ -888,8 +972,8 @@ export function createFileEnforcementRecorder(
         typeof entry === "object" && entry !== null
           ? (entry as { kind?: unknown }).kind
           : undefined;
-      return typeof kind === "string" && inToolCallSeries(kind)
-        ? toolCalls
+      return typeof kind === "string"
+        ? seriesByName[seriesNameOf(kind)]
         : records;
     } catch {
       return records;
@@ -1098,7 +1182,7 @@ export function createFileEnforcementRecorder(
         return null;
       }
       const size = step("open_failed", () => fileSystem.fstatSync(fd).size);
-      let usable = size < limits.maxFileBytes;
+      let usable = size < series.maxFileBytes;
       if (usable && size > 0) {
         const last = new Uint8Array(1);
         const read = step("open_failed", () =>
@@ -1130,8 +1214,8 @@ export function createFileEnforcementRecorder(
   }
 
   /**
-   * Deletes the oldest files of the series beyond `maxFiles`; the files of
-   * the other series are never counted or deleted. Never throws.
+   * Deletes the oldest files of the series beyond its own `maxFiles`; the
+   * files of the other series are never counted or deleted. Never throws.
    */
   function prune(series: Series, folder: string, newest: number): void {
     let found: number[];
@@ -1143,7 +1227,7 @@ export function createFileEnforcementRecorder(
       report(OLD_FILE_NOT_DELETED_MESSAGE);
       return;
     }
-    const excess = found.length - limits.maxFiles;
+    const excess = found.length - series.maxFiles;
     let failed = false;
     for (const sequence of found.slice(0, Math.max(0, excess))) {
       try {
@@ -1212,7 +1296,7 @@ export function createFileEnforcementRecorder(
    * Flushes the open file of the series, ignoring an error: the records
    * written to the other series before a durable record reach the disk with
    * it. A series with nothing pending since its last flush is left alone, so
-   * that a durable record pays for one flush and not two.
+   * that a durable record pays for no flush that changes nothing on disk.
    */
   function flushQuietly(series: Series): void {
     if (series.current !== null && series.dirty) {
@@ -1228,7 +1312,6 @@ export function createFileEnforcementRecorder(
   /** Writes the validated line to its series, or throws. */
   function write(
     series: Series,
-    other: Series,
     validated: NonNullable<ReturnType<typeof enforcementRecordLine>>,
   ): void {
     const bytes = Buffer.from(`${validated.line}\n`, "utf8");
@@ -1250,7 +1333,7 @@ export function createFileEnforcementRecorder(
     }
     try {
       let open = openCurrent(series);
-      if (open.size > 0 && open.size + bytes.length > limits.maxFileBytes) {
+      if (open.size > 0 && open.size + bytes.length > series.maxFileBytes) {
         open = rotate(series, open);
       }
       // One write call for the whole line.
@@ -1270,7 +1353,12 @@ export function createFileEnforcementRecorder(
         if (!inPlace(open.fd, open.file)) {
           throw new EnforcementRecordError("write_failed");
         }
-        flushQuietly(other);
+        // Then the lines pending in the other two series, in a fixed order.
+        for (const other of allSeries) {
+          if (other !== series) {
+            flushQuietly(other);
+          }
+        }
       }
     } catch (error) {
       // The file is dropped: the next record of the series opens the folder
@@ -1305,12 +1393,12 @@ export function createFileEnforcementRecorder(
         if (validated === null) {
           throw new EnforcementRecordError("record_invalid");
         }
-        // A walk of a run's context goes with the tool calls (#366), and so
-        // does an action that a tool is about to take (#36, #37). The
-        // validated kind is the field that `namedSeries` read, so this is
-        // the same series for every record that is written.
-        series = TOOL_CALL_KINDS.has(validated.kind) ? toolCalls : records;
-        write(series, series === toolCalls ? records : toolCalls, validated);
+        // A walk of a run's context goes with the tool calls (#366), and an
+        // action that a tool is about to take to the actions (#36, #37).
+        // The validated kind is the field that `namedSeries` read, so this
+        // is the same series for every record that is written.
+        series = seriesByName[SERIES_OF_KIND[validated.kind]];
+        write(series, validated);
       } catch (error) {
         const failure =
           error instanceof EnforcementRecordError
@@ -1333,9 +1421,10 @@ export function createFileEnforcementRecorder(
         return;
       }
       closed = true;
-      // Flushed and closed.
-      dropCurrent(records);
-      dropCurrent(toolCalls);
+      // Flushed and closed, each series.
+      for (const series of allSeries) {
+        dropCurrent(series);
+      }
     },
   });
 }

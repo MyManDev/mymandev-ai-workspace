@@ -4,11 +4,11 @@
 // once, and an action whose record cannot be written is refused): the
 // `tool_action_started` kind of the enforcement records, which the tool
 // dispatcher (`tools/tool-dispatcher.ts`) makes before it runs the tool and
-// the recorder (`file-recorder.ts`) writes, flushes, and sends to the file
-// series of the tool calls. It lives with the format of the records, as the
-// record of an allowed tool call (`tool-call-record.ts`) and the record of a
-// context walk (`context-walk-record.ts`) do; the dispatcher imports it from
-// here.
+// the recorder (`file-recorder.ts`) writes to a file series of its own
+// (Project Manager decision of 2026-12-14) and flushes. It lives with the
+// format of the records, as the record of an allowed tool call
+// (`tool-call-record.ts`) and the record of a context walk
+// (`context-walk-record.ts`) do; the dispatcher imports it from here.
 //
 // Under the version rule of the Project Manager's decision of 2026-11-26
 // (`ENFORCEMENT_RECORD_FORMAT_VERSION` in `file-recorder.ts`), this new kind
