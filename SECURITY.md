@@ -4,7 +4,9 @@
 
 Please do not open a public issue, pull request, or comment about a vulnerability.
 
-Report it privately on GitHub: open the repository's **Security** tab and choose **Report a vulnerability**, or use [this form](https://github.com/MyManDev/mymandev-ai-workspace/security/advisories/new). Only you and the maintainers can read the report.
+Report it privately on GitHub: choose **Report a vulnerability** on the repository's security page, or use [this form](https://github.com/MyManDev/mymandev-ai-workspace/security/advisories/new). Only you and the maintainers can read the report until it is published.
+
+If GitHub does not show you the form, open an issue that says only that you want to report a security problem. Give no details there. We will answer with a private way to send them.
 
 It helps when the report says:
 
@@ -16,7 +18,7 @@ Leave out real passwords, keys, tokens, and other people's data. If you found so
 
 ## What happens then
 
-The Project Manager reads the report and answers in it. The team is small, so there is no promised time for an answer or a fix. The fix is prepared in private. Once it is available, the report can be published, with your name if you like. There is no bug bounty.
+The Project Manager reads the report and answers in it. The team is small, so there is no promised time for an answer or a fix. We try to prepare the fix in private. Once it is available, the report can be published, with your name if you like. There is no bug bounty.
 
 ## Versions
 
