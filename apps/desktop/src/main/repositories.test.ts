@@ -15,6 +15,7 @@ import {
   createRepositoryService,
   STATUS_RETRY_BASE_MS,
   STATUS_RETRY_LIMIT,
+  type FolderIdentity,
   type RepositoryServiceOptions,
   type Timers,
 } from "./repositories.ts";
@@ -137,6 +138,7 @@ function setup(
       ids += 1;
       return `0b9e2f7c-5d0a-4c8e-9f3b-${String(ids).padStart(12, "0")}`;
     },
+    identityOf: async () => "1:1",
     timers: clock.timers,
     quietMs: 300,
     maxWaitMs: 2_000,
@@ -640,4 +642,229 @@ test("a listener that throws is reported and stops nothing", async () => {
 
   expect(errors).toEqual(["A repository list listener failed."]);
   expect(seen).toEqual([1]);
+});
+
+/** A service with one mount that was read, whose folder the test replaces. */
+async function mountedFolder(atMount: FolderIdentity) {
+  let identity = atMount;
+  const context = setup({
+    identityOf: async () => identity,
+  });
+  await context.service.mount("/home/user/project");
+  context.inspections[0]?.resolve(ready(0));
+  await settle();
+  return {
+    ...context,
+    replaceFolder: (next: FolderIdentity) => {
+      identity = next;
+    },
+  };
+}
+
+test("a check that finds another folder at a mount's path ends the watching and reads the status there", async () => {
+  const { service, inspections, watches, lists, replaceFolder } =
+    await mountedFolder("1:1");
+
+  replaceFolder("1:2");
+  await service.checkFolders();
+
+  expect(watches[0]?.closed).toBe(1);
+  expect(lists.at(-1)?.repositories[0]?.watching).toBe(false);
+  expect(inspections).toHaveLength(2);
+  inspections[1]?.resolve(ready(4));
+  await settle();
+  expect(lists.at(-1)?.repositories[0]).toMatchObject({
+    watching: false,
+    state: ready(4),
+  });
+});
+
+test("the read after a check that finds another folder is tried again, also when the retries had ended", async () => {
+  const { service, clock, inspections, watches, replaceFolder } =
+    await mountedFolder("1:1");
+  const fail = async () => {
+    inspections.at(-1)?.resolve({ kind: "unavailable", problem: "timeout" });
+    await settle();
+  };
+  watches[0]?.callbacks.onChange();
+  clock.advance(300);
+  for (let retry = 0; retry < STATUS_RETRY_LIMIT; retry += 1) {
+    await fail();
+    clock.advance(STATUS_RETRY_BASE_MS * 2 ** retry);
+  }
+  await fail();
+  expect(clock.pending()).toBe(0);
+  const count = inspections.length;
+
+  replaceFolder("1:2");
+  await service.checkFolders();
+  expect(inspections).toHaveLength(count + 1);
+  await fail();
+  clock.advance(STATUS_RETRY_BASE_MS);
+
+  expect(inspections).toHaveLength(count + 2);
+});
+
+test("a check that finds the same folder changes nothing", async () => {
+  const { service, inspections, watches, lists } = await mountedFolder("1:1");
+  const published = lists.length;
+
+  await service.checkFolders();
+
+  expect(watches[0]?.closed).toBe(0);
+  expect(inspections).toHaveLength(1);
+  expect(lists).toHaveLength(published);
+});
+
+test("the status of a folder that is gone is read once, and again when a folder is back at the path", async () => {
+  const { service, inspections, lists, replaceFolder } =
+    await mountedFolder("1:1");
+
+  replaceFolder(null);
+  await service.checkFolders();
+  inspections[1]?.resolve({ kind: "unavailable", problem: "missing" });
+  await settle();
+  await service.checkFolders();
+  await settle();
+  expect(inspections).toHaveLength(2);
+
+  replaceFolder("1:3");
+  await service.checkFolders();
+  expect(inspections).toHaveLength(3);
+  inspections[2]?.resolve(ready(1));
+  await settle();
+  expect(lists.at(-1)?.repositories[0]?.state).toEqual(ready(1));
+});
+
+test("every check reads a repository that is not watched, unless a read already runs or is due", async () => {
+  const { service, clock, inspections, lists, replaceFolder } =
+    await mountedFolder("1:1");
+
+  // The new repository is still being made at the first check.
+  replaceFolder("1:2");
+  await service.checkFolders();
+  await service.checkFolders();
+  expect(inspections).toHaveLength(2);
+  inspections[1]?.resolve({ kind: "unavailable", problem: "missing" });
+  await settle();
+
+  await service.checkFolders();
+  expect(inspections).toHaveLength(3);
+  inspections[2]?.resolve(ready(0));
+  await settle();
+
+  await service.checkFolders();
+  expect(inspections).toHaveLength(4);
+  inspections[3]?.resolve({ kind: "unavailable", problem: "timeout" });
+  await settle();
+
+  // The retry of the read that failed is due.
+  await service.checkFolders();
+  expect(inspections).toHaveLength(4);
+  clock.advance(STATUS_RETRY_BASE_MS);
+  inspections[4]?.resolve(ready(7));
+  await settle();
+
+  expect(inspections).toHaveLength(5);
+  expect(lists.at(-1)?.repositories[0]).toMatchObject({
+    watching: false,
+    state: ready(7),
+  });
+});
+
+test("a repository that was missing at the last read is read again once the same folder is back, and stays watched", async () => {
+  const { service, clock, inspections, watches, lists } =
+    await mountedFolder("1:1");
+  watches[0]?.callbacks.onChange();
+  clock.advance(300);
+  inspections[1]?.resolve({ kind: "unavailable", problem: "missing" });
+  await settle();
+
+  await service.checkFolders();
+  inspections[2]?.resolve(ready(3));
+  await settle();
+  await service.checkFolders();
+
+  expect(inspections).toHaveLength(3);
+  expect(lists.at(-1)?.repositories[0]).toMatchObject({
+    watching: true,
+    state: ready(3),
+  });
+});
+
+test("a check compares the folder of each mount", async () => {
+  let second = "2:1";
+  const { service, inspections, watches } = setup({
+    identityOf: async (folder) =>
+      folder === "/home/user/second" ? second : "1:1",
+  });
+  for (const folder of ["/home/user/first", "/home/user/second"]) {
+    await service.mount(folder);
+    inspections.at(-1)?.resolve(ready(0));
+    await settle();
+  }
+
+  second = "2:2";
+  await service.checkFolders();
+
+  expect(watches.map(({ closed }) => closed)).toEqual([0, 1]);
+  expect(inspections).toHaveLength(3);
+  expect(inspections[2]?.location).toEqual(locationOf("/home/user/second"));
+});
+
+test("a check that finds no folder ends the watching, also when the folder could not be read at the mount", async () => {
+  const { service, inspections, watches, replaceFolder } =
+    await mountedFolder(undefined);
+
+  replaceFolder(null);
+  await service.checkFolders();
+
+  expect(watches[0]?.closed).toBe(1);
+  expect(inspections).toHaveLength(2);
+});
+
+test("a check that cannot read a folder changes nothing, and one that could not be read at the mount is compared from its first check on", async () => {
+  const { service, inspections, watches, replaceFolder } =
+    await mountedFolder(undefined);
+
+  replaceFolder("1:1");
+  await service.checkFolders();
+  replaceFolder(undefined);
+  await service.checkFolders();
+  replaceFolder("1:1");
+  await service.checkFolders();
+  await settle();
+  expect(watches[0]?.closed).toBe(0);
+  expect(inspections).toHaveLength(1);
+
+  replaceFolder("1:2");
+  await service.checkFolders();
+  expect(watches[0]?.closed).toBe(1);
+  expect(inspections).toHaveLength(2);
+});
+
+test("a check that is still running is not started again, and one that ends after the unmount changes nothing", async () => {
+  const waiting: ((identity: FolderIdentity) => void)[] = [];
+  let mounted = false;
+  const { service, inspections, lists } = setup({
+    identityOf: () =>
+      mounted
+        ? new Promise((resolve) => waiting.push(resolve))
+        : Promise.resolve("1:1"),
+  });
+  const result = await service.mount("/home/user/project");
+  mounted = true;
+
+  const check = service.checkFolders();
+  await service.checkFolders();
+  expect(waiting).toHaveLength(1);
+  if (result.outcome === "mounted") {
+    service.unmount(result.mountId);
+  }
+  const published = lists.length;
+  waiting[0]?.("1:2");
+  await check;
+
+  expect(inspections).toHaveLength(1);
+  expect(lists).toHaveLength(published);
 });

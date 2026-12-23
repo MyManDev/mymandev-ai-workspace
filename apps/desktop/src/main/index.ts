@@ -229,6 +229,11 @@ function start(): void {
         : await dialog.showOpenDialog(mainWindow, options),
     );
   });
+  // A folder that was replaced at its path may give its watcher no event, so
+  // the mounted folders are checked when the person comes back to a window.
+  app.on("browser-window-focus", () => {
+    void repositories.checkFolders();
+  });
   closables.add(repositories);
 
   // The shell of an agent's run (#36, third slice): the one runner that
