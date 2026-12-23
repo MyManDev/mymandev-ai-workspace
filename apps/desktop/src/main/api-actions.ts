@@ -743,6 +743,13 @@ export type WorkspaceActionResult<
       readonly reason: Exclude<F, WaitFailure>;
       /** See `workspaceActionMayHaveSent`. */
       readonly sent?: true;
+      /**
+       * Set only on an `unavailable` that the account service gave without
+       * sending anything, because an action of the person, a sign-in, or the
+       * key's load held the writes back (`workspaceActionHeldBack`). Its
+       * `onWritesResumed` tells when they may go on.
+       */
+      readonly heldBack?: true;
     }
   | {
       readonly ok: false;
@@ -764,6 +771,17 @@ export function workspaceActionSent(
   failure: WorkspaceActionResult<never, AnyWorkspaceActionFailure>,
 ): WorkspaceActionResult<never, AnyWorkspaceActionFailure> {
   return failure.ok ? failure : Object.freeze({ ...failure, sent: true });
+}
+
+/**
+ * The `unavailable` of a write that the account service held back locally
+ * and never sent, like `workspaceReadHeldBack` for a read.
+ */
+export function workspaceActionHeldBack(): WorkspaceActionResult<
+  never,
+  "unavailable"
+> {
+  return Object.freeze({ ok: false, reason: "unavailable", heldBack: true });
 }
 
 /**

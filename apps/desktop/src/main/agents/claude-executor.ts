@@ -895,6 +895,7 @@ export function createClaudeExecutor(
             runId: execution.run.runId,
             agentId: execution.run.agentId,
             body,
+            signal: execution.signal,
           }),
           execution.signal,
         );

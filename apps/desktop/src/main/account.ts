@@ -65,6 +65,7 @@ import {
   type WorkspaceActionResult,
   workspaceActionFailed,
   workspaceActionFailedFor,
+  workspaceActionHeldBack,
   workspaceActionRequest,
   workspaceActionSent,
 } from "./api-actions.ts";
@@ -404,6 +405,14 @@ export interface AccountService {
    */
   readonly onReadsResumed: (listener: () => void) => () => void;
   /**
+   * The same for writes: calls `listener` once writes go on after a write was
+   * held back (`heldBack` of `sendWorkspaceAction`). It is apart from
+   * `onReadsResumed`, whose listeners read again when they are told, so that
+   * a held-back write makes nobody read. The poster of a run's answer sends
+   * the answer again then.
+   */
+  readonly onWritesResumed: (listener: () => void) => () => void;
+  /**
    * Reads the account's devices and the end of a registration lock in force
    * (`GET /devices`, the session's `listDevices`; D4 and D5b of #95), for
    * the device list service of the main process only; never for the
@@ -424,7 +433,10 @@ export interface AccountService {
    * sign-out, "This is not me", a device removal, or an unlock runs (also
    * while a device action of the device list holds the lock), but not
    * during the browser part of a renewal (#233), as a read; and it waits
-   * for the startup refresh and a background refresh, as a read does.
+   * for the startup refresh and a background refresh, as a read does. That
+   * `unavailable`, and the one while the key loads, carries
+   * `heldBack: true`, because the write was never sent, and
+   * `onWritesResumed` tells when writes go on.
    * It is sent once: an uncertain answer is never sent again and answers
    * `unknown`, as does a successful answer when the account or the device
    * changed while it was on its way, or when such an action or the code of
@@ -796,9 +808,12 @@ export function createAccountService(
   const listeners = new Set<(status: AccountStatus) => void>();
   const deviceActionListeners = new Set<() => void>();
   const readsResumedListeners = new Set<() => void>();
+  const writesResumedListeners = new Set<() => void>();
   /** A read was held back since the listeners of `onReadsResumed` were told. */
   let readsHeldBack = false;
-  /** A check for `onReadsResumed` waits in a microtask. */
+  /** A write was held back since the listeners of `onWritesResumed` were told. */
+  let writesHeldBack = false;
+  /** A check for `onReadsResumed` and `onWritesResumed` waits in a microtask. */
   let readsResumeQueued = false;
 
   let system: AccountSystem | null = null;
@@ -943,29 +958,37 @@ export function createAccountService(
 
   /**
    * Tells the listeners of `onReadsResumed`, in a microtask, when a read was
-   * held back and none would be any more. It runs on each publish and each
-   * release of the `operation` lock, which are the only ways that
-   * `readsPaused` and the key's load end.
+   * held back and none would be any more, and those of `onWritesResumed` when
+   * a write was. It runs on each publish and each release of the `operation`
+   * lock, which are the only ways that `readsPaused` and the key's load end.
    */
   function readsMayResume(): void {
-    if (!readsHeldBack || readsResumeQueued) {
+    if (!(readsHeldBack || writesHeldBack) || readsResumeQueued) {
       return;
     }
     readsResumeQueued = true;
     queueMicrotask(() => {
       readsResumeQueued = false;
-      if (!readsHeldBack || readsPaused() || deviceKey === "loading") {
+      if (readsPaused() || deviceKey === "loading") {
         return;
       }
+      const reads = readsHeldBack ? [...readsResumedListeners] : [];
+      const writes = writesHeldBack ? [...writesResumedListeners] : [];
       readsHeldBack = false;
-      for (const listener of [...readsResumedListeners]) {
-        try {
-          listener();
-        } catch {
-          report("A read listener failed.");
-        }
-      }
+      writesHeldBack = false;
+      tellResumed(reads, "A read listener failed.");
+      tellResumed(writes, "A write listener failed.");
     });
+  }
+
+  function tellResumed(told: readonly (() => void)[], failure: string): void {
+    for (const listener of told) {
+      try {
+        listener();
+      } catch {
+        report(failure);
+      }
+    }
   }
 
   /** Releases the `operation` lock. */
@@ -2302,11 +2325,13 @@ export function createAccountService(
       // person or a sign-in may change the account, and none during a
       // background refresh that uses the key.
       if (readsPaused()) {
-        return workspaceActionFailed("unavailable");
+        writesHeldBack = true;
+        return workspaceActionHeldBack();
       }
       await backgroundSettled();
       if (readsPaused() || deviceKey === "loading") {
-        return workspaceActionFailed("unavailable");
+        writesHeldBack = true;
+        return workspaceActionHeldBack();
       }
       const held = session;
       if (system === null || held === null || account.kind !== "signed_in") {
@@ -2418,6 +2443,13 @@ export function createAccountService(
       readsResumedListeners.add(entry);
       return () => {
         readsResumedListeners.delete(entry);
+      };
+    },
+    onWritesResumed: (listener: () => void) => {
+      const entry = () => listener();
+      writesResumedListeners.add(entry);
+      return () => {
+        writesResumedListeners.delete(entry);
       };
     },
     signWebSocketChallenge,
