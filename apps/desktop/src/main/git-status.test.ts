@@ -278,6 +278,53 @@ test("remotes keep their first fetch and push URL, in order, without credentials
   expect(parseRemotes("")).toEqual([]);
 });
 
+test("a partial clone's remote keeps its fetch URL, which Git follows with the filter", () => {
+  const output = [
+    "origin\thttps://example.com/upstream.git (fetch) [blob:none]",
+    "origin\thttps://example.com/fork.git (push)",
+    "sparse\thttps://example.com/x.git (fetch) [sparse:oid=main:a [b] c]",
+    "sparse\thttps://example.com/x.git (push)",
+    "",
+  ].join("\n");
+
+  expect(parseRemotes(output)).toEqual([
+    {
+      name: "origin",
+      fetchUrl: "https://example.com/upstream.git",
+      pushUrl: "https://example.com/fork.git",
+    },
+    {
+      name: "sparse",
+      fetchUrl: "https://example.com/x.git",
+      pushUrl: "https://example.com/x.git",
+    },
+  ]);
+});
+
+test("an address that repeats the start of a filter is parsed in linear time", () => {
+  // In quadratic time, the lines without a match take minutes.
+  const address = "x (fetch) [".repeat(90_000);
+  const lineSeparator = String.fromCharCode(0x2028);
+
+  expect(parseRemotes(`o\t${address}`)).toEqual([]);
+  expect(parseRemotes(`o\t${address}]`)).toHaveLength(1);
+  expect(parseRemotes(`o\t${address}${lineSeparator}]`)).toHaveLength(1);
+});
+
+test("a line of git remote -v without a name, an address, or a kind is left out", () => {
+  const output = [
+    "\thttps://example.com/x.git (fetch)",
+    "origin\t (fetch)",
+    "origin\t (fetch) [blob:none]",
+    "origin\thttps://example.com/x.git",
+    "origin\thttps://example.com/x.git (pull)",
+    "origin https://example.com/x.git (fetch)",
+    "",
+  ].join("\n");
+
+  expect(parseRemotes(output)).toEqual([]);
+});
+
 test("filter driver names are read from config keys, also with dots", () => {
   expect(
     parseFilterDrivers(
