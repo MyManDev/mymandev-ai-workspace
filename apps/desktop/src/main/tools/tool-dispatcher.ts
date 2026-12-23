@@ -23,7 +23,9 @@
 // refusal), the run's IDs, and the time (`ToolCallRecord`, in
 // `permissions/tool-call-record.ts` with the format of the records). It never
 // holds the input, the answer, a file's content, or an absolute path; a path
-// with a lone surrogate or a Unicode format character is recorded as null.
+// with a lone surrogate or an invisible character (`INVISIBLE_CHARACTER`:
+// a format, default-ignorable, line or paragraph separator character) is
+// recorded as null.
 // A record that is not taken withholds the answer: the call is refused with
 // `record_failed` (default until the Project Manager decides: fail closed, as
 // for a shell start). The recorder must be the enforcement point's own
@@ -38,7 +40,12 @@
 // path relative to the repository for a path tool, or the command's text for
 // a shell tool, of which the record holds the first
 // `MAX_RECORDED_COMMAND_BYTES` and whether it was cut there
-// (`subjectTruncated`). The registry holds every tool of a mutating
+// (`subjectTruncated`). A subject whose text holds a Unicode format
+// character is recorded in the escaped form of `escapeSubjectText`, with
+// each such character written visibly, and the record says so
+// (`subjectEscaped`; Project Manager decisions of 2026-12-14 and
+// 2026-12-23); the tool still runs with the text as it is. The registry
+// holds every tool of a mutating
 // capability (`MUTATING_CAPABILITIES`: `repo.write`, `git.commit`,
 // `git.push`, and `terminal.execute`) to declaring one, with the kind that
 // `MUTATING_SUBJECT_KINDS` gives for its capability, so that a write or a
@@ -343,9 +350,11 @@ export interface ToolDefinition<Input> {
    * does not pass. A subject that does not come out as text that may be
    * recorded refuses the call as well (`record_failed`, recorded as
    * `record_refused`), and the action does not run: null, empty text, a
-   * lone surrogate, a Unicode format character, and `of` that throws or
-   * gives anything but a string or null. So no tool that declares a subject
-   * ever runs with a subject that was not recorded.
+   * lone surrogate, and `of` that throws or gives anything but a string or
+   * null. An invisible character (`INVISIBLE_CHARACTER`) does not refuse
+   * the call: the record holds it escaped (`subjectEscaped`), and the tool
+   * gets the input as it is. So no tool that declares a subject ever runs
+   * with a subject that was not recorded.
    */
   readonly recordSubject?: {
     readonly kind: ToolActionSubjectKind;
@@ -939,6 +948,8 @@ export function createToolDispatcher(
         // that the record holds exactly what was checked.
         text = named.path.text;
       }
+      // An invisible character in the text is escaped in the record only;
+      // the tool runs with the input as it is.
       const subject = recordableSubject(tool.subject, text);
       // A subject that may not be recorded refuses the call: the action
       // never runs unrecorded, and the record never names another subject
@@ -962,6 +973,7 @@ export function createToolDispatcher(
         subjectKind: tool.subject,
         subject: subject.subject,
         subjectTruncated: subject.truncated,
+        subjectEscaped: subject.escaped,
         at,
       };
       if (!taken(Object.freeze(action))) {

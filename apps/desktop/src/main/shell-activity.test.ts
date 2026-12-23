@@ -203,11 +203,12 @@ test("a command's text is cut as the record cuts it, and says that it was cut", 
   );
 });
 
-test("a command whose text the record's rule refuses is still stoppable, and its text is left empty instead of guessed", () => {
+test("a command whose text the record escapes is still stoppable, and its text is left empty instead of shown escaped or guessed", () => {
   const { activity } = setup();
   // A zero-width character would show a reader another command than the one
-  // that runs, so the record refuses the text; in production the dispatcher
-  // refuses such a call before anything runs.
+  // that runs, so the record writes the text escaped while the command runs
+  // (Project Manager decisions of 2026-12-14 and 2026-12-23); the indicator
+  // shows neither the text nor its escaped form.
   let killed = false;
   const handle = activity.start("echo \u200bhidden", () => {
     killed = true;
@@ -220,6 +221,37 @@ test("a command whose text the record's rule refuses is still stoppable, and its
   });
   expect(activity.stop(handle.id)).toBe(true);
   expect(killed).toBe(true);
+});
+
+test("every character of the escaped set leaves the shown text empty, also beyond the cut, and the command stays stoppable", () => {
+  const { activity } = setup();
+  const long = "a".repeat(MAX_RECORDED_COMMAND_BYTES);
+  for (const text of [
+    // A default ignorable character that is not a format character: the
+    // Hangul filler, and a variation selector, which is a combining mark.
+    'node -e "const \u3164 = 1"',
+    "echo \u2764\ufe0f",
+    // The line and the paragraph separators.
+    "echo a\u2028b",
+    "echo a\u2029b",
+    // A character of the set beyond the cut of the record.
+    `echo ${long}\u3164`,
+  ]) {
+    let killed = false;
+    const handle = activity.start(text, () => {
+      killed = true;
+    });
+    expect(
+      activity.state().commands.find((command) => command.id === handle.id),
+      JSON.stringify(text),
+    ).toMatchObject({ command: "", commandTruncated: false });
+    expect(activity.stop(handle.id)).toBe(true);
+    expect(killed).toBe(true);
+    handle.end();
+  }
+  // A blank character outside the set is shown as it is.
+  activity.start("echo \u2800", () => undefined);
+  expect(activity.state().commands.at(-1)?.command).toBe("echo \u2800");
 });
 
 test("a listener is called on every change and not after it is removed", () => {

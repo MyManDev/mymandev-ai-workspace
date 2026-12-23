@@ -1386,7 +1386,7 @@ test("an abort that comes after the tool settled, before the call answers, answe
   expect(harness.records).toEqual([callRecord({ result: "aborted" })]);
 });
 
-test("a path with a lone surrogate or a Unicode format character is recorded as null; the call still answers", async () => {
+test("a path with a lone surrogate or a character that a reader would not see is recorded as null; the call still answers", async () => {
   const char = (code: number) => String.fromCharCode(code);
   const unrecordable = [
     `src/a${char(0xd800)}.ts`,
@@ -1396,12 +1396,17 @@ test("a path with a lone surrogate or a Unicode format character is recorded as 
     `${char(0xfeff)}src/a.ts`,
     `src/a${char(0x200b)}b`,
     `src/a${char(0xad)}b`,
+    // The widened set of the Project Manager's decision of 2026-12-23: the
+    // line and paragraph separators, a Hangul filler, a variation selector.
+    `src/a${char(0x2028)}b${char(0x2029)}`,
+    `src/a${char(0x3164)}b`,
+    `src/${char(0x2764)}${char(0xfe0f)}.md`,
   ];
-  // A pair of surrogates, and the line and paragraph separators, are
-  // recorded as they are; the recorder escapes the separators.
+  // A pair of surrogates is recorded as it is, and so is a blank character
+  // outside the set.
   const recordable = [
     `src/${String.fromCodePoint(0x1f600)}.md`,
-    `src/a${char(0x2028)}b${char(0x2029)}`,
+    `src/a${char(0x2800)}b`,
   ];
   const probe = probeTool("probe");
   const harness = setup([probe.tool]);
@@ -1460,6 +1465,7 @@ function actionRecord(
     subjectKind: "path",
     subject: "src/a.ts",
     subjectTruncated: false,
+    subjectEscaped: false,
     runId: RUN_ID,
     agentId: AGENT_ID,
     repositoryId: REPOSITORY_ID,
@@ -1656,6 +1662,45 @@ test("the cut of a command's text never changes the last character it keeps: it 
   expect(probe.runs).toHaveLength(2);
 });
 
+test("a command's escaped text is cut at the bound as written, never inside an escape, and says whether it was cut", async () => {
+  const probe = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = setup([probe.tool], {
+    decide: allowRepo("terminal.execute"),
+  });
+  const zwnj = String.fromCharCode(0x200c);
+  // The escape of U+200C, six bytes, ends exactly at the bound; one `a`
+  // more and it no longer fits, so it is left out whole.
+  const exact = `${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 6)}${zwnj}`;
+  const over = `a${exact}`;
+  for (const value of [exact, over]) {
+    expect(
+      (
+        await harness.dispatcher.call(harness.context, "shell_probe", {
+          value,
+        })
+      ).ok,
+    ).toBe(true);
+  }
+  const [whole, , cut] = harness.records as ToolActionRecord[];
+  expect(whole).toMatchObject({
+    subject: `${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 6)}<200C>`,
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+  expect(Buffer.byteLength(whole?.subject ?? "", "utf8")).toBe(
+    MAX_RECORDED_COMMAND_BYTES,
+  );
+  expect(cut).toMatchObject({
+    subject: "a".repeat(MAX_RECORDED_COMMAND_BYTES - 5),
+    subjectTruncated: true,
+    subjectEscaped: true,
+  });
+  // Both commands ran whole.
+  expect(probe.runs).toEqual([{ value: exact }, { value: over }]);
+});
+
 test("a path subject is recorded whole, however many bytes it takes: only a command's text is cut", async () => {
   const probe = actionProbe("write_probe", "path");
   const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
@@ -1678,6 +1723,54 @@ test("a path subject is recorded whole, however many bytes it takes: only a comm
   expect((harness.records[0] as ToolActionRecord).subject).toBe(long);
 });
 
+test("a subject with a Unicode format character is recorded escaped, says so, and the tool runs with the text as it is", async () => {
+  const char = (code: number) => String.fromCharCode(code);
+  const cases = [
+    [`src/a${char(0x200c)}b.ts`, "src/a<200C>b.ts"],
+    [`src/a${char(0x200d)}b.ts`, "src/a<200D>b.ts"],
+    [`${char(0xfeff)}src/a.ts`, "<FEFF>src/a.ts"],
+    [`src/${char(0x202e)}gpj.exe`, "src/<202E>gpj.exe"],
+  ] as const;
+  for (const kind of ["path", "command"] as const) {
+    // The kind a tool declares fits its capability (MUTATING_SUBJECT_KINDS).
+    const capability = kind === "path" ? "repo.write" : "terminal.execute";
+    const probe = actionProbe(`probe_${kind}`, kind, { capability });
+    const harness = setup([probe.tool], { decide: allowRepo(capability) });
+    for (const [value] of cases) {
+      expect(
+        await harness.dispatcher.call(harness.context, `probe_${kind}`, {
+          value,
+        }),
+        `${kind}: ${JSON.stringify(value)}`,
+      ).toEqual({ ok: true, tool: `probe_${kind}`, result: { done: true } });
+    }
+    // The tool got each input as it was given, format characters included.
+    expect(probe.runs).toEqual(cases.map(([value]) => ({ value })));
+    // Each action is recorded with its subject escaped and the flag set,
+    // and each call after it; the call's path is null, as for any path
+    // that holds a format character.
+    expect(harness.records).toEqual(
+      cases.flatMap(([, written]) => [
+        actionRecord({
+          tool: `probe_${kind}`,
+          capability,
+          subjectKind: kind,
+          subject: written,
+          subjectEscaped: true,
+        }),
+        callRecord({
+          tool: `probe_${kind}`,
+          capability,
+          path: null,
+          result: "ok",
+        }),
+      ]),
+    );
+    await settle();
+    expect(harness.checker.ends).toBe(cases.length);
+  }
+});
+
 test("a subject that may not be recorded refuses the call: nothing runs and nothing is recorded", async () => {
   const char = (code: number) => String.fromCharCode(code);
   for (const kind of ["path", "command"] as const) {
@@ -1685,11 +1778,13 @@ test("a subject that may not be recorded refuses the call: nothing runs and noth
     const capability = kind === "path" ? "repo.write" : "terminal.execute";
     const probe = actionProbe(`probe_${kind}`, kind, { capability });
     const harness = setup([probe.tool], { decide: allowRepo(capability) });
+    // A lone surrogate, which UTF-8 cannot hold, also beside a format
+    // character, which alone would be escaped.
     for (const value of [
       `src/a${char(0xd800)}.ts`,
-      `src/${char(0x202e)}gpj.exe`,
-      `${char(0xfeff)}src/a.ts`,
-      `src/a${char(0x200b)}b`,
+      `src/a${char(0xdc00)}.ts`,
+      `src/${char(0x200c)}a${char(0xd800)}.ts`,
+      `src/a${char(0xdbff)}`,
     ]) {
       expect(
         await harness.dispatcher.call(harness.context, `probe_${kind}`, {

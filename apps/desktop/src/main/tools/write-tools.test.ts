@@ -2210,6 +2210,37 @@ test("the action is recorded before the file is written, and the call is recorde
   expect(files.text(`${ROOT}/src/new.ts`)).toBe("a\n");
 });
 
+test("a write to a file whose name holds a format character happens, and its action's record holds the name escaped", async () => {
+  const files = repository();
+  const { call, records } = dispatch(files);
+  // A Persian file name with the zero-width non-joiner (Project Manager
+  // decision of 2026-12-23): no longer refused with `record_failed`.
+  const name = "src/\u0646\u0627\u0645\u0647\u200c\u0647\u0627.md";
+  const answer = await call(WRITE_TOOL_NAMES.writeFile, {
+    path: name,
+    content: "a\n",
+  });
+  expect(answer).toMatchObject({ ok: true, tool: "write_file" });
+  // The file has its own name, the character included.
+  expect(files.text(`${ROOT}/${name}`)).toBe("a\n");
+  expect(records[0]).toMatchObject({
+    kind: "tool_action_started",
+    tool: "write_file",
+    subjectKind: "path",
+    subject: "src/\u0646\u0627\u0645\u0647<200C>\u0647\u0627.md",
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+  // The call's record holds no path, as for any path with a format
+  // character (`recordablePath`).
+  expect(records[1]).toMatchObject({
+    kind: "tool_call_allowed",
+    tool: "write_file",
+    path: null,
+    result: "ok",
+  });
+});
+
 test("a write whose record cannot be written does not happen", async () => {
   const files = repository();
   const { call, records } = dispatch(files, (entry) => {

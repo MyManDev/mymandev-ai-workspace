@@ -11,6 +11,7 @@ import type {
   RepositoryId,
   RunId,
 } from "@mymandev/protocol";
+import { holdsInvisibleCharacter } from "./tool-action-record.ts";
 
 /**
  * The form of a tool's name: lowercase letters, digits, and underscores,
@@ -98,19 +99,21 @@ export interface ToolCallRecord {
   readonly at: string;
 }
 
-/** A Unicode format character: bidi controls, zero-width ones, and the BOM. */
-const FORMAT_CHARACTER = /\p{Cf}/u;
-
 /**
  * Whether a path's text may be recorded: it is well-formed UTF-16 (no lone
- * surrogate, which UTF-8 cannot hold) and holds no Unicode format character
- * (`\p{Cf}`: a bidi override, a zero-width character, the BOM), which would
- * show a reader of the record another path than the one it holds. The read
- * tools' own path rules do not change: such a path is still read, and its
- * record holds a null path.
+ * surrogate, which UTF-8 cannot hold) and holds no character that a reader
+ * would not see (`isInvisibleCharacter` of `tool-action-record.ts`:
+ * `\p{Cf}`, such as a bidi override, a zero-width character, or the BOM,
+ * `\p{DI}`, such as a variation selector or a Hangul filler, and the line
+ * and paragraph separators U+2028 and U+2029), which would show a reader of
+ * the record another path than the one it holds. The set is the one that an
+ * action's subject escapes (Project Manager decision of 2026-12-23 on #36);
+ * a tool call's path is not escaped but recorded as null. The read tools'
+ * own path rules do not change: such a path is still read, and its record
+ * holds a null path.
  */
 export function isRecordablePathText(text: string): boolean {
-  return text.isWellFormed() && !FORMAT_CHARACTER.test(text);
+  return text.isWellFormed() && !holdsInvisibleCharacter(text);
 }
 
 /**

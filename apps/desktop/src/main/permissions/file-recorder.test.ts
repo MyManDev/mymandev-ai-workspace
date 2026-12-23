@@ -55,9 +55,13 @@ import {
   MAX_REPOSITORY_PATH_SEGMENT_LENGTH,
 } from "../tools/repository-path.ts";
 import {
+  escapeSubjectText,
   MAX_RECORDED_COMMAND_BYTES,
+  recordableSubject,
+  subjectTextOf,
   TOOL_ACTION_SUBJECT_KINDS,
   type ToolActionRecord,
+  unescapeSubjectText,
 } from "./tool-action-record.ts";
 import type { ToolCallRecord } from "./tool-call-record.ts";
 
@@ -125,18 +129,18 @@ const TOOL_CALL: ToolCallRecord = Object.freeze({
 }) as ToolCallRecord;
 
 const TOOL_CALL_LINE =
-  '{"version":1,"kind":"tool_call_allowed","tool":"read_file",' +
+  '{"version":2,"kind":"tool_call_allowed","tool":"read_file",' +
   '"capability":"repo.read","path":"src/a.ts","result":"ok",' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
 const DENIAL_LINE =
-  '{"version":1,"kind":"denied","reason":"no_grant","capability":"provider.use",' +
+  '{"version":2,"kind":"denied","reason":"no_grant","capability":"provider.use",' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
 const START_LINE =
-  '{"version":1,"kind":"shell_start_allowed",' +
+  '{"version":2,"kind":"shell_start_allowed",' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"at":"${AT}"}`;
 
@@ -268,18 +272,18 @@ test("each record is one JSON line with the format version first, in the data fo
   expect(recorder.record(DENIAL)).toBeUndefined();
   expect(recorder.record(START)).toBeUndefined();
   expect(recorder.record(MALFORMED_DENIAL)).toBeUndefined();
-  expect(ENFORCEMENT_RECORD_FORMAT_VERSION).toBe(1);
+  expect(ENFORCEMENT_RECORD_FORMAT_VERSION).toBe(2);
   expect(path.dirname(folder)).toBe(root);
   expect(path.basename(folder)).toBe("enforcement-records");
   expect(files()).toEqual(["enforcement-00000001.jsonl"]);
   expect(read(1)).toBe(
     `${DENIAL_LINE}\n${START_LINE}\n` +
-      '{"version":1,"kind":"denied","reason":"run_invalid","capability":null,' +
+      '{"version":2,"kind":"denied","reason":"run_invalid","capability":null,' +
       '"runId":null,"agentId":null,"repositoryId":null,' +
       '"providerConnectionId":null,"at":null}\n',
   );
   for (const line of read(1).trimEnd().split("\n")) {
-    expect(JSON.parse(line)).toHaveProperty("version", 1);
+    expect(JSON.parse(line)).toHaveProperty("version", 2);
   }
 });
 
@@ -294,7 +298,7 @@ test("the defaults are 2 MiB per file and 5 files, 2 MiB per file and 20 files f
   expect(Object.isFrozen(ENFORCEMENT_RECORD_LIMITS)).toBe(true);
 });
 
-test("an allowed tool call is one line of version 1, with its fields in a fixed order, in a file series of its own", () => {
+test("an allowed tool call is one line of version 2, with its fields in a fixed order, in a file series of its own", () => {
   const { recorder, readTools, files } = setup();
   expect(recorder.record(TOOL_CALL)).toBeUndefined();
   const without = Object.freeze({
@@ -306,7 +310,7 @@ test("an allowed tool call is one line of version 1, with its fields in a fixed 
   expect(recorder.record(without)).toBeUndefined();
   expect(readTools(1)).toBe(
     `${TOOL_CALL_LINE}\n` +
-      '{"version":1,"kind":"tool_call_allowed","tool":"read_file",' +
+      '{"version":2,"kind":"tool_call_allowed","tool":"read_file",' +
       '"capability":"repo.read","path":null,"result":"path_refused",' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":null,"at":"${AT}"}\n`,
@@ -324,7 +328,7 @@ test("an allowed tool call is one line of version 1, with its fields in a fixed 
   expect(enforcementRecordLine(reordered)?.line).toBe(TOOL_CALL_LINE);
 });
 
-test("the lines of version 1 written before tool calls are recorded stay as they are and still read", () => {
+test("the lines written before tool calls are recorded stay as they are and still read", () => {
   // A file with the earlier kinds, as an earlier build wrote them.
   const first = setup();
   first.recorder.record(DENIAL);
@@ -445,18 +449,26 @@ test("a tool call outside its record type is refused: content, an input, an unkn
   expect(spy.calls).toEqual([]);
 });
 
-test("a tool call with the longest path, in the longest form that JSON writes, fits in one line", () => {
-  // Line separators, which the line writes as six bytes each, in the longest
-  // segments, up to the longest path.
-  const unit = String.fromCharCode(0x2028);
+test("a tool call with the longest path, in the longest form that its record holds, fits in one line", () => {
+  // A CJK character, three bytes of UTF-8 for one UTF-16 code unit, in the
+  // longest segments, up to the longest path. A character that JSON writes
+  // longer never reaches a tool call's path: a control character, `"`, and
+  // a backslash fail the lexical path rules, and the line and paragraph
+  // separators are recorded as null (Project Manager decision of
+  // 2026-12-23).
+  const unit = String.fromCharCode(0x4e2d);
   const segment = unit.repeat(MAX_REPOSITORY_PATH_SEGMENT_LENGTH);
   const segments = [segment, segment, segment, segment];
   let longest = segments.join("/");
   longest = `${longest.slice(0, MAX_REPOSITORY_PATH_LENGTH - 2)}/${unit}`;
   expect(longest).toHaveLength(MAX_REPOSITORY_PATH_LENGTH);
-  const entry = { ...TOOL_CALL, path: longest } as ToolCallRecord;
+  const entry = {
+    ...TOOL_CALL,
+    tool: "a".repeat(64),
+    path: longest,
+  } as ToolCallRecord;
   const line = enforcementRecordLine(entry)?.line ?? "";
-  expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeGreaterThan(6_000);
+  expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeGreaterThan(3_000);
   expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(
     ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
   );
@@ -466,23 +478,45 @@ test("a tool call with the longest path, in the longest form that JSON writes, f
   expect((JSON.parse(line) as { path: string }).path).toBe(longest);
 });
 
-test("U+2028 and U+2029 are escaped in a line, which stays the same JSON and one line", () => {
+test("U+2028 and U+2029 never reach a line as they are: refused in a tool call's path and in a subject written as it is, escaped in an escaped subject", () => {
   const separators = `src/a${String.fromCharCode(0x2028)}b${String.fromCharCode(0x2029)}c`;
-  const entry = { ...TOOL_CALL, path: separators } as ToolCallRecord;
+  const spy = spyFileSystem();
+  const { recorder: refusing } = setup({ fileSystem: spy.fileSystem });
+  for (const entry of [
+    { ...TOOL_CALL, path: separators },
+    { ...PATH_ACTION, subject: separators },
+    { ...COMMAND_ACTION, subject: `echo ${separators}` },
+  ]) {
+    expect(enforcementRecordLine(entry as EnforcementRecord)).toBeNull();
+    expect(
+      failureOf(() => refusing.record(entry as EnforcementRecord)),
+      JSON.stringify(entry),
+    ).toBe("record_invalid");
+  }
+  expect(spy.calls).toEqual([]);
+  // The subject of an action holds them escaped, as the characters they
+  // are, so a reader never splits the line at them.
+  const subject = recordableSubject("command", `echo ${separators}`);
+  expect(subject).toMatchObject({ ok: true, escaped: true });
+  const entry = {
+    ...COMMAND_ACTION,
+    subject: subject.ok ? subject.subject : "",
+    subjectEscaped: true,
+  } as ToolActionRecord;
   const line = enforcementRecordLine(entry)?.line ?? "";
-  expect(line).toContain("src/a\\u2028b\\u2029c");
+  expect(line).toContain('"subject":"echo src/a<2028>b<2029>c"');
   expect(line).not.toMatch(/[\u2028\u2029]/u);
-  expect((JSON.parse(line) as { path: string }).path).toBe(separators);
-  const { recorder, readTools } = setup();
-  recorder.record(entry);
-  recorder.record(TOOL_CALL);
-  expect(readTools(1)).toBe(`${line}\n${TOOL_CALL_LINE}\n`);
+  expect(line).not.toContain("\\u2028");
+  const { recorder, readActions } = setup();
+  expect(recorder.record(entry)).toBeUndefined();
+  expect(readActions(1)).toBe(`${line}\n`);
   // The lines of the other kinds have none: they are as JSON writes them.
   expect(enforcementRecordLine(DENIAL)?.line).toBe(DENIAL_LINE);
   expect(enforcementRecordLine(START)?.line).toBe(START_LINE);
+  expect(enforcementRecordLine(TOOL_CALL)?.line).toBe(TOOL_CALL_LINE);
 });
 
-test("a tool call's path with a lone surrogate or a Unicode format character is refused, and nothing is written", () => {
+test("a tool call's path with a lone surrogate or a character that a reader would not see is refused, and nothing is written", () => {
   const char = (code: number) => String.fromCharCode(code);
   const spy = spyFileSystem();
   const { recorder } = setup({ fileSystem: spy.fileSystem });
@@ -495,6 +529,13 @@ test("a tool call's path with a lone surrogate or a Unicode format character is 
     `${char(0xfeff)}src/a.ts`,
     `src/a${char(0x200b)}b`,
     `src/a${char(0xad)}b`,
+    // Default ignorable characters, and the line and paragraph separators
+    // (Project Manager decision of 2026-12-23).
+    `src/a${char(0x3164)}b`,
+    `src/a${char(0xfe0f)}b`,
+    `src/a${char(0x034f)}b`,
+    `src/a${char(0x2028)}b`,
+    `src/a${char(0x2029)}b`,
   ]) {
     expect(
       failureOf(() =>
@@ -1616,14 +1657,14 @@ test("through the enforcement point: a start written but not flushed leaves the 
   });
   expect(read(1)).toBe(
     `${START_LINE}\n` +
-      '{"version":1,"kind":"denied","reason":"record_failed",' +
+      '{"version":2,"kind":"denied","reason":"record_failed",' +
       `"capability":"terminal.execute","runId":"${RUN_ID}","agentId":"${AGENT_ID}",` +
       `"repositoryId":"${REPOSITORY_ID}","providerConnectionId":null,"at":"${AT}"}\n`,
   );
 });
 
 const RECORD_FAILED_LINE =
-  '{"version":1,"kind":"denied","reason":"record_failed",' +
+  '{"version":2,"kind":"denied","reason":"record_failed",' +
   `"capability":"terminal.execute","runId":"${RUN_ID}","agentId":"${AGENT_ID}",` +
   `"repositoryId":"${REPOSITORY_ID}","providerConnectionId":null,"at":"${AT}"}`;
 
@@ -2374,7 +2415,7 @@ const WALK: ContextWalkRecord = Object.freeze({
 }) as ContextWalkRecord;
 
 const WALK_LINE =
-  '{"version":1,"kind":"context_walk","result":"ok","files":412,' +
+  '{"version":2,"kind":"context_walk","result":"ok","files":412,' +
   '"folders":37,"truncated":true,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
@@ -2390,12 +2431,12 @@ const UNLISTED_WALK: ContextWalkRecord = Object.freeze({
 }) as ContextWalkRecord;
 
 const UNLISTED_WALK_LINE =
-  '{"version":1,"kind":"context_walk","result":"timed_out","files":null,' +
+  '{"version":2,"kind":"context_walk","result":"timed_out","files":null,' +
   '"folders":null,"truncated":null,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
-test("a walk of a run's context is one line of version 1, with its fields in a fixed order, in the series of the tool calls", () => {
+test("a walk of a run's context is one line of version 2, with its fields in a fixed order, in the series of the tool calls", () => {
   const { recorder, readTools, files } = setup();
   expect(recorder.record(WALK)).toBeUndefined();
   expect(recorder.record(UNLISTED_WALK)).toBeUndefined();
@@ -2625,9 +2666,10 @@ test("after two failures of the tool calls' series a walk waits as a tool call d
 });
 
 // An action about to happen (#36, #37, Project Manager decision of
-// 2026-12-07): a new kind of version 1, flushed to disk before the action
-// runs, in a file series of its own (Project Manager decision of
-// 2026-12-14).
+// 2026-12-07): a kind added under version 1, flushed to disk before the
+// action runs, in a file series of its own (Project Manager decision of
+// 2026-12-14), whose field `subjectEscaped` raised the version to 2
+// (Project Manager decision of 2026-12-23).
 
 const PATH_ACTION: ToolActionRecord = Object.freeze({
   kind: "tool_action_started",
@@ -2636,6 +2678,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
   subjectKind: "path",
   subject: "src/a.ts",
   subjectTruncated: false,
+  subjectEscaped: false,
   runId: RUN_ID,
   agentId: AGENT_ID,
   repositoryId: REPOSITORY_ID,
@@ -2644,9 +2687,9 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
 }) as ToolActionRecord;
 
 const PATH_ACTION_LINE =
-  '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
+  '{"version":2,"kind":"tool_action_started","tool":"write_file",' +
   '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
-  '"subjectTruncated":false,' +
+  '"subjectTruncated":false,"subjectEscaped":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
@@ -2660,13 +2703,13 @@ const COMMAND_ACTION: ToolActionRecord = Object.freeze({
 }) as ToolActionRecord;
 
 const COMMAND_ACTION_LINE =
-  '{"version":1,"kind":"tool_action_started","tool":"run_command",' +
+  '{"version":2,"kind":"tool_action_started","tool":"run_command",' +
   '"capability":"terminal.execute","subjectKind":"command",' +
-  '"subject":"npm run check","subjectTruncated":false,' +
+  '"subject":"npm run check","subjectTruncated":false,"subjectEscaped":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
-test("an action about to happen is one line of version 1, with its fields in a fixed order, in a file series of its own", () => {
+test("an action about to happen is one line of version 2, with its fields in a fixed order, in a file series of its own", () => {
   const { recorder, readActions, files } = setup();
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
@@ -2677,9 +2720,9 @@ test("an action about to happen is one line of version 1, with its fields in a f
   expect(recorder.record(unnamed)).toBeUndefined();
   expect(readActions(1)).toBe(
     `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
-      '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
+      '{"version":2,"kind":"tool_action_started","tool":"write_file",' +
       '"capability":"repo.write","subjectKind":"path","subject":null,' +
-      '"subjectTruncated":false,' +
+      '"subjectTruncated":false,"subjectEscaped":false,' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`,
   );
@@ -2697,11 +2740,12 @@ test("an action about to happen is one line of version 1, with its fields in a f
   );
   expect(enforcementRecordLine(reordered)?.line).toBe(COMMAND_ACTION_LINE);
   expect(enforcementRecordLine(PATH_ACTION)?.kind).toBe("tool_action_started");
-  // The subject kinds are a closed list, and the version does not change
-  // for the new kind (Project Manager decision of 2026-11-26).
+  // The subject kinds are a closed list, and the version is 2 since the
+  // kind's field `subjectEscaped` (Project Manager decisions of 2026-11-26
+  // and 2026-12-23).
   expect(TOOL_ACTION_SUBJECT_KINDS).toEqual(["path", "command"]);
   expect(Object.isFrozen(TOOL_ACTION_SUBJECT_KINDS)).toBe(true);
-  expect(ENFORCEMENT_RECORD_FORMAT_VERSION).toBe(1);
+  expect(ENFORCEMENT_RECORD_FORMAT_VERSION).toBe(2);
 });
 
 test("an action outside its record type is refused, and nothing is written: content, output, a subject that does not fit its kind, an unknown subject kind, a malformed name, or a missing field", () => {
@@ -2757,6 +2801,16 @@ test("an action outside its record type is refused, and nothing is written: cont
         ([key]) => key !== "subjectTruncated",
       ),
     ),
+    // A record without a subject is never escaped, and the flag is a
+    // boolean, which a line of version 2 always holds.
+    { ...PATH_ACTION, subject: null, subjectEscaped: true },
+    { ...COMMAND_ACTION, subjectEscaped: "yes" },
+    { ...COMMAND_ACTION, subjectEscaped: null },
+    Object.fromEntries(
+      Object.entries(COMMAND_ACTION).filter(
+        ([key]) => key !== "subjectEscaped",
+      ),
+    ),
   ];
   for (const entry of refused) {
     expect(
@@ -2767,19 +2821,29 @@ test("an action outside its record type is refused, and nothing is written: cont
   expect(spy.calls).toEqual([]);
 });
 
-test("an action's subject with a lone surrogate or a Unicode format character is refused, and nothing is written", () => {
+test("an action's subject with a lone surrogate, or with a character that a reader would not see written as it is, is refused, and nothing is written", () => {
   const char = (code: number) => String.fromCharCode(code);
   const spy = spyFileSystem();
   const { recorder } = setup({ fileSystem: spy.fileSystem });
   for (const subject of [
     `src/a${char(0xd800)}.ts`,
+    `src/a${char(0xdc00)}.ts`,
     `src/${char(0x202e)}gpj.exe`,
     `${char(0xfeff)}src/a.ts`,
     `src/a${char(0x200b)}b`,
+    `src/a${char(0x200c)}b`,
+    `src/a${char(0x200d)}b`,
+    `src/a${char(0x3164)}b`,
+    `src/a${char(0xfe0f)}b`,
+    `src/a${char(0x2028)}b`,
   ]) {
     for (const entry of [
       { ...PATH_ACTION, subject },
       { ...COMMAND_ACTION, subject: `rm -rf ${subject}` },
+      // Saying that it is escaped does not make a raw character of the set
+      // or a lone surrogate valid: an escaped subject holds neither.
+      { ...PATH_ACTION, subject, subjectEscaped: true },
+      { ...COMMAND_ACTION, subject: `rm -rf ${subject}`, subjectEscaped: true },
     ]) {
       expect(
         failureOf(() => recorder.record(entry as ToolActionRecord)),
@@ -2813,16 +2877,248 @@ test("an action with the longest command text, in the longest form that JSON wri
   expect(readActions(1)).toBe(`${line}\n`);
   expect((JSON.parse(line) as { subject: string }).subject).toBe(longest);
 
-  // A command's line separators are escaped, so no reader splits the line.
-  const separators = `echo a${String.fromCharCode(0x2028)}b${String.fromCharCode(0x2029)}c`;
+  // A command's line separators are escaped in its subject, so no reader
+  // splits the line, and the escaped subject of the longest command is no
+  // longer than its bound.
+  const separators = recordableSubject(
+    "command",
+    String.fromCharCode(0x2028).repeat(MAX_RECORDED_COMMAND_BYTES),
+  );
+  expect(separators).toMatchObject({ ok: true, escaped: true });
   const separated = enforcementRecordLine({
     ...COMMAND_ACTION,
-    subject: separators,
+    subject: separators.ok ? separators.subject : "",
+    subjectTruncated: true,
+    subjectEscaped: true,
   })?.line;
-  expect(separated).toContain("echo a\\u2028b\\u2029c");
+  expect(separated).toContain('"subject":"<2028><2028>');
   expect(separated).not.toMatch(/[\u2028\u2029]/u);
-  expect((JSON.parse(separated ?? "") as { subject: string }).subject).toBe(
-    separators,
+  expect(Buffer.byteLength(`${separated ?? ""}\n`, "utf8")).toBeLessThanOrEqual(
+    Buffer.byteLength(`${line}\n`, "utf8"),
+  );
+});
+
+test("an escaped subject is written as the escaped form, says so in its line, and reads back to the text of the action", () => {
+  const { recorder, readActions } = setup();
+  const char = (code: number) => String.fromCodePoint(code);
+  // A Persian file name with the zero-width non-joiner, and a command with
+  // the joiner, the BOM, and a right-to-left override.
+  const persian = `docs/${char(0x0646)}${char(0x0627)}${char(0x0645)}${char(0x0647)}${char(0x200c)}${char(0x0647)}${char(0x0627)}.md`;
+  const command = `echo a${char(0x200d)}b${char(0xfeff)} ${char(0x202e)}txt.exe`;
+  // Characters of the widened set (2026-12-23): a Hangul filler and a
+  // variation selector in a command, a line separator in a path.
+  const filler = `node -e "const ${char(0x3164)} = 1" ${char(0x2764)}${char(0xfe0f)}`;
+  const separated = `docs/a${char(0x2028)}b.md`;
+  const entries = [
+    { kind: "path", text: persian, base: PATH_ACTION },
+    { kind: "command", text: command, base: COMMAND_ACTION },
+    { kind: "command", text: filler, base: COMMAND_ACTION },
+    { kind: "path", text: separated, base: PATH_ACTION },
+  ] as const;
+  for (const { kind, text, base } of entries) {
+    const subject = recordableSubject(kind, text);
+    expect(subject.ok && subject.escaped, kind).toBe(true);
+    if (!subject.ok) {
+      throw new Error("The subject was refused.");
+    }
+    const entry = {
+      ...base,
+      subject: subject.subject,
+      subjectEscaped: true,
+    } as ToolActionRecord;
+    expect(recorder.record(entry), kind).toBeUndefined();
+  }
+  const lines = readActions(1).trimEnd().split("\n");
+  expect(lines).toHaveLength(4);
+  expect(lines[0]).toContain(
+    `"subject":"docs/${char(0x0646)}${char(0x0627)}${char(0x0645)}${char(0x0647)}<200C>${char(0x0647)}${char(0x0627)}.md"`,
+  );
+  expect(lines[1]).toContain(
+    '"subject":"echo a<200D>b<FEFF> <202E>txt.exe","subjectTruncated":false,"subjectEscaped":true',
+  );
+  expect(lines[2]).toContain(
+    `"subject":"node -e \\"const <3164> = 1\\" ${char(0x2764)}<FE0F>"`,
+  );
+  expect(lines[3]).toContain('"subject":"docs/a<2028>b.md"');
+  for (const [index, line] of lines.entries()) {
+    // No character of the set is left in a line, and each line is
+    // version 2.
+    expect(line).not.toMatch(/[\p{Cf}\p{DI}\p{Zl}\p{Zp}]/u);
+    const parsed = JSON.parse(line) as {
+      version: number;
+      subject: string;
+      subjectEscaped: boolean;
+    };
+    expect(parsed.version).toBe(2);
+    expect(parsed.subjectEscaped).toBe(true);
+    // The reader gets the action's text back exactly.
+    expect(unescapeSubjectText(parsed.subject)).toBe(entries[index]?.text);
+    expect(subjectTextOf(parsed)).toBe(entries[index]?.text);
+  }
+});
+
+test("an escaped subject is taken only in exactly the writer's escaped form, and only when its text holds a character of the set", () => {
+  const spy = spyFileSystem();
+  const { recorder } = setup({ fileSystem: spy.fileSystem });
+  const escapedPath = { ...PATH_ACTION, subjectEscaped: true };
+  const escapedCommand = { ...COMMAND_ACTION, subjectEscaped: true };
+  const refused: unknown[] = [
+    // Nothing to escape: a path or a whole command without a format
+    // character is never escaped.
+    { ...escapedPath, subject: "src/a.ts" },
+    { ...escapedCommand, subject: "npm run check" },
+    { ...escapedCommand, subject: "echo <003C>" },
+    // An escape of a character that is not escaped, or in another form:
+    // the decoder takes `<0041>` and `<2800>`, which only the writer's set
+    // refuses.
+    { ...escapedPath, subject: "src/a<0041><200C>.ts" },
+    { ...escapedPath, subject: "src/a<2800>.ts" },
+    { ...escapedCommand, subject: "echo <2800>" },
+    // A character of the set written as it is beside an escape.
+    { ...escapedPath, subject: `src/a${String.fromCharCode(0x3164)}<200C>.ts` },
+    { ...escapedPath, subject: "src/a<200c><200C>.ts" },
+    { ...escapedPath, subject: "src/a<0200C>.ts" },
+    { ...escapedPath, subject: "src/a<00200C>.ts" },
+    { ...escapedPath, subject: "src/a<20C><200C>.ts" },
+    // An escape of a lone surrogate, of a pair, or of no code point.
+    { ...escapedCommand, subject: "echo <D800><200C>" },
+    { ...escapedCommand, subject: "echo <D83D><DE00><200C>" },
+    { ...escapedCommand, subject: "echo <110000><200C>" },
+    // A `<` that begins no escape.
+    { ...escapedCommand, subject: "cat < in <200C>" },
+    // A path that the lexical rules refuse once decoded, or that was cut.
+    { ...escapedPath, subject: "../a<200C>" },
+    { ...escapedPath, subject: "/a<200C>" },
+    { ...escapedPath, subject: "src/a<003C>b<200C>" },
+    { ...escapedPath, subject: "src/a<200C>.ts", subjectTruncated: true },
+    // An escaped command beyond the bound, counted as written.
+    {
+      ...escapedCommand,
+      subject: `<200C>${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 5)}`,
+      subjectTruncated: true,
+    },
+    // An escaped form under a flag that says it is not escaped: a reader
+    // would take the escapes for text.
+    { ...PATH_ACTION, subject: "src/a<200C>.ts" },
+  ];
+  for (const entry of refused) {
+    expect(
+      failureOf(() => recorder.record(entry as EnforcementRecord)),
+      JSON.stringify(entry),
+    ).toBe("record_invalid");
+  }
+  expect(spy.calls).toEqual([]);
+
+  // A cut command may be escaped although the part it keeps holds no
+  // format character: the character lay beyond the cut.
+  const { recorder: taking, readActions } = setup();
+  const cut = {
+    ...escapedCommand,
+    subject: "echo <003C>",
+    subjectTruncated: true,
+  } as ToolActionRecord;
+  expect(taking.record(cut)).toBeUndefined();
+  expect(
+    taking.record({
+      ...escapedCommand,
+      subject: `<200C>${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 6)}`,
+      subjectTruncated: true,
+    } as ToolActionRecord),
+  ).toBeUndefined();
+  expect(readActions(1).trimEnd().split("\n")).toHaveLength(2);
+});
+
+test("an escaped path of the longest form, every character escaped, fits in one line", () => {
+  // The soft hyphen, a format character, and the line separator (Project
+  // Manager decision of 2026-12-23), one UTF-16 code unit each, which the
+  // escaped form writes as six bytes, in the longest segments, up to the
+  // longest path.
+  const { recorder, readActions } = setup();
+  const lines: string[] = [];
+  for (const unit of [
+    String.fromCharCode(0x00ad),
+    String.fromCharCode(0x2028),
+  ]) {
+    const segment = unit.repeat(MAX_REPOSITORY_PATH_SEGMENT_LENGTH);
+    let longest = [segment, segment, segment, segment].join("/");
+    longest = `${longest.slice(0, MAX_REPOSITORY_PATH_LENGTH - 2)}/${unit}`;
+    expect(longest).toHaveLength(MAX_REPOSITORY_PATH_LENGTH);
+    const subject = recordableSubject("path", longest);
+    if (!subject.ok) {
+      throw new Error("The subject was refused.");
+    }
+    expect(subject).toMatchObject({ truncated: false, escaped: true });
+    const entry = {
+      ...PATH_ACTION,
+      tool: "a".repeat(64),
+      subject: subject.subject,
+      subjectEscaped: true,
+    } as ToolActionRecord;
+    const line = enforcementRecordLine(entry)?.line ?? "";
+    expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeGreaterThan(6_000);
+    expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(
+      ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
+    );
+    expect(recorder.record(entry)).toBeUndefined();
+    lines.push(line);
+    expect(
+      unescapeSubjectText((JSON.parse(line) as { subject: string }).subject),
+    ).toBe(longest);
+  }
+  expect(readActions(1)).toBe(`${lines.join("\n")}\n`);
+  // The longest escaped command is no longer than the longest command: its
+  // bound counts the escapes.
+  const command = recordableSubject(
+    "command",
+    `${"<".repeat(MAX_RECORDED_COMMAND_BYTES)}${String.fromCharCode(0x200c)}`,
+  );
+  expect(command.ok && Buffer.byteLength(command.subject, "utf8")).toBe(
+    Math.floor(MAX_RECORDED_COMMAND_BYTES / 6) * 6,
+  );
+  expect(escapeSubjectText("<")).toBe("<003C>");
+});
+
+test("the lines of version 1 stay readable beside the lines of version 2, and a reader tells them apart by their version", () => {
+  // An action's line of version 1, as an earlier build wrote it: no
+  // `subjectEscaped`, and a subject that is never escaped.
+  const before =
+    '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
+    '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
+    '"subjectTruncated":false,' +
+    `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
+    `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`;
+  const first = setup();
+  first.recorder.record(PATH_ACTION);
+  first.recorder.close();
+  const file = path.join(first.folder, enforcementActionFileName(1));
+  writeFileSync(file, before);
+
+  // This build appends lines of version 2 after it, which is unchanged.
+  const second = setup({ root: first.root });
+  expect(second.recorder.record(PATH_ACTION)).toBeUndefined();
+  const text = second.readActions(1);
+  expect(text).toBe(`${before}${PATH_ACTION_LINE}\n`);
+
+  // A reader of both versions: it reads the version first, and takes a
+  // missing `subjectEscaped` of version 1 as false. Both lines then hold
+  // the same record.
+  const records = text
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      const { version, ...fields } = JSON.parse(line) as Record<
+        string,
+        unknown
+      >;
+      expect([1, 2]).toContain(version);
+      return version === 1 ? { ...fields, subjectEscaped: false } : fields;
+    });
+  expect(records[0]).not.toHaveProperty("version");
+  expect(records[0]).toEqual(records[1]);
+  expect(enforcementRecordLine(records[0])?.line).toBe(PATH_ACTION_LINE);
+  // The two lines differ in their version and the new field only.
+  expect(Object.keys(JSON.parse(before) as object)).not.toContain(
+    "subjectEscaped",
   );
 });
 
@@ -2851,6 +3147,7 @@ test("a command's text that was cut says so in its line, and a cut and a whole c
     "subjectKind",
     "subject",
     "subjectTruncated",
+    "subjectEscaped",
     "runId",
     "agentId",
     "repositoryId",

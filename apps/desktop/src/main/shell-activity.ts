@@ -46,7 +46,7 @@ export interface RunningShellCommand {
   /**
    * The command's text as it may be shown, cut to the first
    * `MAX_RECORDED_COMMAND_BYTES` of its UTF-8, or empty when no truthful
-   * beginning of it can be shown (`startedCommand`).
+   * beginning of it can be shown as it is (`startedCommand`).
    */
   readonly command: string;
   /** Whether `command` is only the beginning of the text that runs. */
@@ -126,12 +126,22 @@ interface Entry {
  * typed into it, and a secret that the person can read on their own screen
  * is not a secret that was disclosed to anyone.
  *
- * A text that the rule refuses - a lone surrogate, a zero-width or
- * bidirectional format character, or nothing but combining marks, each of
- * which would show a reader another command than the one that runs - comes
- * out empty, and the renderer says that the command cannot be shown. Such a
- * command never reaches the runner in production: the dispatcher refuses the
- * call before it, because the same rule refuses the record of its action.
+ * A text that the rule escapes comes out empty, and the renderer says that
+ * the command cannot be shown: a text that holds a character a reader would
+ * not see (`isInvisibleCharacter` of the record: a zero-width or
+ * bidirectional format character, a variation selector, a Hangul filler, a
+ * line separator), which would show a reader another command than the one
+ * that runs. Such a command does run in production: the dispatcher records
+ * its action with the subject escaped (`subjectEscaped`; Project Manager
+ * decisions of 2026-12-14 and 2026-12-23), and its row here can still be
+ * stopped. The indicator does not show the escaped form, by the Project
+ * Manager's decision of 2026-12-23 on #36, which kept its behaviour from
+ * before the escaping: that form is the record's notation, in which a `<`
+ * of the command reads `<003C>`, and a person reading the indicator would
+ * take it for the command's own text. A text that the rule refuses, a lone
+ * surrogate or nothing but combining marks, comes out empty as well; such a
+ * command never reaches the runner in production, since the shell tool or
+ * the dispatcher refuses the call before it.
  */
 function startedCommand(
   id: string,
@@ -139,10 +149,11 @@ function startedCommand(
   startedAt: string,
 ): RunningShellCommand {
   const subject = recordableSubject("command", command);
+  const shown = subject.ok && !subject.escaped;
   return Object.freeze({
     id,
-    command: subject.ok ? subject.subject : "",
-    commandTruncated: subject.ok && subject.truncated,
+    command: shown ? subject.subject : "",
+    commandTruncated: shown && subject.truncated,
     startedAt,
   });
 }

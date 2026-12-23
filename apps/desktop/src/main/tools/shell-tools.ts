@@ -149,6 +149,7 @@
 // no working folder, no environment, no argument list, and no input stream
 // from the agent, and answers no process ID.
 import * as z from "zod";
+import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import type { ShellActivity, ShellCommandHandle } from "../shell-activity.ts";
 import type {
   ShellLimits,
@@ -233,11 +234,11 @@ const ABORTED = failed("aborted");
  * not the interpreter: a carriage return moves a reader's cursor back to the
  * start of the line, so a command whose text holds one is shown as another
  * command than the one that ran, wherever the records are read, which is the
- * same reason a Unicode format character refuses the call
- * (`recordableSubject`). `sh` would also take the return as part of the word
- * before it, so `cd src\r` names a folder that no one wrote. An escape
- * sequence is refused for the first of those reasons as well, as it is in a
- * commit message.
+ * same reason a character that a reader would not see is written escaped in
+ * the record (`recordableSubject`). `sh` would also take the return as part
+ * of the word before it, so `cd src\r` names a folder that no one wrote. An
+ * escape sequence is refused for the first of those reasons as well, as it
+ * is in a commit message.
  */
 function hasForbiddenControl(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
@@ -252,15 +253,29 @@ function hasForbiddenControl(text: string): boolean {
   return false;
 }
 
+/** One whitespace character. */
+const WHITESPACE = /^\s$/u;
+
 /**
  * Whether the text holds a character a reader can see: anything that is
- * neither whitespace nor a Unicode format character, as a commit message is
- * held to. A command of nothing but whitespace would start a process for
- * nothing, and one of nothing but zero-width characters could not be
- * recorded truthfully at all.
+ * neither whitespace nor a character that the record of the action writes
+ * escaped because a reader would not see it (`isInvisibleCharacter` of
+ * `tool-action-record.ts`: `\p{Cf}`, such as a zero-width character or a
+ * bidi override, `\p{DI}`, such as a variation selector or the Hangul
+ * filler U+3164, and the line and paragraph separators; Project Manager
+ * decision of 2026-12-23 on #36). A command of nothing but whitespace would
+ * start a process for nothing, and one of nothing but such characters would
+ * show a reader nothing of what it runs. The rule of a commit message
+ * (`git-tools.ts`) still counts whitespace and the format characters
+ * alone.
  */
 function hasVisibleCharacter(text: string): boolean {
-  return text.replace(/[\s\p{Cf}]/gu, "") !== "";
+  for (const character of text) {
+    if (!WHITESPACE.test(character) && !isInvisibleCharacter(character)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -281,11 +296,19 @@ function hasVisibleCharacter(text: string): boolean {
  * recorded and nothing runs, and `sh`, which takes a script of many lines,
  * keeps them.
  *
- * A command that holds a Unicode format character (a zero-width character, a
- * bidi override) parses, and the record of the action then refuses it
- * (`record_failed`, `recordableSubject` of `tool-action-record.ts`), so
- * nothing runs either: a command that a reader of the records would read as
- * another command than the one that ran is never started.
+ * A command that holds a character that a reader would not see
+ * (`isInvisibleCharacter`: a zero-width character, a bidi override, a
+ * variation selector, a Hangul filler, a line separator) parses and runs as
+ * it is, and the record of the action holds its text with each such
+ * character written visibly and says so (`subjectEscaped`,
+ * `recordableSubject` of `tool-action-record.ts`; Project Manager decisions
+ * of 2026-12-14 and 2026-12-23). A reader of the records who honours
+ * `subjectEscaped`, and decodes an escaped subject and only an escaped one,
+ * reads the text that ran, up to the cut that `subjectTruncated` reports. A
+ * character that shows as blank but is not in that set, such as U+2800, is
+ * recorded as it is, and a reader may not see it. The indicator of running
+ * commands shows no escaped text: it says that such a command cannot be
+ * shown (`shell-activity.ts`).
  */
 function commandSchema(platform: NodeJS.Platform) {
   const oneLineOnly = platform === "win32";

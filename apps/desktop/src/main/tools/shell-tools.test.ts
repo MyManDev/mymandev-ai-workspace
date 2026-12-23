@@ -392,6 +392,28 @@ test("a command that breaks the input rules, and an unknown field, do not parse"
   expect(parses(harness, { command: "--version" })).toBe(true);
   expect(parses(harness, { command: "" })).toBe(false);
   expect(parses(harness, { command: "   \n " })).toBe(false);
+  // A command of nothing but whitespace and characters that a reader would
+  // not see, which the record writes escaped (Project Manager decision of
+  // 2026-12-23): format characters, default ignorable characters such as
+  // the Hangul fillers and the variation selectors, and the separators.
+  for (const invisible of [
+    "\u200b",
+    "\u3164",
+    " \u3164 \ufe0f ",
+    "\u115f\u1160\uffa0",
+    "\u034f",
+    "\u2028\u2029",
+    "\u{e0100}",
+  ]) {
+    expect(
+      parses(harness, { command: invisible }),
+      JSON.stringify(invisible),
+    ).toBe(false);
+  }
+  // One character a reader can see is enough, a blank outside the set
+  // included: the braille pattern blank is recorded as it is.
+  expect(parses(harness, { command: "\u3164a" })).toBe(true);
+  expect(parses(harness, { command: "\u2800" })).toBe(true);
   expect(parses(harness, { command: "a\u0000b" })).toBe(false);
   expect(parses(harness, { command: "a\rb" })).toBe(false);
   expect(parses(harness, { command: "a\u001bb" })).toBe(false);
@@ -574,6 +596,7 @@ test("a start is checked as terminal.execute alone and recorded with the command
     subjectKind: "command",
     subject: "echo hi",
     subjectTruncated: false,
+    subjectEscaped: false,
     runId: RUN.runId,
     agentId: AGENT_ID,
     repositoryId: REPOSITORY_ID,
@@ -623,26 +646,66 @@ test("an action that cannot be recorded starts no command", async () => {
   ]);
 });
 
-test("a command whose text cannot be recorded truthfully never runs", async () => {
+test("a command with a format character runs as it is, and its record holds the character written visibly", async () => {
   const harness = setup();
   const run = dispatched(harness);
-  // A zero-width character would show a reader of the record another
-  // command than the one that ran (`recordableSubject`).
+  // A commit message in Persian holds the zero-width non-joiner as part of
+  // its writing (Project Manager decisions of 2026-12-14 and 2026-12-23).
+  const command =
+    'git commit -m "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"';
+  const answer = await run.dispatcher.call(run.context, "run_command", {
+    command,
+  });
+  expect(answer).toMatchObject({ ok: true, tool: "run_command" });
+  // The command ran with its own text, the character included.
+  expect(harness.runner.calls[0]?.command).toBe(command);
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(run.records[1]).toMatchObject({
+    kind: "tool_action_started",
+    subject: 'git commit -m "\u0645\u06cc<200C>\u062e\u0648\u0627\u0647\u0645"',
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+});
+
+test("a command with a default ignorable character or a line separator runs as it is, and its record holds the character written visibly", async () => {
+  const harness = setup();
+  const run = dispatched(harness);
+  // A variable named with the Hangul filler U+3164, which a reader would
+  // read as a blank, and a line separator in a quoted text (Project Manager
+  // decision of 2026-12-23).
+  const command = "node -e \"const \u3164 = 1; console.log('a\u2028b')\"";
+  const answer = await run.dispatcher.call(run.context, "run_command", {
+    command,
+  });
+  expect(answer).toMatchObject({ ok: true, tool: "run_command" });
+  expect(harness.runner.calls[0]?.command).toBe(command);
+  expect(run.records[1]).toMatchObject({
+    kind: "tool_action_started",
+    subject: "node -e \"const <3164> = 1; console.log('a<2028>b')\"",
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+});
+
+test("a command with a lone surrogate never runs", async () => {
+  const harness = setup();
+  const run = dispatched(harness);
+  // The input rules refuse it before anything is recorded; the record of
+  // the action would refuse it as well (`recordableSubject`).
   expect(
     await run.dispatcher.call(run.context, "run_command", {
-      command: "echo a\u200bb",
+      command: "echo a\ud800b",
     }),
-  ).toEqual({ ok: false, code: "record_failed" });
+  ).toMatchObject({ ok: false });
   expect(harness.runner.calls).toEqual([]);
-  // The attempt leaves one line of the call, after the record of the start
-  // that the check permitted, so that it is not invisible.
-  expect(run.records).toHaveLength(2);
-  expect(run.records[1]).toMatchObject({
-    kind: "tool_call_allowed",
-    tool: "run_command",
-    path: null,
-    result: "record_refused",
-  });
+  expect(
+    run.records.some((entry) => entry.kind === "tool_action_started"),
+  ).toBe(false);
 });
 
 test("a denied check starts no command and records no action", async () => {

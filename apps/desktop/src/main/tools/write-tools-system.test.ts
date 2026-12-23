@@ -852,7 +852,7 @@ test("through the dispatcher, the action is recorded and flushed before the file
   expect(
     JSON.parse(first.records.trimEnd().split("\n")[0] ?? "{}"),
   ).toMatchObject({
-    version: 1,
+    version: 2,
     kind: "tool_action_started",
     tool: "write_file",
     capability: "repo.write",
@@ -1172,7 +1172,7 @@ test("through the dispatcher, an edit is recorded and flushed before the file is
   expect(
     JSON.parse(first.records.trimEnd().split("\n")[0] ?? "{}"),
   ).toMatchObject({
-    version: 1,
+    version: 2,
     kind: "tool_action_started",
     tool: "edit_file",
     capability: "repo.write",
