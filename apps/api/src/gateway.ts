@@ -153,6 +153,18 @@ export const MAX_SUBSCRIBE_RECHECKS = 3;
  */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 
+/**
+ * The gateway does not read a connection while its messages wait, so a pong
+ * may wait unread behind them. At most this many heartbeats in a row excuse
+ * a missing pong for that reason, counted again after each message; the next
+ * one terminates the connection, so that a handler that never ends keeps no
+ * connection whose peer is gone. 10 heartbeats are 5 minutes, which leaves
+ * room for several slow statements of one message in a row. One that reaches
+ * the database's limit of 30 seconds fails the message, which closes the
+ * connection anyway. A default until the Project Manager decides (#450).
+ */
+export const MAX_UNREAD_HEARTBEATS = 10;
+
 /** The frame that `sendHeartbeats` sends; it carries nothing else. */
 const CONNECTION_HEARTBEAT: ConnectionHeartbeatFrame = Object.freeze({
   protocolVersion: PROTOCOL_VERSION,
@@ -489,8 +501,14 @@ type LiveConnection = {
   confirmed: boolean;
   /** Its workspace subscriptions, at most `MAX_SUBSCRIPTIONS_PER_CONNECTION`. */
   readonly subscriptions: Map<WorkspaceId, Subscription>;
-  /** Whether it answered the last ping with a pong, or got none yet. */
+  /**
+   * Whether it answered the last ping with a pong, got no ping yet, or
+   * finished a message since that ping (`handled`), so that a missing pong
+   * does not count.
+   */
   answered: boolean;
+  /** The heartbeats in a row that excused its missing pong (`MAX_UNREAD_HEARTBEATS`). */
+  unreadHeartbeats: number;
 };
 
 function isOpen(live: LiveConnection): boolean {
@@ -592,6 +610,7 @@ export class ConnectionRegistry {
       confirmed: false,
       subscriptions: new Map(),
       answered: true,
+      unreadHeartbeats: 0,
     });
     if (previous === undefined) {
       return null;
@@ -771,11 +790,30 @@ export class ConnectionRegistry {
   }
 
   /**
+   * Records that the gateway finished a message of a live connection. It did
+   * not read the connection meanwhile, so a missing pong may only be unread:
+   * the heartbeat counts from its next ping.
+   */
+  handled(context: AuthenticatedConnectionContext): void {
+    const live = this.#liveWith(
+      context.identity.deviceId,
+      context.connectionId,
+    );
+    if (live !== undefined) {
+      live.answered = true;
+      live.unreadHeartbeats = 0;
+    }
+  }
+
+  /**
    * One heartbeat: terminates each live connection that did not answer the
    * previous ping with a pong, with its subscriptions, so that its person
    * goes offline at once, and pings every other open one. A half-open
    * connection, whose peer is gone without a close, therefore ends within
-   * two heartbeats. Returns how many connections it terminated.
+   * two heartbeats. While the gateway itself does not read a connection, a
+   * missing pong says nothing about the peer: it is excused for
+   * `MAX_UNREAD_HEARTBEATS` heartbeats. Returns how many connections it
+   * terminated.
    */
   heartbeat(log: FastifyBaseLogger): number {
     let terminated = 0;
@@ -784,15 +822,22 @@ export class ConnectionRegistry {
         continue;
       }
       if (!live.answered) {
-        this.#live.delete(deviceId);
-        this.#dropAll(live);
-        live.socket.terminate();
-        log.info(
-          { connectionId: live.context.connectionId, reason: "no_pong" },
-          "connection terminated",
-        );
-        terminated += 1;
-        continue;
+        const unread = live.socket.isPaused;
+        if (!unread || live.unreadHeartbeats >= MAX_UNREAD_HEARTBEATS) {
+          this.#live.delete(deviceId);
+          this.#dropAll(live);
+          live.socket.terminate();
+          log.info(
+            {
+              connectionId: live.context.connectionId,
+              reason: unread ? "handler_stalled" : "no_pong",
+            },
+            "connection terminated",
+          );
+          terminated += 1;
+          continue;
+        }
+        live.unreadHeartbeats += 1;
       }
       live.answered = false;
       if (isOpen(live) && !this.#tooSlow(live)) {
@@ -1511,8 +1556,9 @@ export type GatewayOptions = Readonly<{
  * 60 seconds `sweepConnections` re-checks the live connections; a tick while
  * the previous sweep still runs is skipped. Every 30 seconds the heartbeat
  * pings the live connections and terminates one that did not answer the
- * previous ping. Every 15 seconds (`CONNECTION_HEARTBEAT_INTERVAL_MS`) every
- * live connection after `auth.ok` gets `connection.heartbeat` (#316), unless
+ * previous ping, unless its messages still wait (`MAX_UNREAD_HEARTBEATS`).
+ * Every 15 seconds (`CONNECTION_HEARTBEAT_INTERVAL_MS`) every live connection
+ * after `auth.ok` gets `connection.heartbeat` (#316), unless
  * `connectionHeartbeat` is off.
  */
 export function registerGateway(
@@ -2082,6 +2128,9 @@ export function registerGateway(
                 queued -= 1;
                 if (queued === 0) {
                   socket.resume();
+                }
+                if (context !== null) {
+                  connections.handled(context);
                 }
               });
             return;
