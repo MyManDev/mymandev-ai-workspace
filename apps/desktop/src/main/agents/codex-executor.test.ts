@@ -575,6 +575,7 @@ test("a run without a repository asks Codex once, statelessly, with the model of
       runId: RUN_ID,
       agentId: AGENT_ID,
       body: "The build fails because of a typo.",
+      signal: h.controller.signal,
     },
   ]);
 });
