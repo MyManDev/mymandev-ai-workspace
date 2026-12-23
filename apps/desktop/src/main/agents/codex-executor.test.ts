@@ -161,11 +161,11 @@ function reasoning(encrypted: string | null = "ENCRYPTED-REASONING"): Item {
 }
 
 /** A function call of an answer. */
-function call(callId: string, name: string, input: unknown): Item {
+function call(providerCallId: string, name: string, input: unknown): Item {
   return {
     type: "function_call",
-    id: `fc_${callId}`,
-    call_id: callId,
+    id: `fc_${providerCallId}`,
+    call_id: providerCallId,
     name,
     arguments: JSON.stringify(input),
     status: "completed",

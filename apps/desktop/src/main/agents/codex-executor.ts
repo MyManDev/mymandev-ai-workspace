@@ -326,9 +326,9 @@ function estimateRequestTokensOfBytes(
  * - `provider_refused`: an answer's message holds a refusal.
  * - `provider_answer_invalid`: an answer that the executor does not expect:
  *   a function call when no tool was offered, a function call without its
- *   call ID, name, or arguments, two function calls of one answer with the
- *   same call ID, or an output item of a kind that no request of this
- *   executor asks for.
+ *   provider's call ID (`call_id`), name, or arguments, two function calls of
+ *   one answer with the same `call_id`, or an output item of a kind that no
+ *   request of this executor asks for.
  * - `answer_empty`: the final answer holds no text that a chat message can
  *   hold.
  * - `executor_failed`: anything else.
@@ -389,12 +389,12 @@ function openAITool(offered: AgentTool): OpenAI.Responses.FunctionTool {
 
 /** The function call output of a dispatcher's answer. */
 function toolResultOf(
-  callId: string,
+  providerCallId: string,
   answer: ToolCallAnswer,
 ): FunctionCallOutput {
   return {
     type: "function_call_output",
-    call_id: callId,
+    call_id: providerCallId,
     output: toolAnswerText(answer),
   };
 }
@@ -403,12 +403,12 @@ function toolResultOf(
 type ExecutorToolRefusal = "tool_call_limit" | "tool_output_limit";
 
 function refusedToolResult(
-  callId: string,
+  providerCallId: string,
   code: ExecutorToolRefusal,
 ): FunctionCallOutput {
   return {
     type: "function_call_output",
-    call_id: callId,
+    call_id: providerCallId,
     output: toolRefusalText(code),
   };
 }
@@ -462,14 +462,14 @@ function refusedIn(response: CodexResponse): boolean {
 
 /**
  * The function calls of an answer, each with the fields that are sent back,
- * or null when one of them lacks its call ID, its name, or its arguments as
- * text, or has the call ID of another call of the same answer: a call whose
- * result cannot be paired with it alone is never run, and neither is any
- * other call of that answer.
+ * or null when one of them lacks its provider's call ID (`call_id`), its
+ * name, or its arguments as text, or has the `call_id` of another call of the
+ * same answer: a call whose result cannot be paired with it alone is never
+ * run, and neither is any other call of that answer.
  */
 function functionCallsOf(response: CodexResponse): FunctionCall[] | null {
   const calls: FunctionCall[] = [];
-  const callIds = new Set<string>();
+  const providerCallIds = new Set<string>();
   for (const item of outputOf(response)) {
     if (itemType(item) !== "function_call") {
       continue;
@@ -480,11 +480,11 @@ function functionCallsOf(response: CodexResponse): FunctionCall[] | null {
       call.call_id === "" ||
       typeof call.name !== "string" ||
       typeof call.arguments !== "string" ||
-      callIds.has(call.call_id)
+      providerCallIds.has(call.call_id)
     ) {
       return null;
     }
-    callIds.add(call.call_id);
+    providerCallIds.add(call.call_id);
     calls.push({
       type: "function_call",
       call_id: call.call_id,
