@@ -1,5 +1,6 @@
 // "Open this workspace" and "Open this project" through the real `App`
-// (the Project Manager's decision of 2026-11-12 on #95). The tests run
+// (the Project Manager's decision of 2026-11-12 on #95), and the focus once
+// the home screen's form to create a workspace leaves. The tests run
 // without a DOM, so React's hooks are replaced by a small synchronous
 // stand-in: `App` is called as a function, its effects run after each
 // call, and a state change calls it again. The returned elements are not
@@ -141,10 +142,15 @@ const {
   CREATE_DONE_MESSAGES,
   CREATE_DONE_SHORT_MESSAGES,
   CREATE_MESSAGES,
+  CREATE_UNKNOWN_MESSAGES,
   describeCreateSentence,
 } = await import("./creation-view.ts");
-const { PROJECTS_HEADING_ID, WORKSPACES_HEADING_ID } =
-  await import("./Creation.tsx");
+const {
+  HOME_FORM_ID,
+  HOME_TITLE_ID,
+  PROJECTS_HEADING_ID,
+  WORKSPACES_HEADING_ID,
+} = await import("./Creation.tsx");
 
 const WORKSPACE_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
 const WORKSPACE_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
@@ -186,18 +192,24 @@ beforeEach(() => {
   focused.length = 0;
   missing.clear();
   const body = { id: "body" };
-  vi.stubGlobal("document", {
+  const page = {
     body,
     activeElement: body,
     getElementById: (id: string) =>
       missing.has(id)
         ? null
         : {
-            isConnected: true,
+            get isConnected() {
+              return !missing.has(id);
+            },
             contains: () => false,
-            focus: () => focused.push(id),
+            focus: () => {
+              focused.push(id);
+              page.activeElement = { id };
+            },
           },
-  });
+  };
+  vi.stubGlobal("document", page);
 });
 
 /**
@@ -480,6 +492,115 @@ test("App offers Open this project once its event lists it, and opens it through
   // The sentence stays short; it does not grow back.
   expect(app.sentence()).toBe(CREATE_DONE_SHORT_MESSAGES.project);
 });
+
+/** An account without a workspace, whose home screen offers the form. */
+function noWorkspace(overrides: Partial<WorkspaceView> = {}): WorkspaceView {
+  return workspaceState({
+    workspaces: [],
+    selectedWorkspaceId: null,
+    projects: [],
+    ...overrides,
+  });
+}
+
+/** The list after a read that failed. */
+function unreadList(): WorkspaceView {
+  return noWorkspace({ status: "unavailable", problem: "unavailable" });
+}
+
+/** The list once it holds the new workspace, which is selected by default. */
+function newWorkspaceListed(): WorkspaceView {
+  return noWorkspace({
+    workspaces: [{ id: NEW_WORKSPACE, name: "Team Gamma" }],
+    selectedWorkspaceId: NEW_WORKSPACE,
+  });
+}
+
+/** The shell on the home screen with the form and a name in its field. */
+function homeForm(createResult: CreateWorkspaceResult) {
+  const fake = fakeWorkspaces(createResult);
+  const app = shell(fake.bridge);
+  fake.publish(noWorkspace());
+  app.render();
+  expect(app.openView().screen).toBe("home");
+  expect(app.creation().offer.home).toBe(true);
+  app.creation().onHomeDraft("Team Gamma");
+  app.render();
+  return {
+    app,
+    /** Shows `state`, which takes the form off the page. */
+    formLeaves: (state: WorkspaceView) => {
+      missing.add(HOME_FORM_ID);
+      fake.publish(state);
+      app.render();
+      expect(app.creation().offer.home).toBe(false);
+    },
+  };
+}
+
+test.each([
+  { list: "cannot be read", state: unreadList },
+  { list: "holds the workspace", state: newWorkspaceListed },
+])(
+  "after an uncertain create at home, the focus moves to the home screen's title once the form leaves because the list $list",
+  async ({ state }) => {
+    const { app, formLeaves } = homeForm({ outcome: "unknown" });
+    app.creation().onCreateFromHome();
+    await settle();
+    app.render();
+    // The form is still there, and so is the focus.
+    expect(app.sentence()).toBe(CREATE_UNKNOWN_MESSAGES.workspace);
+    expect(focused).toEqual([]);
+
+    formLeaves(state());
+    expect(focused).toEqual([HOME_TITLE_ID]);
+    // The name stays for the form's return.
+    expect(app.creation().view.homeDraft).toBe("Team Gamma");
+  },
+);
+
+test("without a create at home, no focus moves when the home screen's form leaves", () => {
+  const { formLeaves } = homeForm({ outcome: "unknown" });
+  formLeaves(unreadList());
+  expect(focused).toEqual([]);
+});
+
+test("after an uncertain create at home, a focus that the person moved elsewhere stays when the form leaves", async () => {
+  const { app, formLeaves } = homeForm({ outcome: "unknown" });
+  app.creation().onCreateFromHome();
+  await settle();
+  app.render();
+  vi.stubGlobal("document", {
+    ...document,
+    activeElement: { id: "a button of the sidebar" },
+  });
+  formLeaves(unreadList());
+  expect(focused).toEqual([]);
+});
+
+test.each(["before", "after"])(
+  "after a confirmed create at home, the focus moves to the home screen's title once, when the list holds the workspace %s the answer",
+  async (order) => {
+    const { app, formLeaves } = homeForm({
+      outcome: "ok",
+      workspaceId: NEW_WORKSPACE,
+      selected: true,
+    });
+    app.creation().onCreateFromHome();
+    app.render();
+    if (order === "before") {
+      formLeaves(newWorkspaceListed());
+      expect(app.creation().view.running).toBe(true);
+    }
+    await settle();
+    app.render();
+    if (order === "after") {
+      formLeaves(newWorkspaceListed());
+    }
+    expect(app.sentence()).toBe(CREATE_DONE_MESSAGES.workspaceSelected);
+    expect(focused).toEqual([HOME_TITLE_ID]);
+  },
+);
 
 test("App moves the focus to the Workspaces heading when Open this project leaves while the Projects heading is not on the page", async () => {
   const fake = fakeWorkspaces({

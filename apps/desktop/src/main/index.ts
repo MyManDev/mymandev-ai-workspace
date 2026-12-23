@@ -865,8 +865,9 @@ function start(): void {
   // Creating a workspace and a project (#95, D7) has one strict channel
   // each, and each sends one write of the allowlist with the account
   // service, once. A new workspace joins the list at once and is selected
-  // through the chat service's switch, which never drops waiting messages;
-  // a new project comes with its workspace event.
+  // through the chat service's switch, which never drops waiting messages,
+  // and an uncertain create loads the list again; a new project comes with
+  // its workspace event.
   registerCreationIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
@@ -918,7 +919,7 @@ function start(): void {
   // renderer once, in the answer of the create, and a pasted code goes on
   // in the body of a preview or an accept only: the main process never
   // keeps, logs, or publishes either. An accept loads the workspace list
-  // again.
+  // again, as does an answer that the account is a member already.
   registerInvitationActionsIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
@@ -972,10 +973,12 @@ function start(): void {
   closables.add(ownJoinRequestIpc);
   // The requester's actions (#95, D1) have one strict channel each, and
   // each is sent once. A create takes the account's display name when the
-  // screen gives none. Both load the own join requests again.
+  // screen gives none. Both load the own join requests again, and a create
+  // that answers that the account is a member already the workspace list.
   registerOwnJoinRequestActionsIpc(ipcMain, rendererUrl, {
     account,
     ownJoinRequests,
+    workspaces,
   });
 
   // The selected workspace's recent claims (#95, D8), for its owner and

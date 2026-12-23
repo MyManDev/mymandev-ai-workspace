@@ -947,7 +947,7 @@ test("a create and a revocation reload the live invitations after ok, unknown, n
   }
 });
 
-test("an accept loads the workspace list again after ok, unknown, and an answer that throws, and nothing else does", async () => {
+test("an accept loads the workspace list again after ok, unknown, already_member, and an answer that throws, a preview after already_member, and nothing else does", async () => {
   for (const entry of CASES) {
     for (const answer of [
       null,
@@ -967,8 +967,12 @@ test("an accept loads the workspace list again after ok, unknown, and an answer 
       );
       await call(entry.channel, ...entry.args);
       const reloads =
-        entry.name === "acceptInvitation" &&
-        (answer === null || answer === "unknown" || answer === "throws");
+        entry.name === "acceptInvitation"
+          ? answer === null ||
+            answer === "unknown" ||
+            answer === "already_member" ||
+            answer === "throws"
+          : entry.name === "previewInvitation" && answer === "already_member";
       expect(workspaces.listReloads(), `${entry.name} ${String(answer)}`).toBe(
         reloads ? 1 : 0,
       );

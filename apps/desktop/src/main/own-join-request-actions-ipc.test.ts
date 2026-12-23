@@ -147,11 +147,19 @@ function failed(reason: WorkspaceActionFailure): Answer {
     : { ok: false, reason };
 }
 
-/** The own join request service's reloads. */
+/** The own join request service's reloads and the workspace list's loads. */
 function fakeService() {
   let reloads = 0;
+  let listReloads = 0;
   return {
     reloads: () => reloads,
+    listReloads: () => listReloads,
+    workspaces: {
+      reloadList: () => {
+        listReloads += 1;
+        return true;
+      },
+    },
     ownJoinRequests: {
       reload: () => {
         reloads += 1;
@@ -191,6 +199,7 @@ function register(
     {
       account: account.account,
       ownJoinRequests: service.ownJoinRequests,
+      workspaces: service.workspaces,
       onError: (message) => errors.push(message),
     },
   );
@@ -392,6 +401,7 @@ test("the main process checks the IDs again with the protocol's ID schemas, and 
         const actions = createOwnJoinRequestActions({
           account: account.account,
           ownJoinRequests: service.ownJoinRequests,
+          workspaces: service.workspaces,
         });
         const call = withArgument(entry, index, value) as (string | null)[];
         await expect(direct(actions, entry.channel)(...call)).resolves.toEqual({
@@ -638,6 +648,35 @@ test("a create loads the own join requests again after ok, unknown, and a throw;
       expect(service.reloads(), `${entry.channel} ${outcome}`).toBe(
         reloading[entry.name].has(outcome) ? 1 : 0,
       );
+    }
+  }
+});
+
+test("a create answered with already_member loads the workspace list again, once, and nothing else does", async () => {
+  for (const entry of CASES) {
+    for (const answer of [
+      null,
+      ...WORKSPACE_ACTION_FAILURES,
+      "throws" as const,
+    ]) {
+      const account = fakeAccount((name) =>
+        answer === "throws"
+          ? Promise.reject(new Error("no answer"))
+          : answer !== null
+            ? failed(answer)
+            : name === "createJoinRequest"
+              ? created()
+              : { ok: true, value: null },
+      );
+      const service = fakeService();
+      const { call } = register(account, service);
+      await call(entry.channel, ...entry.args);
+      expect(service.listReloads(), `${entry.name} ${String(answer)}`).toBe(
+        entry.name === "createJoinRequest" && answer === "already_member"
+          ? 1
+          : 0,
+      );
+      expect(account.sent).toHaveLength(1);
     }
   }
 });
