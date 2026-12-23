@@ -24,6 +24,8 @@ export type FakeGitHubScenario = {
     | "network_error";
   user: Readonly<Record<string, unknown>> | "fail";
   deleteStatus: number;
+  /** Awaited before every answer, so that a test can hold a request. */
+  hold?: () => Promise<void>;
 };
 
 /** A fetch that answers like GitHub and records every request. */
@@ -64,6 +66,7 @@ export function fakeGitHub(scenario: Partial<FakeGitHubScenario> = {}) {
       body: typeof init?.body === "string" ? init.body : "",
       redirect: init?.redirect,
     });
+    await current.hold?.();
     const path = new URL(url).pathname;
     if (method === "POST" && path === "/login/oauth/access_token") {
       switch (current.exchange) {
