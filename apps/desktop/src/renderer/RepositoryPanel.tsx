@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { RepositoryBridge } from "../shared/desktop-bridge.ts";
 import type {
   GitRemote,
   MountedRepository,
   RepositoryState,
 } from "../shared/ipc-contract.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import {
   ProjectRepositoriesPart,
   type ProjectRepositoriesControls,
@@ -48,7 +55,7 @@ export function RepositoryPanel({
   /** The project's repositories and their actions, which the project panel holds. */
   readonly project: ProjectRepositoriesControls;
 }) {
-  const actions = useMountActions(repositories);
+  const actions = useMountActions(repositories, mounts);
   return (
     <RepositoryPanelContent
       view={mounts}
@@ -65,7 +72,7 @@ export interface RepositoryPanelContentProps {
   /** Why the last folder was not added, or why an action failed. */
   readonly message: string | undefined;
   readonly onMount: () => void;
-  readonly onUnmount: (mountId: string) => void;
+  readonly onUnmount: (mountId: string, button: Element) => void;
   /** The open project's registered repositories, above this device's. */
   readonly project?: ReactNode;
 }
@@ -89,6 +96,7 @@ export function RepositoryPanelContent({
         <h3
           className="repository-section-title"
           id={DEVICE_REPOSITORIES_TITLE_ID}
+          tabIndex={-1}
         >
           On this device
         </h3>
@@ -96,11 +104,16 @@ export function RepositoryPanelContent({
           <p>Repositories are not available.</p>
         ) : (
           <>
+            {/*
+             * While the folder dialog is open, the button stays focusable
+             * and does nothing, so that it keeps the focus.
+             */}
             <button
               type="button"
               className="panel-action"
-              disabled={busy || view.kind === "pending"}
-              onClick={onMount}
+              disabled={view.kind === "pending"}
+              aria-disabled={busy ? "true" : undefined}
+              onClick={busy ? undefined : onMount}
             >
               Add a repository
             </button>
@@ -134,7 +147,7 @@ export function RepositoryList({
   onUnmount,
 }: {
   readonly repositories: readonly MountedRepository[];
-  readonly onUnmount: (mountId: string) => void;
+  readonly onUnmount: (mountId: string, button: Element) => void;
 }) {
   if (repositories.length === 0) {
     return <p>No repositories yet.</p>;
@@ -160,7 +173,7 @@ function RepositoryItem({
   onUnmount,
 }: {
   readonly repository: MountedRepository;
-  readonly onUnmount: (mountId: string) => void;
+  readonly onUnmount: (mountId: string, button: Element) => void;
 }) {
   return (
     <li className="repository">
@@ -176,7 +189,7 @@ function RepositoryItem({
         type="button"
         className="repository-remove"
         aria-label={`Remove ${repository.name} from the list`}
-        onClick={() => onUnmount(repository.mountId)}
+        onClick={(event) => onUnmount(repository.mountId, event.currentTarget)}
       >
         Remove
       </button>
@@ -262,15 +275,35 @@ export function useMountList(
   return view;
 }
 
-/** Adds and removes a mount while the repository panel is shown. */
+/**
+ * Adds and removes a mount while the repository panel is shown. Once the
+ * pressed "Remove" has left the page with its row in `mounts`, the focus
+ * moves to the title of this device's repositories while it is on the page
+ * (`decideFocusAfterLeave`, #274).
+ */
 function useMountActions(
   bridge: RepositoryBridge | undefined,
+  mounts: RepositoryPanelView,
 ): Pick<
   RepositoryPanelContentProps,
   "busy" | "message" | "onMount" | "onUnmount"
 > {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | undefined>(undefined);
+  const removed = useRef<Element | null>(null);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        removed,
+        false,
+        false,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      document.getElementById(DEVICE_REPOSITORIES_TITLE_ID)?.focus();
+    }
+  }, [mounts]);
 
   const onMount = useCallback(() => {
     if (bridge === undefined) {
@@ -293,10 +326,11 @@ function useMountActions(
   }, [bridge]);
 
   const onUnmount = useCallback(
-    (mountId: string) => {
+    (mountId: string, button: Element) => {
       if (bridge === undefined) {
         return;
       }
+      removed.current = button;
       setMessage(undefined);
       bridge
         .unmount(mountId)
