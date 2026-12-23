@@ -672,8 +672,11 @@ export function createDeviceSession(
         readonly validUntilWall: number;
       })
     | null = null;
-  /** The mint that concurrent callers share. */
-  let minting: Promise<TokenResult> | null = null;
+  /** The mint that concurrent callers share, with the `epoch` of its start. */
+  let minting: {
+    readonly epoch: number;
+    readonly result: Promise<TokenResult>;
+  } | null = null;
   /** Grows when tokens must be forgotten, so a mint that ends later is not cached. */
   let epoch = 0;
   /** Every use of the key runs after the one before it has settled. */
@@ -1625,24 +1628,30 @@ export function createDeviceSession(
     }
   }
 
-  /** A valid token: the cached one, or one new mint that concurrent callers share. */
+  /**
+   * A valid token: the cached one, or one new mint that concurrent callers
+   * share. A mint that started before the tokens were forgotten may still
+   * use the key that a sign-in replaced, so later callers do not share it:
+   * their own mint runs after it.
+   */
   function sessionToken(): Promise<TokenResult> {
     const token = cachedToken();
     if (token !== null) {
       return Promise.resolve({ ok: true, ...token });
     }
-    if (minting !== null) {
-      return minting;
+    if (minting !== null && minting.epoch === epoch) {
+      return minting.result;
     }
     const started = epoch;
-    const run = exclusive(() => mintForSession(started));
+    const result = exclusive(() => mintForSession(started));
+    const run = { epoch: started, result };
     minting = run;
-    void run.finally(() => {
+    void result.finally(() => {
       if (minting === run) {
         minting = null;
       }
     });
-    return run;
+    return result;
   }
 
   function dropToken(token: string): void {
