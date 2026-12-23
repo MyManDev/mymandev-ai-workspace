@@ -1,7 +1,6 @@
 import path from "node:path";
 import { expect, test } from "vitest";
 import {
-  absolutePathEntries,
   BLOCKED_PROTOCOLS,
   buildGitEnvironment,
   buildGitPushEnvironment,
@@ -10,6 +9,7 @@ import {
   FIXED_GIT_VARIABLES,
   GIT_GLOBAL_ARGS,
   GIT_PUSH_GLOBAL_ARGS,
+  gitPathEntries,
   isSupportedGitVersion,
   parseGitVersion,
   readVariable,
@@ -186,13 +186,77 @@ test("without Git on the PATH, nothing is found", async () => {
 });
 
 test("only absolute PATH folders are passed on", () => {
-  expect(absolutePathEntries("/a::b:./c:/d", "linux")).toEqual(["/a", "/d"]);
-  expect(absolutePathEntries("", "darwin")).toEqual([]);
-  expect(
-    absolutePathEntries("C:\\a;.;\\\\server\\share;d;C:e", "win32"),
-  ).toEqual(["C:\\a", "\\\\server\\share"]);
+  expect(gitPathEntries("/a::b:./c:/d", "linux")).toEqual(["/a", "/d"]);
+  expect(gitPathEntries("", "darwin")).toEqual([]);
+  expect(gitPathEntries("C:\\a;.;\\\\server\\share;d;C:e", "win32")).toEqual([
+    "C:\\a",
+  ]);
   const environment = buildGitEnvironment({ PATH: ".:bin" }, "linux");
   expect(environment["PATH"]).toBeUndefined();
+});
+
+const REFUSED_WINDOWS_FOLDERS = [
+  ["a network share", "\\\\server\\share\\bin"],
+  ["a network share with forward slashes", "//server/share/bin"],
+  ["a network share in device form", "\\\\?\\UNC\\server\\share\\bin"],
+  ["a device path", "\\\\.\\pipe\\x"],
+  // A local drive in long-path form, refused on purpose as for the search
+  // of Git (#428): only the separator tells a device path from a drive path.
+  ["a local drive in long-path form", "\\\\?\\C:\\Tools\\bin"],
+  ["a quoted network share", '"\\\\server\\share\\helpers"'],
+] as const;
+
+test.each(REFUSED_WINDOWS_FOLDERS)(
+  "on Windows, the PATH given to Git leaves out a folder off any local drive: %s",
+  (_name, entry) => {
+    const source = {
+      Path: `C:\\Program Files\\Git\\cmd;${entry};"C:\\Quoted Tools";D:\\tools`,
+    };
+    const expected = 'C:\\Program Files\\Git\\cmd;"C:\\Quoted Tools";D:\\tools';
+
+    expect(buildGitEnvironment(source, "win32")["PATH"]).toBe(expected);
+    expect(buildGitPushEnvironment(source, "win32")["PATH"]).toBe(expected);
+  },
+);
+
+test("on Windows, the PATH given to Git keeps its local folders in their order and drops every other one", () => {
+  const value = [
+    "\\\\server\\share\\first",
+    "D:\\second",
+    ...REFUSED_WINDOWS_FOLDERS.map(([, entry]) => entry),
+    '"C:\\Program Files\\third"',
+    ".",
+    "C:\\fourth",
+    "//server/share/last",
+  ].join(";");
+
+  expect(gitPathEntries(value, "win32")).toEqual([
+    "D:\\second",
+    '"C:\\Program Files\\third"',
+    "C:\\fourth",
+  ]);
+  // A PATH with no folder on a local drive is given as an empty PATH, never
+  // left out: Node.js would put the parent's own PATH, shares included, back
+  // into a child's environment that has none.
+  for (const source of [
+    { Path: "\\\\server\\share\\bin;//server/share/bin" },
+    {},
+  ]) {
+    expect(buildGitEnvironment(source, "win32")["PATH"]).toBe("");
+    expect(buildGitPushEnvironment(source, "win32")["PATH"]).toBe("");
+  }
+});
+
+test("off Windows, the PATH given to Git keeps a folder that starts with two slashes", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    const source = { PATH: "/usr/bin://server/share/bin:/bin" };
+    expect(buildGitEnvironment(source, platform)["PATH"]).toBe(
+      "/usr/bin://server/share/bin:/bin",
+    );
+    expect(buildGitPushEnvironment(source, platform)["PATH"]).toBe(
+      "/usr/bin://server/share/bin:/bin",
+    );
+  }
 });
 
 test("the version of Git is read from git version, also from vendor builds", () => {

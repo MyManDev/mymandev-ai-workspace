@@ -183,23 +183,53 @@ function unquote(entry: string, platform: NodeJS.Platform): string {
 }
 
 /**
- * The entries of a `PATH` value that are absolute folders. Empty and
- * relative entries name the current folder, which for Git is the repository.
+ * The folder that a `PATH` entry names, without the quotes that Windows
+ * allows around it, when Git may be looked up there and may be given it, or
+ * undefined. Empty and relative entries name the current folder, which for
+ * Git is the repository. On Windows, a folder that is not on a local drive
+ * (`isLocalDrivePath`; #428 for the search, #430 for the `PATH` given to Git)
+ * is refused as well: a network share (`\\server\share`, `//server/share`,
+ * `\\?\UNC\...`) and every other device path (`\\.\...`, `\\?\...`, also
+ * `\\?\C:\...`). The rule reads the folder inside the quotes, so a quoted
+ * share is refused like an unquoted one. macOS and Linux keep every absolute
+ * folder, also one that starts with `//`.
  */
-export function absolutePathEntries(
+function pathFolder(
+  entry: string,
+  platform: NodeJS.Platform,
+  pathApi: PlatformPath,
+): string | undefined {
+  const folder = unquote(entry, platform);
+  if (folder === "" || !pathApi.isAbsolute(folder)) {
+    return undefined;
+  }
+  if (platform === "win32" && !isLocalDrivePath(folder)) {
+    return undefined;
+  }
+  return folder;
+}
+
+/**
+ * The entries of a `PATH` value that Git is given: those that name a folder
+ * by `pathFolder`, in their order and as they are written, so a quoted entry
+ * on a local drive keeps its quotes, as before #430.
+ */
+export function gitPathEntries(
   value: string,
   platform: NodeJS.Platform,
 ): string[] {
   const pathApi = pathApiOf(platform);
-  return value.split(pathApi.delimiter).filter((entry) => {
-    const folder = unquote(entry, platform);
-    return folder !== "" && pathApi.isAbsolute(folder);
-  });
+  return value
+    .split(pathApi.delimiter)
+    .filter((entry) => pathFolder(entry, platform, pathApi) !== undefined);
 }
 
 /**
  * The environment of every Git command: the passed variables, with only the
- * absolute folders of `PATH`, and the fixed ones.
+ * folders of `PATH` that `gitPathEntries` keeps, and the fixed ones. On
+ * Windows, `PATH` is always set, empty when no folder is kept: Node.js puts
+ * the parent process's own `PATH` back into a child's environment that has
+ * none, which would bring back the folders that were left out (#430).
  */
 export function buildGitEnvironment(
   source: Readonly<Record<string, string | undefined>>,
@@ -209,11 +239,13 @@ export function buildGitEnvironment(
   for (const name of variableNames(platform)) {
     let value = readVariable(source, name, platform);
     if (name === "PATH" && value !== undefined) {
-      value = absolutePathEntries(value, platform).join(
+      value = gitPathEntries(value, platform).join(
         pathApiOf(platform).delimiter,
       );
     }
-    if (value !== undefined && value !== "") {
+    if (name === "PATH" && platform === "win32") {
+      environment[name] = value ?? "";
+    } else if (value !== undefined && value !== "") {
       environment[name] = value;
     }
   }
@@ -268,11 +300,12 @@ export function isSupportedGitVersion(
 
 /**
  * The absolute path of the Git executable: the first `git` (`git.exe` on
- * Windows) in an absolute folder of `PATH`. Empty and relative entries are
- * skipped, because they name the current folder. On Windows, a program name
- * without a folder is also looked up in the child's working folder first,
- * which here would be the repository, so Git is always started by its
- * absolute path. A `git.cmd` is never used: a batch file needs a shell.
+ * Windows) in a folder of `PATH` that `pathFolder` accepts. Empty and
+ * relative entries are skipped, because they name the current folder. On
+ * Windows, a program name without a folder is also looked up in the child's
+ * working folder first, which here would be the repository, so Git is always
+ * started by its absolute path. A `git.cmd` is never used: a batch file needs
+ * a shell.
  *
  * On Windows, an entry that is not a folder on a local drive
  * (`isLocalDrivePath`, #428) is skipped as well, and the search goes on with
@@ -282,10 +315,15 @@ export function isSupportedGitVersion(
  * device path named in `PATH`. A person whose only Git is on a share gets no
  * Git. The rule reads the text only: a drive letter mapped to a share, or a
  * folder link on a local drive that points to one, still passes. The `PATH`
- * that Git is given is unchanged, so a program that Git looks up there and
- * does not ship itself (a custom credential helper, an `sshCommand` program,
- * or a `git-*` command) can still come from a share. macOS and Linux keep
- * every absolute entry.
+ * that Git is given leaves out the same entries (`gitPathEntries`, Project
+ * Manager decision of 2026-12-23 on #430), so a program that Git looks up
+ * there and does not ship itself (a custom credential helper, an
+ * `sshCommand` program, or a `git-*` command) is not found on a share named
+ * in `PATH` either; a person whose helper is only there loses it at push
+ * time. Not covered: a program that the configuration names by its full
+ * path, and the folders that Git for Windows puts ahead of that `PATH` itself
+ * (its own, and `bin` of the home folder). macOS and Linux keep every
+ * absolute entry.
  */
 export async function findGitExecutable(
   source: Readonly<Record<string, string | undefined>>,
@@ -296,11 +334,8 @@ export async function findGitExecutable(
   const searchPath = readVariable(source, "PATH", platform) ?? "";
   const name = platform === "win32" ? "git.exe" : "git";
   for (const entry of searchPath.split(pathApi.delimiter)) {
-    const folder = unquote(entry, platform);
-    if (folder === "" || !pathApi.isAbsolute(folder)) {
-      continue;
-    }
-    if (platform === "win32" && !isLocalDrivePath(folder)) {
+    const folder = pathFolder(entry, platform, pathApi);
+    if (folder === undefined) {
       continue;
     }
     const candidate = pathApi.join(folder, name);
