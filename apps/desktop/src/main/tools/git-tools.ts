@@ -136,7 +136,7 @@
 //   command can, under `terminal.execute` (`shell-tools.ts`), as it can
 //   change any file that the person can, so a program named there can come
 //   from an agent's terminal command, as it can from a clone.
-//   PENDING DECISION (Project Manager, raised by the security review):
+//   PENDING DECISION (Project Manager, #450, raised by the security review):
 //   whether a push is refused when the repository-local scope sets any of
 //   those keys, at the cost of refusing a per-repository deploy key, which
 //   is a common and legitimate setup. Nothing is changed until that is
@@ -202,7 +202,10 @@ import {
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/** The names of the Git tools (defaults until the Project Manager decides). */
+/**
+ * The names of the Git tools (defaults until the Project Manager
+ * decides, #450).
+ */
 export const GIT_TOOL_NAMES = Object.freeze({
   status: "git_status",
   diff: "git_diff",
@@ -220,7 +223,8 @@ export const GIT_TOOL_NAMES = Object.freeze({
 export const NO_HOOKS_FOLDER = "mymandev-tools-no-hooks";
 
 /**
- * The bounds of the Git tools (defaults until the Project Manager decides):
+ * The bounds of the Git tools (defaults until the Project Manager
+ * decides, #450):
  *
  * - `maxChanges`: at most this many changed paths are answered by
  *   `git_status`; more is answered with `truncated: true`. The counts of the
@@ -247,7 +251,7 @@ export const GIT_TOOL_LIMITS = Object.freeze({
 
 /**
  * What one Git command of a tool may take (defaults until the Project
- * Manager decides). A command that runs longer is killed (`timeout`), and
+ * Manager decides, #450). A command that runs longer is killed (`timeout`), and
  * one that writes more output is killed as well (`answer_too_large`). A push
  * reaches a remote over the network, so it gets the longest time; every
  * other command is local.
@@ -427,8 +431,8 @@ function hasVisibleCharacter(text: string): boolean {
 }
 
 /**
- * A commit message (defaults until the Project Manager decides): text of at
- * most `maxMessageLength` UTF-16 code units that is well-formed (no lone
+ * A commit message (defaults until the Project Manager decides, #450): text
+ * of at most `maxMessageLength` UTF-16 code units that is well-formed (no lone
  * surrogate, which UTF-8 cannot hold), holds no control character but the
  * line feed, holds no character that reorders text
  * (`REORDERING_CHARACTERS`), and holds at least one character a reader can
@@ -479,7 +483,7 @@ const StatusInputSchema = z.strictObject({});
  * index, which is what an agent has just written; `staged: true` shows the
  * changes of the index against `HEAD`, which is what a commit without paths
  * would commit; `path` narrows both to one path of the repository (defaults
- * until the Project Manager decides).
+ * until the Project Manager decides, #450).
  */
 const DiffInputSchema = z.strictObject({
   path: z.string().optional(),

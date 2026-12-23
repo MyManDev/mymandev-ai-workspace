@@ -11,7 +11,7 @@
 
 /**
  * Why a Git tool refuses, a closed list (defaults until the Project Manager
- * decides). It is the `reason` of the call refusal `git_failed`, as
+ * decides, #450). It is the `reason` of the call refusal `git_failed`, as
  * `REPOSITORY_PATH_REFUSALS` is the reason of `path_refused`.
  *
  * - `git_unavailable`: no `git` was found, or it is older than
@@ -60,7 +60,7 @@
  * - `behind_upstream`: the branch is behind its upstream as the local
  *   remote-tracking ref knows it. The push is refused rather than brought up
  *   to date, because merging or rebasing changes the working tree (default
- *   until the Project Manager decides).
+ *   until the Project Manager decides, #450).
  * - `push_rejected`: the remote refused the update, as the `!` flag of the
  *   ref in the output of `git push --porcelain` says. Nothing is retried,
  *   and a force is never offered.

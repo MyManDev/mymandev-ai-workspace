@@ -1,10 +1,11 @@
-// The tool registry and dispatcher of the desktop's main process (#36,
-// first slice: read tools; Project Manager decision of 2026-11-25). The
-// executor of a provider kind (the Claude executor of #30; the one of #31
-// later) hands every tool call of its agent to `call`, with what the host
-// run supervisor gave it (`RunExecution`): the held run, its `check`, and
-// its `AbortSignal`. `index.ts` creates the one dispatcher, with the read
-// tools and the enforcement point's recorder.
+// The tool registry and dispatcher of the desktop's main process (#36; the
+// read tools came first, by the Project Manager's decision of 2026-11-25,
+// and the write, Git, and shell tools followed). The executor of a provider
+// kind (the Claude executor of #30, the Codex executor of #31) hands every
+// tool call of its agent to `call`, with what the host run supervisor gave
+// it (`RunExecution`): the held run, its `check`, and its `AbortSignal`.
+// `index.ts` creates the one dispatcher, with the read, write, Git, and
+// shell tools and the enforcement point's recorder.
 //
 // Before every call, the dispatcher asks the enforcement point, through the
 // executor's `check`, for exactly the capability that the tool names, for
@@ -27,10 +28,10 @@
 // a format, default-ignorable, line or paragraph separator character) is
 // recorded as null.
 // A record that is not taken withholds the answer: the call is refused with
-// `record_failed` (default until the Project Manager decides: fail closed, as
-// for a shell start). The recorder must be the enforcement point's own
-// instance. A call refused before the check (`unknown_tool`, `aborted`) is not
-// recorded here, and a denial is recorded by the enforcement point.
+// `record_failed` (default until the Project Manager decides, #450: fail
+// closed, as for a shell start). The recorder must be the enforcement point's
+// own instance. A call refused before the check (`unknown_tool`, `aborted`) is
+// not recorded here, and a denial is recorded by the enforcement point.
 //
 // Every call that reaches the check gets an ID of its own (`callId`; #36,
 // Project Manager decisions of 2026-12-23: a call ID links an action to its
@@ -172,13 +173,13 @@ import {
 /**
  * The largest answer of one call, in bytes of its JSON text (UTF-8), the
  * bound of what one call gives the agent (default until the Project
- * Manager decides). A larger answer is refused (`answer_too_large`).
+ * Manager decides, #450). A larger answer is refused (`answer_too_large`).
  */
 export const MAX_TOOL_ANSWER_BYTES = 1024 * 1024;
 
 /**
  * The largest input of one call, in bytes of its JSON text (UTF-8)
- * (default until the Project Manager decides). A larger input is refused
+ * (default until the Project Manager decides, #450). A larger input is refused
  * (`invalid_input`).
  */
 export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
@@ -210,9 +211,9 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   text (a NUL byte, or bytes that are not UTF-8), because such a file
  *   holds no text to replace.
  * - `not_empty`: the folder to delete holds entries (default until the
- *   Project Manager decides: `delete_path` deletes an empty folder only).
+ *   Project Manager decides, #450: `delete_path` deletes an empty folder only).
  * - `exists`: something is already at the path that a move would create
- *   (default until the Project Manager decides: `move_path` never
+ *   (default until the Project Manager decides, #450: `move_path` never
  *   overwrites).
  * - `read_failed`: the file system failed.
  * - `write_failed`: the file system failed while the tool wrote, created,
@@ -235,8 +236,8 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`, or
  *   a tool's own bound on what one answer may hold.
  * - `answer_has_path`: the answer holds the repository's folder (default
- *   until the Project Manager decides: also when the folder is in a file's
- *   content).
+ *   until the Project Manager decides, #450: also when the folder is in a
+ *   file's content).
  * - `tool_failed`: the tool failed in another way.
  * - `record_failed`: the record of the allowed call was not taken, so its
  *   answer is withheld.

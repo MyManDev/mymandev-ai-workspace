@@ -23,7 +23,7 @@
 //   one), and never on its own. An agent whose host is not known, from a
 //   server without `hostDeviceId` or before this device's key is ready, is
 //   not read, because it may be this device's own (default until the
-//   Project Manager decides). The answer carries no host device and no
+//   Project Manager decides, #450). The answer carries no host device and no
 //   record fact; only grants of the agent that was asked for are passed
 //   on, as `GrantView`s, at most `GRANT_LIMITS.agentGrants`. Nothing is
 //   kept: each call reads again.
