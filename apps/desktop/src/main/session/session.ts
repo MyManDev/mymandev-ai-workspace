@@ -1005,7 +1005,16 @@ export function createDeviceSession(
 
   // ---- Files and keys ----------------------------------------------------
 
-  async function readMarker(keys: DeviceKeys): Promise<AppliedMarker | null> {
+  /**
+   * The marker, when it names the key that the device uses. While the record
+   * names the previous key of a replacement, that key counts too: whether the
+   * API holds the new one is not known. Once the record names the current
+   * key, the previous one only waits for its deletion, which can fail.
+   */
+  async function readMarker(
+    keys: DeviceKeys,
+    record: DeviceRecord,
+  ): Promise<AppliedMarker | null> {
     let marker: SignOutMarker | null;
     try {
       const read = await deps.signOutMarkers.read();
@@ -1024,12 +1033,13 @@ export function createDeviceSession(
     const named = marker.publicKeys;
     if (
       named.includes(keys.current.publicKey) ||
-      (keys.previous !== null && named.includes(keys.previous.publicKey))
+      (record.publicKey === keys.previous?.publicKey &&
+        named.includes(record.publicKey))
     ) {
       return marker;
     }
     // Every GitHub sign-in stores a new key: a sign-in after the sign-out
-    // made these keys, so the sign-out has ended.
+    // made the key that the record names, so the sign-out has ended.
     await dropMarker();
     return null;
   }
@@ -1123,7 +1133,7 @@ export function createDeviceSession(
       // sign-in registers a new device that names the record's device.
       return { kind: "key_lost", record, signedOut: await signOutMarked() };
     }
-    const marker = await readMarker(keys);
+    const marker = await readMarker(keys, record);
     return { kind: "ready", record, keys, marker };
   }
 

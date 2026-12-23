@@ -2604,6 +2604,109 @@ describe("sign-out", () => {
     expect((await h.session.listDevices()).ok).toBe(true);
   });
 
+  describe("while the file of the previous key cannot be deleted", () => {
+    /** Whether another program holds the file of the previous key. */
+    let held = true;
+
+    beforeEach(() => {
+      held = true;
+      fileSystem = {
+        ...memory,
+        unlink: (file) =>
+          held && path.basename(file) === PREVIOUS_KEY_FILE
+            ? Promise.reject(fileError("EBUSY", "unlink", file))
+            : memory.unlink(file),
+      };
+    });
+
+    /**
+     * What the sign-in flow does on a `200`: it replaces the key, writes the
+     * record with the new key, and confirms, which fails here.
+     */
+    async function signInAgain(h: Harness): Promise<string> {
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      h.api.publicKey = keys.current.publicKey;
+      h.api.signedOut = false;
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await expect(h.keyStore.confirmReplacement()).rejects.toThrow("EBUSY");
+      return keys.current.publicKey;
+    }
+
+    test("the next GitHub sign-in still ends the sign-out, and a sign-out after it holds", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      const current = await signInAgain(h);
+
+      const state = await h.session.signInFinished({ kind: "signed_in" });
+
+      expect(state.kind).toBe("signed_in");
+      expect(heldKeys(h)).toEqual({ current, previous });
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      expect(await h.session.signOut()).toEqual({
+        ok: true,
+        value: "reported",
+      });
+      expect(h.session.state().kind).toBe("signed_out");
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+
+      // The next read deletes the previous key, and the sign-out stays.
+      held = false;
+      expect((await h.session.refresh()).kind).toBe("signed_out");
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a stop before the outcome of the sign-in was recorded ends the sign-out too", async () => {
+      const h = harness();
+      await existingDevice(h);
+      await h.session.signOut();
+      await signInAgain(h);
+
+      expect((await restart(h)).session.state().kind).toBe("signed_in");
+    });
+
+    test("a sign-out made while the sign-in ran holds after it, also across a restart", async () => {
+      const h = harness();
+      await existingDevice(h);
+      h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      await h.session.signOut();
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await expect(h.keyStore.confirmReplacement()).rejects.toThrow("EBUSY");
+
+      expect((await h.session.signInFinished({ kind: "signed_in" })).kind).toBe(
+        "signed_out",
+      );
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a sign-in that did not finish leaves the device signed out, also across a restart", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      expect(await recordKey(h)).toBe(previous);
+
+      // A stop before any answer, and an outcome that proves nothing.
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+      const noAnswer: SignInOutcome = { kind: "failed", reason: "no_answer" };
+      expect((await h.session.signInFinished(noAnswer)).kind).toBe(
+        "signed_out",
+      );
+      expect(heldKeys(h)).toEqual({
+        current: keys.current.publicKey,
+        previous,
+      });
+      expect((await h.markers.read()).kind).toBe("marker");
+    });
+  });
+
   test("a sign-in after a sign-out that got no answer: a new key that authenticates ends the sign-out", async () => {
     const h = harness();
     await existingDevice(h);
