@@ -34,7 +34,9 @@ import type { FastifyInstance } from "fastify";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { type IncomingMessage, request as requestHttp } from "node:http";
 import { connect as connectTcp, type Socket } from "node:net";
+import { text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { buildApp } from "./app.ts";
 import {
@@ -1122,6 +1124,86 @@ test("a connection that closes leaves the registry, before and after authenticat
     null,
     "a closed connection is no longer the device's",
   );
+});
+
+type Answer = Readonly<{
+  statusCode: number | undefined;
+  headers: Readonly<Record<string, unknown>>;
+  body: string;
+}>;
+
+/** The answer to a GET over a real connection; `inject` never upgrades one. */
+async function getOverTcp(
+  url: string,
+  headers: Readonly<Record<string, string>>,
+): Promise<Answer> {
+  const request = requestHttp(url, { agent: false, headers });
+  request.end();
+  const [response] = (await once(request, "response")) as [IncomingMessage];
+  return {
+    statusCode: response.statusCode,
+    headers: response.headers,
+    body: await text(response),
+  };
+}
+
+function assertNotFound(answer: Answer, label: string): void {
+  assert.equal(answer.statusCode, 404, label);
+  assert.match(
+    String(answer.headers["content-type"]),
+    /^application\/json/u,
+    label,
+  );
+  assert.deepEqual(
+    JSON.parse(answer.body),
+    {
+      statusCode: 404,
+      error: "Not Found",
+      message: "Not Found",
+      code: "not_found",
+    },
+    label,
+  );
+}
+
+test("a request of /ws without a WebSocket handshake gets the same 404 body as an unknown route, and a handshake still connects", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3044, connections });
+  const requests = [
+    { method: "GET", url: "/nope" },
+    { method: "GET", url: "/ws" },
+    { method: "GET", url: "/ws?token=1", headers: { origin: ALLOWED_ORIGIN } },
+    { method: "HEAD", url: "/ws" },
+  ] as const;
+  for (const request of requests) {
+    assertNotFound(
+      await app.inject(request),
+      `${request.method} ${request.url}`,
+    );
+  }
+  // What a proxy that drops one of the two headers leaves of a handshake.
+  const url = `${await app.listen({ host: "127.0.0.1", port: 0 })}/ws`;
+  assertNotFound(
+    await getOverTcp(url, { upgrade: "websocket" }),
+    "without Connection: Upgrade",
+  );
+  assertNotFound(
+    await getOverTcp(url, { connection: "Upgrade" }),
+    "without Upgrade",
+  );
+  assert.equal(connections.pendingCount, 0, "no request became a connection");
+
+  // The Origin check comes first, as for a handshake.
+  const foreign = await app.inject({
+    method: "GET",
+    url: "/ws",
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(foreign.statusCode, 403);
+  assert.equal(foreign.json<Json>()["code"], "forbidden");
+
+  await challengeOf(await connect(t, app));
+  assert.equal(connections.pendingCount, 1);
 });
 
 test("without GitHub sign-in or without a database, /ws answers 404", async (t) => {

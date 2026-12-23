@@ -408,7 +408,7 @@ Decisions that ADR 0014 leaves open, settled for #90 with the Project Manager's 
 
 ### `GET /ws` (WebSocket)
 
-`/ws` is the only path that accepts a WebSocket handshake; a handshake on any other path gets `404` before the upgrade. `/ws` exists only with GitHub sign-in and the database, like the routes that need them (ADR 0014, "Configuration"); without them it answers the generic `404` as well, and no unauthenticated mode exists.
+`/ws` is the only path that accepts a WebSocket handshake; a handshake on any other path gets `404` before the upgrade, and a request to `/ws` without a handshake gets the generic `404` too. `/ws` exists only with GitHub sign-in and the database, like the routes that need them (ADR 0014, "Configuration"); without them it answers the generic `404` as well, and no unauthenticated mode exists.
 
 Before the upgrade:
 
