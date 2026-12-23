@@ -449,11 +449,21 @@ export interface DeviceSession {
   /**
    * Signs out (P-65): the device and its key stay, the tokens are dropped,
    * and the key is not used until the next GitHub sign-in. The sign-out
-   * holds on the device at once and across restarts; the API learns it now
-   * (`reported`) or by `reportSignOut` later (`pending`).
+   * holds on the device at once and across restarts: the marker is written
+   * and the state is published before anything waits for the network, also
+   * while a token request has no answer. The API learns it after that
+   * request (`reported`) or by `reportSignOut` later (`pending`). When the
+   * marker cannot be written, it resolves with `not_saved` at once: the
+   * sign-out holds only until the application quits, and its report, which
+   * `reportSignOut` then shares, still runs.
    */
-  readonly signOut: () => Promise<SessionResult<"reported" | "pending">>;
-  /** Reports a sign-out that the API has not confirmed yet. */
+  readonly signOut: () => Promise<
+    SessionResult<"reported" | "pending" | "not_saved">
+  >;
+  /**
+   * Reports a sign-out that the API has not confirmed yet, or shares the
+   * report that `signOut` started and that still runs.
+   */
   readonly reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
   /**
    * Remove this device: notes the removal, so that it holds across a
@@ -554,6 +564,8 @@ type Facts =
       readonly record: DeviceRecord;
       readonly keys: DeviceKeys;
       readonly marker: AppliedMarker | null;
+      /** The `signOuts` when the read began (`signedOutSince`). */
+      readonly signOuts: number;
     };
 type ReadyFacts = Extract<Facts, { kind: "ready" }>;
 
@@ -755,6 +767,20 @@ export function createDeviceSession(
   let signedInAtSignIn = false;
   /** A marker that could not be written; it holds until the process ends. */
   let unsavedMarker: SignOutMarker | null = null;
+  /**
+   * Counts the sign-outs. One can come while a token request waits for its
+   * answer, so what was read before it no longer says that the device is
+   * signed in (`signedOutSince`).
+   */
+  let signOuts = 0;
+  /**
+   * The changes of the marker, one after the other. They wait for the disk
+   * only, never for the network, unlike the key queue, and reads of the
+   * marker wait for them.
+   */
+  let markerChanges: Promise<void> = Promise.resolve();
+  /** The report of a sign-out that runs or waits in the key queue. */
+  let reporting: Promise<SessionResult<"reported" | "pending">> | null = null;
   /** When `askAboutReplacement` last asked, by the monotonic clock. */
   let replacementAskedAt: number | null = null;
 
@@ -762,6 +788,20 @@ export function createDeviceSession(
     const result = keyQueue.then(operation);
     keyQueue = result.catch(() => undefined);
     return result;
+  }
+
+  /** Runs after the marker's earlier changes; `change` never rejects. */
+  function changeMarker(change: () => Promise<void>): Promise<void> {
+    markerChanges = markerChanges.then(change);
+    return markerChanges;
+  }
+
+  /**
+   * Whether the person signed out after `facts` were read. That sign-out
+   * names every key that the device holds.
+   */
+  function signedOutSince(facts: ReadyFacts): boolean {
+    return signOuts !== facts.signOuts;
   }
 
   function forgetTokens(): void {
@@ -1127,6 +1167,7 @@ export function createDeviceSession(
   async function readMarker(
     keys: DeviceKeys,
     record: DeviceRecord,
+    since: number,
   ): Promise<AppliedMarker | null> {
     let marker: SignOutMarker | null;
     try {
@@ -1136,7 +1177,8 @@ export function createDeviceSession(
         // key until a sign-in ends it (fail closed).
         return { publicKeys: null, reported: false };
       }
-      marker = read.kind === "marker" ? read.marker : unsavedMarker;
+      // An unsaved one is newer than the file.
+      marker = unsavedMarker ?? (read.kind === "marker" ? read.marker : null);
     } catch {
       return { publicKeys: null, reported: false };
     }
@@ -1153,17 +1195,26 @@ export function createDeviceSession(
     }
     // Every GitHub sign-in stores a new key: a sign-in after the sign-out
     // made the key that the record names, so the sign-out has ended.
-    await dropMarker();
+    await dropMarker(since);
     return null;
   }
 
-  async function dropMarker(): Promise<void> {
-    unsavedMarker = null;
-    try {
-      await deps.signOutMarkers.delete();
-    } catch {
-      report("The sign-out marker could not be deleted.");
-    }
+  /**
+   * Deletes the marker, unless the person signed out after `since`, the
+   * `signOuts` of what shows that it has ended.
+   */
+  function dropMarker(since = signOuts): Promise<void> {
+    return changeMarker(async () => {
+      if (signOuts !== since) {
+        return;
+      }
+      unsavedMarker = null;
+      try {
+        await deps.signOutMarkers.delete();
+      } catch {
+        report("The sign-out marker could not be deleted.");
+      }
+    });
   }
 
   /** Reads the record, the keys, the marker, and the notes. */
@@ -1174,6 +1225,9 @@ export function createDeviceSession(
   }
 
   async function readFactsOnly(): Promise<Facts> {
+    const since = signOuts;
+    // A sign-out that is being written counts.
+    await markerChanges;
     let read;
     try {
       read = await deps.deviceRecords.read();
@@ -1199,7 +1253,7 @@ export function createDeviceSession(
       }
       if (unsavedMarker !== null || (await markerFileExists())) {
         // A marker without a record belongs to no device.
-        await dropMarker();
+        await dropMarker(since);
       }
       return { kind: "missing", reason: "no_device" };
     }
@@ -1250,8 +1304,8 @@ export function createDeviceSession(
       // sign-in registers a new device that names the record's device.
       return { kind: "key_lost", record, signedOut: await signOutMarked() };
     }
-    const marker = await readMarker(keys, record);
-    return { kind: "ready", record, keys, marker };
+    const marker = await readMarker(keys, record, since);
+    return { kind: "ready", record, keys, marker, signOuts: since };
   }
 
   function keyFailureFacts(error: unknown): {
@@ -1277,6 +1331,7 @@ export function createDeviceSession(
    * that cannot be read counts, like a corrupt one.
    */
   async function signOutMarked(): Promise<boolean> {
+    await markerChanges;
     if (unsavedMarker !== null) {
       return true;
     }
@@ -1381,7 +1436,7 @@ export function createDeviceSession(
       }
     }
     if (facts.marker !== null && !markerNames(facts.marker, key)) {
-      await dropMarker();
+      await dropMarker(facts.signOuts);
     }
     return null;
   }
@@ -1504,7 +1559,9 @@ export function createDeviceSession(
             startedAtWall +
             ACCESS_TOKEN_LIFETIME_MS -
             ACCESS_TOKEN_RENEW_MARGIN_MS,
-          marked: facts.marker !== null && markerNames(facts.marker, key),
+          marked:
+            signedOutSince(facts) ||
+            (facts.marker !== null && markerNames(facts.marker, key)),
         };
       }
       if (!answer.signed) {
@@ -1639,6 +1696,7 @@ export function createDeviceSession(
    * record drops it with the record.
    */
   async function keysLost(facts: ReadyFacts): Promise<SessionFailure> {
+    const signedOut = await signOutMarked();
     const held = deps.keyStore.keys();
     if (
       signInsRunning > 0 ||
@@ -1656,7 +1714,7 @@ export function createDeviceSession(
     lastFacts = {
       kind: "key_lost",
       record: facts.record,
-      signedOut: facts.marker !== null,
+      signedOut,
     };
     publish();
     try {
@@ -1702,7 +1760,14 @@ export function createDeviceSession(
     return null;
   }
 
+  /** A new token, unless the person signed out before the caller gets it. */
   async function mintForSession(started: number): Promise<TokenResult> {
+    const since = signOuts;
+    const result = await mintNow(started);
+    return result.ok && signOuts !== since ? failure("signed_out") : result;
+  }
+
+  async function mintNow(started: number): Promise<TokenResult> {
     try {
       const origin = originOrFailure();
       if (typeof origin !== "string") {
@@ -1963,22 +2028,73 @@ export function createDeviceSession(
     ];
   }
 
-  async function markReported(facts: ReadyFacts): Promise<void> {
+  /** Writes the marker; `unsavedMarker` changes only when that succeeds. */
+  async function writeMarker(marker: SignOutMarker): Promise<boolean> {
+    try {
+      await deps.signOutMarkers.write(marker);
+      unsavedMarker = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function markReported(facts: ReadyFacts): Promise<void> {
     const marker: SignOutMarker = {
       publicKeys: facts.marker?.publicKeys ?? markedKeys(facts),
       reported: true,
     };
-    try {
-      await deps.signOutMarkers.write(marker);
-      unsavedMarker = null;
-    } catch {
-      // The file still says that the report is pending; the next report
-      // finds the sign-out on the API and marks it again.
-      report("The sign-out marker could not be written.");
-      if (unsavedMarker !== null) {
+    return changeMarker(async () => {
+      if (signedOutSince(facts)) {
+        // The later sign-out may name more keys; its own report marks it.
+        return;
+      }
+      if (!(await writeMarker(marker))) {
+        // The file still says that the report is pending; the next report
+        // finds the sign-out on the API and marks it again.
+        report("The sign-out marker could not be written.");
+        if (unsavedMarker !== null) {
+          unsavedMarker = marker;
+        }
+      }
+    });
+  }
+
+  /**
+   * Writes the marker of a sign-out that has just begun, with every key that
+   * the device holds, unless the file names them all already. If the first
+   * write fails, a second one follows at once, before anything waits for the
+   * network. A marker that cannot be written then holds in memory, and
+   * `reportInQueue` tries once more. The number of tries is a default until
+   * the Project Manager decides (#450).
+   */
+  function markSignedOut(facts: ReadyFacts): Promise<void> {
+    const publicKeys = markedKeys(facts);
+    const named = facts.marker?.publicKeys ?? [];
+    if (
+      unsavedMarker === null &&
+      publicKeys.every((key) => named.includes(key))
+    ) {
+      return Promise.resolve();
+    }
+    const marker: SignOutMarker = { publicKeys, reported: false };
+    return changeMarker(async () => {
+      if (!(await writeMarker(marker)) && !(await writeMarker(marker))) {
+        report(
+          "The sign-out could not be saved; it holds until the application quits.",
+        );
         unsavedMarker = marker;
       }
-    }
+    });
+  }
+
+  /** Tries again to write a marker that could not be written. */
+  function saveMarkerAgain(): Promise<void> {
+    return changeMarker(async () => {
+      if (unsavedMarker !== null && !(await writeMarker(unsavedMarker))) {
+        report("The sign-out marker could not be written.");
+      }
+    });
   }
 
   /**
@@ -2051,56 +2167,68 @@ export function createDeviceSession(
     }
   }
 
-  function reportSignOut(): Promise<SessionResult<"reported" | "pending">> {
-    return exclusive(() => reportSignOutNow(null));
+  /**
+   * Reports the sign-out after the use of the key that runs, and then tries
+   * again to save a marker that is held in memory only.
+   */
+  function reportInQueue(
+    firstToken: string | null,
+  ): Promise<SessionResult<"reported" | "pending">> {
+    const run = exclusive(async () => {
+      const result = await reportSignOutNow(firstToken);
+      await saveMarkerAgain();
+      return result;
+    });
+    reporting = run;
+    void run.finally(() => {
+      if (reporting === run) {
+        reporting = null;
+      }
+    });
+    return run;
   }
 
-  async function signOut(): Promise<SessionResult<"reported" | "pending">> {
-    let validToken: string | null = null;
-    const marked = await exclusive(async (): Promise<SessionFailure | null> => {
-      if (gone !== null) {
-        return failure("no_device");
-      }
-      const facts = await readFacts();
-      if (facts.kind !== "ready") {
-        return factsFailure(facts);
-      }
-      // The tokens are dropped first: from now on the key is not used for
-      // anything but the report, which uses a token that is still valid.
-      validToken =
-        facts.marker === null ? (cachedToken()?.token ?? null) : null;
-      forgetTokens();
-      accountMismatch = false;
-      // The key is not used after a sign-out, so a pending removal ends.
-      await changeNotes((held) => ({ ...held, removal: null }));
-      if (facts.marker === null) {
-        const marker: SignOutMarker = {
-          publicKeys: markedKeys(facts),
-          reported: false,
-        };
-        try {
-          await deps.signOutMarkers.write(marker);
-        } catch {
-          report(
-            "The sign-out could not be saved; it holds until the application quits.",
-          );
-          unsavedMarker = marker;
-        }
-      }
-      await settle();
-      return null;
-    });
-    if (marked !== null) {
-      return marked;
+  function reportSignOut(): Promise<SessionResult<"reported" | "pending">> {
+    return reporting ?? reportInQueue(null);
+  }
+
+  async function signOut(): Promise<
+    SessionResult<"reported" | "pending" | "not_saved">
+  > {
+    // Outside the key queue, so that it waits for the disk only. A use of
+    // the key that runs there finds the sign-out by `signedOutSince`.
+    let facts = await readFacts();
+    if (facts.kind === "key_lost") {
+      // A use of the key that runs there may have confirmed the new key
+      // between the read of the record and that of the keys, which then do
+      // not match. The record names the new key now.
+      facts = await readFacts();
     }
-    const firstToken: string | null = validToken;
-    const reported = await exclusive(() => reportSignOutNow(firstToken));
-    if (reported.ok || gone !== null) {
-      return reported;
+    if (gone !== null) {
+      return failure("no_device");
     }
+    if (facts.kind !== "ready") {
+      return factsFailure(facts);
+    }
+    // From now on the key is not used for anything but the report, which
+    // uses a token that is still valid.
+    const validToken = cachedToken()?.token ?? null;
+    signOuts += 1;
+    forgetTokens();
+    await markSignedOut(facts);
+    accountMismatch = false;
+    // The key is not used after a sign-out, so a pending removal ends.
+    await changeNotes((held) => ({ ...held, removal: null }));
+    await settle();
+    const report = reportInQueue(validToken);
+    if (unsavedMarker !== null) {
+      // The person learns it now, not when the network has answered.
+      return succeeded("not_saved");
+    }
+    const reported = await report;
     // The device is signed out already; the API learns it by
     // `reportSignOut`, and the state shows the pending report.
-    return succeeded("pending");
+    return reported.ok || gone !== null ? reported : succeeded("pending");
   }
 
   // ---- Removal and the device list ---------------------------------------
@@ -2382,7 +2510,7 @@ export function createDeviceSession(
     if (facts.kind !== "ready") {
       return factsFailure(facts);
     }
-    if (facts.marker !== null) {
+    if (facts.marker !== null || signedOutSince(facts)) {
       return failure("signed_out");
     }
     if (removalNoted(facts.record)) {
@@ -2483,6 +2611,7 @@ export function createDeviceSession(
   async function signInFinished(
     outcome: FinishedSignIn,
   ): Promise<DeviceSessionState> {
+    const since = signOuts;
     signInsRunning = Math.max(0, signInsRunning - 1);
     const wasSignedIn = signedInAtSignIn;
     signedInAtSignIn = false;
@@ -2498,7 +2627,7 @@ export function createDeviceSession(
       await changeNotes((held) => ({ ...held, removal: null }));
       try {
         if ((await deps.signOutMarkers.read()).kind === "corrupt") {
-          await dropMarker();
+          await dropMarker(since);
         }
       } catch {
         // An unreadable marker stays: it fails closed.

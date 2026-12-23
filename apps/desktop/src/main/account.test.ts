@@ -275,7 +275,7 @@ interface Harness {
   /** Sets the session's state and calls its listeners, as the session does. */
   emit: (state: DeviceSessionState) => void;
   authenticate: () => Promise<SessionResult<SessionAccount>>;
-  signOut: () => Promise<SessionResult<"reported" | "pending">>;
+  signOut: () => Promise<SessionResult<"reported" | "pending" | "not_saved">>;
   reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
   removeDevice: () => Promise<SessionResult<"removed" | "pending">>;
   listDevices: () => Promise<SessionResult<DeviceList>>;
@@ -4440,6 +4440,31 @@ test("a device list read takes no lock: the person's actions run while it is on 
   });
   answer();
   await expect(listing).resolves.toEqual({ ok: false, reason: "unavailable" });
+});
+
+test("a sign-out that could not be saved is not named as done, says so before its report ends, and the next action waits for that report", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.signOut = async () => {
+    h.emit(SIGNED_OUT_PENDING);
+    return { ok: true, value: "not_saved" };
+  };
+  const release = holdReport(h);
+
+  await expect(h.service.signOut()).resolves.toEqual({
+    outcome: "failed",
+    reason: "failed",
+  });
+  expect(h.log.at(-1)).toBe("session reportSignOut");
+
+  const starting = h.service.startSignIn();
+  await settle();
+  expect(h.service.status().signIn).toEqual({ kind: "starting" });
+  expect(h.log).not.toContain("session signInStarted");
+  release();
+  await starting;
+  expect(h.log).toContain("session signInStarted");
+  expect(h.errors).toEqual([]);
 });
 
 test("a cancel while the sign-in waits for the background refresh never opens the browser", async () => {

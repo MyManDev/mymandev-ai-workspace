@@ -966,6 +966,8 @@ export const DEVICE_ACTION_MESSAGES = Object.freeze({
   busy: "Wait until the sign-in or the current change of the account is finished.",
   notSignedIn: "This installation holds no account.",
   signOutFailed: "The sign-out could not be completed. Try again.",
+  signOutNotSaved:
+    "The sign-out could not be saved on this computer. This device may be signed in again after a restart of the application.",
   removeFailed: "The device could not be removed. Try again.",
   forgottenAtServer:
     "The account was removed from this installation, and the server removed this device from it.",
@@ -999,6 +1001,11 @@ export function signOutMessage(result: SignOutResult): string | undefined {
     case "signed_out":
     case "pending":
       return undefined;
+    case "failed":
+      // The code without a cause of its own: the sign-out is not on the disk.
+      return result.reason === "failed"
+        ? DEVICE_ACTION_MESSAGES.signOutNotSaved
+        : deviceActionMessage(result);
     default:
       return deviceActionMessage(result);
   }

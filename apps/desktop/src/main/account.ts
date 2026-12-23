@@ -835,10 +835,11 @@ export function createAccountService(
     | null = null;
   /**
    * The work that runs in the background: the startup (from the key's load
-   * until its session refresh has ended) and the refresh after an unlock.
-   * A refresh may report a sign-out or retry a removal, which use the key
-   * and may write the record, so every action of the person waits until
-   * none runs (`backgroundSettled`). Each run never rejects.
+   * until its session refresh has ended), the refresh after an unlock, and
+   * the report of a sign-out that could not be saved. A refresh may report
+   * a sign-out or retry a removal, which use the key and may write the
+   * record, so every action of the person waits until none runs
+   * (`backgroundSettled`). Each run never rejects.
    */
   const background = new Set<Promise<void>>();
   let attempt: OpenAttempt | null = null;
@@ -1163,6 +1164,15 @@ export function createAccountService(
    */
   async function refreshSession(): Promise<void> {
     await inBackground(refreshSessionNow());
+  }
+
+  /** Waits for the report that the session's `signOut` left running. */
+  async function signOutReported(held: AccountSession): Promise<void> {
+    try {
+      await held.reportSignOut();
+    } catch {
+      report("The sign-out could not be reported.");
+    }
   }
 
   /** Counts `run` as background work until it has settled. */
@@ -1879,9 +1889,17 @@ export function createAccountService(
       if (!result.ok) {
         return actionFailed(result);
       }
-      return result.value === "reported"
-        ? Object.freeze({ outcome: "signed_out" })
-        : Object.freeze({ outcome: "pending" });
+      switch (result.value) {
+        case "reported":
+          return Object.freeze({ outcome: "signed_out" });
+        case "pending":
+          return Object.freeze({ outcome: "pending" });
+        case "not_saved":
+          // Signed out now, but a restart would not know it. The person
+          // learns it at once, and the next action waits for the report.
+          void inBackground(signOutReported(held));
+          return ACTION_FAILED;
+      }
     } catch {
       report("The sign-out failed.");
       return ACTION_FAILED;
