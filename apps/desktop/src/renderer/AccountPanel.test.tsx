@@ -381,6 +381,30 @@ test("after a sign-in, the panel names the login that the device is signed in to
   expect(html).toContain(">This is not me</button>");
 });
 
+test("once the device is no longer signed in, the panel says what happened to it and not that it signed in", () => {
+  const lastOutcome = { code: "signed_in" } as const;
+  // As the main process sends them: a removed or revoked device has no
+  // account, and the others keep it.
+  const statuses: readonly AccountStatus[] = [
+    { ...SIGNED_OUT, device: "removed", lastOutcome },
+    { ...SIGNED_OUT, device: "revoked", lastOutcome },
+    { ...SIGNED_IN, device: "removal_pending", lastOutcome },
+    { ...SIGNED_IN, device: "sign_in_required", lastOutcome },
+    { ...SIGNED_IN, device: "auth_failed", lastOutcome },
+  ];
+  for (const status of statuses) {
+    const html = render({ view: { kind: "known", status } });
+
+    expect(html, status.device).toContain(
+      `>${DEVICE_STATE_MESSAGES[status.device]?.replaceAll("'", "&#x27;")}</p>`,
+    );
+    expect(html, status.device).not.toContain(
+      `>${SIGN_IN_OUTCOME_MESSAGES.signed_in}</p>`,
+    );
+    expect(html, status.device).not.toContain("now signed in");
+  }
+});
+
 test("while the device is signed out, the panel names no account and no earlier sign-in, and still offers This is not me (#195)", () => {
   for (const device of ["signed_out", "sign_out_report_pending"] as const) {
     // As the main process sends it: no account details and no outcome.
