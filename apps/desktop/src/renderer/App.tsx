@@ -224,6 +224,7 @@ export function App({
   const [chatDrafts] = useState(createChatDrafts);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
+    chat,
     initialWorkspaceState,
     dispatch,
     isProjectView(state.view) ? state.view.projectId : null,
@@ -532,12 +533,14 @@ function ScreenContent({
  * Follows the workspace state while the shell is mounted, reports the open
  * project to the main process at the start and after every change,
  * switches workspaces, and asks the person before a switch while chat
- * messages wait to be sent. The logic is in `createWorkspaceSidebar`.
+ * messages wait to be sent. The question follows the chat while it is
+ * open. The logic is in `createWorkspaceSidebar`.
  * `onSignedOut` is called with every state without a signed-in device as it
  * arrives, because a render can skip a state that the next one follows.
  */
 function useWorkspaces(
   workspaces: WorkspaceBridge | undefined,
+  chat: ChatBridge | undefined,
   initialState: WorkspaceView | undefined,
   dispatch: Dispatch<ShellAction>,
   openProjectId: string | null,
@@ -574,8 +577,9 @@ function useWorkspaces(
             },
             setMessage,
             setQuestion,
+            chat,
           ),
-    [workspaces, dispatch, onSignedOut],
+    [workspaces, chat, dispatch, onSignedOut],
   );
 
   useEffect(() => controller?.start(), [controller]);
