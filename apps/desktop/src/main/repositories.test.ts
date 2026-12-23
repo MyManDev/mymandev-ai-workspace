@@ -13,6 +13,8 @@ import type {
 } from "./git-inspector.ts";
 import {
   createRepositoryService,
+  STATUS_RETRY_BASE_MS,
+  STATUS_RETRY_LIMIT,
   type RepositoryServiceOptions,
   type Timers,
 } from "./repositories.ts";
@@ -473,6 +475,126 @@ test("an inspector that throws marks the repository as failed", async () => {
     problem: "failed",
   });
   expect(errors).toEqual(["Reading a repository failed."]);
+});
+
+test("a read that took too long or failed is tried again after a wait, without a file change", async () => {
+  for (const problem of ["timeout", "failed"] as const) {
+    const { service, clock, inspections, lists } = setup();
+    const result = await service.mount("/home/user/project");
+    const mountId = result.outcome === "mounted" ? result.mountId : "";
+    inspections[0]?.resolve({ kind: "unavailable", problem });
+    await settle();
+    expect(service.folderOf(mountId)?.available).toBe(false);
+
+    clock.advance(STATUS_RETRY_BASE_MS - 1);
+    expect(inspections).toHaveLength(1);
+    clock.advance(1);
+    expect(inspections).toHaveLength(2);
+    inspections[1]?.resolve(ready(2));
+    await settle();
+
+    expect(lists.at(-1)?.repositories[0]?.state).toEqual(ready(2));
+    expect(service.folderOf(mountId)?.available).toBe(true);
+    expect(clock.pending()).toBe(0);
+  }
+});
+
+test("the wait doubles with each read that fails in a row, and the retries end after a limit until a file changes", async () => {
+  const { service, clock, inspections, watches } = setup();
+  await service.mount("/home/user/project");
+  const fail = async () => {
+    inspections.at(-1)?.resolve({ kind: "unavailable", problem: "timeout" });
+    await settle();
+  };
+  const failThroughEveryRetry = async () => {
+    for (let retry = 0; retry < STATUS_RETRY_LIMIT; retry += 1) {
+      const count = inspections.length;
+      await fail();
+      clock.advance(STATUS_RETRY_BASE_MS * 2 ** retry - 1);
+      expect(inspections).toHaveLength(count);
+      clock.advance(1);
+      expect(inspections).toHaveLength(count + 1);
+    }
+    await fail();
+    expect(clock.pending()).toBe(0);
+  };
+
+  await failThroughEveryRetry();
+
+  // A file change reads the status, and the retries start again.
+  watches[0]?.callbacks.onChange();
+  clock.advance(300);
+  await failThroughEveryRetry();
+});
+
+test("the read after a failure of the watching is tried again, also when the retries had ended", async () => {
+  const { service, clock, inspections, watches } = setup();
+  await service.mount("/home/user/project");
+  const fail = async () => {
+    inspections.at(-1)?.resolve({ kind: "unavailable", problem: "timeout" });
+    await settle();
+  };
+  for (let retry = 0; retry < STATUS_RETRY_LIMIT; retry += 1) {
+    await fail();
+    clock.advance(STATUS_RETRY_BASE_MS * 2 ** retry);
+  }
+  await fail();
+  expect(clock.pending()).toBe(0);
+  const count = inspections.length;
+
+  watches[0]?.callbacks.onError(new Error("EPERM"));
+  expect(inspections).toHaveLength(count + 1);
+  await fail();
+  clock.advance(STATUS_RETRY_BASE_MS);
+
+  expect(inspections).toHaveLength(count + 2);
+});
+
+test("a file change during the wait reads the status after the quiet period, in place of the retry", async () => {
+  const { service, clock, inspections, watches } = setup();
+  await service.mount("/home/user/project");
+  inspections[0]?.resolve({ kind: "unavailable", problem: "timeout" });
+  await settle();
+
+  watches[0]?.callbacks.onChange();
+  clock.advance(300);
+  expect(inspections).toHaveLength(2);
+  inspections[1]?.resolve(ready(0));
+  await settle();
+  clock.advance(60 * 60_000);
+
+  expect(inspections).toHaveLength(2);
+});
+
+test("unmounting and closing end the wait for a retry", async () => {
+  for (const end of ["unmount", "close"] as const) {
+    const { service, clock, inspections } = setup();
+    const result = await service.mount("/home/user/project");
+    inspections[0]?.resolve({ kind: "unavailable", problem: "timeout" });
+    await settle();
+    expect(clock.pending()).toBe(1);
+
+    if (end === "unmount" && result.outcome === "mounted") {
+      service.unmount(result.mountId);
+    } else {
+      service.close();
+    }
+    expect(clock.pending()).toBe(0);
+    clock.advance(60 * 60_000);
+
+    expect(inspections).toHaveLength(1);
+  }
+});
+
+test("a problem that waiting does not solve is not tried again", async () => {
+  for (const problem of ["missing", "untrusted", "too-large"] as const) {
+    const { service, clock, inspections } = setup();
+    await service.mount("/home/user/project");
+    inspections[0]?.resolve({ kind: "unavailable", problem });
+    await settle();
+
+    expect(clock.pending()).toBe(0);
+  }
 });
 
 test("names and paths are made safe to show", async () => {
