@@ -1558,8 +1558,10 @@ export function createDeviceSession(
   }
 
   /**
-   * Mints an access token. With a pending replacement the new key is tried
-   * first and the previous key only after the new key got `auth_failed`.
+   * Mints an access token. Without a pending replacement the key counts as
+   * refused only after two rounds, each with a new challenge. With one the new
+   * key is tried first and the previous key only after the new key got
+   * `auth_failed`.
    * During the grace period of an uncertain sign-in, a token of the previous
    * key is used but both keys are kept. When both keys are refused, the new
    * key is tried once more if a token of the previous key is cached. Then the
@@ -1574,7 +1576,16 @@ export function createDeviceSession(
   async function mint(facts: ReadyFacts, origin: string): Promise<MintResult> {
     const { keys } = facts;
     if (!replacementToResolve(facts) || keys.previous === null) {
-      const result = await tryKeys(facts, origin, [keys.current], false);
+      // The API answers `auth_failed` also for a challenge that it lost, for
+      // example at a restart, and to a repeated copy of a request that it
+      // already answered. So the key is tried once more at once: after a
+      // refusal that counts, the device stays offline until a sign-in.
+      const result = await tryKeys(
+        facts,
+        origin,
+        [keys.current, keys.current],
+        false,
+      );
       if (result.kind !== "all_refused") {
         return result;
       }
