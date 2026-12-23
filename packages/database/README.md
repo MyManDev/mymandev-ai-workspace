@@ -377,7 +377,7 @@ The command takes a device ID, not a login: `user_identities.login` is for displ
 
 ### Two clients with one account
 
-The check with two clients of #27 (the Project Manager's decision of 2026-11-05) uses one GitHub account on two clients. Both clients reach the API at `http://127.0.0.1:3000`: a development build of the desktop accepts `http` only on `127.0.0.1` and `localhost` (`apps/desktop/src/main/api-origin.ts`), and GitHub's callback and the WebSocket `Origin` check need the API's one origin, `API_PUBLIC_ORIGIN`. A check across two accounts follows with the invitations of #95.
+The check with two clients of #27 (the Project Manager's decision of 2026-11-05) uses one GitHub account on two clients. Both clients reach the API at `http://127.0.0.1:3000`: a development build of the desktop accepts `http` only on `127.0.0.1` and `localhost` (`apps/desktop/src/main/api-origin.ts`), and GitHub's callback and the WebSocket `Origin` check need the API's one origin, `API_PUBLIC_ORIGIN`. The test with two GitHub accounts on two computers (#29, #95) is in [Two-account test on two computers](../../docs/development/TWO-ACCOUNT-TEST.md).
 
 1. On the first computer, start PostgreSQL 18 and the API ([API README](../../apps/api/README.md)) with `NODE_ENV=development` and `API_PUBLIC_ORIGIN=http://127.0.0.1:3000`, which the API accepts with `http` only then, and start the first client with `MYMANDEV_API_ORIGIN=http://127.0.0.1:3000`.
 2. Start the second client with the same `MYMANDEV_API_ORIGIN`, in one of two ways:
