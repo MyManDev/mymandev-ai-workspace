@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { GrantRecordSchema } from "@mymandev/permissions";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
   CONTEXT_WALK_RECORD_RESULTS,
   type ContextWalkRecord,
@@ -151,6 +151,13 @@ const START_LINE =
   '{"version":2,"kind":"shell_start_allowed",' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"at":"${AT}"}`;
+
+// Most tests of this file write real files in a temporary folder, and the
+// tests that fill a series rotate its files at almost every record: each
+// rotation flushes and closes a file, creates the next one, and deletes the
+// oldest. On the Windows CI machine under load, two of them took longer than
+// the 5 s default, so the tests of this file have 20 s each.
+vi.setConfig({ testTimeout: 20_000 });
 
 const temporaryFolders: string[] = [];
 const openRecorders: FileEnforcementRecorder[] = [];
