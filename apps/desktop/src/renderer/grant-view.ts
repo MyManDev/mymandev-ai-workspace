@@ -32,6 +32,8 @@ import {
   type Statement,
 } from "./permission-view.ts";
 import type { ProjectRepositoriesPanelView } from "./project-repositories-view.ts";
+import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
+import { numberedNames, repositoryLabels } from "./repeated-names.ts";
 import { describeWait } from "./wait-text.ts";
 
 // The grant form and the grant list of the permission screen (#342): which
@@ -50,7 +52,11 @@ import { describeWait } from "./wait-text.ts";
 //   only the confirmation sends the request, with `confirmedHighestRisk`.
 //   Cancelling, or changing the agent, the capability, the scope, or the
 //   expiry, ends the confirmation, and nothing is sent. A confirmation that
-//   the section stops showing ends too (`endHiddenConfirmation`).
+//   the section stops showing ends too (`endHiddenConfirmation`), also when
+//   the agent or the scope is called something else since.
+// - Agents, repositories, and connections with the same name are told apart
+//   by a number wherever they are named (`repeated-names.ts`). A connection
+//   is named with its provider.
 // - The shell is proposed an expiry of `SHELL_PROPOSED_LIFETIME_SECONDS`,
 //   which the person can change but not remove; the other capabilities
 //   keep an optional expiry and are proposed none.
@@ -284,6 +290,13 @@ export function proposedExpiryId(capability: PermissionCapability): string {
 /** A grant that waits for the person's confirmation, as the form showed it. */
 export interface PendingGrant {
   readonly agentId: string;
+  /**
+   * What the form called the agent and the scope. The number of a repeated
+   * name can move to another one while the confirmation waits, and the
+   * person confirms exactly the text that they see.
+   */
+  readonly agentLabel: string;
+  readonly scopeLabel: string;
   readonly request: GrantRequestView;
 }
 
@@ -354,9 +367,9 @@ export function endConfirmation(state: GrantFormState): GrantFormState {
  * The form without a confirmation that the section no longer shows, or
  * `state` itself. The confirmation hides while the form stops showing the
  * grant that the person asked to confirm: the agents are read again, the
- * agent is no longer grantable here, or the scope is gone. Once hidden, it
- * ends, so that it never comes back on its own, and takes the focus, when
- * the form shows that grant again.
+ * agent is no longer grantable here, the scope is gone, or one of the two
+ * has another label. Once hidden, it ends, so that it never comes back on
+ * its own, and takes the focus, when the form shows that grant again.
  */
 export function endHiddenConfirmation(
   state: GrantFormState,
@@ -369,6 +382,8 @@ export function endHiddenConfirmation(
 function samePending(a: PendingGrant, b: PendingGrant): boolean {
   return (
     a.agentId === b.agentId &&
+    a.agentLabel === b.agentLabel &&
+    a.scopeLabel === b.scopeLabel &&
     a.request.capability === b.request.capability &&
     a.request.scopeId === b.request.scopeId &&
     a.request.lifetimeSeconds === b.request.lifetimeSeconds
@@ -596,7 +611,7 @@ export interface AgentChoice extends Choice {
 export interface GrantItemView {
   readonly grantId: string;
   readonly capability: PermissionCapability;
-  /** The repository's name or the connection's label. */
+  /** What the form's choices call the repository or the connection. */
   readonly scope: string;
   /** When it expires or expired, or that it does not. */
   readonly expiry: string;
@@ -633,6 +648,8 @@ export interface GrantConfirmationView {
 export interface GrantFormView {
   /** The selected agent, which this device may grant for. */
   readonly agentId: string;
+  /** What the confirmation calls the agent. */
+  readonly agentLabel: string;
   readonly capabilities: readonly CapabilityChoice[];
   readonly capability: PermissionCapability;
   /** The chosen capability's label from `CAPABILITY_RISK`, and its text. */
@@ -706,8 +723,25 @@ export interface GrantSectionInput {
   readonly timeFormat: Intl.DateTimeFormat;
 }
 
-function connectionLabel(connection: ProviderConnectionView): string {
-  return connection.label;
+/**
+ * What to call each of this device's connections, by its ID: "label
+ * (provider)", as the run form does, because the provider is where an agent
+ * may send a repository's content. A number follows only when both repeat.
+ */
+function connectionLabels(
+  connections: readonly ProviderConnectionView[],
+): ReadonlyMap<string, string> {
+  return numberedNames(
+    connections.map(({ id, kind, label }) => ({
+      id,
+      name: `${label} (${PROVIDER_KIND_NAMES[kind]})`,
+    })),
+  );
+}
+
+/** The choices with these labels by ID, in the map's order. */
+function choicesOf(labels: ReadonlyMap<string, string>): readonly Choice[] {
+  return Array.from(labels, ([id, label]) => ({ id, label }));
 }
 
 /**
@@ -729,11 +763,16 @@ export function needsProviderConnections(agents: AgentPanelView): boolean {
  * another device is known to host (`hostedElsewhere`), whose grants can
  * only be revoked here (#345). A disabled agent is not offered: disabling
  * it revoked its grants. Nor is an agent whose host is not known: it may be
- * this device's own, and the main process sets neither flag for it.
+ * this device's own, and the main process sets neither flag for it. Names
+ * that repeat are numbered over all of the account's own agents of the
+ * project, also those not offered, so a number does not move when an agent
+ * is disabled.
  */
 function offeredAgents(
   agents: readonly AgentView[],
 ): readonly (AgentChoice & { readonly name: string })[] {
+  const names = numberedNames(agents.filter((agent) => agent.ownedByMe));
+  const nameOf = (agent: AgentView) => names.get(agent.id) ?? agent.name;
   const grantable = agents.filter((agent) => agent.grantableHere);
   const elsewhere = agents.filter(
     (agent) => agent.hostedElsewhere && !agent.grantableHere,
@@ -741,14 +780,14 @@ function offeredAgents(
   return [
     ...grantable.map((agent) => ({
       id: agent.id,
-      name: agent.name,
-      label: agent.name,
+      name: nameOf(agent),
+      label: nameOf(agent),
       grantable: true,
     })),
     ...elsewhere.map((agent) => ({
       id: agent.id,
-      name: agent.name,
-      label: `${agent.name} (${GRANT_MESSAGES.otherDevice})`,
+      name: nameOf(agent),
+      label: `${nameOf(agent)} (${GRANT_MESSAGES.otherDevice})`,
       grantable: false,
     })),
   ];
@@ -867,6 +906,8 @@ export function describeGrantSection(
       ? null
       : {
           agentId: agent.id,
+          agentLabel: agent.name,
+          scopeLabel: scope.label,
           request: {
             capability,
             scopeId: scope.id,
@@ -896,6 +937,7 @@ export function describeGrantSection(
         };
   const form: GrantFormView = {
     agentId: agent.id,
+    agentLabel: agent.name,
     capabilities: OFFERED_CAPABILITIES.map((item) => ({
       capability: item,
       riskLabel: describeCapability(item).riskLabel,
@@ -1075,19 +1117,13 @@ function scopeChoices(
 } {
   const names = new Map<string, string>();
   const { repositories, connections } = input;
-  const repositoryChoices: Choice[] =
+  const repositoryChoices =
     repositories.kind === "known"
-      ? repositories.state.repositories.map((repository) => ({
-          id: repository.repositoryId,
-          label: repository.name,
-        }))
+      ? choicesOf(repositoryLabels(repositories.state.repositories))
       : [];
-  const connectionChoices: Choice[] =
+  const connectionChoices =
     connections.kind === "known" && connections.result.outcome === "ok"
-      ? connections.result.connections.map((connection) => ({
-          id: connection.id,
-          label: connectionLabel(connection),
-        }))
+      ? choicesOf(connectionLabels(connections.result.connections))
       : [];
   for (const choice of [...repositoryChoices, ...connectionChoices]) {
     names.set(choice.id, choice.label);
@@ -1169,13 +1205,8 @@ function elsewhereGrantList(
     return { grants: [], grantsNote: GRANT_MESSAGES.agentGrantsPending };
   }
   const { repositories } = input;
-  const names = new Map<string, string>(
-    repositories.kind === "known"
-      ? repositories.state.repositories.map((repository) => [
-          repository.repositoryId,
-          repository.name,
-        ])
-      : [],
+  const names = repositoryLabels(
+    repositories.kind === "known" ? repositories.state.repositories : [],
   );
   return grantItems(input, read.result.grants, agentId, (grant) =>
     grant.repositoryId === null
@@ -1256,6 +1287,23 @@ export function grantRequestOf(form: GrantFormView): GrantRequestView | null {
   };
 }
 
+/**
+ * The grant that the form shows, as a confirmation of it waits, or null
+ * while the form is not ready.
+ */
+function pendingGrantOf(form: GrantFormView): PendingGrant | null {
+  const request = grantRequestOf(form);
+  const scope = form.scopes.find((item) => item.id === form.scopeId);
+  return request === null || scope === undefined
+    ? null
+    : {
+        agentId: form.agentId,
+        agentLabel: form.agentLabel,
+        scopeLabel: scope.label,
+        request,
+      };
+}
+
 /** What "Grant" does with the form. */
 export type GrantSubmission =
   /** A capability without its own confirmation: the request goes. */
@@ -1275,14 +1323,14 @@ export type GrantSubmission =
  * confirmation. Nothing is sent for it here.
  */
 export function submitGrant(form: GrantFormView): GrantSubmission {
-  const request = grantRequestOf(form);
-  if (request === null || form.confirmation !== undefined) {
+  const pending = pendingGrantOf(form);
+  if (pending === null || form.confirmation !== undefined) {
     return { kind: "none" };
   }
   return form.needsConfirmation ||
     describeCapability(form.capability).confirmation !== undefined
-    ? { kind: "confirm", pending: { agentId: form.agentId, request } }
-    : { kind: "send", agentId: form.agentId, request };
+    ? { kind: "confirm", pending }
+    : { kind: "send", agentId: pending.agentId, request: pending.request };
 }
 
 /**
@@ -1290,21 +1338,22 @@ export function submitGrant(form: GrantFormView): GrantSubmission {
  * `confirmedHighestRisk`, or null. It is sent only while the form state
  * still waits for this confirmation and the form still shows the grant
  * that the person was asked to confirm: a change of the agent, the
- * capability, the scope, or the expiry since ended it.
+ * capability, the scope, or the expiry since ended it, and so did a new
+ * label of the agent or the scope.
  */
 export function confirmedGrantOf(
   state: GrantFormState,
   form: GrantFormView,
 ): { readonly agentId: string; readonly request: GrantRequestView } | null {
   const shown = form.confirmation;
-  const request = grantRequestOf(form);
+  const pending = pendingGrantOf(form);
   if (
     shown === undefined ||
-    request === null ||
+    pending === null ||
     state.confirming === null ||
     describeCapability(form.capability).confirmation === undefined ||
     !samePending(state.confirming, shown.pending) ||
-    !samePending(shown.pending, { agentId: form.agentId, request })
+    !samePending(shown.pending, pending)
   ) {
     return null;
   }

@@ -520,22 +520,22 @@ test("the repositories offered are the project's that the account linked on this
   ).toBeNull();
 });
 
-test("names that repeat among the repositories offered get a number in the list's order; other names stay as they are, and no path or mount ID shows", () => {
+test("names that repeat among the registered repositories get a number in the list's order, also when only one of them is offered; other names stay as they are, and no path or mount ID shows", () => {
   const WEB_2 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819504";
   const WEB_3 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819505";
   const view = repositories({
     repositories: [
       repository({ mountId: "mount-1" }),
-      repository({ repositoryId: API, name: "api" }),
-      // Not offered, so it does not count.
+      // Not offered, but registered, so it counts.
       repository({ repositoryId: DOCS, name: "api", linked: false }),
+      repository({ repositoryId: API, name: "api" }),
       repository({ repositoryId: WEB_2, name: "web" }),
       repository({ repositoryId: WEB_3, name: "Web" }),
     ],
   });
   expect(runRepositories(view, PROJECT)).toEqual([
     { id: WEB, label: "web (1)" },
-    { id: API, label: "api" },
+    { id: API, label: "api (2)" },
     { id: WEB_2, label: "web (2)" },
     { id: WEB_3, label: "Web" },
   ]);
@@ -599,10 +599,21 @@ test("a confirmation whose repository's label changed since Continue goes back t
   );
   expect(confirming.confirmedRepositoryLabel).toBe("web (2)");
   expect(form(confirming, { repositories: three })?.step).toBe("confirm");
-  // The oldest is unlinked: the same repository is now "web (1)".
-  const twoLeft = repositories({
+  // The oldest is unlinked, but still registered: the label stays.
+  const unlinked = repositories({
     repositories: [
       repository({ linked: false }),
+      repository({ repositoryId: WEB_2, name: "web" }),
+      repository({ repositoryId: WEB_3, name: "web" }),
+    ],
+  });
+  expect(form(confirming, { repositories: unlinked })).toMatchObject({
+    step: "confirm",
+    repositoryLabel: "web (2)",
+  });
+  // The oldest is removed: the same repository is now "web (1)".
+  const twoLeft = repositories({
+    repositories: [
       repository({ repositoryId: WEB_2, name: "web" }),
       repository({ repositoryId: WEB_3, name: "web" }),
     ],

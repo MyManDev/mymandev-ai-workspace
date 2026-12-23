@@ -21,6 +21,7 @@ import type {
 import type {
   AgentActivityView,
   GrantCapabilityResult,
+  GrantView,
 } from "../shared/ipc-contract.ts";
 import { agentTimeFormat } from "./agent-view.ts";
 import {
@@ -98,6 +99,7 @@ function elementsOf(node: ReactNode): ReactElement<HostProps>[] {
 
 const FORM: GrantFormView = {
   agentId: HERE,
+  agentLabel: "Builder",
   capabilities: OFFERED_CAPABILITIES.map((capability) => ({
     capability,
     riskLabel: describeCapability(capability).riskLabel,
@@ -141,6 +143,14 @@ const SHELL_FORM: GrantFormView = {
   needsConfirmation: true,
 };
 
+/** The grant of the shell on `web` that waits for the confirmation. */
+const SHELL_PENDING = {
+  agentId: HERE,
+  agentLabel: "Builder",
+  scopeLabel: "web",
+  request: SHELL_REQUEST,
+} as const;
+
 /** The same form while its confirmation waits. */
 const CONFIRMING_FORM: GrantFormView = {
   ...SHELL_FORM,
@@ -150,7 +160,7 @@ const CONFIRMING_FORM: GrantFormView = {
     scope: "web",
     expiry: "1 day",
     statements: [shellGitStatement(["git.push"])!],
-    pending: { agentId: HERE, request: SHELL_REQUEST },
+    pending: SHELL_PENDING,
   },
 };
 
@@ -249,6 +259,62 @@ test("the form offers the grantable agents, every capability with its risk label
   )) {
     expect(ids).toContain(reference);
   }
+});
+
+test("two repositories with the same name differ in the list to choose from and in the name of each Revoke", () => {
+  const OTHER = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819202";
+  const GRANT_2 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819402";
+  const grant = (id: string, repositoryId: string): GrantView => ({
+    id,
+    agentId: HERE,
+    capability: "repo.read",
+    repositoryId,
+    providerConnectionId: null,
+    createdAt: "2026-11-24T10:00:00.000Z",
+    expiresAt: null,
+    expired: false,
+  });
+  const html = render(
+    describeGrantSection({
+      agents: { kind: "known", state: AGENTS },
+      repositories: {
+        kind: "known",
+        state: {
+          status: "ready",
+          revision: 1,
+          workspaceId: AGENTS.workspaceId,
+          projectId: AGENTS.projectId,
+          links: "ready",
+          repositories: [WEB, OTHER].map((repositoryId) => ({
+            repositoryId,
+            name: "web",
+            linked: false,
+            mountId: null,
+            removable: true,
+          })),
+        },
+      },
+      grants: {
+        kind: "known",
+        state: {
+          revision: 1,
+          projectId: AGENTS.projectId,
+          usable: true,
+          grants: [grant(GRANT_1, WEB), grant(GRANT_2, OTHER)],
+        },
+      },
+      agentGrants: NO_AGENT_GRANTS,
+      connections: { kind: "pending" },
+      form: INITIAL_GRANT_FORM,
+      now: Date.parse("2026-11-24T12:00:00.000Z"),
+      timeFormat: agentTimeFormat({ locale: "en-US", timeZone: "UTC" }),
+    }),
+  );
+  expect(html).toContain(
+    `<option value="${WEB}">web (1)</option><option value="${OTHER}">web (2)</option>`,
+  );
+  expect(html).toContain('aria-label="Revoke repo.read on web (1)"');
+  expect(html).toContain('aria-label="Revoke repo.read on web (2)"');
 });
 
 test("the form cannot be sent without a scope, and its lists wait while an action does", () => {
@@ -762,7 +828,7 @@ test("no grant of the shell is sent without the person's confirmation, and the c
   // "Grant" only asks.
   handlers().onGrant(HERE, form());
   expect(granted).toEqual([]);
-  expect(state().confirming).toEqual({ agentId: HERE, request: SHELL_REQUEST });
+  expect(state().confirming).toEqual(SHELL_PENDING);
   expect(form().confirmation?.text).toBe(
     HIGHEST_RISK_CONFIRMATIONS["terminal.execute"],
   );
@@ -848,7 +914,7 @@ test("once the person ends the confirmation, the focus goes back to Grant after 
     ...asked,
     confirmation: {
       ...asked.confirmation!,
-      pending: { agentId: SECOND, request: SHELL_REQUEST },
+      pending: { ...SHELL_PENDING, agentId: SECOND },
     },
   });
   expect(other.granted).toEqual([]);
