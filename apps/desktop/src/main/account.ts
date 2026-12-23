@@ -83,6 +83,7 @@ import {
 import { isDeviceKeyError } from "./device-key/errors.ts";
 import type { DeviceKeyStore } from "./device-key/store.ts";
 import type { DeviceRecordStore } from "./device-record.ts";
+import type { ScheduleTimer } from "./runtime.ts";
 import type {
   SignedInAccount,
   SignInFailureReason,
@@ -231,6 +232,8 @@ export interface AccountServiceOptions {
   readonly stopLocalExecution?: () => void;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
   readonly now?: () => number;
+  /** Defaults to `setTimeout`. */
+  readonly scheduleTimer?: ScheduleTimer;
   /** Receives a fixed message, never a value. An error that it throws is ignored. */
   readonly onError?: (message: string) => void;
 }
@@ -261,7 +264,7 @@ export interface AccountService {
    * could not be read, the session reads it again now, not after its wait.
    */
   readonly systemResumed: () => void;
-  /** Ends the session's waits for another read of the record, for the quit. */
+  /** Ends the waits for another read of the key or the record, for the quit. */
   readonly close: () => void;
   /**
    * Starts a sign-in after the person's action: one at a time, only with a
@@ -446,6 +449,16 @@ export interface AccountService {
 // The cooldown lives in a shared module, so that the renderer's delay for
 // "Use another browser" follows it.
 export { SIGN_IN_START_COOLDOWN_MS };
+
+/**
+ * The wait before the startup reads the files of the device key again after
+ * a file error, for example while another program holds one. It doubles with
+ * each failed read in a row. After `KEY_LOAD_RETRY_LIMIT` retries, 15
+ * seconds in all, the key state is `failed` until the next start. Defaults
+ * until the Project Manager decides (#450).
+ */
+export const KEY_LOAD_RETRY_BASE_MS = 1_000;
+export const KEY_LOAD_RETRY_LIMIT = 4;
 
 /** The delay after the first wrong passphrase; it doubles with each one after. */
 export const UNLOCK_DELAY_FIRST_MS = 1_000;
@@ -677,6 +690,28 @@ function signedIn(
   });
 }
 
+/**
+ * Whether `load` rejected because of a file and not because of the key: the
+ * store passes the errors of the file system on, which carry a code. It
+ * reads its files before it decrypts anything, so another try never repeats
+ * a prompt of the operating system.
+ */
+function isKeyFileError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    !isDeviceKeyError(error) &&
+    typeof (error as NodeJS.ErrnoException).code === "string"
+  );
+}
+
+function scheduleWithSetTimeout(
+  callback: () => void,
+  delayMs: number,
+): () => void {
+  const handle = setTimeout(callback, delayMs);
+  return () => clearTimeout(handle);
+}
+
 /** The state of the key after `load` rejected with `error`. */
 function keyStateAfter(error: unknown): DeviceKeyState {
   if (!isDeviceKeyError(error)) {
@@ -757,6 +792,7 @@ export function createAccountService(
   };
   const apiOrigin = apiOriginState(options.apiOrigin);
   const now = options.now ?? (() => performance.now());
+  const scheduleTimer = options.scheduleTimer ?? scheduleWithSetTimeout;
   const listeners = new Set<(status: AccountStatus) => void>();
   const deviceActionListeners = new Set<() => void>();
   const readsResumedListeners = new Set<() => void>();
@@ -769,6 +805,8 @@ export function createAccountService(
   let flow: Pick<SignInFlow, "start" | "reset"> | null = null;
   let session: AccountSession | null = null;
   let closed = false;
+  /** Ends the wait before the key's files are read again, while it runs. */
+  let endKeyLoadWait: (() => void) | null = null;
   let initializing: Promise<void> | null = null;
   /** The action that runs; at most one at a time, besides an open attempt. */
   let operation:
@@ -1144,6 +1182,48 @@ export function createAccountService(
     }
   }
 
+  /** Waits for `delayMs` milliseconds, or until `close`. */
+  async function waitForKeyLoad(delayMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const cancel = scheduleTimer(resolve, delayMs);
+      endKeyLoadWait = () => {
+        cancel();
+        resolve();
+      };
+    });
+    endKeyLoadWait = null;
+  }
+
+  /**
+   * Loads the key at startup and returns its state. After a file error it
+   * tries again (`KEY_LOAD_RETRY_BASE_MS`); the state stays `loading`
+   * meanwhile, so that no action runs with a key that may still open, and
+   * "This is not me" does not delete it. Returns `loading` when the service
+   * closed before the key was read.
+   */
+  async function loadDeviceKey(opened: AccountSystem): Promise<DeviceKeyState> {
+    for (let retries = 0; ; retries += 1) {
+      try {
+        await opened.keyStore.load();
+        return "ready";
+      } catch (error) {
+        const state = keyStateAfter(error);
+        if (state !== "passphrase_required") {
+          report("The device key could not be loaded.");
+        }
+        if (!isKeyFileError(error) || retries >= KEY_LOAD_RETRY_LIMIT) {
+          return state;
+        }
+      }
+      if (!closed) {
+        await waitForKeyLoad(KEY_LOAD_RETRY_BASE_MS * 2 ** retries);
+      }
+      if (closed) {
+        return "loading";
+      }
+    }
+  }
+
   async function initialize(): Promise<void> {
     let opened: AccountSystem;
     try {
@@ -1162,14 +1242,9 @@ export function createAccountService(
     // ADR 0014: the key is decrypted once at startup, before any connection
     // to the API opens, so that no prompt of the operating system runs
     // inside the WebSocket handshake.
-    try {
-      await opened.keyStore.load();
-      deviceKey = "ready";
-    } catch (error) {
-      deviceKey = keyStateAfter(error);
-      if (deviceKey !== "passphrase_required") {
-        report("The device key could not be loaded.");
-      }
+    deviceKey = await loadDeviceKey(opened);
+    if (deviceKey === "loading") {
+      return;
     }
     // The session needs the key's load to have settled; with a key that
     // waits for its passphrase it reports `key_not_loaded` until then.
@@ -1579,7 +1654,9 @@ export function createAccountService(
           reason: "passphrase_invalid",
         });
       }
-      const next = keyStateAfter(error);
+      // After a file error the key still waits for its passphrase, which is
+      // not kept for another try: the person can enter it again.
+      const next = isKeyFileError(error) ? deviceKey : keyStateAfter(error);
       if (next !== deviceKey) {
         deviceKey = next;
         publish();
@@ -2318,6 +2395,7 @@ export function createAccountService(
     },
     close: () => {
       closed = true;
+      endKeyLoadWait?.();
       session?.close();
     },
     startSignIn,

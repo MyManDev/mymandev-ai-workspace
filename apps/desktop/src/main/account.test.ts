@@ -14,7 +14,7 @@ import {
   type UserId,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import {
   ACCOUNT_LIMITS,
   AccountStatusSchema,
@@ -34,6 +34,8 @@ import {
   forgetConfirmationMessage,
   type ForgetRemoval,
   forgetConfirmed,
+  KEY_LOAD_RETRY_BASE_MS,
+  KEY_LOAD_RETRY_LIMIT,
   SIGN_IN_START_COOLDOWN_MS,
   signInOutcomeView,
   UNLOCK_DELAY_MAX_MS,
@@ -227,6 +229,11 @@ interface Harness {
   confirm: (login: string, removal: ForgetRemoval) => Promise<boolean>;
   /** The service's clock in milliseconds. */
   clock: number;
+  /** The service's timers that wait, in the order in which it started them. */
+  readonly timers: {
+    readonly delayMs: number;
+    readonly callback: () => void;
+  }[];
   recordDelete: () => Promise<void>;
   markerDelete: () => Promise<void>;
   keyDelete: () => Promise<void>;
@@ -313,6 +320,7 @@ function harness(
     callback: undefined,
     confirm: async () => true,
     clock: 0,
+    timers: [],
     recordDelete: async () => undefined,
     markerDelete: async () => undefined,
     keyDelete: async () => undefined,
@@ -523,6 +531,16 @@ function harness(
       state.log.push("stop local execution");
     },
     now: () => state.clock,
+    scheduleTimer: (callback, delayMs) => {
+      const timer = { delayMs, callback };
+      state.timers.push(timer);
+      return () => {
+        const index = state.timers.indexOf(timer);
+        if (index >= 0) {
+          state.timers.splice(index, 1);
+        }
+      };
+    },
     onError: (message) => state.errors.push(message),
     ...overrides,
   });
@@ -755,6 +773,172 @@ test("a key that cannot be loaded shows why, and the sign-in is refused", async 
     });
     expect(h.flows).toBe(0);
   }
+});
+
+describe("a device key file that cannot be read for a moment", () => {
+  /** The error of Windows for a file that another program holds. */
+  const heldFile = () =>
+    Object.assign(new Error("EBUSY: resource busy or locked"), {
+      code: "EBUSY",
+    });
+  const loads = (h: Harness) => h.log.filter((step) => step === "load").length;
+  /** Ends the one wait that runs, and returns how long it was. */
+  const endWait = async (h: Harness): Promise<number> => {
+    expect(h.timers).toHaveLength(1);
+    const [timer] = h.timers.splice(0);
+    timer?.callback();
+    await settle();
+    return timer?.delayMs ?? 0;
+  };
+
+  test("is read again after a growing wait, and the device then goes on by itself", async () => {
+    const h = harness();
+    const results = [heldFile(), heldFile(), null];
+    h.load = async () => {
+      const error = results.shift();
+      if (error) {
+        throw error;
+      }
+    };
+
+    const initialized = h.service.initialize();
+    await settle();
+
+    // Nothing is claimed about the key or the account, and no action runs
+    // between two tries.
+    expect(h.service.status()).toMatchObject({
+      deviceKey: "loading",
+      device: "starting",
+      revision: 0,
+    });
+    await expect(h.service.forgetAccount()).resolves.toEqual({
+      outcome: "refused",
+      reason: "busy",
+    });
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "refused",
+      reason: "busy",
+    });
+    expect(await endWait(h)).toBe(KEY_LOAD_RETRY_BASE_MS);
+    expect(h.service.status().deviceKey).toBe("loading");
+    expect(await endWait(h)).toBe(KEY_LOAD_RETRY_BASE_MS * 2);
+    await initialized;
+
+    expect(h.timers).toEqual([]);
+    expect(h.service.status()).toMatchObject({
+      account: { kind: "signed_in", login: "octocat" },
+      deviceKey: "ready",
+      device: "signed_in",
+    });
+    expect(h.log.filter((step) => step !== "read record")).toEqual([
+      "load",
+      "load",
+      "load",
+      "session create",
+      "status idle",
+      "session refresh",
+    ]);
+    await expect(h.service.startSignIn()).resolves.toEqual({
+      outcome: "started",
+    });
+  });
+
+  test("shows why after the last try", async () => {
+    const h = harness();
+    h.load = () => Promise.reject(heldFile());
+
+    const initialized = h.service.initialize();
+    await settle();
+    const waits: number[] = [];
+    while (h.service.status().deviceKey === "loading") {
+      waits.push(await endWait(h));
+    }
+    await initialized;
+
+    expect(waits).toEqual([1_000, 2_000, 4_000, 8_000]);
+    expect(waits).toHaveLength(KEY_LOAD_RETRY_LIMIT);
+    expect(loads(h)).toBe(KEY_LOAD_RETRY_LIMIT + 1);
+    expect(h.timers).toEqual([]);
+    expect(h.service.status().deviceKey).toBe("failed");
+  });
+
+  test("an answer about the key itself ends the tries", async () => {
+    for (const code of [
+      "passphrase_required",
+      "unreadable",
+      "corrupt",
+      "newer_format",
+    ] as const) {
+      const h = harness();
+      const results = [heldFile(), new DeviceKeyError(code)];
+      h.load = () => Promise.reject(results.shift());
+
+      const initialized = h.service.initialize();
+      await settle();
+      await endWait(h);
+      await initialized;
+
+      expect(h.service.status().deviceKey).toBe(code);
+      expect(loads(h)).toBe(2);
+      expect(h.timers).toEqual([]);
+    }
+  });
+
+  test("the quit ends the wait, and the key is not loaded any more", async () => {
+    const waiting = harness();
+    waiting.load = () => Promise.reject(heldFile());
+    const initialized = waiting.service.initialize();
+    await settle();
+    expect(waiting.timers).toHaveLength(1);
+
+    waiting.service.close();
+    await initialized;
+    expect(waiting.timers).toEqual([]);
+    expect(waiting.log).toEqual(["load"]);
+
+    // A quit while the first try still runs.
+    const loading = harness();
+    let fail: () => void = () => undefined;
+    loading.load = () =>
+      new Promise((_resolve, reject) => {
+        fail = () => reject(heldFile());
+      });
+    const started = loading.service.initialize();
+    await settle();
+    loading.service.close();
+    fail();
+    await started;
+    expect(loading.timers).toEqual([]);
+    expect(loading.log).toEqual(["load"]);
+  });
+
+  test("during an unlock, the passphrase can be entered again", async () => {
+    const h = harness();
+    let held = true;
+    h.load = async (passphrase) => {
+      if (passphrase === undefined) {
+        throw new DeviceKeyError("passphrase_required");
+      }
+      if (held) {
+        throw heldFile();
+      }
+    };
+    await h.service.initialize();
+
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "failed",
+    });
+    expect(h.service.status().deviceKey).toBe("passphrase_required");
+    // The passphrase is not kept, so nothing tries it again on its own.
+    expect(h.timers).toEqual([]);
+    expect(JSON.stringify([h.statuses, h.errors])).not.toContain(PASSPHRASE);
+
+    held = false;
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "unlocked",
+    });
+    expect(h.service.status().deviceKey).toBe("ready");
+  });
 });
 
 test("a key store that cannot be opened shows why", async () => {
