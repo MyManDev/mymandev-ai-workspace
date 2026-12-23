@@ -229,6 +229,15 @@ export interface ClaimService {
     workspaceId: WorkspaceId,
     ownMemberId: MemberId,
   ) => ReadonlySet<MemberId> | null;
+  /**
+   * The workspace that the selection left last, when a load of its claims
+   * was still owed: they had not loaded, the last load had failed, or a load
+   * was on its way or waited, also for the workspace to load again after a
+   * reconnect. Null when nothing was owed, also for a role that may not read
+   * them. The claim marks of the other workspaces (#271) then read it. It is
+   * set before `onChange` reports the next selection.
+   */
+  readonly leftUnloaded: () => WorkspaceId | null;
   /** Stops listening and cancels the timers, for the quit. */
   readonly close: () => void;
 }
@@ -326,9 +335,12 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
   let demoted = false;
   /**
    * A load waits until the workspace service's gate of the selected
-   * workspace is live, so that the role it reads with is current.
+   * workspace is live, so that the role it reads with is current. Also from
+   * a lost connection on: the claims missed until then are still to load.
    */
   let gateWait = false;
+  /** See `leftUnloaded`. */
+  let leftUnloaded: WorkspaceId | null = null;
   /**
    * Changes whenever what was loaded no longer applies: another workspace,
    * a sign-out, another device, another own person, or an access that is no
@@ -451,6 +463,14 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
   function stopRetry(): void {
     cancelRetry?.();
     cancelRetry = null;
+  }
+
+  /** Whether the selected workspace's claims are still to load, or again. */
+  function loadOwed(): boolean {
+    return (
+      access !== "not_allowed" &&
+      (!loaded || problem !== null || inFlight || gateWait)
+    );
   }
 
   /** Drops what was loaded and the answers on their way. */
@@ -693,6 +713,7 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     const nextSignedIn = state.status !== "signed_out";
     const nextSelected = nextSignedIn ? state.selectedWorkspaceId : null;
     if (nextSignedIn !== signedIn || nextSelected !== selected) {
+      leftUnloaded = loadOwed() ? selected : null;
       signedIn = nextSignedIn;
       selected = nextSelected;
       access = "unknown";
@@ -805,7 +826,9 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     connected = isConnected;
     if (!isConnected) {
       // The next `workspace.subscribed` loads; a retry offline would fail.
+      // Without the role nothing waits: a role that is allowed later loads.
       stopRetry();
+      gateWait = live();
     }
   }
 
@@ -866,6 +889,7 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
             entries.get(entryKey(workspaceId, ownMemberId))?.seenMemberIds ??
               [],
           ),
+    leftUnloaded: () => leftUnloaded,
     close: () => {
       if (closed) {
         return;

@@ -676,6 +676,30 @@ test("a load waits until the workspace service's gate is live, so that a reconne
   expect(first.account.reads).toHaveLength(1);
 });
 
+test("a reconnect that also shows the role for the first time, or a promotion made while offline, loads the claims once", async () => {
+  for (const people of [[], [person(OTHER, "owner"), person(OWN, "member")]]) {
+    const live = setup();
+    live.workspaces.set({ people });
+    await settle();
+    expect(live.account.reads).toEqual([]);
+
+    live.connection.setState("offline");
+    live.connection.setState("connected");
+    live.workspaces.set({ gateLive: false });
+    live.connection.receive(subscribed());
+    live.workspaces.set({
+      people: [person(OTHER, "owner"), person(OWN, "admin")],
+      gateLive: true,
+    });
+    expect(live.account.reads).toHaveLength(1);
+    live.account.reads[0]?.resolve(list(claim(FIRST, T1)));
+    await settle();
+
+    expect(live.account.reads).toHaveLength(1);
+    expect(live.ids()).toEqual([FIRST]);
+  }
+});
+
 test("workspace.subscribed and a claim of the selected workspace load again; the same of another workspace, a removal, and a role change of another person do not", async () => {
   const live = await loadedWith(claim(FIRST, T1));
   live.connection.receive(subscribed(OTHER_WORKSPACE));

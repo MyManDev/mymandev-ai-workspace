@@ -164,6 +164,7 @@ import {
   type PorcelainStatus,
   type StatusEntry,
 } from "../git-status.ts";
+import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
@@ -401,14 +402,31 @@ function hasForbiddenControl(text: string): boolean {
  */
 const REORDERING_CHARACTERS = /[\u202a-\u202e\u2066-\u2069\u200e\u200f]/u;
 
+/** One whitespace character. */
+const WHITESPACE = /^\s$/u;
+
 /**
  * Whether the text holds a character a reader can see: anything that is
- * neither whitespace nor a Unicode format character. `trim()` alone does
- * not say this, because U+200B and the other zero-width characters are not
- * whitespace, so a message of nothing but them would pass it.
+ * neither whitespace nor a character that the record of an action writes
+ * escaped because a reader would not see it (`isInvisibleCharacter` of
+ * `tool-action-record.ts`: `\p{Cf}`, such as a zero-width character,
+ * `\p{DI}`, such as a variation selector or the Hangul filler U+3164, and
+ * the line and paragraph separators), the set that the command of the
+ * shell tool is held to as well (`shell-tools.ts`; Project Manager decision
+ * of 2026-12-23 on #36). `trim()` alone does not say this, because U+200B
+ * and the other zero-width characters are not whitespace, so a message of
+ * nothing but them would pass it. A message is never recorded, so this rule
+ * protects the readers of `git log` alone. Such a character beside one a
+ * reader can see is text and stays: the U+FE0F of an emoji, a zero-width
+ * joiner, the U+200C of a Persian word.
  */
 function hasVisibleCharacter(text: string): boolean {
-  return text.replace(/[\s\p{Cf}]/gu, "") !== "";
+  for (const character of text) {
+    if (!WHITESPACE.test(character) && !isInvisibleCharacter(character)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

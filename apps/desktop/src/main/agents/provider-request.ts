@@ -1,8 +1,9 @@
 // The hardening of every request that a provider adapter sends (#30, #31):
-// the options of each request, and the Electron session that only those
-// requests use. One copy, so that every provider adapter sends its requests
-// the same way; a second copy would be a second place where a redirect, a
-// session's credentials, or a cache can come back.
+// the options of each request, the wait for its whole answer, and the
+// Electron session that only those requests use. One copy, so that every
+// provider adapter sends its requests the same way; a second copy would be a
+// second place where a redirect, a session's credentials, or a cache can come
+// back.
 //
 // This module offers the hardening; it does not impose it. Both of its
 // producers, `providerSessionFetch` and `providerFetchFrom`, return a `fetch`
@@ -18,7 +19,8 @@
 // module it names to the call. An adapter's client module belongs next to that
 // test and is called `<provider>-client.ts`; both that guard and the import
 // boundary of `eslint.config.mjs` read that shape, so a module placed or named
-// otherwise is covered by neither.
+// otherwise is covered by neither. `withWholeAnswer` is offered in the same
+// way, and the same guard holds each client module to it.
 //
 // In production the `fetch` is the one of an in-memory Electron session that
 // only the requests to the provider use (`providerSessionFetch`), never the
@@ -61,6 +63,40 @@ export function withProviderRequestOptions(
 ): ProviderFetch {
   return (input, init) =>
     fetch(input, { ...init, ...PROVIDER_REQUEST_OPTIONS });
+}
+
+/**
+ * `fetch` that resolves only once the whole body of the answer is here, so
+ * that the time limit of a provider SDK covers the body as well. An SDK stops
+ * its timer when its `fetch` resolves, which is at the headers, so that an
+ * answer whose body then stalls could be waited for without an end. With this
+ * `fetch`, the SDK's own timer, abort, and retries hold until the body is
+ * here, and nothing here adds a timer or a listener. Only for requests that
+ * are not streamed.
+ *
+ * The answer is the one of the given `fetch`, with its body still to be read:
+ * what is read here is a clone. When its body fails without an abort, an
+ * answer fails again where the SDK reads it, and a refusal keeps its status
+ * and its headers but loses its body: an SDK cancels the body of a refusal
+ * before it sends the request again, and a failed body cannot be cancelled.
+ * So the SDK decides what both mean.
+ *
+ * A refusal is waited for as well, also one after which the SDK sends the
+ * request again: when its body stalls, the next attempt starts only once the
+ * time limit of this one has ended.
+ */
+export function withWholeAnswer(fetch: ProviderFetch): ProviderFetch {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    let failed = false;
+    try {
+      await response.clone().arrayBuffer();
+    } catch {
+      failed = true;
+    }
+    init?.signal?.throwIfAborted();
+    return failed && !response.ok ? new Response(null, response) : response;
+  };
 }
 
 /**

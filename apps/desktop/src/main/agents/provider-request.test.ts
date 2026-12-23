@@ -5,11 +5,13 @@
 // SDK's client applies it (`claude-client.test.ts`), and they stay as they
 // are; these are the tests of the one copy that every provider adapter calls.
 import { readdirSync, readFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { expect, test } from "vitest";
 import {
   PROVIDER_SESSION_PARTITION,
   providerFetchFrom,
   providerSessionFetch,
+  withWholeAnswer,
   type ProviderSession,
   type TextResourceFetch,
 } from "./provider-request.ts";
@@ -70,12 +72,97 @@ test("the provider requests' session is an in-memory partition of its own, taken
   ]);
 });
 
+test("withWholeAnswer resolves with the answer of its fetch only once the whole body is here, and leaves the body to be read", async () => {
+  const body = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = body.writable.getWriter();
+  const answer = new Response(body.readable, {
+    status: 429,
+    headers: { "retry-after": "1" },
+  });
+  const calls: unknown[][] = [];
+  const fetch = withWholeAnswer(async (...request) => {
+    calls.push(request);
+    return answer;
+  });
+  const init: RequestInit = { signal: new AbortController().signal };
+  let resolved = false;
+  const waiting = fetch(`${ORIGIN}/v1/messages`, init).then((response) => {
+    resolved = true;
+    return response;
+  });
+  await writer.write(new TextEncoder().encode("one "));
+  // The stream's own steps are microtasks, so none is left after this.
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(resolved).toBe(false);
+  await writer.write(new TextEncoder().encode("two"));
+  await writer.close();
+  const response = await waiting;
+  expect(response).toBe(answer);
+  await expect(response.text()).resolves.toBe("one two");
+  expect(calls).toEqual([[`${ORIGIN}/v1/messages`, init]]);
+});
+
+test("withWholeAnswer rejects with the reason of an abort while the body is on its way, also for a body that Electron builds from a Node.js stream", async () => {
+  for (const kind of ["fetch", "electron"]) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const fetch = withWholeAnswer(async () => {
+      if (kind === "electron") {
+        // Electron's session destroys the stream of its answer on an abort,
+        // without an error.
+        const stream = new Readable({ read: () => undefined });
+        stream.push("{");
+        signal.addEventListener("abort", () => stream.destroy());
+        return new Response(Readable.toWeb(stream) as ReadableStream);
+      }
+      return new Response(
+        new ReadableStream({
+          start: (body) => {
+            signal.addEventListener("abort", () => body.error(signal.reason));
+          },
+        }),
+      );
+    });
+    const waiting = fetch(ORIGIN, { signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await expect(waiting, kind).rejects.toBe(signal.reason);
+  }
+});
+
+test("withWholeAnswer leaves a body that fails without an abort to its reader, which gets the same failure, and returns a refusal without that body", async () => {
+  const lost = new TypeError("terminated");
+  const failing = (status: number) =>
+    withWholeAnswer(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start: (body) => {
+              body.error(lost);
+            },
+          }),
+          { status, statusText: "text", headers: { "retry-after": "1" } },
+        ),
+    )(ORIGIN, { signal: new AbortController().signal });
+
+  const answer = await failing(200);
+  expect(answer.status).toBe(200);
+  await expect(answer.text()).rejects.toBe(lost);
+
+  const refusal = await failing(503);
+  expect(refusal.status).toBe(503);
+  expect(refusal.statusText).toBe("text");
+  expect(refusal.headers.get("retry-after")).toBe("1");
+  await expect(refusal.text()).resolves.toBe("");
+});
+
 // The hardening is shared, not imposed: `providerSessionFetch` and
 // `providerFetchFrom` both return a `fetch` that is not hardened yet, and a
 // client factory that leaves `withProviderRequestOptions` out sends its
 // provider's requests with redirects followed, a session's credentials
-// attached, and a cache in use. No type and no lint rule catches that
-// omission, so this guard reads the source instead.
+// attached, and a cache in use, and one that leaves `withWholeAnswer` out
+// waits for a stalled answer without a limit. No type and no lint rule
+// catches that omission, so this guard reads the source instead.
 //
 // It reads the modules it names, not every module it could find. A guard that
 // took whatever matched a name shape would cover a new adapter only by luck:
@@ -88,7 +175,7 @@ test("the provider requests' session is an in-memory partition of its own, taken
 // same shape.
 const CLIENT_MODULES = ["claude-client.ts", "codex-client.ts"];
 
-test("every provider client module applies the request hardening to the fetch it builds its client with", () => {
+test("every provider client module applies the request hardening and the wait for the whole answer to the fetch it builds its client with", () => {
   const here = new URL(".", import.meta.url);
   const found = readdirSync(here, { encoding: "utf8" })
     .filter((name) => name.endsWith("-client.ts"))
@@ -101,6 +188,10 @@ test("every provider client module applies the request hardening to the fetch it
     expect(
       /\bwithProviderRequestOptions\(/.test(source),
       `${name} must wrap its fetch in withProviderRequestOptions`,
+    ).toBe(true);
+    expect(
+      /\bwithWholeAnswer\(/.test(source),
+      `${name} must wrap its fetch in withWholeAnswer`,
     ).toBe(true);
   }
 });

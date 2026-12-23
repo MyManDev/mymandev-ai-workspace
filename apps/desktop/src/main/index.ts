@@ -457,8 +457,8 @@ function start(): void {
   // The record of a shell start is flushed to disk before the check allows
   // it; when a record cannot be written, the check denies the start
   // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept
-  // (defaults until the Project Manager decides). The recorder touches the
-  // disk at the first record only, and it closes, flushing its file, after
+  // (defaults until the Project Manager decides, #450). The recorder touches
+  // the disk at the first record only, and it closes, flushing its file, after
   // every service that checks, and only once the microtasks of the quit
   // have drained (`closeAfterDrain`): the tool call or the context walk that
   // the run supervisor's close aborted writes its record two microtask

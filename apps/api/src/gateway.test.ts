@@ -34,7 +34,7 @@ import type { FastifyInstance } from "fastify";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { connect as connectTcp } from "node:net";
+import { connect as connectTcp, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { buildApp } from "./app.ts";
 import {
@@ -785,31 +785,39 @@ test("after authentication, the M1-02 frame rules stay: 1003, 1007, 1008 with th
   assert.equal(received.length, 0);
 });
 
-/** Sends a WebSocket handshake to the listening app and returns the raw HTTP answer. */
-async function rawHandshake(app: FastifyInstance): Promise<string> {
+/** Opens a TCP connection to the listening app. */
+async function rawConnection(app: FastifyInstance): Promise<Socket> {
   const address = app.server.address();
   assert.ok(address !== null && typeof address === "object");
   const socket = connectTcp(address.port, "127.0.0.1");
   await once(socket, "connect");
+  return socket;
+}
+
+/** The text of a WebSocket handshake. */
+function handshakeText(): string {
+  return [
+    "GET /ws HTTP/1.1",
+    "Host: 127.0.0.1",
+    "Connection: Upgrade",
+    "Upgrade: websocket",
+    "Sec-WebSocket-Version: 13",
+    `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+    "",
+    "",
+  ].join(String.fromCharCode(13, 10));
+}
+
+/** Sends a WebSocket handshake to the listening app and returns the raw HTTP answer. */
+async function rawHandshake(app: FastifyInstance): Promise<string> {
+  const socket = await rawConnection(app);
   let raw = "";
   socket.setEncoding("utf8");
   socket.on("data", (chunk) => {
     raw += chunk;
   });
   const closed = once(socket, "close");
-  const crlf = String.fromCharCode(13, 10);
-  socket.write(
-    [
-      "GET /ws HTTP/1.1",
-      "Host: 127.0.0.1",
-      "Connection: Upgrade",
-      "Upgrade: websocket",
-      "Sec-WebSocket-Version: 13",
-      `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
-      "",
-      "",
-    ].join(crlf),
-  );
+  socket.write(handshakeText());
   await closed;
   return raw;
 }
@@ -1340,6 +1348,52 @@ test("a refused or timed-out connection is terminated 1 second after its close f
   }
 });
 
+test("an unauthenticated connection whose client began the closing handshake and stays frees its place within 11 seconds too", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3041, connections });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  assert.ok(address !== null && typeof address === "object");
+  /** As `until`, whose own timer is mocked here. */
+  const settled = async (check: () => boolean, label: string) => {
+    const deadline = Date.now() + 10_000;
+    while (!check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await settle();
+    }
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // It keeps its own side open after the server ended the other one.
+  const socket = connectTcp({
+    allowHalfOpen: true,
+    host: "127.0.0.1",
+    port: address.port,
+  });
+  try {
+    let ended = false;
+    socket.on("end", () => {
+      ended = true;
+    });
+    socket.on("error", () => undefined);
+    socket.resume();
+    socket.write(handshakeText());
+    await settled(() => connections.pendingCount === 1, "the place");
+    // A masked close frame with code 1000 and a mask of zeros.
+    socket.write(Uint8Array.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]));
+    await settled(() => ended, "the end of the server's side");
+
+    t.mock.timers.tick(WS_AUTH_TIMEOUT_MS);
+    t.mock.timers.tick(REFUSED_CLOSE_GRACE_MS - 1);
+    await settle();
+    assert.equal(connections.pendingCount, 1);
+    t.mock.timers.tick(1);
+    await settled(() => connections.pendingCount === 0, "the free place");
+  } finally {
+    socket.destroy();
+    t.mock.timers.reset();
+  }
+});
+
 test("one remote address may open 60 handshakes in 10 minutes; the 61st gets 429 with Retry-After before the upgrade", async (t) => {
   const connections = new ConnectionRegistry();
   const { app } = await gatewayApp(t, { githubId: 3018, connections });
@@ -1606,6 +1660,37 @@ test("a frame over 64 KiB is logged at debug level with the connection ID, not a
   assert.deepEqual(
     entries.filter((entry) => Number(entry.level) >= 50),
     [],
+  );
+});
+
+test("a frame that breaks the WebSocket protocol is logged at debug level, whatever its error code", async (t) => {
+  // Each a masked text frame, with a mask of zeros.
+  const frames = {
+    WS_ERR_INVALID_UTF8: [0x81, 0x82, 0, 0, 0, 0, 0xc3, 0x28],
+    WS_ERR_UNEXPECTED_RSV_1: [0xc1, 0x80, 0, 0, 0, 0],
+    WS_ERR_UNEXPECTED_RSV_2_3: [0xa1, 0x80, 0, 0, 0, 0],
+  };
+  const logLines: string[] = [];
+  const { app } = await gatewayApp(t, {
+    githubId: 3027,
+    logLines,
+    env: { API_LOG_LEVEL: "trace" },
+  });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  for (const frame of Object.values(frames)) {
+    const socket = await rawConnection(app);
+    socket.resume();
+    const closed = once(socket, "close");
+    socket.write(handshakeText());
+    socket.write(Uint8Array.from(frame));
+    await closed;
+  }
+  const errors = logLines
+    .map((line) => JSON.parse(line) as Json)
+    .filter((entry) => entry.msg === "connection error");
+  assert.deepEqual(
+    errors.map((entry) => [(entry.err as Json).code, entry.level]),
+    Object.keys(frames).map((code) => [code, 20]),
   );
 });
 

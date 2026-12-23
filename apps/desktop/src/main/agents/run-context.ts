@@ -40,15 +40,15 @@
 //   `permissions/context-walk-record.ts` with the format of the records) to
 //   the enforcement point's own recorder, which writes it to the series of
 //   the tool calls. It holds the run, the agent, the repository, the run's
-//   provider connection, the result code, the number of files and of
-//   folders listed, whether the list was cut, and the time: never a file's
+//   provider connection, the result code, the counts of files and of
+//   folders, whether the list was cut, and the time: never a file's
 //   or a folder's name, a path, or a file's content. The run's abort that
 //   lands before the record is recorded as `aborted`; one that lands right
 //   after it still fails the build, although the record says `ok` (the list
 //   was ready for the context). A walk that is not recorded never reaches
-//   the context (fail closed, default until the Project Manager decides):
-//   the repository is left out (`unavailable`). A denial is recorded by the
-//   enforcement point, and a run without a repository has no walk.
+//   the context (fail closed, default until the Project Manager decides,
+//   #450): the repository is left out (`unavailable`). A denial is recorded
+//   by the enforcement point, and a run without a repository has no walk.
 // - After the build. Once the list settled, a change of the grants no longer
 //   reaches it: the executor calls `recheckRepositoryRead` right before
 //   every provider request that carries the list, also on later turns, and
@@ -499,7 +499,7 @@ export function createRunContextBuilder(
       !Array.isArray(files) ||
       typeof truncated !== "boolean" ||
       !Number.isSafeInteger(folders) ||
-      // A list read at least the repository's folder.
+      // A list counts at least the repository's folder.
       folders < 1 ||
       folders > REPOSITORY_FILE_LIST_LIMITS.maxFolders
     ) {

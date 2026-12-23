@@ -1307,10 +1307,10 @@ export type GrantFocusTarget = "submit" | "result";
  * After "Cancel", or a confirmation that sent nothing, it goes back to the
  * form's "Grant after confirming", where the person was. After a
  * confirmation that sent the request, it goes to the sentence after the
- * action: while the request waits, "Grant" and every list of the form are
- * disabled and cannot take the focus, and the sentence is where the
- * outcome appears. The sentence is also the place whenever "Grant" cannot
- * be used: an action waits, or the form is not ready or has no agent.
+ * action: while the request waits, "Grant" does nothing and every list of
+ * the form is disabled, and the sentence is where the outcome appears. The
+ * sentence is also the place whenever "Grant" cannot be used: an action
+ * waits, or the form is not ready or has no agent.
  */
 export function focusAfterConfirmation(
   end: ConfirmationEnd,

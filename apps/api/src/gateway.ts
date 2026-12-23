@@ -1349,7 +1349,7 @@ export async function sweepConnections(
 }
 
 /** Error codes of what a client did on its socket, not failures of the server. */
-const CLIENT_SOCKET_ERROR = /^(?:WS_ERR_[A-Z_]+|ECONNRESET|EPIPE)$/u;
+const CLIENT_SOCKET_ERROR = /^(?:WS_ERR_[A-Z0-9_]+|ECONNRESET|EPIPE)$/u;
 
 /**
  * The error handler of the WebSocket plugin. The WebSocket library reports
@@ -1696,8 +1696,15 @@ export function registerGateway(
 
       connections.addPending(socket, connectionId);
       const timer = setTimeout(() => {
-        if (context === null && open()) {
+        if (context !== null) {
+          return;
+        }
+        if (open()) {
           refuse("auth_timeout");
+        } else {
+          // The closing handshake runs, also one that the client began; it
+          // has to end by then too.
+          terminateSoon();
         }
       }, WS_AUTH_TIMEOUT_MS);
 

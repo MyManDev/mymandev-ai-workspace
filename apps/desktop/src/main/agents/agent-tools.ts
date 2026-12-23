@@ -354,8 +354,8 @@ export function offeredTools(
 
 /**
  * The system prompt of one request (default until the Project Manager
- * decides): what the agent is, what becomes of its answer, the tools of
- * this request by name, and the rules of the tools that it holds. It is
+ * decides, #450): what the agent is, what becomes of its answer, the tools
+ * of this request by name, and the rules of the tools that it holds. It is
  * sent with every request, so it stays short, and it says only what is true
  * of this request: a tool whose capability the run does not hold now is
  * neither named nor explained. It takes the tools of the request by their

@@ -64,6 +64,7 @@ export {
 export {
   type GitHubRevocationInput,
   type GitHubRevocationResult,
+  isRecordedGitHubDelivery,
   recordGitHubRevocation,
   requireSignIn,
   type RequireSignInInput,

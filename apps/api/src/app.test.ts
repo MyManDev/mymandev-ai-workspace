@@ -4,9 +4,12 @@ import {
   RevokeDeviceRequestSchema,
 } from "@mymandev/protocol";
 import assert from "node:assert/strict";
-import { STATUS_CODES } from "node:http";
+import { once } from "node:events";
+import { Agent, get, type IncomingMessage, STATUS_CODES } from "node:http";
 import { connect } from "node:net";
+import { checkServerIdentity } from "node:tls";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildApp, type BuildAppOptions } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { ApiError } from "./errors.ts";
@@ -260,6 +263,41 @@ test("logs never contain query strings, and errors with query data are redacted"
   assert.equal(plain.statusCode, 500);
 });
 
+test("a network error is logged with its code and without the server's name or address", async () => {
+  const refused = await new Promise<Error>((resolve) => {
+    connect(1, "127.0.0.1").once("error", resolve);
+  });
+  // As Node.js makes it; a real lookup depends on the network's resolver.
+  const unknown = Object.assign(
+    new Error("getaddrinfo ENOTFOUND database.invalid"),
+    {
+      errno: -3008,
+      code: "ENOTFOUND",
+      syscall: "getaddrinfo",
+      hostname: "database.invalid",
+    },
+  );
+  const mismatch = checkServerIdentity("database.invalid", {
+    subject: { CN: "other.invalid" },
+    subjectaltname: "DNS:other.invalid",
+  } as Parameters<typeof checkServerIdentity>[1]);
+  assert.ok(mismatch);
+
+  for (const [error, code] of [
+    [refused, "ECONNREFUSED"],
+    [unknown, "ENOTFOUND"],
+    [mismatch, "ERR_TLS_CERT_ALTNAME_INVALID"],
+  ] as const) {
+    assert.match(error.message, /127\.0\.0\.1|\.invalid/u);
+    const wrapped = new Error(`failed: ${error.message}`, { cause: error });
+    for (const serialized of [serializeError(error), serializeError(wrapped)]) {
+      const text = JSON.stringify(serialized);
+      assert.doesNotMatch(text, /127\.0\.0\.1|\.invalid/u);
+      assert.ok(text.includes(code), text);
+    }
+  }
+});
+
 test("an ApiError answers with its code's fixed status, the status text, and the code", async (t) => {
   const app = await appFor(t);
   const codes = [
@@ -486,7 +524,11 @@ test("an error on the connection itself is answered with a code", async (t) => {
 });
 
 test("a request while the API closes gets 503 with a code", async (t) => {
-  const app = await appFor(t);
+  // Long enough that no connection is ended before its request arrives.
+  const app = await appFor(t, {
+    shutdownGraceMs: 60_000,
+    shutdownRequestsMs: 60_000,
+  });
   app.get("/during-close", async () => ({ ok: true }));
   let release: () => void = () => {};
   const blocked = new Promise<void>((resolve) => {
@@ -514,4 +556,105 @@ test("a request while the API closes gets 503 with a code", async (t) => {
     release();
     await closed;
   }
+});
+
+/** Listens on a free port of the loopback address and returns the port. */
+async function listeningPort(app: Awaited<ReturnType<typeof appFor>>) {
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return address.port;
+}
+
+/** Fails when the API takes far longer to close than the test gives it. */
+async function closesSoon(closed: Promise<unknown>): Promise<void> {
+  const timer = new AbortController();
+  const late = delay(15_000, "late", { signal: timer.signal, ref: false });
+  try {
+    assert.notEqual(await Promise.race([closed, late]), "late");
+  } finally {
+    timer.abort();
+    late.catch(() => undefined);
+  }
+}
+
+test("a connection that never sends a request does not hold the shutdown", async (t) => {
+  const app = await appFor(t);
+  let hookRan = false;
+  app.addHook("onClose", async () => {
+    hookRan = true;
+  });
+  const port = await listeningPort(app);
+  const accepted = once(app.server, "connection");
+  const silent = connect(port, "127.0.0.1");
+  // One that has begun a request and stops in the middle of its headers.
+  const unfinished = connect(port, "127.0.0.1");
+  try {
+    await Promise.all(
+      [silent, unfinished].map(async (socket) => {
+        socket.on("error", () => undefined);
+        await once(socket, "connect");
+      }),
+    );
+    await accepted;
+    unfinished.write("GET /health HTTP/1.1\r\nHost: a");
+    await closesSoon(app.close());
+    assert.equal(hookRan, true);
+  } finally {
+    silent.destroy();
+    unfinished.destroy();
+  }
+});
+
+test("a request that runs when the shutdown begins is answered, and its kept-alive connection ends", async (t) => {
+  const app = await appFor(t);
+  let started: () => void = () => {};
+  const running = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let answer: () => void = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  app.get("/slow", async () => {
+    started();
+    await blocked;
+    return { ok: true };
+  });
+  const port = await listeningPort(app);
+  const agent = new Agent({ keepAlive: true });
+  try {
+    const request = get({ agent, host: "127.0.0.1", port, path: "/slow" });
+    const answered = once(request, "response") as Promise<[IncomingMessage]>;
+    await running;
+    const closed = app.close();
+    // Longer than the grace period of the connections without a request.
+    await delay(200);
+    answer();
+    const [response] = await answered;
+    response.resume();
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers.connection, "close");
+    await closesSoon(closed);
+  } finally {
+    agent.destroy();
+  }
+});
+
+test("a request that never ends holds the shutdown only until its own bound", async (t) => {
+  const app = await appFor(t, { shutdownRequestsMs: 200 });
+  let started: () => void = () => {};
+  const running = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  app.get("/stuck", () => {
+    started();
+    return new Promise(() => undefined);
+  });
+  const port = await listeningPort(app);
+  const request = get({ host: "127.0.0.1", port, path: "/stuck" });
+  const cut = once(request, "error");
+  await running;
+  await closesSoon(app.close());
+  await cut;
 });

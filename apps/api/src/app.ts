@@ -37,6 +37,7 @@ import {
 import { dispatchDeviceEvents } from "./device-events.ts";
 import { ErasureListener } from "./erasure-listener.ts";
 import { serializeError, serializeRequest } from "./log.ts";
+import { trackConnections } from "./open-connections.ts";
 import { registerGrantRoutes } from "./grants/grant-routes.ts";
 import { registerProviderConnectionRoutes } from "./providers/provider-connection-routes.ts";
 import { runTransitionHandler } from "./workspaces/agent-events.ts";
@@ -89,8 +90,13 @@ export type BuildAppOptions = Readonly<{
    * waits for; only the heartbeat tests turn it on.
    */
   connectionHeartbeat?: boolean;
-  /** How long shutdown waits for WebSocket clients to close. Default: 2000 ms. */
+  /**
+   * How long shutdown waits for WebSocket clients to close, and for a
+   * connection without a running request to send one. Default: 2000 ms.
+   */
   shutdownGraceMs?: number;
+  /** How long shutdown waits for the running requests. Default: 8000 ms. */
+  shutdownRequestsMs?: number;
   /**
    * `false` turns logging off. A `stream` receives the JSON log lines instead
    * of standard output. Default: standard output.
@@ -151,6 +157,9 @@ const RECENT_REVOCATION_LIFETIME_MS =
 const REQUEST_TIMEOUT_MS = 30_000;
 
 const DEFAULT_SHUTDOWN_GRACE_MS = 2_000;
+
+/** Below the 10 seconds after which `server.ts` ends the process by force. */
+const DEFAULT_SHUTDOWN_REQUESTS_MS = 8_000;
 
 const NOT_FOUND = {
   statusCode: 404,
@@ -322,10 +331,33 @@ export async function buildApp(
   // The default handler logs and echoes the method and the full URL.
   app.setNotFoundHandler((_request, reply) => reply.code(404).send(NOT_FOUND));
 
-  // While the API closes, a request on a kept-alive connection gets a 503.
+  // While the API closes, a request on a kept-alive connection gets a 503, and
+  // the answer to a running request ends its connection. A connection without
+  // a running request is ended after the grace period, and every other one
+  // before the process is ended by force, because the server waits for each
+  // open connection, and the onClose hooks wait for the server.
   let closing = false;
+  const openConnections = trackConnections(app.server);
+  const closeTimers: NodeJS.Timeout[] = [];
   app.addHook("preClose", async () => {
     closing = true;
+    closeTimers.push(
+      setTimeout(() => openConnections.destroyUnused(), graceMs),
+      setTimeout(
+        () => app.server.closeAllConnections(),
+        options.shutdownRequestsMs ?? DEFAULT_SHUTDOWN_REQUESTS_MS,
+      ),
+    );
+  });
+  app.addHook("onClose", async () => {
+    for (const timer of closeTimers) {
+      clearTimeout(timer);
+    }
+  });
+  app.addHook("onSend", async (_request, reply) => {
+    if (closing) {
+      reply.header("connection", "close");
+    }
   });
   app.addHook("onRequest", async (_request, reply) => {
     if (closing) {

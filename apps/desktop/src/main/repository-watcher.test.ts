@@ -267,3 +267,48 @@ test("an error of the working tree watcher closes everything and is reported onc
   fake.watchers[1]?.emit("change", "HEAD");
   expect(changes()).toBe(0);
 });
+
+// Windows reports the deletion of a watched folder as an event that names the
+// folder itself, again and again until its watcher is closed.
+const WINDOWS_WORKTREE: RepositoryLocation = {
+  topLevel: "C:\\Users\\user\\feature",
+  gitDir: "C:\\Users\\user\\project\\.git\\worktrees\\feature",
+  commonDir: "C:\\Users\\user\\project\\.git",
+};
+
+test("on Windows, the deletion of the working tree's folder closes everything and is reported once as an error", () => {
+  const { fake, errors, changes } = start(
+    WINDOWS_WORKTREE,
+    fakeWatch(),
+    path.win32,
+  );
+  const [workTree] = fake.watchers;
+
+  workTree?.emit("rename", "\\\\?\\C:\\Users\\user\\feature");
+  workTree?.emit("rename", "\\\\?\\C:\\Users\\user\\feature");
+
+  expect(errors).toEqual([expect.any(Error)]);
+  expect(changes()).toBe(0);
+  expect(fake.watchers.every(({ closed }) => closed)).toBe(true);
+});
+
+test("on Windows, the deletion of a Git directory outside the working tree closes its watcher alone and is reported once as a change", () => {
+  const { fake, errors, changes } = start(
+    WINDOWS_WORKTREE,
+    fakeWatch(),
+    path.win32,
+  );
+  const [workTree, gitDir, commonDir] = fake.watchers;
+  const deleted = "\\\\?\\C:\\Users\\user\\project\\.git\\worktrees\\feature";
+
+  gitDir?.emit("rename", deleted);
+  gitDir?.emit("rename", deleted);
+
+  expect(changes()).toBe(1);
+  expect(errors).toEqual([]);
+  expect(gitDir?.closed).toBe(true);
+  expect(workTree?.closed).toBe(false);
+  expect(commonDir?.closed).toBe(false);
+  workTree?.emit("change", "src\\main.ts");
+  expect(changes()).toBe(2);
+});
