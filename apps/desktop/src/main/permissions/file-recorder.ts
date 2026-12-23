@@ -33,10 +33,10 @@
 //   escaped form of `escapeSubjectText` and says so (`subjectEscaped`;
 //   Project Manager decisions of 2026-12-14 and 2026-12-23), and the
 //   recorder takes it only in exactly that form, by the set of its own
-//   engine's Unicode version. A tool call and an action hold the ID of their
-//   call (`callId`, exactly of `TOOL_CALL_ID_PATTERN`; Project Manager
-//   decision of 2026-12-23 on #36), the same in both lines of one call, and
-//   a line of either kind without one is refused; a denial, a shell start,
+//   engine's Unicode version. A tool call, an action, and a shell start hold
+//   the ID of their call (`callId`, exactly of `TOOL_CALL_ID_PATTERN`;
+//   Project Manager decisions of 2026-12-23 on #36), the same in every line
+//   of one call, and a line of these kinds without one is refused; a denial
 //   and a walk hold none.
 // - Versions (Project Manager decision of 2026-11-26). The version changes
 //   only when a field of an existing kind is added, removed, or changes its
@@ -56,16 +56,20 @@
 //   never escaped, since version 1 refused a format character, so a reader
 //   takes a missing `subjectEscaped` as false. A file may hold lines of both
 //   versions, and a reader tells them apart by `version`. The field `callId`
-//   of `tool_call_allowed` and `tool_action_started` (Project Manager
-//   decision of 2026-12-23 on #36) joined version 2 before any release had
-//   written a line of version 2, so the version stayed 2. Within version 2,
-//   `callId` is required on those two kinds; a line of version 1 has none.
-//   The only version-2 lines of the two kinds without it were written by
-//   development builds of `develop` between #444, which introduced version
-//   2, and the change that added the call ID (#36); no release wrote one.
-//   `version` does not tell such a line apart, so a reader checks for the
-//   field, and reads such a line as it reads a version-1 line of the kind:
-//   no ID, matched by the run and the tool.
+//   of `tool_call_allowed` and `tool_action_started`, and then of
+//   `shell_start_allowed` (Project Manager decisions of 2026-12-23 on #36),
+//   joined version 2 before any release had written a line of version 2, so
+//   the version stayed 2. Within version 2, `callId` is required on those
+//   three kinds; a line of version 1 has none. The only version-2 lines of
+//   those kinds without it were written by development builds of `develop`
+//   after #444, which introduced version 2: a tool call or an action before
+//   the change that added the call ID (#36), and a shell start before the
+//   later change that added it to the shell start (#36); no release wrote
+//   one. `version` does not tell such a line apart, so a reader checks for
+//   the field, and reads such a line as it reads a version-1 line of the
+//   kind: no ID, a tool call and an action matched by the run and the tool,
+//   and a shell start paired with the next `run_command` of its run by the
+//   time.
 // - Three series (Project Manager decisions of 2026-11-26 and 2026-12-14).
 //   The denials and the shell starts are written to
 //   `enforcement-<8 digits>.jsonl`, the allowed tool calls and the walks of
@@ -202,10 +206,10 @@ export const ENFORCEMENT_RECORD_FOLDER = "enforcement-records";
  * default-ignorable character or a line or paragraph separator as it is,
  * in an action's subject or a tool call's path. Before any release wrote a
  * line of version 2, the version also gained `callId` in
- * `tool_call_allowed` and `tool_action_started` (Project Manager decision
- * of 2026-12-23 on #36), so it stayed 2: a line of either kind that a
- * release writes under version 2 always holds it, and a line of version 1
- * never does.
+ * `tool_call_allowed`, `tool_action_started`, and `shell_start_allowed`
+ * (Project Manager decisions of 2026-12-23 on #36), so it stayed 2: a line
+ * of these kinds that a release writes under version 2 always holds it, and
+ * a line of version 1 never does.
  */
 export const ENFORCEMENT_RECORD_FORMAT_VERSION = 2;
 
@@ -228,21 +232,22 @@ export interface EnforcementRecordLimits {
 /**
  * The defaults until the Project Manager decides. For the denials and shell
  * starts, and for the tool calls, each on its own: a file holds at most
- * 2 MiB, about 6,500 denials or 5,100 tool calls, and the newest 5 files are
- * kept, so each of the two series takes at most 10 MiB. For the actions
- * about to happen: a file holds at most 2 MiB as well, and the newest 20
- * files are kept, so the series takes at most 40 MiB; all three take at most
- * 60 MiB. No tool call, refused attempt, walk, or denial can rotate an
- * action away, only later actions: about 89,000 short ones (a line of about
- * 470 bytes), about 11,900 writes with the longest paths of CJK characters
- * (about 3,530 bytes), or about 6,300 of the longest lines (about 6,620
- * bytes), a command of control characters, or a path of line separators
- * (U+2028) or of format characters, which the line writes as 6 bytes each,
- * a path's characters in their escaped form (`escapeSubjectText`). The
- * call's ID (`callId`) takes 48 bytes of every action's and every tool
- * call's line. The dispatcher records an action before the write deny list
- * runs, so a write that the list refuses, which changes nothing, still
- * counts. A line holds at most 8 KiB, so that an action's record holds the
+ * 2 MiB, about 6,300 to 6,500 denials, 7,700 shell starts, or 5,100 tool
+ * calls, and the newest 5 files are kept, so each of the two series takes
+ * at most 10 MiB. For the actions about to happen: a file holds at most 2 MiB as
+ * well, and the newest 20 files are kept, so the series takes at most
+ * 40 MiB; all three take at most 60 MiB. No tool call, refused attempt,
+ * walk, or denial can rotate an action away, only later actions: about
+ * 89,000 short ones (a line of about 470 bytes), about 11,900 writes with
+ * the longest paths of CJK characters (about 3,530 bytes), or about 6,300
+ * of the longest lines (about 6,620 bytes), a command of control
+ * characters, or a path of line separators (U+2028) or of format
+ * characters, which the line writes as 6 bytes each, a path's characters in
+ * their escaped form (`escapeSubjectText`). The call's ID (`callId`) takes
+ * 48 bytes of every action's, every tool call's, and every shell start's
+ * line. The dispatcher records an action before the write deny list runs,
+ * so a write that the list refuses, which changes nothing, still counts. A
+ * line holds at most 8 KiB, so that an action's record holds the
  * longest path that a tool takes (`MAX_REPOSITORY_PATH_LENGTH`, 1,024
  * UTF-16 code units, at most 6 bytes each as the line writes them) and the
  * longest command text that it holds (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB
@@ -257,7 +262,8 @@ export interface EnforcementRecordLimits {
  * writes longer than 3 bytes, since the lexical path rules refuse the
  * control characters, `"`, and the backslash, and a path with a character
  * that a reader would not see, U+2028 and U+2029 included, is recorded as
- * null. A denial or a shell start is about 300 bytes.
+ * null. A denial is about 320 to 335 bytes, and a shell start about 270
+ * with its call's ID.
  */
 export const ENFORCEMENT_RECORD_LIMITS: EnforcementRecordLimits = Object.freeze(
   {
@@ -564,22 +570,28 @@ const DenialLineSchema = z.strictObject({
   at: UtcTimestampSchema.nullable(),
 });
 
+/**
+ * The ID of a call, which the Project Manager's decisions of 2026-12-23 on
+ * #36 give every tool call: exactly a lower-case UUID of version 4
+ * (`TOOL_CALL_ID_PATTERN`), as the dispatcher makes it. A line of
+ * `tool_call_allowed`, `tool_action_started`, or `shell_start_allowed` must
+ * hold one; a denial and a walk hold none.
+ */
+const CallIdSchema = z.string().regex(TOOL_CALL_ID_PATTERN);
+
+/**
+ * An allowed shell start: `callId` is the ID of the `run_command` call that
+ * the start is for, which the call's `tool_action_started` and
+ * `tool_call_allowed` lines hold as well.
+ */
 const ShellStartLineSchema = z.strictObject({
   kind: z.literal("shell_start_allowed"),
+  callId: CallIdSchema,
   runId: RunIdSchema,
   agentId: AgentIdSchema,
   repositoryId: RepositoryIdSchema,
   at: UtcTimestampSchema,
 });
-
-/**
- * The ID of a call, which the Project Manager's decision of 2026-12-23 on
- * #36 gives every tool call: exactly a lower-case UUID of version 4
- * (`TOOL_CALL_ID_PATTERN`), as the dispatcher makes it. A line of
- * `tool_call_allowed` or `tool_action_started` must hold one; the kinds
- * that belong to no call hold none.
- */
-const CallIdSchema = z.string().regex(TOOL_CALL_ID_PATTERN);
 
 /**
  * A tool call's path: exactly a path that passes the lexical rules of
@@ -816,6 +828,7 @@ export function enforcementRecordLine(
       fields = {
         version,
         kind: record.kind,
+        callId: record.callId,
         runId: record.runId,
         agentId: record.agentId,
         repositoryId: record.repositoryId,

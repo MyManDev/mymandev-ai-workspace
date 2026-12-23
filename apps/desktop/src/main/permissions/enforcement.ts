@@ -28,6 +28,20 @@
 // name, a reason from a closed list, and a time, never a path, a command, or
 // a value that the requester sent.
 //
+// The record of an allowed start also holds the ID of the tool call that
+// the start is for (`callId`; #36, Project Manager decision of 2026-12-23),
+// so that a reader matches it to the call's action and result lines. The
+// tool dispatcher makes that ID before the check and passes it to `check`
+// as an argument of its own, beside the request, so the request that is
+// decided, compared, offered, and checked again stays the same. Only an
+// allowed start of `terminal.execute` uses it: without an ID of
+// `TOOL_CALL_ID_PATTERN` its record cannot be written, so the start is
+// denied with `record_failed`, as when the recorder fails. A denial never
+// holds a call ID, also when one was passed: a denied call writes only its
+// denial, and checks that no tool call makes, such as the check of
+// `provider.use` before a run starts and a re-check, write denials of the
+// same kind.
+//
 // Not in this module: the grant store and the freshness of its records
 // (`grant-store.ts`; P-76), the wiring into a tool and the IPC, and stopping
 // work that runs when a grant becomes inactive or the sign-in ends.
@@ -56,7 +70,10 @@ import * as z from "zod";
 import type { DeviceSessionState } from "../session/session.ts";
 import type { ContextWalkRecord } from "./context-walk-record.ts";
 import type { ToolActionRecord } from "./tool-action-record.ts";
-import type { ToolCallRecord } from "./tool-call-record.ts";
+import {
+  TOOL_CALL_ID_PATTERN,
+  type ToolCallRecord,
+} from "./tool-call-record.ts";
 
 /**
  * Why a check denied, a closed list:
@@ -78,7 +95,8 @@ import type { ToolCallRecord } from "./tool-call-record.ts";
  * - `no_grant`: no active grant gives exactly this capability to the agent
  *   on exactly this scope (`hasGrant`).
  * - `record_failed`: an allowed start of `terminal.execute` could not be
- *   recorded.
+ *   recorded: the recorder did not take its record, or the check was given
+ *   no call ID of `TOOL_CALL_ID_PATTERN` to write in it.
  * - `check_failed`: the check failed in another way.
  */
 export const ENFORCEMENT_DENIAL_REASONS = Object.freeze([
@@ -158,6 +176,15 @@ export interface DenialRecord {
 /** An allowed start of `terminal.execute` (ADR 0015, P-70). */
 export interface ShellStartRecord {
   readonly kind: "shell_start_allowed";
+  /**
+   * The ID of the tool call that the start is for (`TOOL_CALL_ID_PATTERN`
+   * of `tool-call-record.ts`; #36, Project Manager decision of 2026-12-23),
+   * which the dispatcher made before the check and passed to it. The
+   * `tool_action_started` and `tool_call_allowed` records of the same call
+   * hold the same ID, so a reader matches the start to its call by it,
+   * also for two starts of one run at once.
+   */
+  readonly callId: string;
   readonly runId: RunId;
   readonly agentId: AgentId;
   readonly repositoryId: RepositoryId;
@@ -219,8 +246,22 @@ export interface PermissionEnforcement {
   /**
    * Checks one request of the run's agent immediately before the action or
    * process start. It never throws: every failure denies.
+   *
+   * `callId` is the ID of the tool call that the check is for
+   * (`TOOL_CALL_ID_PATTERN`), which the tool dispatcher makes before the
+   * check; it is not part of the request. An allowed start of
+   * `terminal.execute` writes it in its `shell_start_allowed` record, and
+   * without a valid one that record cannot be written, so the start is
+   * denied with `record_failed`. Every other check ignores it, and a denial
+   * never records it. A check that no tool call makes, such as an
+   * executor's check of `provider.use`, passes `undefined`. The argument
+   * is required, so that a wrapper which drops it does not compile.
    */
-  check(run: HeldRun, request: unknown): EnforcementDecision;
+  check(
+    run: HeldRun,
+    request: unknown,
+    callId: string | undefined,
+  ): EnforcementDecision;
   /**
    * Checks again a request whose action already runs, for example after a
    * change of the grants. It decides exactly like `check` and records every
@@ -253,6 +294,15 @@ type CheckPurpose = "start" | "recheck" | "offer";
 
 /** Marks a value that could not be read or is not valid. */
 const INVALID: unique symbol = Symbol("invalid");
+
+/**
+ * Whether the value is the ID of a tool call, exactly of
+ * `TOOL_CALL_ID_PATTERN`. Only a primitive string can be one, so nothing of
+ * the value is read but its type and its text.
+ */
+function isCallId(value: unknown): value is string {
+  return typeof value === "string" && TOOL_CALL_ID_PATTERN.test(value);
+}
 
 /** `fn()`, or `INVALID` when it throws. */
 function attempt<T>(fn: () => T): T | typeof INVALID {
@@ -527,6 +577,7 @@ export function createPermissionEnforcement(
     heldRun: HeldRun,
     request: unknown,
     purpose: CheckPurpose,
+    callId?: unknown,
   ): EnforcementDecision {
     // Each step below names what it learned, so that the denial record holds
     // what is known and nothing that the requester sent.
@@ -666,13 +717,21 @@ export function createPermissionEnforcement(
       }
 
       if (checked.capability === "terminal.execute" && purpose === "start") {
-        const recorded = record({
-          kind: "shell_start_allowed",
-          runId: run.runId,
-          agentId: run.agentId,
-          repositoryId: checked.repositoryId,
-          at,
-        });
+        // The start's record holds the ID of the call that it is for (#36,
+        // decision of 2026-12-23). Without a valid ID the record cannot be
+        // written, so the start is denied as when the recorder fails, and
+        // the recorder never sees a start without one. The denial holds no
+        // ID.
+        const recorded =
+          isCallId(callId) &&
+          record({
+            kind: "shell_start_allowed",
+            callId,
+            runId: run.runId,
+            agentId: run.agentId,
+            repositoryId: checked.repositoryId,
+            at,
+          });
         if (!recorded) {
           return deny("record_failed");
         }
@@ -689,8 +748,8 @@ export function createPermissionEnforcement(
   }
 
   return Object.freeze({
-    check: (heldRun: HeldRun, request: unknown) =>
-      decide(heldRun, request, "start"),
+    check: (heldRun: HeldRun, request: unknown, callId: string | undefined) =>
+      decide(heldRun, request, "start", callId),
     recheck: (heldRun: HeldRun, request: unknown) =>
       decide(heldRun, request, "recheck"),
     offer: (heldRun: HeldRun, request: unknown) =>

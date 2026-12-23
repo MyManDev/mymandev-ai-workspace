@@ -945,14 +945,24 @@ export function createRunSupervisor(
     }
   }
 
-  function checkAction(execution: Execution, request: unknown): RunActionCheck {
+  /**
+   * One check of an executor (`RunExecution.check`). The call's ID goes to
+   * the enforcement point as it came, beside the request, for the record of
+   * an allowed shell start; the held action is the checked request alone,
+   * so a re-check never needs the ID.
+   */
+  function checkAction(
+    execution: Execution,
+    request: unknown,
+    callId: string | undefined,
+  ): RunActionCheck {
     if (closed || execution.aborted || enforcement === null) {
       return CHECK_FAILED;
     }
     let decision;
     let key: string;
     try {
-      decision = enforcement.check(execution.held, request);
+      decision = enforcement.check(execution.held, request, callId);
       if (!decision.allowed) {
         return Object.freeze({ allowed: false, reason: decision.reason });
       }
@@ -1003,7 +1013,8 @@ export function createRunSupervisor(
       inputMessageId: plan.inputMessageId ?? null,
       providerKind: plan.providerKind,
       signal: execution.controller.signal,
-      check: (request: unknown) => checkAction(execution, request),
+      check: (request: unknown, callId: string | undefined) =>
+        checkAction(execution, request, callId),
       offer: (request: unknown) => offerAction(execution, request),
     });
     log("The host run supervisor started a run.");

@@ -533,7 +533,7 @@ function dispatched(
   const checks: string[] = [];
   const context: ToolCallContext = {
     run: RUN,
-    check: (request) => {
+    check: (request, callId) => {
       checks.push(String((request as { capability?: unknown }).capability));
       if (options.allow === false) {
         return { allowed: false, reason: "no_grant" };
@@ -541,11 +541,17 @@ function dispatched(
       // What the enforcement point does for an allowed check of
       // `terminal.execute` whose purpose is a start (`enforcement.ts`, and
       // `enforcement.test.ts` for the real writer): one
-      // `shell_start_allowed` record, written before the dispatcher parses
-      // the input or resolves the folder. It says that a start was
+      // `shell_start_allowed` record, with the ID of the call that the
+      // dispatcher made before the check, written before the dispatcher
+      // parses the input or resolves the folder, and a denial with
+      // `record_failed` without a valid ID. It says that a start was
       // **permitted**, never that a command ran.
+      if (callId === undefined || !TOOL_CALL_ID_PATTERN.test(callId)) {
+        return { allowed: false, reason: "record_failed" };
+      }
       records.push({
         kind: "shell_start_allowed",
+        callId,
         runId: RUN.runId,
         agentId: AGENT_ID,
         repositoryId: REPOSITORY_ID,
@@ -620,9 +626,12 @@ test("a start is checked as terminal.execute alone and recorded with the command
     path: null,
     result: "ok",
   });
-  expect((run.records[2] as { callId?: unknown }).callId).toBe(
-    (run.records[1] as { callId?: unknown }).callId,
+  // The start, the action, and the call hold one ID, the call's.
+  const callIds = run.records.map(
+    (entry) => (entry as { callId?: unknown }).callId,
   );
+  expect(callIds[0]).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(callIds).toEqual([callIds[0], callIds[0], callIds[0]]);
 });
 
 test("a long command is recorded by its first kibibyte, and the record says that it was cut", async () => {
@@ -731,7 +740,7 @@ test("a denied check starts no command and records no action", async () => {
   expect(run.records).toEqual([]);
 });
 
-test("a source of call IDs that fails after a permitted start runs nothing, and the start's line stays without a call's line", async () => {
+test("a source of call IDs that fails refuses the command before its check: no start is permitted or recorded, and nothing runs", async () => {
   const harness = setup();
   const run = dispatched(harness, {
     newCallId: () => {
@@ -742,13 +751,35 @@ test("a source of call IDs that fails after a permitted start runs nothing, and 
     await run.dispatcher.call(run.context, "run_command", { command: "ls" }),
   ).toEqual({ ok: false, code: "record_failed" });
   expect(harness.runner.calls).toEqual([]);
-  expect(run.checks).toEqual(["terminal.execute"]);
-  // The check wrote the start before the dispatcher made the call's ID. The
-  // dispatcher records nothing of the call, so the start's line stays
-  // without a call's line, as when the clock fails.
+  // The dispatcher makes the call's ID before the check, so without one the
+  // check is never asked: no start is permitted, and no line of any kind is
+  // written, the start's included.
+  expect(run.checks).toEqual([]);
+  expect(run.records).toEqual([]);
+});
+
+test("two commands get two IDs, and each start's line matches its own action's and call's lines", async () => {
+  const harness = setup();
+  const run = dispatched(harness);
+  for (const command of ["npm test", "npm run build"]) {
+    await run.dispatcher.call(run.context, "run_command", { command });
+  }
   expect(run.records.map((entry) => entry.kind)).toEqual([
     "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
   ]);
+  const callIds = run.records.map(
+    (entry) => (entry as { callId?: unknown }).callId,
+  );
+  const [first, second] = [callIds[0], callIds[3]];
+  expect(first).not.toBe(second);
+  expect(callIds).toEqual([first, first, first, second, second, second]);
+  expect(run.records[1]).toMatchObject({ subject: "npm test" });
+  expect(run.records[4]).toMatchObject({ subject: "npm run build" });
 });
 
 test("a permitted start is still refused by the input rules, and the records say which of the two happened", async () => {
