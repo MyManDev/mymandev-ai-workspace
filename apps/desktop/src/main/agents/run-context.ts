@@ -321,11 +321,15 @@ function checkRepositoryRead(
   }
   let decision: RunActionCheck;
   try {
-    decision = check({
-      agentId: run.agentId,
-      capability: "repo.read",
-      repositoryId: run.repositoryId,
-    });
+    // No tool call makes this check, so it passes no call ID.
+    decision = check(
+      {
+        agentId: run.agentId,
+        capability: "repo.read",
+        repositoryId: run.repositoryId,
+      },
+      undefined,
+    );
   } catch {
     return null;
   }

@@ -122,12 +122,17 @@ function probeTool(
   return { tool, runs };
 }
 
-/** A fake `RunExecution.check` that notes every request and every end. */
+/**
+ * A fake `RunExecution.check` that notes every request, the call's ID that
+ * came beside each, and every end.
+ */
 function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   const requests: unknown[] = [];
+  const callIds: unknown[] = [];
   let ends = 0;
-  const check = (request: unknown): RunActionCheck => {
+  const check = (request: unknown, callId?: string): RunActionCheck => {
     requests.push(request);
+    callIds.push(callId);
     const decision = decide(request);
     if (
       typeof decision === "object" &&
@@ -147,6 +152,7 @@ function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   return {
     check,
     requests,
+    callIds,
     get ends() {
       return ends;
     },
@@ -290,6 +296,8 @@ test("an allowed call checks exactly the tool's capability for the run's agent a
   expect(harness.checker.requests).toEqual([
     { agentId: AGENT_ID, capability: "repo.read", repositoryId: REPOSITORY_ID },
   ]);
+  // The call's ID comes beside the request, never in it.
+  expect(harness.checker.callIds).toEqual([CALL_ID]);
   expect(harness.resolutions).toEqual([REPOSITORY_ID]);
   expect(probe.runs).toHaveLength(1);
   expect(probe.runs[0]?.context.folder).toBe(FOLDER);
@@ -944,8 +952,8 @@ function realEnforcement(records: readonly GrantRecord[]) {
 
 /** The executor's `check` over the enforcement point, as the supervisor gives it. */
 function checkOf(enforcement: PermissionEnforcement, run: HeldRun) {
-  return (request: unknown): RunActionCheck => {
-    const decision = enforcement.check(run, request);
+  return (request: unknown, callId?: string): RunActionCheck => {
+    const decision = enforcement.check(run, request, callId);
     return decision.allowed ? { ...decision, end: () => undefined } : decision;
   };
 }
@@ -2125,11 +2133,12 @@ test("a tool that declares no subject records nothing before it runs: the read t
   ]);
 });
 
-// The ID of a call (#36, Project Manager decision of 2026-12-23: a call ID
-// links an action to its call): made by the dispatcher once for every call
-// that the check allowed, before it records anything of the call, and
-// carried by both its `tool_action_started` line and its
-// `tool_call_allowed` line.
+// The ID of a call (#36, Project Manager decisions of 2026-12-23: a call ID
+// links an action to its call, and a shell start to its call too): made by
+// the dispatcher once for every call that reaches the check, immediately
+// before the check, passed to the check beside the request, and carried by
+// the call's `shell_start_allowed` line, which the enforcement point
+// writes, its `tool_action_started` line, and its `tool_call_allowed` line.
 
 /** A source of call IDs that counts them: the n-th ID ends in n. */
 function countingIds() {
@@ -2149,7 +2158,7 @@ function idNumber(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 }
 
-test("each allowed call gets one ID, made before the dispatcher records anything of it, and its action's line and its call's line carry the same one", async () => {
+test("each allowed call gets one ID, made before its check and before anything of it is recorded, and its check, its action's line, and its call's line get the same one", async () => {
   const ids = countingIds();
   // How many records were taken when each ID was made.
   const recordsWhenMade: number[] = [];
@@ -2222,6 +2231,15 @@ test("each allowed call gets one ID, made before the dispatcher records anything
   expect(ids.made).toHaveLength(calls);
   expect(ids.made).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(idNumber));
   expect(recordsWhenMade).toEqual([0, 2, 3, 4, 5, 6, 7, 9]);
+  // Each check got its call's ID, made before it, beside the request.
+  expect(harness.checker.callIds).toEqual(ids.made);
+  for (const request of harness.checker.requests) {
+    expect(Object.keys(request as object).sort()).toEqual([
+      "agentId",
+      "capability",
+      "repositoryId",
+    ]);
+  }
   const written = { tool: "write_probe", capability: "repo.write" } as const;
   expect(harness.records).toEqual([
     // The action and its call: the same ID.
@@ -2343,7 +2361,7 @@ test("two calls of the same tool in one run at once get two IDs of the dispatche
   expect(calls[0]?.callId).toBe(actions[1]?.callId);
 });
 
-test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed: nothing runs and nothing is recorded", async () => {
+test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed before its check: nothing is checked, nothing runs, and nothing is recorded", async () => {
   const sources: (() => unknown)[] = [
     () => {
       throw new Error("no randomness");
@@ -2381,12 +2399,14 @@ test("a source of IDs that throws or gives no ID of the dispatcher's form refuse
     expect(harness.resolutions).toEqual([]);
     expect(write.runs).toEqual([]);
     expect(read.runs).toEqual([]);
+    // No check was asked, so no action is held and no start was recorded.
+    expect(harness.checker.requests).toEqual([]);
     await settle();
-    expect(harness.checker.ends).toBe(2);
+    expect(harness.checker.ends).toBe(0);
   }
 });
 
-test("a call refused before or at the check gets no ID", async () => {
+test("a call refused before the check gets no ID, and one refused at the check gets one that no record holds", async () => {
   const probe = probeTool("probe");
   const refusals: NonNullable<Parameters<typeof setup>[1]>[] = [
     { decide: () => ({ allowed: false, reason: "no_grant" }) },
@@ -2406,15 +2426,97 @@ test("a call refused before or at the check gets no ID", async () => {
       }),
     },
   ];
+  // A tool of a mutating capability without a fitting subject, which the
+  // dispatcher refuses before the check.
+  const unfit: Tool = Object.freeze({
+    ...probe.tool,
+    capability: "repo.write",
+  });
+  const registry: ToolRegistry = Object.freeze({
+    get: (name: unknown) =>
+      name === "probe" ? probe.tool : name === "unfit" ? unfit : null,
+    names: () => ["probe", "unfit"],
+  });
   const ids = countingIds();
   for (const options of refusals) {
-    const harness = setup([probe.tool], { ...options, newCallId: ids.next });
+    const harness = setup([], { ...options, registry, newCallId: ids.next });
+    const before = ids.made.length;
+    // Refused at the check: the ID was made and given to the check, and no
+    // record holds it.
     await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.callIds).toEqual([ids.made.at(-1)]);
+    // Refused before the check: no ID.
     await harness.dispatcher.call(harness.context, "missing", { value: "x" });
+    await harness.dispatcher.call(harness.context, "unfit", { value: "x" });
     harness.controller.abort();
     await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.requests).toHaveLength(1);
     expect(harness.records).toEqual([]);
   }
-  expect(ids.made).toEqual([]);
   expect(probe.runs).toEqual([]);
+});
+
+test("through the enforcement point, a shell start's line holds the ID of its call, as its action's line and its call's line do, and a denial holds none", async () => {
+  const shell = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = realSetup([grant("terminal.execute")], [shell.tool]);
+  for (const command of ["npm test", "npm run build"]) {
+    expect(
+      await harness.dispatcher.call(harness.context, "shell_probe", {
+        value: command,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  expect(harness.recorded.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  const ids = harness.recorded.map(
+    (entry) => (entry as { callId?: unknown }).callId,
+  );
+  const [first, second] = [ids[0], ids[3]];
+  expect(first).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(second).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(first).not.toBe(second);
+  expect(ids).toEqual([first, first, first, second, second, second]);
+  expect(harness.recorded[0]).toEqual({
+    kind: "shell_start_allowed",
+    callId: first,
+    runId: RUN_ID,
+    agentId: AGENT_ID,
+    repositoryId: REPOSITORY_ID,
+    at: new Date(NOW).toISOString(),
+  });
+
+  // Without the grant, the call is denied: its denial holds no ID, and
+  // nothing else is recorded.
+  const denied = realSetup([], [shell.tool]);
+  expect(
+    await denied.dispatcher.call(denied.context, "shell_probe", {
+      value: "npm test",
+    }),
+  ).toEqual({ ok: false, code: "denied", reason: "no_grant" });
+  expect(denied.recorded).toEqual([
+    {
+      kind: "denied",
+      reason: "no_grant",
+      capability: "terminal.execute",
+      runId: RUN_ID,
+      agentId: AGENT_ID,
+      repositoryId: REPOSITORY_ID,
+      providerConnectionId: PROVIDER_CONNECTION_ID,
+      at: new Date(NOW).toISOString(),
+    },
+  ]);
+  expect(shell.runs).toEqual([
+    { value: "npm test" },
+    { value: "npm run build" },
+  ]);
 });

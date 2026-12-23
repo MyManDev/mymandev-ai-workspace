@@ -86,7 +86,12 @@ export function createProviderUseStartCheck(
   return (run: HeldRun): RunStartDecision => {
     let reason: EnforcementDenialReason = "check_failed";
     try {
-      const decision: unknown = enforcement.check(run, providerUseRequest(run));
+      // A run's start is no tool call: no call ID.
+      const decision: unknown = enforcement.check(
+        run,
+        providerUseRequest(run),
+        undefined,
+      );
       if (typeof decision === "object" && decision !== null) {
         const value = decision as { allowed?: unknown; reason?: unknown };
         if (value.allowed === true) {
