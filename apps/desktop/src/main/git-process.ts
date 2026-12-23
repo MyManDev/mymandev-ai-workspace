@@ -485,12 +485,22 @@ type LocatedGit =
  * timeout or when its output exceeds the limit. Output is decoded as UTF-8.
  * Before the first command, `git version` must report `MIN_GIT_VERSION` or
  * later; `git version` reads no repository.
+ *
+ * That check is shared and belongs to no caller: the commands that start
+ * while it runs wait for the same one, a successful check is kept, and a
+ * missing or too old Git is checked again on the next command. It runs
+ * without a caller's signal, bounded by its own timeout, so a caller whose
+ * signal aborts while it waits gets "aborted" at once, and the check goes on
+ * for the others. It runs in the folder of the Git executable, where Git was
+ * just found, and not in a caller's folder: a process cannot start in a
+ * folder that is gone (`ENOENT`, read as "git-missing"), which would tell
+ * every caller waiting on the check that Git is missing.
  */
 export function createGitRunner(options: GitRunnerOptions): GitRunner {
   const globalArgs = options.globalArgs ?? GIT_GLOBAL_ARGS;
   let located: Promise<LocatedGit> | undefined;
 
-  const locate = (cwd: string, signal?: AbortSignal): Promise<LocatedGit> => {
+  const check = (): Promise<LocatedGit> => {
     // A missing or too old Git is checked again on the next command, so
     // installing or updating Git needs no restart.
     located ??= (async (): Promise<LocatedGit> => {
@@ -498,7 +508,13 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
       if (git === undefined) {
         return { ok: false, outcome: failed("git-missing") };
       }
-      const version = await exec(git, cwd, ["version"], VERSION_LIMITS, signal);
+      const version = await exec(
+        git,
+        path.dirname(git),
+        ["version"],
+        VERSION_LIMITS,
+        undefined,
+      );
       if (!version.ok) {
         return { ok: false, outcome: version };
       }
@@ -514,11 +530,32 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
     return located;
   };
 
+  // The shared check, or "aborted" as soon as `signal` aborts: only this
+  // caller stops waiting. Its listener goes when the signal aborts or the
+  // check settles.
+  const locate = (signal: AbortSignal | undefined): Promise<LocatedGit> => {
+    const shared = check();
+    if (signal === undefined) {
+      return shared;
+    }
+    return new Promise<LocatedGit>((resolve, reject) => {
+      const onAbort = (): void => {
+        resolve({ ok: false, outcome: failed("aborted") });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      shared
+        .finally(() => {
+          signal.removeEventListener("abort", onAbort);
+        })
+        .then(resolve, reject);
+    });
+  };
+
   const run: GitRunner["run"] = async (cwd, args, limits, signal) => {
     if (signal?.aborted === true) {
       return failed("aborted");
     }
-    const git = await locate(cwd, signal);
+    const git = await locate(signal);
     if (!git.ok) {
       return git.outcome;
     }

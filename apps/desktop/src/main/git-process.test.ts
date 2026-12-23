@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import path from "node:path";
 import { expect, test } from "vitest";
 import {
@@ -387,6 +388,84 @@ function execError(fields: Partial<ExecFileError>): ExecFileError {
   return Object.assign(new Error("failed"), fields);
 }
 
+/** What Node.js's execFile reports when its signal aborts. */
+function abortError(): ExecFileError {
+  return Object.assign(new Error("The operation was aborted"), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+  });
+}
+
+interface HeldVersionCheck {
+  readonly options: GitExecOptions;
+  /** Ends the check with `error`, or with `stdout` when `error` is null. */
+  answer(error: ExecFileError | null, stdout?: string): void;
+}
+
+/**
+ * An execFile whose `git version` runs until the test answers it, taken with
+ * `nextVersionCheck`, or, like Node.js's, until the signal it was given
+ * aborts. Every other command answers with `answer`.
+ */
+function heldVersionExecFile(
+  answer: (
+    call: ExecCall,
+  ) => [ExecFileError | null, Buffer | string, Buffer | string] = () => [
+    null,
+    "",
+    "",
+  ],
+) {
+  const calls: ExecCall[] = [];
+  const started: HeldVersionCheck[] = [];
+  const takers: ((check: HeldVersionCheck) => void)[] = [];
+  const execFile: ExecFileFunction = (file, args, options, callback) => {
+    const call = { file, args, options };
+    calls.push(call);
+    if (!isVersionCall(args)) {
+      const [error, stdout, stderr] = answer(call);
+      queueMicrotask(() => callback(error, stdout, stderr));
+      return;
+    }
+    let settled = false;
+    const settle = (error: ExecFileError | null, stdout: string) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      options.signal?.removeEventListener("abort", onAbort);
+      queueMicrotask(() => callback(error, stdout, ""));
+    };
+    const onAbort = () => settle(abortError(), "");
+    options.signal?.addEventListener("abort", onAbort);
+    const check: HeldVersionCheck = {
+      options,
+      answer: (error, stdout = "git version 2.55.0\n") => settle(error, stdout),
+    };
+    const taker = takers.shift();
+    if (taker === undefined) {
+      started.push(check);
+    } else {
+      taker(check);
+    }
+  };
+  return {
+    execFile,
+    commands: () => calls.filter(({ args }) => !isVersionCall(args)),
+    versionChecks: () => calls.filter(({ args }) => isVersionCall(args)).length,
+    /** The next version check that has started, once it has. */
+    nextVersionCheck: () =>
+      new Promise<HeldVersionCheck>((resolve) => {
+        const check = started.shift();
+        if (check === undefined) {
+          takers.push(resolve);
+        } else {
+          resolve(check);
+        }
+      }),
+  };
+}
+
 const ENVIRONMENT = Object.freeze({
   PATH: "/usr/bin",
   GIT_OPTIONAL_LOCKS: "0",
@@ -420,10 +499,12 @@ test("the runner runs Git by its absolute path, without a shell, with the fixed 
   const [versionCall, call] = fake.calls;
   expect(versionCall?.file).toBe("/usr/bin/git");
   expect(versionCall?.args).toEqual([...GIT_GLOBAL_ARGS, "version"]);
+  // The version is checked in Git's own folder, without the caller's signal.
   expect(versionCall?.options).toMatchObject({
-    cwd: "/home/user/project",
+    cwd: "/usr/bin",
     shell: false,
     env: ENVIRONMENT,
+    signal: undefined,
   });
   expect(call?.file).toBe("/usr/bin/git");
   expect(call?.args).toEqual([
@@ -627,4 +708,165 @@ test("an aborted signal starts no process, and a throwing execFile is a spawn fa
     ok: false,
     failure: "spawn",
   });
+});
+
+test("a caller that aborts during the shared version check gets aborted at once, and a caller waiting on the same check gets its command's outcome", async () => {
+  const fake = heldVersionExecFile(() => [
+    null,
+    Buffer.from("clean\n"),
+    Buffer.alloc(0),
+  ]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+
+  const firstOutcome = runner.run(
+    "/repo/one",
+    ["status"],
+    LIMITS,
+    first.signal,
+  );
+  const secondOutcome = runner.run(
+    "/repo/two",
+    ["status"],
+    LIMITS,
+    second.signal,
+  );
+  const check = await fake.nextVersionCheck();
+  first.abort();
+
+  // Answered while the check still runs.
+  expect(await firstOutcome).toEqual({
+    ok: false,
+    failure: "aborted",
+    exitCode: null,
+    stdout: "",
+    stderr: "",
+  });
+  check.answer(null);
+  expect(await secondOutcome).toEqual({ ok: true, stdout: "clean\n" });
+  expect(fake.versionChecks()).toBe(1);
+  expect(fake.commands().map(({ options }) => options.cwd)).toEqual([
+    "/repo/two",
+  ]);
+});
+
+test("a caller's abort does not stop the shared version check, which goes on for later callers and is kept", async () => {
+  const fake = heldVersionExecFile();
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+  const caller = new AbortController();
+
+  const aborted = runner.run("/repo", ["status"], LIMITS, caller.signal);
+  const check = await fake.nextVersionCheck();
+  expect(check.options.signal).toBeUndefined();
+  caller.abort();
+  expect(await aborted).toMatchObject({ ok: false, failure: "aborted" });
+
+  // A caller that starts after the abort waits for the same check.
+  const later = runner.run(
+    "/repo",
+    ["status"],
+    LIMITS,
+    new AbortController().signal,
+  );
+  check.answer(null);
+  expect((await later).ok).toBe(true);
+  expect((await runner.run("/repo", ["status"], LIMITS)).ok).toBe(true);
+  expect(fake.versionChecks()).toBe(1);
+  expect(fake.commands()).toHaveLength(2);
+});
+
+test("a caller whose folder is gone does not fail the shared version check for the others", async () => {
+  // Node.js cannot start a process in a folder that does not exist, and
+  // reports ENOENT, as for a missing executable.
+  const calls: ExecCall[] = [];
+  const runner = createGitRunner({
+    execFile: (file, args, options, callback) => {
+      calls.push({ file, args, options });
+      const [error, stdout]: [ExecFileError | null, string] =
+        options.cwd === "/gone"
+          ? [execError({ code: "ENOENT" }), ""]
+          : [null, isVersionCall(args) ? "git version 2.55.0\n" : "clean\n"];
+      queueMicrotask(() => callback(error, stdout, ""));
+    },
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+
+  const [gone, present] = await Promise.all([
+    runner.run("/gone", ["status"], LIMITS),
+    runner.run("/repo", ["status"], LIMITS),
+  ]);
+
+  expect(gone.ok).toBe(false);
+  expect(present).toEqual({ ok: true, stdout: "clean\n" });
+  expect(calls.map(({ args, options }) => [args.at(-1), options.cwd])).toEqual([
+    ["version", "/usr/bin"],
+    ["status", "/gone"],
+    ["status", "/repo"],
+  ]);
+});
+
+test("a caller's abort listener is removed once the version check has settled or the caller has aborted", async () => {
+  const fake = heldVersionExecFile();
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+  const waiting = new AbortController();
+  const leaving = new AbortController();
+
+  const waited = runner.run("/repo", ["status"], LIMITS, waiting.signal);
+  const left = runner.run("/repo", ["status"], LIMITS, leaving.signal);
+  const check = await fake.nextVersionCheck();
+  expect(getEventListeners(waiting.signal, "abort")).toHaveLength(1);
+  expect(getEventListeners(leaving.signal, "abort")).toHaveLength(1);
+  leaving.abort();
+  expect((await left).ok).toBe(false);
+  expect(getEventListeners(leaving.signal, "abort")).toHaveLength(0);
+  check.answer(null);
+  expect((await waited).ok).toBe(true);
+  expect(getEventListeners(waiting.signal, "abort")).toHaveLength(0);
+
+  // A run's signal goes with each of its commands; none leaves a listener.
+  for (let index = 0; index < 20; index += 1) {
+    expect(
+      (await runner.run("/repo", ["status"], LIMITS, waiting.signal)).ok,
+    ).toBe(true);
+  }
+  expect(getEventListeners(waiting.signal, "abort")).toHaveLength(0);
+});
+
+test("a version check that fails is run again by the next command, also when a caller aborted while it ran", async () => {
+  const fake = heldVersionExecFile(() => [null, "clean\n", ""]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+  const first = new AbortController();
+
+  const aborted = runner.run("/repo", ["status"], LIMITS, first.signal);
+  const waiting = runner.run("/repo", ["status"], LIMITS);
+  const failing = await fake.nextVersionCheck();
+  first.abort();
+  expect(await aborted).toMatchObject({ ok: false, failure: "aborted" });
+  failing.answer(execError({ code: null, killed: true, signal: "SIGKILL" }));
+  expect(await waiting).toMatchObject({ ok: false, failure: "timeout" });
+  expect(fake.commands()).toEqual([]);
+
+  const next = runner.run("/repo", ["status"], LIMITS);
+  (await fake.nextVersionCheck()).answer(null);
+  expect(await next).toEqual({ ok: true, stdout: "clean\n" });
+  expect(fake.versionChecks()).toBe(2);
+  expect(fake.commands()).toHaveLength(1);
 });
