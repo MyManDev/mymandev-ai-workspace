@@ -4283,6 +4283,39 @@ describe("tokens, clocks, and late refusals", () => {
     return () => release();
   }
 
+  test("requests that start after a renewal share a new token of the new key while the previous key's token request is on its way", async () => {
+    const h = harness();
+    await existingDevice(h);
+    h.session.signInStarted();
+    const release = holdTokenAnswer(h.api, () => errorAnswer("auth_failed"));
+    const before = h.session.listDevices();
+    await waitForRequest(h, "POST", "/auth/access-token");
+
+    // The code arrives: the flow replaces the key and the API commits it.
+    const keys = await h.keyStore.replace();
+    h.api.publicKey = keys.current.publicKey;
+    await h.records.write(deviceRecord(keys.current.publicKey));
+    await h.keyStore.confirmReplacement();
+    await h.session.signInFinished({ kind: "signed_in" });
+    const read = h.session.listDevices();
+    const write = h.session.liftRegistrationLock();
+    release();
+
+    expect(await before).toEqual({ ok: false, reason: "no_device" });
+    expect((await read).ok).toBe(true);
+    // The fake API does not have this route, so it answered the write itself.
+    expect(await write).toEqual({
+      ok: false,
+      reason: "refused",
+      code: "not_found",
+    });
+    expect(mints(h)).toBe(2);
+    expect(
+      signerOf(h.api, tokenRequests(h.api).at(-1), [keys.current.publicKey]),
+    ).toBe(keys.current.publicKey);
+    expect(h.session.state().kind).toBe("signed_in");
+  });
+
   test("a late device_revoked of the previous key still revokes the device after the key was replaced", async () => {
     // A revocation names the device, not the key.
     const api = fakeApi();
