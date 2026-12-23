@@ -20,6 +20,7 @@ import type {
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
+  chatTimeFormat,
   composerKeyAction,
   createChatScreen,
   describeChatScreen,
@@ -223,6 +224,7 @@ function Timeline({
   readonly runs: TimelineRuns | undefined;
 }) {
   const olderNote = describeOlder(lists);
+  const format = chatTimeFormat();
   const olderStatus = [lists.olderProblem, olderNotice].filter(
     (text) => text !== undefined,
   );
@@ -245,7 +247,12 @@ function Timeline({
       {lists.messages.length > 0 ? (
         <ol className="message-list" aria-label="Messages">
           {lists.messages.map((message) => (
-            <MessageItem key={message.id} message={message} runs={runs} />
+            <MessageItem
+              key={message.id}
+              message={message}
+              format={format}
+              runs={runs}
+            />
           ))}
         </ol>
       ) : lists.pending.length === 0 && lists.morePending === 0 ? (
@@ -305,9 +312,11 @@ export function runFormId(messageId: string): string {
 
 function MessageItem({
   message,
+  format,
   runs,
 }: {
   readonly message: ChatMessageView;
+  readonly format: Intl.DateTimeFormat;
   readonly runs: TimelineRuns | undefined;
 }) {
   const bodyId = messageBodyId(message.id);
@@ -324,7 +333,7 @@ function MessageItem({
           {AUTHOR_KIND_LABELS[message.authorKind]}
         </span>
         <time className="message-time" dateTime={message.createdAt}>
-          {formatChatTime(message.createdAt)}
+          {formatChatTime(message.createdAt, format)}
         </time>
       </p>
       <p className="message-body" id={bodyId} dir="auto">
