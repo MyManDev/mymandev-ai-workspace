@@ -416,6 +416,10 @@ export const GRANT_MESSAGES = Object.freeze({
   neverExpires: "Does not expire",
   unknownRepository: "A repository that is no longer listed",
   unknownConnection: "An AI provider connection that is no longer listed",
+  // For a list that was not read, which cannot say that.
+  unreadRepository: "A repository whose name is not known yet",
+  pendingConnection: "An AI provider connection whose name is not known yet",
+  refusedConnection: "An AI provider connection whose name could not be read",
   hostConnection:
     "An AI provider connection of the device that hosts the agent",
   running: "Waiting for the server.",
@@ -1038,6 +1042,28 @@ function shellStatements(
   return statement === undefined ? [] : [statement];
 }
 
+/** Whether the project's repositories were read, so that the list is complete. */
+function repositoriesRead(repositories: ProjectRepositoriesPanelView): boolean {
+  return repositories.kind === "known" && repositories.state.status === "ready";
+}
+
+/** The scope of a grant on a repository that the list does not name. */
+function unnamedRepository(repositories: ProjectRepositoriesPanelView): string {
+  return repositoriesRead(repositories)
+    ? GRANT_MESSAGES.unknownRepository
+    : GRANT_MESSAGES.unreadRepository;
+}
+
+/** The scope of a grant on a connection of this device that the list does not name. */
+function unnamedConnection(connections: ConnectionsPanelView): string {
+  if (connections.kind === "pending") {
+    return GRANT_MESSAGES.pendingConnection;
+  }
+  return connections.result.outcome === "refused"
+    ? GRANT_MESSAGES.refusedConnection
+    : GRANT_MESSAGES.unknownConnection;
+}
+
 /** The scope choices of a kind, and the names of every known scope. */
 function scopeChoices(
   input: GrantSectionInput,
@@ -1067,11 +1093,9 @@ function scopeChoices(
     names.set(choice.id, choice.label);
   }
   if (scopeKind === "repository") {
-    const known =
-      repositories.kind === "known" && repositories.state.status === "ready";
     return {
       scopes: repositoryChoices,
-      scopeNote: !known
+      scopeNote: !repositoriesRead(repositories)
         ? GRANT_MESSAGES.repositoriesUnknown
         : repositoryChoices.length === 0
           ? GRANT_MESSAGES.noRepositories
@@ -1111,8 +1135,8 @@ function grantList(
     return (
       names.get(scopeId) ??
       (grant.repositoryId === null
-        ? GRANT_MESSAGES.unknownConnection
-        : GRANT_MESSAGES.unknownRepository)
+        ? unnamedConnection(input.connections)
+        : unnamedRepository(input.repositories))
     );
   });
 }
@@ -1156,7 +1180,7 @@ function elsewhereGrantList(
   return grantItems(input, read.result.grants, agentId, (grant) =>
     grant.repositoryId === null
       ? GRANT_MESSAGES.hostConnection
-      : (names.get(grant.repositoryId) ?? GRANT_MESSAGES.unknownRepository),
+      : (names.get(grant.repositoryId) ?? unnamedRepository(repositories)),
   );
 }
 
