@@ -54,7 +54,7 @@ The API reads its configuration from environment variables once, at startup. An 
 
 [`.env.example`](.env.example) lists every variable with its default. To change a value for `npm run dev`, copy it to `apps/api/.env`. `.env` is ignored by Git; never commit it.
 
-`API_PUBLIC_ORIGIN`, `API_GITHUB_CLIENT_ID`, and `API_GITHUB_CLIENT_SECRET` enable GitHub sign-in together: set all three or none. `API_GITHUB_WEBHOOK_SECRET` enables the webhook. With `NODE_ENV=production`, they and `DATABASE_URL` are required, and `DATABASE_URL` needs `sslmode=verify-full`; `API_GITHUB_WEBHOOK_SECRET_PREVIOUS` stays optional. In development and test the API also starts without them and logs a warning that GitHub sign-in, the webhook, or the database is disabled. The configuration keeps the client secret, the webhook secrets, and the database URL in an object that prints `[redacted]` in logs, JSON, and inspection.
+`API_PUBLIC_ORIGIN`, `API_GITHUB_CLIENT_ID`, and `API_GITHUB_CLIENT_SECRET` enable GitHub sign-in together: set all three or none. `API_GITHUB_WEBHOOK_SECRET` enables the webhook. With `NODE_ENV=production`, they and `DATABASE_URL` are required, and `DATABASE_URL` needs `sslmode=verify-full`; `API_GITHUB_WEBHOOK_SECRET_PREVIOUS` stays optional. In development and test the API also starts without them and logs a warning that GitHub sign-in, the webhook, or the database is disabled. The configuration keeps the client secret, the webhook secrets, and the database URL in an object that prints `[redacted]` in logs, JSON, and inspection. An error that names the server of a connection, such as the database's host, is logged with its code and without its message.
 
 ## Endpoints
 
@@ -512,7 +512,7 @@ The listener (`ErasureListener`, `src/erasure-listener.ts`) holds one dedicated 
 ## Rules
 
 - Credentials never appear in URLs, including the WebSocket URL. A browser `WebSocket` cannot set headers, which invites `/ws?token=...`; the query string would then reach proxies and browser history. WebSocket authentication uses the first message, `auth.response`.
-- Logs contain the request method, the path without the query string, and the remote address. Errors are logged with their type, codes, message, and stack; an error that may carry query data (an own `query`, `params`, or `detail` property) is logged without message and stack.
+- Logs contain the request method, the path without the query string, and the remote address. Errors are logged with their type, codes, message, and stack; an error that may carry query data (an own `query`, `params`, or `detail` property), or that names the server of a connection (an own `hostname` or `host` property, or a failed `connect`), is logged without message and stack.
 - An event from a device stays `UnverifiedEvent` until `bindIdentity` has bound it to the authenticated connection. Never cast it to `ProtocolEvent` or to `VerifiedEvent`; only `bindIdentity` creates a `VerifiedEvent`, and the event handler accepts only that type with an `AuthenticatedConnectionContext`.
 - `src/server.ts` is the only module with side effects. Tests build the application with `buildApp` from `src/app.ts` and use `inject` and `injectWS` without a network.
 
