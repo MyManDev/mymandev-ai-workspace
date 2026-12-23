@@ -1,6 +1,6 @@
 // The development agent switch (#28, D2, D4, and D5, and the Project
-// Manager's decisions of 2026-11-05): the test source of the agent activity
-// until #35 lets agents run. In an unpackaged development build only, it
+// Manager's decisions of 2026-11-05): the test source of the agent activity.
+// It uses no AI provider. In an unpackaged development build only, it
 // moves the unfinished runs of the agent that `db:dev-seed` created through
 // allowed transitions, as that agent, over the real connection.
 //

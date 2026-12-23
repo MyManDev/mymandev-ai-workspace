@@ -331,7 +331,7 @@ The limits of a creation, each with its own code. Both values were decided by th
 - An agent at both limits answers `run_limit`: the limit that no wait frees is decided first.
 - Both are counted in the database, inside the creation's transaction, after it locked the agent, so they hold across restarts and for concurrent requests.
 
-An agent is created with `POST /projects/:projectId/agents` since #294, and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"), and the desktop registers this device's provider connections since #32 and requests a run from the project chat since #35. The desktop creates no agent yet, so in production an account can request a run only of an agent that was created with the route itself.
+An agent is created with `POST /projects/:projectId/agents` since #294, and the host device registers a provider connection with `POST /provider-connections` since #295 (see "Provider connections"), and the desktop registers this device's provider connections since #32 and requests a run from the project chat since #35. The desktop creates an agent in its agent panel.
 
 ### Run answers
 

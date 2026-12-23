@@ -73,7 +73,6 @@ Check each GitHub login and the creation date of its account, not only the name.
 - A claim counts as seen once it was on your screen: at least three quarters of its row in view, while the application's window has the focus and no dialog covers it. It then keeps "New" until you leave the "People" screen.
 - Each of your devices remembers on its own which claims it showed you. On a device that has not shown you this workspace's claims before, for example a new device or the first time after you became an admin, every recent claim is marked "New", also older ones. Your own claim is never marked "New".
 - While the selected workspace has a claim that you have not seen, the "People" item in the sidebar has a dot. Screen readers read it as "People, new claims".
+- In your list of workspaces, a workspace where you are the owner or an admin has a dot after its name while it has a claim that you have not seen, also when it is not selected. Screen readers read it as the name and "new claims", for example "Workspace B, new claims". Each time the application connects, and when your list of workspaces changes, it looks for new claims in the other workspaces where you are the owner or an admin, so a dot there can appear some time after the claim.
 
 "Refresh the recent claims" loads the list again. The list holds at most the 50 most recent claims.
-
-Not yet: the sidebar does not mark new claims of a workspace that is not selected.

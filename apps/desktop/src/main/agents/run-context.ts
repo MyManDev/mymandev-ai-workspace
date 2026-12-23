@@ -8,8 +8,8 @@
 //   first step, with the `RunExecution` that the host run supervisor gave
 //   it, before any provider call; a failed build fails the run with its
 //   reason, which is a code of `RUN_EXECUTOR_REASON_PATTERN`. The Claude
-//   executor (#30) calls it; `index.ts` creates the one builder, with the
-//   enforcement point's recorder.
+//   executor (#30) and the Codex executor (#31) call it; `index.ts` creates
+//   the one builder, with the enforcement point's recorder.
 // - The message. `GET /projects/:projectId/messages/:messageId` of the read
 //   allowlist (`getMessage`), with the device session of the signed-in
 //   account. An answer that names another message or project is refused.

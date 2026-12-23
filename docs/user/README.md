@@ -19,9 +19,9 @@ The sidebar on the left lists the screens of the selected workspace: "Home", "Ac
 - "People" shows the people of the selected workspace, and for the owner and the admins also the recent claims, the open invitations, and the join requests.
 - "Join" lets you join a workspace with an invitation code, or ask to join one with its ID.
 
-When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". Only "Chat" has content today.
+When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". Only "Chat" and "Permissions" have content today.
 
-A project also has a side panel with two tabs. "Agents" lists the project's agents and their runs; there are none yet. "Repositories" lists Git repositories on this computer: "Add a repository" adds one, and the panel shows its branch and its changes. It only reads them, and the list is not kept after the application restarts.
+A project also has a side panel with two tabs. "Agents" lists the project's agents and their runs: "Create an agent" creates one that runs on this computer, and "Stop run" stops one of its runs. "Repositories" lists Git repositories on this computer: "Add a repository" adds one, and the panel shows its branch and its changes. The panel only reads repositories. An agent changes files in a repository only with a permission that you grant on the "Permissions" screen. The list of repositories on this computer is not kept after the application restarts.
 
 ## Keep your GitHub account safe
 
@@ -29,8 +29,6 @@ You sign in to MyManDev with your GitHub account. MyManDev has no password of it
 
 ## Not available yet
 
-- Marking new claims in the sidebar for a workspace that is not selected. Today only the selected workspace's new claims mark the sidebar.
-- Agents that run code on your computer.
-- The content of "Tasks", "Decisions", and "Permissions".
+- The content of "Tasks" and "Decisions".
 - Renaming or archiving a workspace or a project, and removing a project.
 - Choosing how long an invitation lasts: every invitation lasts 7 days.

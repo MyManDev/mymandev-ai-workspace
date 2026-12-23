@@ -74,7 +74,9 @@ test("an empty list says so and offers to add a repository", () => {
     '<h2 id="panel-title">Repositories</h2><section class="repository-section" aria-labelledby="device-repositories-title"><h3 class="repository-section-title" id="device-repositories-title">On this device</h3><button type="button" class="panel-action">Add a repository</button>',
   );
   expect(html).toContain("<p>No repositories yet.</p>");
-  expect(html).toContain("nothing in their folders is changed");
+  expect(html).toContain(
+    "This panel only reads repositories. An agent changes files in a repository only with a permission that you grant on the Permissions screen.",
+  );
   expect(html).not.toContain('role="alert"');
 });
 

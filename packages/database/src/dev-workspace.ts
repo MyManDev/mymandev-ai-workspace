@@ -19,14 +19,14 @@ import {
   workspaces,
 } from "./schema/index.ts";
 
-// Test data for #27 and #28 (Project Manager decision of 2026-11-05): until
-// #95 adds the screens that create workspaces and projects, a
-// development-only command creates a workspace owned by the account of the
-// developer's device, with one project, through `createWorkspace` and
-// `createProject`, the functions of `POST /workspaces` and `POST
-// /workspaces/:workspaceId/projects`, after the names passed the API's
-// request schemas. This module is not exported from the package: only the
-// development command `db:dev-workspace` (`src/dev-workspace-cli.ts`) and
+// Test data for #27 and #28 (Project Manager decision of 2026-11-05), a
+// convenience beside the desktop, which creates workspaces and projects
+// itself since #95: a development-only command creates a workspace owned by
+// the account of the developer's device, with one project, through
+// `createWorkspace` and `createProject`, the functions of `POST /workspaces`
+// and `POST /workspaces/:workspaceId/projects`, after the names passed the
+// API's request schemas. This module is not exported from the package: only
+// the development command `db:dev-workspace` (`src/dev-workspace-cli.ts`) and
 // the tests import it.
 //
 // Lock order, as the API's `lockActor` and then the two functions: the

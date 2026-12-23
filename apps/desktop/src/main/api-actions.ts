@@ -9,10 +9,10 @@
 // allowlist of `POST` routes, each with its path parameters, the protocol's
 // request schema or none, and the protocol's answer schema or `empty` for a
 // `204`. The account service sends them with the device session
-// (`sendWorkspaceAction`); no IPC channel and no bridge member reach them
-// yet, and each action gets its own strict channel later. The device actions
-// are not here: they become fixed functions of the session, as sign-out and
-// removal are.
+// (`sendWorkspaceAction`). The renderer reaches each action through a strict
+// IPC channel of its own, except `postRunAnswer`, which only the run
+// executors send. The device actions are not here: they are fixed functions
+// of the session, as sign-out and removal are.
 //
 // D2: an invitation code travels only in the body of a preview or an accept,
 // as the text that the person pasted, and in the answer of a create, which

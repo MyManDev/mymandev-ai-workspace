@@ -24,8 +24,8 @@
 //   input message are taken from that reload only.
 // - A queued run that the reload lists without a provider connection is
 //   skipped and stays queued: only the development seed creates such runs
-//   (default 5 of 2026-11-24, as narrowed on the review of #348; default
-//   until the Project Manager decides). For every other queued run, the
+//   (default 5 of 2026-11-24, as narrowed on the review of #348; accepted
+//   by the Project Manager on 2026-11-25). For every other queued run, the
 //   supervisor reads this device's provider connections
 //   (`GET /provider-connections`), also with an empty executor registry. A
 //   run whose provider connection is not in the list fails at once

@@ -120,7 +120,9 @@ export function RepositoryPanelContent({
           </>
         )}
         <p className="placeholder-note">
-          Repositories are only read: nothing in their folders is changed.
+          This panel only reads repositories. An agent changes files in a
+          repository only with a permission that you grant on the Permissions
+          screen.
         </p>
       </section>
     </>

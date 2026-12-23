@@ -38,11 +38,11 @@ The permission contract is a shared boundary. It changes only by agreement betwe
 
 ## Not included
 
-- Enforcement: the enforcement point in the local runtime (#55).
-- The provider connection entity and its binding to the agent's host device (ADR 0015, P-82), and local credential storage (#33).
+- Enforcement: the enforcement point is in the main process of the desktop application ([Permission enforcement](../../apps/desktop/docs/permissions.md#permission-enforcement); #55).
+- The provider connection entity and its binding to the agent's host device (ADR 0015, P-82), which are in `@mymandev/database`; and local credential storage, which is in the main process of the desktop application (#33).
 - The grant routes and the grant events. Their contract is in `@mymandev/protocol`, the writers in `@mymandev/database`, and the routes in `@mymandev/api` (#75).
-- The database migration that adds the provider connection column; it comes with the provider connection entity (ADR 0015, P-79).
-- The permission screen.
+- The database migration that adds the provider connection column: it is `0001_provider_connections` in `@mymandev/database`, which also adds the provider connection entity (ADR 0015, P-79).
+- The permission screen, which is in the desktop application ([Permission screen](../../apps/desktop/docs/permissions.md#permission-screen)).
 
 ## Scripts
 

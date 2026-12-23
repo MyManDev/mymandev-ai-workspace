@@ -1,6 +1,6 @@
 // Creates a workspace owned by the account of the developer's device, with
-// one project, as test data for #27 and #28 until #95 adds the screens that
-// create them (development only):
+// one project, as test data for #27 and #28 (development only; the desktop
+// creates both itself since #95):
 //   MYMANDEV_DEV_SEED=1 npm run db:dev-workspace -w @mymandev/database -- <device ID> [--workspace <name>] [--project <name>]
 // It connects with DATABASE_URL, the application role, like the API, and
 // refuses a database that is not on this computer, with the guards of
