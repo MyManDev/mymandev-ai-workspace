@@ -69,12 +69,13 @@ const GRANT_1 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819401";
 
 interface HostProps {
   readonly children?: ReactNode;
-  readonly onClick?: () => void;
+  readonly onClick?: (event: { readonly currentTarget: unknown }) => void;
   readonly onSubmit?: (event: { preventDefault: () => void }) => void;
   readonly onChange?: (event: { target: { value: string } }) => void;
   readonly id?: string;
   readonly type?: string;
   readonly disabled?: boolean;
+  readonly "aria-disabled"?: string;
   readonly value?: string;
   readonly ref?: Ref<unknown>;
   readonly tabIndex?: number;
@@ -185,7 +186,8 @@ function recorder() {
     onGrant: (agentId, form) => calls.push(["grant", agentId, form]),
     onConfirm: (form) => calls.push(["confirm", form]),
     onCancel: () => calls.push(["cancel"]),
-    onRevoke: (agentId, grantId) => calls.push(["revoke", agentId, grantId]),
+    onRevoke: (agentId, grantId, button) =>
+      calls.push(["revoke", agentId, grantId, button]),
   };
   return { calls, handlers };
 }
@@ -249,7 +251,7 @@ test("the form offers the grantable agents, every capability with its risk label
   }
 });
 
-test("the form cannot be sent without a scope, and every control waits while an action does", () => {
+test("the form cannot be sent without a scope, and its lists wait while an action does", () => {
   const notReady = render({
     ...VIEW,
     form: { ...FORM, scopeId: null, ready: false },
@@ -263,10 +265,6 @@ test("the form cannot be sent without a scope, and every control waits while an 
   );
   const running = render(VIEW, { running: true, message: undefined });
   expect(running.match(/<select [^>]*disabled=""/g)).toHaveLength(4);
-  expect(running).toContain('<button type="submit" disabled="">Grant</button>');
-  expect(running).toMatch(
-    /<button type="button" (?=[^>]*disabled="")[^>]*aria-label="Revoke repo\.write on web"/,
-  );
   expect(running).toContain(
     `<p id="${GRANT_RESULT_ID}" role="status" tabindex="-1">${GRANT_MESSAGES.running}</p>`,
   );
@@ -279,7 +277,50 @@ test("the form cannot be sent without a scope, and every control waits while an 
   );
 });
 
-test("each control reports its choice, the form sends its agent and its form, and a revoke sends its grant", () => {
+test("while an action runs, Grant and Revoke stay focusable and do nothing, so that the focus stays on the one that the person used", () => {
+  for (const [view, labels] of [
+    [VIEW, ["Grant", "Revoke"]],
+    [
+      { ...VIEW, form: SHELL_FORM },
+      [GRANT_MESSAGES.submitConfirmation, "Revoke"],
+    ],
+    [ELSEWHERE_VIEW, ["Revoke"]],
+  ] as const) {
+    for (const running of [true, false]) {
+      const { calls, handlers } = recorder();
+      const elements = elementsOf(
+        GrantSectionContent({
+          view,
+          actions: { running, message: undefined },
+          handlers,
+        }),
+      );
+      const buttons = elements.filter((element) => element.type === "button");
+      expect(buttons.map((button) => button.props.children)).toEqual(labels);
+      for (const button of buttons) {
+        expect(button.props.disabled ?? false).toBe(false);
+        expect(button.props["aria-disabled"]).toBe(
+          running ? "true" : undefined,
+        );
+        button.props.onClick?.({ currentTarget: "the button" });
+      }
+      // The browser submits the form for a button that is only inert.
+      const form = elements.find((element) => element.type === "form");
+      let prevented = false;
+      form?.props.onSubmit?.({
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      expect(prevented).toBe(form !== undefined);
+      expect(calls.map(([kind]) => kind)).toEqual(
+        running ? [] : form === undefined ? ["revoke"] : ["revoke", "grant"],
+      );
+    }
+  }
+});
+
+test("each control reports its choice, the form sends its agent and its form, and a revoke sends its grant with its button", () => {
   const { calls, handlers } = recorder();
   const elements = elementsOf(
     GrantSectionContent({ view: VIEW, actions: IDLE_GRANT_ACTIONS, handlers }),
@@ -304,7 +345,7 @@ test("each control reports its choice, the form sends its agent and its form, an
     .find(
       (element) => element.type === "button" && element.props.type === "button",
     )!
-    .props.onClick?.();
+    .props.onClick?.({ currentTarget: "the button" });
 
   expect(prevented).toBe(true);
   expect(calls).toEqual([
@@ -313,7 +354,7 @@ test("each control reports its choice, the form sends its agent and its form, an
     ["scope", WEB],
     ["expiry", "week"],
     ["grant", HERE, FORM],
-    ["revoke", HERE, GRANT_1],
+    ["revoke", HERE, GRANT_1, "the button"],
   ]);
 });
 
@@ -409,17 +450,14 @@ test("for the owner's agent that another device hosts, the section offers the ag
     .find(
       (element) => element.type === "button" && element.props.type === "button",
     )!
-    .props.onClick?.();
+    .props.onClick?.({ currentTarget: "the button" });
   expect(calls).toEqual([
     ["agent", HERE],
-    ["revoke", ELSEWHERE, GRANT_1],
+    ["revoke", ELSEWHERE, GRANT_1, "the button"],
   ]);
-  // While an action waits, the agents and Revoke wait too.
+  // While an action waits, the agents wait too.
   const running = render(ELSEWHERE_VIEW, { running: true, message: undefined });
   expect(running.match(/<select [^>]*disabled=""/g)).toHaveLength(1);
-  expect(running).toMatch(
-    /<button type="button" (?=[^>]*disabled="")[^>]*aria-label="Revoke terminal\.execute on web"/,
-  );
 });
 
 test("without a grantable agent, or while the agents are not known, the section shows its sentence and no control", () => {
@@ -588,8 +626,8 @@ test("the confirmation shows its text, the grant as the form shows it, and the w
   expect(button(GRANT_MESSAGES.cancel).props).toMatchObject({
     autoFocus: true,
   });
-  button(GRANT_MESSAGES.cancel).props.onClick?.();
-  button(GRANT_MESSAGES.confirm).props.onClick?.();
+  button(GRANT_MESSAGES.cancel).props.onClick?.({ currentTarget: null });
+  button(GRANT_MESSAGES.confirm).props.onClick?.({ currentTarget: null });
   expect(calls).toEqual([["cancel"], ["confirm", CONFIRMING_FORM]]);
 });
 
@@ -794,7 +832,7 @@ test("once the person ends the confirmation, the focus goes back to Grant after 
   sent.handlers().onConfirm(sent.form());
   expect(sent.granted).toHaveLength(1);
   expect(sent.ends).toEqual(["sent"]);
-  // "Grant" is disabled while the request waits.
+  // "Grant" does nothing while the request waits.
   expect(
     focusAfterConfirmation("sent", sent.section(), {
       running: true,
@@ -856,6 +894,61 @@ test("once the person ends the confirmation, the focus goes back to Grant after 
   )!;
   expect(result.props.ref).toBe(focus.result);
   expect(result.props.tabIndex).toBe(-1);
+});
+
+// The section's source as text, for the hook's part that needs a DOM to run.
+const SOURCES = import.meta.glob<string>(["./PermissionGrants.tsx"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+/** `source` without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
+function wiringOf(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+}
+
+test("a revocation tells its button before it is sent, and once the grant's row left the page and the focus fell to the page, the hook moves the focus to the sentence after an action", () => {
+  const calls: unknown[][] = [];
+  const revoke = (
+    actions: Pick<GrantActions, "grant" | "revoke"> | undefined,
+  ) =>
+    grantSectionHandlers(
+      INITIAL_GRANT_FORM,
+      () => {},
+      actions,
+      () => {},
+      (button) => calls.push(["button", button]),
+    ).onRevoke(HERE, GRANT_1, null);
+  revoke({
+    grant: async () => {},
+    revoke: async (agentId, grantId) => {
+      calls.push(["revoke", agentId, grantId]);
+    },
+  });
+  expect(calls).toEqual([
+    ["button", null],
+    ["revoke", HERE, GRANT_1],
+  ]);
+  // Without the bridge nothing is sent, so nothing is remembered.
+  calls.length = 0;
+  revoke(undefined);
+  expect(calls).toEqual([]);
+
+  // `decideFocusAfterLeave` has its own tests in JoinRequests.test.tsx.
+  // The effect runs after every render, because each view and the end of
+  // the action can be the one that decides.
+  const code = wiringOf(SOURCES["./PermissionGrants.tsx"] ?? "");
+  expect(code).toContain("const revoked = useRef<Element | null>(null);");
+  expect(code).toContain("(button) => { revoked.current = button; }");
+  expect(code).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(revoked, false, actionsView.running, document.activeElement, document.body)) { resultRef.current?.focus(); } });",
+  );
 });
 
 test("confirming twice with the same handlers sends the grant once", async () => {

@@ -1029,6 +1029,12 @@ code {
   margin-block-start: var(--space-2);
 }
 
+/* "Grant" and "Revoke" while an action runs: focusable, and inert. */
+.grant-section button[aria-disabled="true"] {
+  color: var(--color-text-muted);
+  cursor: progress;
+}
+
 .grant-note {
   margin: 0 0 var(--space-2);
 }
