@@ -50,6 +50,18 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
   repositoryFiles:
     "If the agent may read this repository, the names of its files and folders are sent to the AI provider of the chosen connection.",
   /**
+   * Under the repository list and in the confirmation while the chosen
+   * repository's folder is not in the mount list, as after every start of
+   * the application, in the words of the Repositories panel for the same
+   * state (`linkedNotMounted`). The run may be requested all the same: the
+   * folder can still be added before the run starts.
+   */
+  repositoryNotMounted:
+    'The folder of this repository is not in the list of this device\'s repositories, so the run goes without it unless you first add the folder with "Add a repository" in the Repositories panel.',
+  /** The same for a repository offered, before the person chose one. */
+  repositoriesNotMounted:
+    'A run goes without a linked repository whose folder is not in the list of this device\'s repositories, unless you first add the folder with "Add a repository" in the Repositories panel.',
+  /**
    * In place of the hint when this project's repositories could not be
    * read and none was read before, or the main process refused the
    * subscription: a run without a repository can still be requested.
@@ -79,6 +91,8 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
   connectionsPending: "Reading the AI provider connections of this device.",
   connectionsSignedOut:
     "The AI provider connections of this device are known once it is signed in.",
+  connectionsUnavailable:
+    "The AI provider connections of this device cannot be read now. They are read again automatically.",
   noConnections:
     "This device has no AI provider connection. Add one in the AI providers section of the Account screen.",
   repositoriesPending:
@@ -165,6 +179,15 @@ export function describeRunResult(
 export interface RunChoice {
   readonly id: string;
   readonly label: string;
+}
+
+/** A linked repository as a choice of the run form. */
+export interface RunRepositoryChoice extends RunChoice {
+  /**
+   * Whether its folder is in the list of this device's repositories now.
+   * Without that, a run goes without the repository.
+   */
+  readonly mounted: boolean;
 }
 
 /**
@@ -260,15 +283,16 @@ export function repositoriesUnreadable(
  * order, the oldest first, each by its name. Names that repeat in this list
  * get a number in its order, "web (1)" and "web (2)"; a name that does not
  * repeat stays as it is. A run runs on the agent's host device, which is
- * this one, so a repository without a folder here is not offered. No path
- * and no mount ID is shown. None when the repositories could not be read
+ * this one, so a repository without a folder here is not offered; one whose
+ * linked folder is not mounted now is offered as not `mounted`. No path and
+ * no mount ID is shown. None when the repositories could not be read
  * (`repositoriesUnreadable`); null while the repositories or the links are
  * not known for that project.
  */
 export function runRepositories(
   source: RunRepositoriesSource,
   projectId: string,
-): readonly RunChoice[] | null {
+): readonly RunRepositoryChoice[] | null {
   if (repositoriesUnreadable(source, projectId)) {
     return [];
   }
@@ -290,14 +314,16 @@ export function runRepositories(
   const numbered = new Map<string, number>();
   return linked.map((repository) => {
     const { name } = repository;
+    const mounted = repository.mountId !== null;
     if ((counts.get(name) ?? 0) < 2) {
-      return { id: repository.repositoryId, label: name };
+      return { id: repository.repositoryId, label: name, mounted };
     }
     const number = (numbered.get(name) ?? 0) + 1;
     numbered.set(name, number);
     return {
       id: repository.repositoryId,
       label: `${name} (${String(number)})`,
+      mounted,
     };
   });
 }
@@ -364,7 +390,7 @@ export interface RunFormModel {
   readonly agents: readonly RunChoice[];
   readonly connections: readonly RunChoice[];
   /** The repositories offered, without "No repository", which is always. */
-  readonly repositories: readonly RunChoice[];
+  readonly repositories: readonly RunRepositoryChoice[];
   /** The chosen agent and connection, or null while there is none. */
   readonly agentId: string | null;
   readonly connectionId: string | null;
@@ -384,6 +410,12 @@ export interface RunFormModel {
    * that they could not be read.
    */
   readonly repositoryHint: string;
+  /**
+   * That a run goes without a repository whose folder is not in this
+   * device's list, and what to do: while such a repository is chosen, or
+   * offered before the person chose; else undefined.
+   */
+  readonly repositoryNotMounted: string | undefined;
   /**
    * While a repository is chosen, that the names of its files and folders
    * are sent to the provider if the agent may read it; else undefined.
@@ -409,18 +441,39 @@ function chosen(
  * their choice while it is still offered, else none: a repository that they
  * chose and that is no longer offered is never replaced by another. A
  * choice of none stays none.
+ *
+ * Not part of those decisions: the one repository is preselected only while
+ * its folder is mounted, because the run would go without it. A default
+ * until the Project Manager decides (#450).
  */
 function chosenRepository(
-  choices: readonly RunChoice[] | null,
+  choices: readonly RunRepositoryChoice[] | null,
   choice: string | null,
-): RunChoice | null {
+): RunRepositoryChoice | null {
   if (choices === null) {
     return null;
   }
   if (choice === null) {
-    return choices.length === 1 ? (choices[0] ?? null) : null;
+    const [only] = choices;
+    return choices.length === 1 && only?.mounted === true ? only : null;
   }
   return choices.find((item) => item.id === choice) ?? null;
+}
+
+/** The model's `repositoryNotMounted`. */
+function notMountedText(
+  choices: readonly RunRepositoryChoice[] | null,
+  choice: string | null,
+  repository: RunRepositoryChoice | null,
+): string | undefined {
+  if (repository !== null) {
+    return repository.mounted
+      ? undefined
+      : RUN_REQUEST_MESSAGES.repositoryNotMounted;
+  }
+  return choice === null && choices?.some((item) => !item.mounted) === true
+    ? RUN_REQUEST_MESSAGES.repositoriesNotMounted
+    : undefined;
 }
 
 /**
@@ -466,7 +519,11 @@ export function describeRunForm(
         ? RUN_REQUEST_MESSAGES.connectionsSignedOut
         : RUN_REQUEST_MESSAGES.connectionsPending;
   } else if (connections.length === 0) {
-    problem = RUN_REQUEST_MESSAGES.noConnections;
+    // As for the agents: with nothing read, the list is not an empty one.
+    problem =
+      connectionList?.status === "unavailable"
+        ? RUN_REQUEST_MESSAGES.connectionsUnavailable
+        : RUN_REQUEST_MESSAGES.noConnections;
   } else if (repositories === null) {
     problem = RUN_REQUEST_MESSAGES.repositoriesPending;
   }
@@ -503,6 +560,11 @@ export function describeRunForm(
     repositoryHint: repositoriesUnreadable(repositorySource, projectId)
       ? RUN_REQUEST_MESSAGES.repositoriesUnavailable
       : RUN_REQUEST_MESSAGES.repositoryHint,
+    repositoryNotMounted: notMountedText(
+      repositories,
+      state.repositoryChoice,
+      repository,
+    ),
     repositoryFiles:
       repository === null ? undefined : RUN_REQUEST_MESSAGES.repositoryFiles,
   };

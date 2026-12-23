@@ -358,11 +358,12 @@ function MessageItem({
  * three, with "Cancel" first, which takes the focus. The repository list
  * offers "No repository" first, then the project's repositories that the
  * account linked on this device, by name; its hint says which ones it
- * offers, or that they cannot be read, and while a repository is chosen,
- * the list and the confirmation say that the names of its files and
- * folders are sent to the provider if the agent may read it. Why nothing
- * can be requested shows in its place. While a request waits, nothing can
- * change or be sent again.
+ * offers, or that they cannot be read, and a sentence below it says that a
+ * run goes without a repository whose folder is not in this device's list.
+ * While a repository is chosen, the list and the confirmation say that the
+ * names of its files and folders are sent to the provider if the agent may
+ * read it. Why nothing can be requested shows in its place. While a request
+ * waits, nothing can change or be sent again.
  */
 function RunForm({
   form,
@@ -380,14 +381,17 @@ function RunForm({
   const connectionId = `${id}-connection`;
   const repositoryId = `${id}-repository`;
   const repositoryHintId = `${id}-repository-hint`;
+  const repositoryNotMountedId = `${id}-repository-not-mounted`;
   const repositoryFilesId = `${id}-repository-files`;
   if (form.step === "confirm") {
     const textId = `${id}-confirm-text`;
     const summaryId = `${id}-confirm-summary`;
+    const notMountedId = `${id}-confirm-not-mounted`;
     const filesId = `${id}-confirm-files`;
     const describedBy = [
       textId,
       summaryId,
+      ...(form.repositoryNotMounted === undefined ? [] : [notMountedId]),
       ...(form.repositoryFiles === undefined ? [] : [filesId]),
       noteId,
       bodyId,
@@ -410,6 +414,11 @@ function RunForm({
           <dt>{RUN_REQUEST_MESSAGES.repositoryLabel}</dt>
           <dd dir="auto">{form.repositoryLabel}</dd>
         </dl>
+        {form.repositoryNotMounted === undefined ? null : (
+          <p className="run-hint" id={notMountedId}>
+            {form.repositoryNotMounted}
+          </p>
+        )}
         {form.repositoryFiles === undefined ? null : (
           <p className="run-hint" id={filesId}>
             {form.repositoryFiles}
@@ -487,11 +496,15 @@ function RunForm({
           </label>
           <select
             id={repositoryId}
-            aria-describedby={
-              form.repositoryFiles === undefined
-                ? repositoryHintId
-                : `${repositoryHintId} ${repositoryFilesId}`
-            }
+            aria-describedby={[
+              repositoryHintId,
+              ...(form.repositoryNotMounted === undefined
+                ? []
+                : [repositoryNotMountedId]),
+              ...(form.repositoryFiles === undefined
+                ? []
+                : [repositoryFilesId]),
+            ].join(" ")}
             value={form.repositoryId ?? NO_REPOSITORY}
             onChange={(event) =>
               runs.actions.chooseRepository(event.target.value)
@@ -509,6 +522,11 @@ function RunForm({
           <p className="run-hint" id={repositoryHintId}>
             {form.repositoryHint}
           </p>
+          {form.repositoryNotMounted === undefined ? null : (
+            <p className="run-hint" id={repositoryNotMountedId}>
+              {form.repositoryNotMounted}
+            </p>
+          )}
           {form.repositoryFiles === undefined ? null : (
             <p className="run-hint" id={repositoryFilesId}>
               {form.repositoryFiles}
