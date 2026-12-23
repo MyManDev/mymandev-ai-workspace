@@ -634,8 +634,12 @@ code {
   margin-block-end: var(--space-2);
 }
 
-/* A device action's button while an action runs: focusable, and inert. */
-.panel-action[aria-disabled="true"] {
+/*
+ * A device action's button, or the model select of an AI provider
+ * connection, while an action runs: focusable, and inert.
+ */
+.panel-action[aria-disabled="true"],
+.account-input[aria-disabled="true"] {
   color: var(--color-text-muted);
   cursor: progress;
 }

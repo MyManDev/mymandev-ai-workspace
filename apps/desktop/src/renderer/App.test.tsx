@@ -362,7 +362,7 @@ test("the side panel shows the agents or the repositories, chosen with tabs of w
     '<p class="repository-status" role="status">The project&#x27;s repositories are not available.</p></section>',
   );
   expect(repositories).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><p>Repositories are not available.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><p>Repositories are not available.</p>',
   );
 });
 
@@ -919,7 +919,7 @@ test("with the bridge, the repository panel waits for the first list and offers 
     '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-repositories" tabindex="0"><h2 id="panel-title">Repositories</h2>',
   );
   expect(html).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
   );
   expect(html).not.toContain("Repositories are not available.");
 });
