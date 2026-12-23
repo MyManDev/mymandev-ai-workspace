@@ -1755,6 +1755,103 @@ test("the gateway awaits an asynchronous event handler before the next event, an
   }
 });
 
+/**
+ * A connection whose event waits in the handler until `release`, so that the
+ * gateway does not read it, and a client that counts the pings and answers
+ * them while `answers` is true. An injectWS client does not answer pings on
+ * its own.
+ */
+async function connectionInHandler(t: TestContext, githubId: number) {
+  const connections = new ConnectionRegistry();
+  const answered = t.mock.method(connections, "answered");
+  const release = Promise.withResolvers<void>();
+  const logLines: string[] = [];
+  const { app, received } = await gatewayApp(t, {
+    githubId,
+    connections,
+    logLines,
+    handle: () => release.promise,
+  });
+  const device = await signInDevice(app);
+  const workspaceId = await workspaceOf(device.userId);
+  const { client, connectionId } = await connected(t, app, device);
+  const peer = { answers: true, pings: 0 };
+  client.ws.on("ping", (data) => {
+    peer.pings += 1;
+    if (peer.answers) {
+      client.ws.pong(data);
+    }
+  });
+  client.send(runEvent(workspaceId, device.deviceId));
+  await until(() => received.length === 1, "the event in the handler");
+  /** One heartbeat; waits until its ping arrived and was answered. */
+  const heartbeat = async () => {
+    const pings = peer.pings;
+    const terminated = connections.heartbeat(app.log);
+    if (terminated === 0) {
+      await until(() => peer.pings === pings + 1, "the ping");
+      await settle();
+    }
+    return terminated;
+  };
+  const terminations = () =>
+    logLines
+      .map((line) => JSON.parse(line) as Json)
+      .filter((entry) => entry.msg === "connection terminated")
+      .map((entry) => [entry.connectionId, entry.reason]);
+  return {
+    client,
+    connectionId,
+    connections,
+    /** Whether the gateway reads the connection. */
+    isRead: () =>
+      Array.from(app.websocketServer.clients).every(
+        (socket) => !socket.isPaused,
+      ),
+    /** How many pongs the gateway read. */
+    answered: () => answered.mock.callCount(),
+    release: release.resolve,
+    peer,
+    heartbeat,
+    terminations,
+  };
+}
+
+test("the heartbeat keeps a connection that answers its pings while the gateway handles its event and does not read it", async (t) => {
+  const { client, connections, answered, release, heartbeat, terminations } =
+    await connectionInHandler(t, 3042);
+  for (let beat = 0; beat < 4; beat += 1) {
+    assert.equal(await heartbeat(), 0);
+  }
+  assert.equal(answered(), 0, "the pongs wait to be read");
+  assert.equal(connections.liveCount, 1);
+
+  release();
+  await until(() => answered() === 4, "the pongs that waited");
+  assert.equal(await heartbeat(), 0);
+  await until(() => answered() === 5, "the next pong");
+  assert.equal(await heartbeat(), 0);
+  assert.equal(client.ws.readyState, client.ws.OPEN);
+  assert.deepEqual(terminations(), []);
+});
+
+test("a peer that vanishes while the gateway handles its event is terminated by the second heartbeat after the event", async (t) => {
+  const fixture = await connectionInHandler(t, 3043);
+  const { connections, connectionId, release, peer, heartbeat, isRead } =
+    fixture;
+  peer.answers = false;
+  assert.equal(await heartbeat(), 0);
+  assert.equal(await heartbeat(), 0);
+  assert.equal(isRead(), false);
+
+  release();
+  await until(isRead, "the gateway to read again");
+  assert.equal(await heartbeat(), 0);
+  assert.equal(await heartbeat(), 1);
+  assert.equal(connections.liveCount, 0);
+  assert.deepEqual(fixture.terminations(), [[connectionId, "no_pong"]]);
+});
+
 /** Runs one sweep of the registry against the database, as the gateway's interval does. */
 function sweeper(
   app: FastifyInstance,

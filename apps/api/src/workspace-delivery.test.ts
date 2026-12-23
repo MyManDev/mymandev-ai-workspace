@@ -66,6 +66,7 @@ import {
   MAX_BUFFERED_BYTES,
   MAX_SUBSCRIBE_RECHECKS,
   MAX_SUBSCRIPTIONS_PER_CONNECTION,
+  MAX_UNREAD_HEARTBEATS,
   type SubscriberEvent,
   sweepConnections,
   type VerifiedEvent,
@@ -1269,6 +1270,7 @@ function fakeSocket(record = true) {
     OPEN: 1,
     readyState: 1,
     bufferedAmount: 0,
+    isPaused: false,
     send: (text: string) => {
       if (record) {
         sent.push(JSON.parse(text) as Json);
@@ -1478,6 +1480,67 @@ test("the heartbeat terminates only a connection that missed a ping, and answere
   ]);
   assert.equal(alive.state.pings, 2);
   assert.equal(registry.liveCount, 1);
+});
+
+test("a handler that never ends keeps an unread connection for a limited number of heartbeats, and each finished message starts the count again", () => {
+  const registry = new ConnectionRegistry();
+  const workspaceId = newId<WorkspaceId>();
+  const watching = fakeConnection(registry);
+  const stuck = fakeConnection(registry);
+  registry.subscribe(watching.context, workspaceId, watching.memberId);
+  registry.subscribe(stuck.context, workspaceId, stuck.memberId);
+  watching.sent.length = 0;
+  const logged: unknown[] = [];
+  const log = {
+    info: (...args: unknown[]) => logged.push(args),
+  } as unknown as FastifyBaseLogger;
+  const heartbeat = () => {
+    const terminated = registry.heartbeat(log);
+    registry.answered(watching.context);
+    return terminated;
+  };
+
+  // The first ping goes out; then each heartbeat finds no pong.
+  stuck.socket.isPaused = true;
+  for (let beat = 0; beat <= MAX_UNREAD_HEARTBEATS; beat += 1) {
+    assert.equal(heartbeat(), 0);
+  }
+  // Another message waits, so the gateway still does not read.
+  registry.handled(stuck.context);
+  for (let beat = 0; beat <= MAX_UNREAD_HEARTBEATS; beat += 1) {
+    assert.equal(heartbeat(), 0);
+  }
+  assert.equal(stuck.state.terminated, false);
+  assert.deepEqual(watching.sent, []);
+
+  assert.equal(heartbeat(), 1);
+  assert.equal(stuck.state.terminated, true);
+  assert.deepEqual(logged, [
+    [
+      { connectionId: stuck.context.connectionId, reason: "handler_stalled" },
+      "connection terminated",
+    ],
+  ]);
+  assert.deepEqual(watching.sent, [
+    presence(workspaceId, stuck.memberId, "offline"),
+  ]);
+  assert.equal(registry.liveCount, 1);
+});
+
+test("a connection that the gateway reads again gets a new ping before a missing pong counts", () => {
+  const registry = new ConnectionRegistry();
+  const { context, socket, state } = fakeConnection(registry);
+  // The pong of the first ping arrives while the gateway does not read, and
+  // the next heartbeat comes before the gateway gets to that pong.
+  socket.isPaused = true;
+  assert.equal(registry.heartbeat(registryLog()), 0);
+  socket.isPaused = false;
+  registry.handled(context);
+  assert.equal(registry.heartbeat(registryLog()), 0);
+  assert.equal(state.pings, 2);
+  // Now the pong of the second ping is missing.
+  assert.equal(registry.heartbeat(registryLog()), 1);
+  assert.equal(state.terminated, true);
 });
 
 test(`workspace.subscribed lists the subscriber's own person first, so a list cut at ${MAX_ANSWER_LIST_ITEMS} keeps it`, () => {
