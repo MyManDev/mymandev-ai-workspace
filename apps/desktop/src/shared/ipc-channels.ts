@@ -70,9 +70,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   /** Ends the open sign-in. */
   cancelSignIn: "account:cancel-sign-in",
   /**
-   * Loads a device key that a passphrase protects (Linux). The passphrase is
-   * the only secret that crosses IPC, from the renderer to the main process,
-   * and it is never sent back.
+   * Loads a device key that a passphrase protects (Linux). The renderer
+   * sends the passphrase; no channel ever sends it back.
    */
   unlockDeviceKey: "account:unlock-key",
   /**
@@ -467,8 +466,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   dismissLostDeviceAdvice: "devices:dismiss-advice",
   /**
    * What the renderer may know of this device's AI provider connections
-   * (#32): each one's ID, kind, label, registration time, and status, never
-   * a credential.
+   * (#32): each one's ID, kind, label, registration time, status with the
+   * time of the check that decided it, and model, never a credential.
    */
   getProviderConnections: "provider-connections:get-state",
   /**
