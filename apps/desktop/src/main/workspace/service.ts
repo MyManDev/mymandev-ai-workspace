@@ -30,20 +30,31 @@
 //   subscription is dropped from the connection client, which would
 //   otherwise send it again after every `auth.ok`, the list is reloaded, and
 //   the first remaining workspace is selected.
+// - The selected workspace's presence (#29) is the set of its people who are
+//   online, by member ID: the snapshot of each `workspace.subscribed`, then
+//   the `presence.changed` frames, which apply at once, also during a
+//   reload. It is unknown before that frame and again from the end of the
+//   subscription (a lost connection, a switch, the end of the membership, a
+//   sign-out, another device) until the next one, so that no one shows
+//   online from an earlier subscription. A removal's event takes the person
+//   out of it. A change of it raises no revision of the state: only the
+//   `onPresenceChange` listeners hear of it, so that presence does not
+//   republish the views that follow the state.
 //
-// Presence frames are ignored: no issue owns showing presence yet. Nothing
-// secret, no user ID, and no name reaches the state or a log; the logs are
-// fixed text with a failure code at most.
-import type {
-  MemberId,
-  MemberRole,
-  ProjectId,
-  ProjectListResponse,
-  ReceivedServerEvent,
-  WorkspaceId,
-  WorkspaceListResponse,
-  WorkspaceMember,
-  WorkspaceViewResponse,
+// Nothing secret, no user ID, and no name reaches the state or a log; the
+// logs are fixed text with a failure code at most.
+import {
+  MAX_ANSWER_LIST_ITEMS,
+  type MemberId,
+  type MemberRole,
+  type PresenceStatus,
+  type ProjectId,
+  type ProjectListResponse,
+  type ReceivedServerEvent,
+  type WorkspaceId,
+  type WorkspaceListResponse,
+  type WorkspaceMember,
+  type WorkspaceViewResponse,
 } from "@mymandev/protocol";
 import type { AccountStatus } from "../../shared/ipc-contract.ts";
 import type { AccountService } from "../account.ts";
@@ -67,6 +78,19 @@ export const RATE_LIMITED_RETRY_MS = 60_000;
 
 /** The name shown for a person that the selected workspace does not hold. */
 export const UNKNOWN_MEMBER_NAME = "Unknown person";
+
+/**
+ * The most people that the selected workspace's presence holds as online:
+ * the most that the snapshot of `workspace.subscribed` lists (the
+ * protocol's `MAX_ANSWER_LIST_ITEMS`), so that frames cannot grow it
+ * without end. A `presence.changed` that would add one more is dropped.
+ * The server sends a person's `presence.changed` only when their status
+ * changes, so a person left out, by a dropped `online` frame or by a
+ * snapshot cut at the limit, shows as offline until they go offline and
+ * come back while there is room, or until the next subscription's snapshot
+ * lists them.
+ */
+export const MAX_ONLINE_MEMBERS = MAX_ANSWER_LIST_ITEMS;
 
 /**
  * The delay before the retry after `attempt` failures in a row (from 0):
@@ -152,7 +176,8 @@ export interface OwnershipOfferState {
 export interface WorkspaceState {
   /**
    * Grows by one with every change, also when only `gateLive`,
-   * `memberName`, or `people` would answer differently.
+   * `memberName`, or `people` would answer differently. A change of
+   * `onlineMemberIds` alone does not raise it; see `onPresenceChange`.
    */
   readonly revision: number;
   readonly status: WorkspaceServiceStatus;
@@ -223,6 +248,26 @@ export interface WorkspaceService {
    * selected workspace's view has loaded. The people screen reads it.
    */
   readonly people: () => readonly PersonState[];
+  /**
+   * The people of the selected workspace who are online (#29), by member ID,
+   * as a frozen list: the snapshot of its last `workspace.subscribed`, cut
+   * to `MAX_ONLINE_MEMBERS`, with the `presence.changed` frames since. Null
+   * while the presence is unknown: until that frame, and from the end of
+   * the subscription (a lost connection, a switch, the end of the
+   * membership, a sign-out, another device, `close`) until the next one. It
+   * may name a person that `people` does not hold yet, such as one whose
+   * claim waits for a reload; the removal of a person takes it out. The
+   * people screen reads it.
+   */
+  readonly onlineMemberIds: () => readonly MemberId[] | null;
+  /**
+   * Calls `listener` once after each entry point that changed what
+   * `onlineMemberIds` answers, also when nothing else changed. Such a
+   * change raises no revision of the state and calls no `onChange`
+   * listener, so that presence does not republish the views that follow
+   * the state. The result removes the listener.
+   */
+  readonly onPresenceChange: (listener: () => void) => () => void;
   /**
    * The selected workspace's live ownership offer from its last reload, or
    * null: none, or not loaded yet. A transfer to its target and the
@@ -480,6 +525,13 @@ export function createWorkspaceService(
   let members = new Map<MemberId, PersonState>();
   /** The frozen list of `members` for `people`, or null after a change. */
   let peopleList: readonly PersonState[] | null = NO_PEOPLE;
+  /**
+   * The selected workspace's people who are online, or null while the
+   * presence is unknown; see `onlineMemberIds`. Only member IDs.
+   */
+  let online: Set<MemberId> | null = null;
+  /** The frozen list of `online` for `onlineMemberIds`, or null after a change. */
+  let onlineList: readonly MemberId[] | null = null;
   let ownershipOffer: OwnershipOfferState | null = null;
   let unclaimedMemberLimit: number | null = null;
   let joinRequestsPausedAt: string | null = null;
@@ -488,8 +540,11 @@ export function createWorkspaceService(
 
   let revision = 0;
   let dirty = false;
+  /** Whether `onlineMemberIds` changed since the last `flush`. */
+  let presenceDirty = false;
   let current = buildState();
   const listeners = new Set<(state: WorkspaceState) => void>();
+  const presenceListeners = new Set<() => void>();
 
   function buildState(): WorkspaceState {
     const base = {
@@ -514,24 +569,43 @@ export function createWorkspaceService(
     dirty = true;
   }
 
+  /** The presence changed: for the `onPresenceChange` listeners only. */
+  function touchPresence(): void {
+    presenceDirty = true;
+  }
+
   function flush(): void {
-    if (!dirty || closed) {
+    if (closed) {
       return;
     }
-    dirty = false;
-    revision += 1;
-    const state = buildState();
-    current = state;
-    for (const listener of [...listeners]) {
-      // A listener that changed the state again has notified everyone of
-      // the newer state already.
-      if (current !== state) {
-        return;
+    if (dirty) {
+      dirty = false;
+      revision += 1;
+      const state = buildState();
+      current = state;
+      for (const listener of [...listeners]) {
+        // A listener that changed the state again has notified everyone of
+        // the newer state already.
+        if (current !== state) {
+          break;
+        }
+        try {
+          listener(state);
+        } catch {
+          log("A workspace state listener failed.");
+        }
       }
-      try {
-        listener(state);
-      } catch {
-        log("A workspace state listener failed.");
+    }
+    // Also when nothing else changed. A nested flush, of an entry point
+    // that a state listener called, may have taken the flag already.
+    if (presenceDirty && !closed) {
+      presenceDirty = false;
+      for (const listener of [...presenceListeners]) {
+        try {
+          listener();
+        } catch {
+          log("A presence listener failed.");
+        }
       }
     }
   }
@@ -558,7 +632,50 @@ export function createWorkspaceService(
   function endSubscription(): void {
     gate.end();
     stopViewRetry();
+    forgetPresence();
     touch();
+  }
+
+  // The presence.
+
+  /**
+   * The presence is unknown until the next `workspace.subscribed`, so that
+   * no one shows online from an ended subscription.
+   */
+  function forgetPresence(): void {
+    if (online !== null) {
+      online = null;
+      onlineList = null;
+      touchPresence();
+    }
+  }
+
+  /** The snapshot of `workspace.subscribed` replaces what was held. */
+  function presenceSubscribed(onlineMemberIds: readonly MemberId[]): void {
+    online = new Set(onlineMemberIds.slice(0, MAX_ONLINE_MEMBERS));
+    onlineList = null;
+    touchPresence();
+  }
+
+  /**
+   * Applies a person's new status, only while the presence is known: before
+   * the subscription's `workspace.subscribed`, its snapshot tells. A status
+   * that the set holds already changes nothing.
+   */
+  function presenceChanged(memberId: MemberId, status: PresenceStatus): void {
+    if (online === null) {
+      return;
+    }
+    if (status === "online") {
+      if (online.has(memberId) || online.size >= MAX_ONLINE_MEMBERS) {
+        return;
+      }
+      online.add(memberId);
+    } else if (!online.delete(memberId)) {
+      return;
+    }
+    onlineList = null;
+    touchPresence();
   }
 
   /** Forgets everything: a sign-out, or another device. */
@@ -592,6 +709,7 @@ export function createWorkspaceService(
     viewAttempt = 0;
     members = new Map();
     peopleList = NO_PEOPLE;
+    forgetPresence();
     ownershipOffer = null;
     unclaimedMemberLimit = null;
     joinRequestsPausedAt = null;
@@ -913,6 +1031,9 @@ export function createWorkspaceService(
           displayName: event.payload.displayName,
         });
       case "workspace.member.removed":
+        // A removed person is offline: the API ended their subscriptions.
+        // That holds also for a person that the workspace does not hold.
+        presenceChanged(event.payload.memberId, "offline");
         if (!members.has(event.payload.memberId)) {
           return false;
         }
@@ -1053,9 +1174,17 @@ export function createWorkspaceService(
     const frame = message.frame;
     switch (frame.type) {
       case "workspace.subscribed":
-        // `onlineMemberIds` is presence, which this service ignores.
         if (frame.workspaceId === selected) {
+          presenceSubscribed(frame.onlineMemberIds);
           startReload(gate.subscribed());
+        }
+        return;
+      case "presence.changed":
+        // Presence is not an event: it applies at once, also during a
+        // reload, and never waits in the gate. A frame of another
+        // workspace, a late one for an earlier selection, changes nothing.
+        if (frame.workspaceId === selected) {
+          presenceChanged(frame.memberId, frame.status);
         }
         return;
       case "workspace.subscribe_refused":
@@ -1095,8 +1224,8 @@ export function createWorkspaceService(
         reloadSelected(frame.workspaceId);
         return;
       default:
-        // Presence (no issue owns it yet), event refusals (the chat and
-        // agent services), and the other account frames.
+        // Event refusals (the chat and agent services), and the other
+        // account frames.
         return;
     }
   }
@@ -1147,6 +1276,7 @@ export function createWorkspaceService(
   // The first state is revision 0.
   current = buildState();
   dirty = false;
+  presenceDirty = false;
 
   return Object.freeze({
     state: () => current,
@@ -1155,6 +1285,13 @@ export function createWorkspaceService(
       listeners.add(entry);
       return () => {
         listeners.delete(entry);
+      };
+    },
+    onPresenceChange: (listener: () => void) => {
+      const entry = () => listener();
+      presenceListeners.add(entry);
+      return () => {
+        presenceListeners.delete(entry);
       };
     },
     select: (workspaceId: WorkspaceId) =>
@@ -1224,6 +1361,13 @@ export function createWorkspaceService(
       peopleList ??= Object.freeze([...members.values()]);
       return peopleList;
     },
+    onlineMemberIds: () => {
+      if (closed || online === null) {
+        return null;
+      }
+      onlineList ??= Object.freeze([...online]);
+      return onlineList;
+    },
     gateLive: (workspaceId: WorkspaceId) =>
       !closed && workspaceId === selected && gate.state() === "live",
     selectedWorkspaceId: () => selected,
@@ -1242,6 +1386,7 @@ export function createWorkspaceService(
         remove();
       }
       listeners.clear();
+      presenceListeners.clear();
       stopListRetry();
       stopViewRetry();
       gate.end();

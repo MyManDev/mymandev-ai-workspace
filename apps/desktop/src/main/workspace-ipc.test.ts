@@ -1,4 +1,5 @@
 import {
+  decodeServerMessage,
   LIMITS,
   MAX_ANSWER_LIST_ITEMS,
   newUuidV7,
@@ -26,6 +27,7 @@ import {
 import { APP_ENTRY_URL } from "./app-protocol.ts";
 import { MAX_PENDING_CHAT_MESSAGES } from "./chat/timeline.ts";
 import type { ChatSwitchOptions, ChatSwitchResult } from "./chat/service.ts";
+import type { ServerMessage } from "./connection/client.ts";
 import type {
   IpcFrame,
   IpcInvokeEvent,
@@ -627,12 +629,14 @@ const SIGNED_IN = Object.freeze({
 
 /**
  * The real workspace service with a signed-in device, a connected client
- * that counts its subscriptions, and a list of two workspaces. The reloads
- * of a selected workspace never answer.
+ * that counts its subscriptions and passes on the frames that `receive`
+ * gets, and a list of two workspaces. The reloads of a selected workspace
+ * never answer.
  */
 async function realService() {
   const subscribed: WorkspaceId[] = [];
   const unsubscribed: WorkspaceId[] = [];
+  const messageListeners = new Set<(message: ServerMessage) => void>();
   const account: WorkspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
@@ -654,7 +658,10 @@ async function realService() {
   const connection: WorkspaceConnection = {
     status: () => ({ state: "connected", revision: 1 }),
     onStatusChange: () => () => undefined,
-    onMessage: () => () => undefined,
+    onMessage: (listener) => {
+      messageListeners.add(listener);
+      return () => messageListeners.delete(listener);
+    },
     subscribeWorkspace: (workspaceId) => {
       subscribed.push(workspaceId);
     },
@@ -666,8 +673,58 @@ async function realService() {
   for (let index = 0; index < 5; index += 1) {
     await Promise.resolve();
   }
-  return { service, subscribed, unsubscribed };
+  /** A server frame, decoded as the connection client receives it. */
+  const receive = (input: Record<string, unknown>) => {
+    const decoded = decodeServerMessage({ protocolVersion: 0, ...input });
+    if (!decoded.ok || decoded.kind !== "frame") {
+      throw new Error("The test frame does not decode");
+    }
+    for (const listener of [...messageListeners]) {
+      listener({ kind: "frame", frame: decoded.frame });
+    }
+  };
+  return { service, subscribed, unsubscribed, receive };
 }
+
+test("a presence frame does not republish the workspace state, so a message that waits for the next state stays (#29)", async () => {
+  const OTHER_MEMBER_ID = "019a5b2c-3d4e-7f60-aa1b-2c3d4e5f6a7e" as MemberId;
+  const { service, receive } = await realService();
+  const { handlers } = register({ service });
+  const subscriber = receiver();
+  handlers.get(INVOKE_CHANNELS.subscribeWorkspaceState)?.(
+    event(frame(DEV_URL), subscriber),
+  );
+  const workspaceId = service.selectedWorkspaceId();
+  receive({
+    type: "workspace.subscribed",
+    workspaceId,
+    onlineMemberIds: [MEMBER_ID],
+  });
+  const sent = subscriber.sent.length;
+  const revision = service.state().revision;
+
+  for (const [memberId, status] of [
+    [OTHER_MEMBER_ID, "online"],
+    [MEMBER_ID, "offline"],
+    [MEMBER_ID, "online"],
+    [OTHER_MEMBER_ID, "offline"],
+  ] as const) {
+    receive({ type: "presence.changed", workspaceId, memberId, status });
+  }
+  expect(service.onlineMemberIds()).toEqual([MEMBER_ID]);
+  // The renderer ends such a message at the next revision of the state
+  // (`workspace-view.ts`), and no state went out.
+  expect(service.state().revision).toBe(revision);
+  expect(subscriber.sent).toHaveLength(sent);
+  // A change of the state still goes out.
+  expect(
+    service.select(
+      workspaceId === WORKSPACE_ID ? OTHER_WORKSPACE_ID : WORKSPACE_ID,
+    ),
+  ).toBe(true);
+  expect(subscriber.sent).toHaveLength(sent + 1);
+  service.close();
+});
 
 test("a loop of alternating selects reaches the connection only within the budget, and works again after the window", async () => {
   const { service, subscribed, unsubscribed } = await realService();

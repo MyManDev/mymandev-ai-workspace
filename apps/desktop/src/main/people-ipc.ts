@@ -5,6 +5,7 @@ import {
   WORKSPACE_LIMITS,
   type PeopleStatusView,
   type PeopleView,
+  type PersonPresenceView,
   type PersonView,
 } from "../shared/ipc-contract.ts";
 import {
@@ -35,7 +36,26 @@ function cut(text: string, maxLength: number): string {
     : text;
 }
 
-function personView(person: PersonState): PersonView {
+/**
+ * A person's presence: `unknown` without a set of the people who are
+ * online, and otherwise `online` only for an active person in it.
+ */
+function presenceOf(
+  person: PersonState,
+  online: ReadonlySet<MemberId> | null,
+): PersonPresenceView {
+  if (online === null) {
+    return "unknown";
+  }
+  return person.removedAt === null && online.has(person.id)
+    ? "online"
+    : "offline";
+}
+
+function personView(
+  person: PersonState,
+  online: ReadonlySet<MemberId> | null,
+): PersonView {
   return Object.freeze({
     memberId: person.id,
     displayName: cut(person.displayName, PEOPLE_LIMITS.displayName),
@@ -44,18 +64,25 @@ function personView(person: PersonState): PersonView {
     login: person.identity?.login ?? null,
     verifiedAt: person.identity?.verifiedAt ?? null,
     former: person.removedAt !== null,
+    presence: presenceOf(person, online),
   });
 }
 
 /**
  * What the people view shows besides the people: the selected workspace's
- * live ownership offer and its limit of unclaimed people, as the workspace
- * service holds them, and the current time in milliseconds since the epoch.
+ * live ownership offer, its limit of unclaimed people, and the people who
+ * are online, as the workspace service holds them, and the current time in
+ * milliseconds since the epoch.
  */
 export interface PeopleViewSettings {
   readonly ownershipOffer: OwnershipOfferState | null;
   readonly unclaimedMemberLimit: number | null;
   readonly now: number;
+  /**
+   * The workspace service's `onlineMemberIds`; null, or left out, while
+   * the presence is unknown.
+   */
+  readonly onlineMemberIds?: readonly MemberId[] | null;
 }
 
 const NO_SETTINGS: PeopleViewSettings = Object.freeze({
@@ -66,17 +93,21 @@ const NO_SETTINGS: PeopleViewSettings = Object.freeze({
 
 /**
  * The frozen copy of the selected workspace's people that crosses IPC, with
- * the workspace state's revision. Each person crosses with its member ID,
- * display name, role, whether it is claimed, its GitHub login with the time
- * it was last verified, and whether it is a former member; the user ID
- * stays in the main process (the workspace service never keeps it). The
- * active people come first, in the service's order, then the former
- * members; at most `PEOPLE_LIMITS.people` cross, and `morePeople` counts
- * the rest. Names are cut to their limit. `workspaceName` is the selected
- * workspace's name from the workspace list, the same as the sidebar's, and
- * `ownMemberId` names the account's own person in it. The status is the workspace
- * service's, except that a `ready` state without a selected workspace is
- * `no_workspace`.
+ * `revision` as its revision: the people channel's own, not the workspace
+ * state's, which a change of who is online does not raise. Each person
+ * crosses with its member ID, display name, role, whether it is claimed,
+ * its GitHub login with the time it was last verified, whether it is a
+ * former member, and its presence (#29): `unknown` while the service does
+ * not know who is online, and otherwise `online` for an active person that
+ * it holds as online and `offline` for everyone else. The user ID stays in
+ * the main process (the workspace service never keeps it). The active
+ * people come first, in the service's order, then the former members; at
+ * most `PEOPLE_LIMITS.people` cross, and `morePeople` counts the rest.
+ * Names are cut to their limit.
+ * `workspaceName` is the selected workspace's name from the workspace
+ * list, the same as the sidebar's, and `ownMemberId` names the account's
+ * own person in it. The status is the workspace service's, except that a
+ * `ready` state without a selected workspace is `no_workspace`.
  *
  * The rest is as narrow as the actions need (D3), by the role of the
  * account's own active person: the live ownership offer crosses only to the
@@ -85,6 +116,7 @@ const NO_SETTINGS: PeopleViewSettings = Object.freeze({
  */
 export function peopleView(
   state: WorkspaceState,
+  revision: number,
   people: readonly PersonState[],
   ownMemberId: MemberId | null,
   settings: PeopleViewSettings = NO_SETTINGS,
@@ -94,6 +126,8 @@ export function peopleView(
     ...people.filter((person) => person.removedAt !== null),
   ];
   const shown = ordered.slice(0, PEOPLE_LIMITS.people);
+  const onlineMemberIds = settings.onlineMemberIds ?? null;
+  const online = onlineMemberIds === null ? null : new Set(onlineMemberIds);
   const selected = state.workspaces.find(
     (workspace) => workspace.id === state.selectedWorkspaceId,
   );
@@ -110,12 +144,12 @@ export function peopleView(
     (own.role === "owner" || offer.memberId === own.id) &&
     Date.parse(offer.expiresAt) > settings.now;
   const fields = {
-    revision: state.revision,
+    revision,
     workspaceId: state.selectedWorkspaceId,
     workspaceName:
       selected === undefined ? null : cut(selected.name, WORKSPACE_LIMITS.name),
     ownMemberId: state.selectedWorkspaceId === null ? null : ownMemberId,
-    people: Object.freeze(shown.map(personView)),
+    people: Object.freeze(shown.map((person) => personView(person, online))),
     morePeople: ordered.length - shown.length,
     ownershipOffer:
       offerShown && offer !== null
@@ -156,10 +190,12 @@ export interface PeopleIpcOptions {
     WorkspaceService,
     | "state"
     | "onChange"
+    | "onPresenceChange"
     | "people"
     | "ownMemberId"
     | "ownershipOffer"
     | "unclaimedMemberLimit"
+    | "onlineMemberIds"
   >;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
@@ -187,10 +223,12 @@ export interface PeopleIpc {
  * logins, times, a count, and fixed codes reach the renderer, never a user
  * ID.
  *
- * A change of the workspace service, which also reports every change of its
- * people, publishes the latest people after `PEOPLE_PUBLISH_INTERVAL_MS`,
- * so at most one view goes out in each interval and the last change of a
- * burst is always sent. Call it before the first window loads.
+ * A change of the workspace state, which also reports every change of its
+ * people, and a change of who is online, which the workspace service
+ * reports apart (`onPresenceChange`), raise the view's revision at once
+ * and publish the latest people after `PEOPLE_PUBLISH_INTERVAL_MS`, so at
+ * most one view goes out in each interval and the last change of a burst
+ * is always sent. Call it before the first window loads.
  */
 export function registerPeopleIpc(
   ipc: IpcRegistry,
@@ -209,6 +247,7 @@ export function registerPeopleIpc(
   );
 
   let closed = false;
+  let revision = 0;
   let cancelPublish: (() => void) | null = null;
 
   function view(): PeopleView {
@@ -216,12 +255,14 @@ export function registerPeopleIpc(
     const selected = state.selectedWorkspaceId;
     return peopleView(
       state,
+      revision,
       workspaces.people(),
       selected === null ? null : workspaces.ownMemberId(selected),
       {
         ownershipOffer: workspaces.ownershipOffer(),
         unclaimedMemberLimit: workspaces.unclaimedMemberLimit(),
         now: now(),
+        onlineMemberIds: workspaces.onlineMemberIds(),
       },
     );
   }
@@ -242,6 +283,7 @@ export function registerPeopleIpc(
     if (closed) {
       return;
     }
+    revision += 1;
     // A publish that waits sends the latest view when its time comes.
     cancelPublish ??= schedule(publish, PEOPLE_PUBLISH_INTERVAL_MS);
   }
@@ -261,7 +303,10 @@ export function registerPeopleIpc(
       },
     ),
   );
-  const removeListener = workspaces.onChange(changed);
+  const removers = [
+    workspaces.onChange(changed),
+    workspaces.onPresenceChange(changed),
+  ];
 
   return Object.freeze({
     close: () => {
@@ -269,7 +314,9 @@ export function registerPeopleIpc(
         return;
       }
       closed = true;
-      removeListener();
+      for (const remove of removers) {
+        remove();
+      }
       cancelPublish?.();
       cancelPublish = null;
     },

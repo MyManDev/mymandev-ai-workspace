@@ -127,6 +127,7 @@ import {
   PEOPLE_STATUSES,
   PeopleViewSchema,
   PERSON_ACTION_REFUSALS,
+  PERSON_PRESENCES,
   PERSON_ROLES,
   PersonActionResultSchema,
   PersonNameSchema,
@@ -1913,6 +1914,7 @@ function personValue(overrides: Record<string, unknown> = {}) {
     login: "octocat",
     verifiedAt: VERIFIED_AT,
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -1970,6 +1972,12 @@ test("a people view with every status, problem, and role is accepted and frozen"
     maxUnclaimedMembers: 1,
   });
   expect(PeopleViewSchema.parse(offered)).toEqual(offered);
+  // Every presence (#29).
+  expect(PERSON_PRESENCES).toEqual(["online", "offline", "unknown"]);
+  const present = peopleValue({
+    people: PERSON_PRESENCES.map((presence) => personValue({ presence })),
+  });
+  expect(PeopleViewSchema.parse(present)).toEqual(present);
 });
 
 test("a people view drops unknown keys at every level, so no user ID crosses", () => {
@@ -2034,6 +2042,10 @@ test("a people view over the limits or with wrong values is refused", () => {
     peopleValue({ people: [personValue({ role: "guest" })] }),
     peopleValue({ people: [personValue({ claimed: "yes" })] }),
     peopleValue({ people: [personValue({ former: undefined })] }),
+    peopleValue({ people: [personValue({ presence: undefined })] }),
+    peopleValue({ people: [personValue({ presence: null })] }),
+    peopleValue({ people: [personValue({ presence: "away" })] }),
+    peopleValue({ people: [personValue({ presence: true })] }),
     peopleValue({ people: [personValue({ login: "" })] }),
     peopleValue({ people: [personValue({ login: "octo cat" })] }),
     peopleValue({ people: [personValue({ login: "a".repeat(40) })] }),

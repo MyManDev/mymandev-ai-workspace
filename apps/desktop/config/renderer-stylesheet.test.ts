@@ -141,6 +141,20 @@ test("the dot of each of the six run states has the existing status color of its
   }
 });
 
+test("a person's presence dot has the existing status colors, neutral and running while online, beside its text (#29)", () => {
+  expect(rulesWith(".person-presence-dot")).toEqual([
+    expect.stringContaining("background: var(--color-status-neutral);"),
+  ]);
+  const online = rulesWith(
+    '.person-presence[data-presence="online"] .person-presence-dot',
+  );
+  expect(online).toHaveLength(1);
+  expect(online[0]?.trim()).toBe("background: var(--color-status-running);");
+  // No other state has a rule of its own: offline keeps the neutral dot.
+  expect(CSS.match(/data-presence=/g)).toHaveLength(1);
+  expect(rule(".person-presence")).toContain("align-items: center;");
+});
+
 test("a chat message body keeps its line breaks and spaces, and a long word wraps", () => {
   const rules = rulesWith(".message-body");
   expect(rules.some((rule) => rule.includes("white-space: pre-wrap;"))).toBe(

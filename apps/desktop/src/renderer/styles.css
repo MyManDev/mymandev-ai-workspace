@@ -1155,6 +1155,27 @@ code {
   font-size: var(--font-size-small);
 }
 
+/*
+ * A person's presence (#29): a dot in the status colors before a text that
+ * says it, so that the color is never the only sign.
+ */
+.person-presence {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.person-presence-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-round);
+  background: var(--color-status-neutral);
+}
+
+.person-presence[data-presence="online"] .person-presence-dot {
+  background: var(--color-status-running);
+}
+
 /* A login is shown in a monospace font, so that a display name cannot pass for it. */
 .person-login {
   color: var(--color-text);

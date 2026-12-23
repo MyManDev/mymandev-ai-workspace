@@ -4,6 +4,7 @@ import {
   MAX_ANSWER_LIST_ITEMS,
   MEMBER_ROLES,
   type MemberId,
+  PRESENCE_STATUSES,
   UNCLAIMED_MEMBER_LIMIT,
   type WorkspaceId,
 } from "@mymandev/protocol";
@@ -14,10 +15,12 @@ import {
   PEOPLE_STATUSES,
   WORKSPACE_LIMITS,
   PeopleViewSchema,
+  PERSON_PRESENCES,
   PERSON_ROLES,
   WORKSPACE_PROBLEMS,
   WORKSPACE_STATUSES,
   type AccountStatus,
+  type ConnectionStatus,
   type PeopleView,
 } from "../shared/ipc-contract.ts";
 import type { WorkspaceReadResult } from "./api-reads.ts";
@@ -117,7 +120,9 @@ function fakeService(
 ) {
   let state = initial;
   let people = initialPeople;
+  let online: readonly MemberId[] | null = null;
   const listeners = new Set<(state: WorkspaceState) => void>();
+  const presenceListeners = new Set<() => void>();
   const timers: Timer[] = [];
   const errors: string[] = [];
   let reads = 0;
@@ -125,7 +130,10 @@ function fakeService(
     timers,
     errors,
     listeners,
+    presenceListeners,
     reads: () => reads,
+    /** The state, without counting a read. */
+    current: () => state,
     /** The timers that were neither cancelled nor fired. */
     waiting: () => timers.filter((timer) => !timer.cancelled && !timer.fired),
     set(next: Partial<WorkspaceState>, nextPeople: readonly PersonState[]) {
@@ -133,6 +141,16 @@ function fakeService(
       people = nextPeople;
       for (const listener of [...listeners]) {
         listener(state);
+      }
+    },
+    /**
+     * Changes who is online, as the service does: the presence listeners
+     * hear of it, and the state keeps its revision.
+     */
+    setOnline(next: readonly MemberId[] | null) {
+      online = next === null ? null : Object.freeze([...next]);
+      for (const listener of [...presenceListeners]) {
+        listener();
       }
     },
     /** Fires every waiting timer once. */
@@ -166,10 +184,20 @@ function fakeService(
           reads += 1;
           return 500;
         },
+        onlineMemberIds: () => {
+          reads += 1;
+          return online;
+        },
         onChange: (listener: (state: WorkspaceState) => void) => {
           listeners.add(listener);
           return () => {
             listeners.delete(listener);
+          };
+        },
+        onPresenceChange: (listener: () => void) => {
+          presenceListeners.add(listener);
+          return () => {
+            presenceListeners.delete(listener);
           };
         },
       },
@@ -281,12 +309,13 @@ test("every handler refuses a foreign sender and any argument, before the servic
   expect(fake.reads()).toBe(0);
 });
 
-test("the view holds each person's member ID, name, role, claim, login, and former flag, the active people first, and the account's own member ID", () => {
+test("the view holds each person's member ID, name, role, claim, login, former flag, and presence, the active people first, and the account's own member ID", () => {
   const { call } = register(fakeService().options);
 
   expect(call(INVOKE_CHANNELS.getPeopleState)).toEqual({
     status: "ready",
-    revision: 3,
+    // The channel's own revision, not the workspace state's 3.
+    revision: 0,
     workspaceId: WORKSPACE,
     workspaceName: "Workspace Alpha",
     ownMemberId: OWNER,
@@ -299,6 +328,7 @@ test("the view holds each person's member ID, name, role, claim, login, and form
         login: "octocat",
         verifiedAt: AT,
         former: false,
+        presence: "unknown",
       },
       {
         memberId: ADMIN,
@@ -308,6 +338,7 @@ test("the view holds each person's member ID, name, role, claim, login, and form
         login: "grace-h",
         verifiedAt: LATER,
         former: false,
+        presence: "unknown",
       },
       {
         memberId: UNCLAIMED,
@@ -317,6 +348,7 @@ test("the view holds each person's member ID, name, role, claim, login, and form
         login: null,
         verifiedAt: null,
         former: false,
+        presence: "unknown",
       },
       {
         memberId: FORMER,
@@ -326,6 +358,7 @@ test("the view holds each person's member ID, name, role, claim, login, and form
         login: "octocat",
         verifiedAt: AT,
         former: true,
+        presence: "unknown",
       },
     ],
     morePeople: 0,
@@ -345,7 +378,7 @@ test("the ownership offer crosses only to the owner and its target, before its e
   const MEMBER = id(0xc5) as MemberId;
   const people = [...PEOPLE, person(MEMBER, "Mary Member")];
   const view = (own: MemberId | null, now?: number) =>
-    peopleView(workspaceState(), people, own, settings(now));
+    peopleView(workspaceState(), 1, people, own, settings(now));
   const offer = { memberId: ADMIN, expiresAt };
 
   // The owner made the offer, and the target may accept it.
@@ -368,7 +401,7 @@ test("the ownership offer crosses only to the owner and its target, before its e
   const other = id(0xc6) as MemberId;
   const withOther = [...people, person(other, "Ola Admin", { role: "admin" })];
   expect(
-    peopleView(workspaceState(), withOther, other, settings()),
+    peopleView(workspaceState(), 1, withOther, other, settings()),
   ).toMatchObject({ ownershipOffer: null, maxUnclaimedMembers: 40 });
   // An offer at or past its expiry is no offer.
   expect(view(OWNER, expiry).ownershipOffer).toBeNull();
@@ -377,13 +410,14 @@ test("the ownership offer crosses only to the owner and its target, before its e
   expect(
     peopleView(
       workspaceState({ selectedWorkspaceId: null }),
+      1,
       people,
       OWNER,
       settings(),
     ),
   ).toMatchObject({ ownershipOffer: null, maxUnclaimedMembers: null });
   // Without a loaded view, nothing either.
-  expect(peopleView(workspaceState(), people, OWNER)).toMatchObject({
+  expect(peopleView(workspaceState(), 1, people, OWNER)).toMatchObject({
     ownershipOffer: null,
     maxUnclaimedMembers: null,
   });
@@ -401,7 +435,7 @@ test("an offer to a plain member crosses to that member without the limit, and n
   const MEMBER = id(0xc5) as MemberId;
   const people = [...PEOPLE, person(MEMBER, "Mary Member")];
   const view = (own: MemberId) =>
-    peopleView(workspaceState(), people, own, {
+    peopleView(workspaceState(), 1, people, own, {
       ownershipOffer: Object.freeze({ memberId: MEMBER, expiresAt }),
       unclaimedMemberLimit: 40,
       now: Date.parse(expiresAt) - 1,
@@ -445,7 +479,7 @@ test("the channels read the offer and the limit from the service, and the offer'
 
 test("the status follows the workspace state, with no_workspace once the list loaded without a selection", () => {
   const view = (overrides: Partial<WorkspaceState>) =>
-    peopleView(workspaceState(overrides), PEOPLE, OWNER);
+    peopleView(workspaceState(overrides), 1, PEOPLE, OWNER);
 
   expect(view({ status: "signed_out", selectedWorkspaceId: null })).toEqual(
     expect.objectContaining({
@@ -490,7 +524,7 @@ test("the status follows the workspace state, with no_workspace once the list lo
   }
 });
 
-test("the view names the selected workspace from the workspace list, cut to the limit, with the state's revision", () => {
+test("the view names the selected workspace from the workspace list, cut to the limit, with the given revision, not the state's", () => {
   const face = "\u{1f600}";
   const other = id(0xa2) as WorkspaceId;
   const workspaces = Object.freeze([
@@ -502,27 +536,34 @@ test("the view names the selected workspace from the workspace list, cut to the 
   ]);
   const view = peopleView(
     workspaceState({ revision: 9, workspaces }),
+    4,
     PEOPLE,
     OWNER,
   );
-  expect(view.revision).toBe(9);
+  expect(view.revision).toBe(4);
   expect(view.workspaceName).toBe(face.repeat(WORKSPACE_LIMITS.name));
   expect(PeopleViewSchema.safeParse(view).success).toBe(true);
   expect(
     peopleView(
       workspaceState({ workspaces, selectedWorkspaceId: other }),
+      1,
       [],
       null,
     ).workspaceName,
   ).toBe("Workspace Beta");
   // A selection that the list does not hold, or none, names nothing.
   expect(
-    peopleView(workspaceState({ workspaces: Object.freeze([]) }), PEOPLE, OWNER)
-      .workspaceName,
+    peopleView(
+      workspaceState({ workspaces: Object.freeze([]) }),
+      1,
+      PEOPLE,
+      OWNER,
+    ).workspaceName,
   ).toBeNull();
   expect(
     peopleView(
       workspaceState({ workspaces, selectedWorkspaceId: null }),
+      1,
       [],
       null,
     ).workspaceName,
@@ -545,7 +586,7 @@ test("no user ID, device ID, or other key of the service crosses", () => {
   fake.fire();
 
   const views = [
-    peopleView(workspaceState(), leaky, OWNER),
+    peopleView(workspaceState(), 1, leaky, OWNER),
     call(INVOKE_CHANNELS.getPeopleState),
     ...payloads(),
   ];
@@ -560,6 +601,7 @@ test("no user ID, device ID, or other key of the service crosses", () => {
       "former",
       "login",
       "memberId",
+      "presence",
       "role",
       "verifiedAt",
     ]);
@@ -579,7 +621,7 @@ test("at most the limit of people crosses, the active people before the former m
   const people = [former[0], long, ...active, ...former.slice(1)].filter(
     (entry) => entry !== undefined,
   );
-  const view = peopleView(workspaceState(), people, OWNER);
+  const view = peopleView(workspaceState(), 1, people, OWNER);
 
   expect(view.people).toHaveLength(PEOPLE_LIMITS.people);
   expect(view.people[0]?.displayName).toBe(
@@ -595,6 +637,7 @@ test("at most the limit of people crosses, the active people before the former m
   // At the limit, nothing is left out, and the former members come last.
   const atLimit = peopleView(
     workspaceState(),
+    1,
     [former[0], ...active].filter((entry) => entry !== undefined),
     OWNER,
   );
@@ -604,7 +647,7 @@ test("at most the limit of people crosses, the active people before the former m
 });
 
 test("the view is a frozen copy that shares no object with the service's people", () => {
-  const view = peopleView(workspaceState(), PEOPLE, OWNER);
+  const view = peopleView(workspaceState(), 3, PEOPLE, OWNER);
 
   expect(view.revision).toBe(3);
   expect(Object.isFrozen(view)).toBe(true);
@@ -619,7 +662,7 @@ test("the view is a frozen copy that shares no object with the service's people"
 
 test("a burst of changes publishes once, after the interval, with the last people", () => {
   const fake = fakeService(
-    workspaceState({ revision: 0, status: "loading" }),
+    workspaceState({ revision: 20, status: "loading" }),
     [],
   );
   const { subscribe, call } = register(fake.options);
@@ -666,6 +709,7 @@ test("close cancels the waiting publish and stops listening", () => {
   peopleIpc.close();
   expect(timer?.cancelled).toBe(true);
   expect(fake.listeners.size).toBe(0);
+  expect(fake.presenceListeners.size).toBe(0);
   timer?.callback();
   fake.fire();
   expect(payloads()).toEqual([]);
@@ -688,7 +732,7 @@ test("a view that the contract refuses is reported, not sent", () => {
   fake.set({}, PEOPLE);
   expect(fake.waiting()).toHaveLength(1);
   fake.fire();
-  expect(payloads().map((view) => view.revision)).toEqual([5]);
+  expect(payloads().map((view) => view.revision)).toEqual([2]);
   expect(fake.errors).toHaveLength(1);
 });
 
@@ -697,15 +741,17 @@ test("getState answers without subscribing the caller", () => {
   const { call } = register(fake.options);
   const caller = receiver();
 
-  expect(call(INVOKE_CHANNELS.getPeopleState, caller).revision).toBe(3);
+  expect(call(INVOKE_CHANNELS.getPeopleState, caller).revision).toBe(0);
   fake.set({}, PEOPLE.slice(0, 1));
   fake.fire();
 
   expect(caller.sent).toEqual([]);
 });
 
-test("the contract's statuses, roles, problems, and limits match the service and the protocol", () => {
+test("the contract's statuses, roles, presences, problems, and limits match the service and the protocol", () => {
   expect([...PERSON_ROLES]).toEqual([...MEMBER_ROLES]);
+  // The protocol's presence, and `unknown` while there is none.
+  expect([...PERSON_PRESENCES]).toEqual([...PRESENCE_STATUSES, "unknown"]);
   expect(PEOPLE_LIMITS.people).toBe(MAX_ANSWER_LIST_ITEMS);
   expect(PEOPLE_LIMITS.displayName).toBe(LIMITS.displayName);
   expect(PEOPLE_LIMITS.maxUnclaimedMembers).toBe(UNCLAIMED_MEMBER_LIMIT.max);
@@ -717,11 +763,119 @@ test("the contract's statuses, roles, problems, and limits match the service and
   for (const problem of WORKSPACE_PROBLEMS) {
     const view = peopleView(
       workspaceState({ status: "unavailable", problem }),
+      1,
       PEOPLE,
       OWNER,
     );
     expect(view).toMatchObject({ status: "unavailable", problem });
   }
+});
+
+test("each person's presence is unknown without the service's set, and otherwise online only for an active person in it (#29)", () => {
+  const UNKNOWN = id(0xc9) as MemberId;
+  const view = (onlineMemberIds?: readonly MemberId[] | null) =>
+    peopleView(workspaceState(), 1, PEOPLE, OWNER, {
+      ownershipOffer: null,
+      unclaimedMemberLimit: null,
+      now: 0,
+      onlineMemberIds,
+    });
+  const presences = (shown: PeopleView) =>
+    Object.fromEntries(
+      shown.people.map((entry) => [entry.memberId, entry.presence]),
+    );
+
+  // Left out or null: nobody's presence is known.
+  for (const unknown of [undefined, null]) {
+    expect(presences(view(unknown))).toEqual({
+      [OWNER]: "unknown",
+      [ADMIN]: "unknown",
+      [UNCLAIMED]: "unknown",
+      [FORMER]: "unknown",
+    });
+  }
+  expect(presences(peopleView(workspaceState(), 1, PEOPLE, OWNER))).toEqual(
+    presences(view(null)),
+  );
+  // Known and empty: everyone is offline.
+  expect(presences(view([]))).toEqual({
+    [OWNER]: "offline",
+    [ADMIN]: "offline",
+    [UNCLAIMED]: "offline",
+    [FORMER]: "offline",
+  });
+  // A former member is never online, and a member ID that no person holds
+  // marks nobody and never crosses.
+  const shown = view([ADMIN, FORMER, UNKNOWN]);
+  expect(presences(shown)).toEqual({
+    [OWNER]: "offline",
+    [ADMIN]: "online",
+    [UNCLAIMED]: "offline",
+    [FORMER]: "offline",
+  });
+  expect(JSON.stringify(shown)).not.toContain(UNKNOWN);
+  expect(PeopleViewSchema.safeParse(shown).success).toBe(true);
+});
+
+test("the channels read who is online from the service, and a change of it publishes the people once for a burst, with a higher revision of their own (#29)", () => {
+  const fake = fakeService();
+  const { call, subscribe } = register(fake.options);
+  const { first, payloads } = subscribe();
+  const stateRevision = fake.current().revision;
+  expect(first.revision).toBe(0);
+  const presences = (shown: PeopleView | undefined) =>
+    shown?.people.map((entry) => entry.presence);
+  expect(presences(first)).toEqual([
+    "unknown",
+    "unknown",
+    "unknown",
+    "unknown",
+  ]);
+
+  // The snapshot and a change right after it go out once, the last state,
+  // with a higher revision of the people's own: the workspace state keeps
+  // its revision.
+  fake.setOnline([OWNER]);
+  fake.setOnline([OWNER, ADMIN]);
+  expect(fake.waiting()).toHaveLength(1);
+  expect(call(INVOKE_CHANNELS.getPeopleState).revision).toBe(2);
+  fake.fire();
+  expect(payloads()).toHaveLength(1);
+  expect(payloads()[0]?.revision).toBe(2);
+  expect(fake.current().revision).toBe(stateRevision);
+  // The active people first: the owner, the admin, the unclaimed person,
+  // then the former member.
+  expect(presences(payloads()[0])).toEqual([
+    "online",
+    "online",
+    "offline",
+    "offline",
+  ]);
+
+  // A change of the state and one of who is online in one interval go out
+  // once, with a revision above both.
+  fake.set({}, PEOPLE);
+  fake.setOnline([ADMIN]);
+  expect(fake.waiting()).toHaveLength(1);
+  fake.fire();
+  expect(payloads().map((view) => view.revision)).toEqual([2, 4]);
+  expect(presences(payloads()[1])?.slice(0, 2)).toEqual(["offline", "online"]);
+
+  // The end of the subscription makes it unknown again.
+  fake.setOnline(null);
+  fake.fire();
+  expect(payloads()).toHaveLength(3);
+  expect(payloads()[2]?.revision).toBe(5);
+  expect(presences(payloads()[2])).toEqual([
+    "unknown",
+    "unknown",
+    "unknown",
+    "unknown",
+  ]);
+  expect(presences(call(INVOKE_CHANNELS.getPeopleState))).toEqual(
+    presences(payloads()[2]),
+  );
+  expect(fake.errors).toEqual([]);
 });
 
 // The real workspace service, end to end.
@@ -888,6 +1042,8 @@ test("with the real workspace service, the people of its view and of a claim cro
     login: "linus",
     verifiedAt: LATER,
     former: false,
+    // Online only by the snapshot, which held nobody.
+    presence: "offline",
   });
   for (const view of [first, sent, call(INVOKE_CHANNELS.getPeopleState)]) {
     const text = JSON.stringify(view);
@@ -895,5 +1051,177 @@ test("with the real workspace service, the people of its view and of a claim cro
     expect(text).not.toContain(OTHER_USER_ID);
     expect(text).not.toContain(DEVICE_ID);
   }
+  service.close();
+});
+
+test("with the real workspace service, presence crosses from the snapshot and its changes, turns unknown on a lost connection, and comes back only with the next snapshot (#29)", async () => {
+  const messageListeners = new Set<(message: ServerMessage) => void>();
+  const statusListeners = new Set<(status: ConnectionStatus) => void>();
+  let connectionStatus = {
+    state: "connected",
+    revision: 1,
+  } as ConnectionStatus;
+  const account: WorkspaceAccount = {
+    status: () => SIGNED_IN,
+    onStatusChange: () => () => undefined,
+    readWorkspaceData: ((name: string) => {
+      switch (name) {
+        case "listWorkspaces":
+          return Promise.resolve({
+            ok: true,
+            value: {
+              workspaces: [
+                {
+                  workspace: { id: WORKSPACE, name: "Workspace Alpha" },
+                  member: member(OWNER, "Ada Lovelace", "owner", USER_ID),
+                },
+              ],
+            },
+          });
+        case "getWorkspace":
+          return Promise.resolve({
+            ok: true,
+            value: {
+              workspace: { id: WORKSPACE, name: "Workspace Alpha" },
+              members: [
+                member(OWNER, "Ada Lovelace", "owner", USER_ID),
+                member(ADMIN, "Grace Hopper", "admin", OTHER_USER_ID),
+                member(UNCLAIMED, "Linus Newcomer", "member", null),
+              ],
+              joinRequestsPausedAt: null,
+              maxUnclaimedMembers: 500,
+              ownershipOffer: null,
+            },
+          });
+        default:
+          return Promise.resolve({ ok: true, value: { projects: [] } });
+      }
+    }) as unknown as (name: string) => Promise<WorkspaceReadResult<unknown>>,
+  } as WorkspaceAccount;
+  const connection = {
+    status: () => connectionStatus,
+    onStatusChange: (listener: (status: ConnectionStatus) => void) => {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    },
+    onMessage: (listener: (message: ServerMessage) => void) => {
+      messageListeners.add(listener);
+      return () => messageListeners.delete(listener);
+    },
+    subscribeWorkspace: () => undefined,
+    unsubscribeWorkspace: () => undefined,
+  } as unknown as WorkspaceConnection;
+  const receive = (message: ServerMessage) => {
+    for (const listener of [...messageListeners]) {
+      listener(message);
+    }
+  };
+  const setConnection = (state: "connected" | "connecting") => {
+    connectionStatus = {
+      state,
+      revision: connectionStatus.revision + 1,
+    } as ConnectionStatus;
+    for (const listener of [...statusListeners]) {
+      listener(connectionStatus);
+    }
+  };
+  const subscribed = (onlineMemberIds: readonly MemberId[]) =>
+    decoded({
+      type: "workspace.subscribed",
+      workspaceId: WORKSPACE,
+      onlineMemberIds,
+    });
+  const changed = (memberId: MemberId, status: "online" | "offline") =>
+    decoded({
+      type: "presence.changed",
+      workspaceId: WORKSPACE,
+      memberId,
+      status,
+    });
+  const service = createWorkspaceService({ account, connection });
+  const timers: (() => void)[] = [];
+  const { subscribe } = register({
+    workspaces: service,
+    scheduleTimer: (callback) => {
+      timers.push(callback);
+      return () => undefined;
+    },
+  });
+  const publish = () => {
+    for (const timer of timers.splice(0)) {
+      timer();
+    }
+  };
+  await settle();
+  const { payloads } = subscribe();
+  const presences = () =>
+    Object.fromEntries(
+      (payloads().at(-1)?.people ?? []).map((entry) => [
+        entry.memberId,
+        entry.presence,
+      ]),
+    );
+
+  receive(subscribed([OWNER, ADMIN]));
+  await settle();
+  publish();
+  expect(presences()).toEqual({
+    [OWNER]: "online",
+    [ADMIN]: "online",
+    [UNCLAIMED]: "offline",
+  });
+  // A frame raises the people's revision, not the workspace state's.
+  const stateRevision = service.state().revision;
+  const peopleRevision = payloads().at(-1)?.revision ?? -1;
+  receive(changed(ADMIN, "offline"));
+  publish();
+  expect(presences()).toEqual({
+    [OWNER]: "online",
+    [ADMIN]: "offline",
+    [UNCLAIMED]: "offline",
+  });
+  expect(service.state().revision).toBe(stateRevision);
+  expect(payloads().at(-1)?.revision).toBeGreaterThan(peopleRevision);
+  receive(changed(ADMIN, "online"));
+  publish();
+  expect(presences()[ADMIN]).toBe("online");
+
+  // A lost connection: the people stay, nobody shows online.
+  setConnection("connecting");
+  publish();
+  expect(presences()).toEqual({
+    [OWNER]: "unknown",
+    [ADMIN]: "unknown",
+    [UNCLAIMED]: "unknown",
+  });
+  // A frame now, and the connection back, change nothing until the next
+  // snapshot.
+  const published = payloads().length;
+  receive(changed(UNCLAIMED, "online"));
+  publish();
+  expect(payloads()).toHaveLength(published);
+  setConnection("connected");
+  await settle();
+  publish();
+  expect(presences()).toEqual({
+    [OWNER]: "unknown",
+    [ADMIN]: "unknown",
+    [UNCLAIMED]: "unknown",
+  });
+  // The next snapshot replaces the old one: ADMIN went offline meanwhile.
+  receive(subscribed([OWNER]));
+  await settle();
+  publish();
+  expect(presences()).toEqual({
+    [OWNER]: "online",
+    [ADMIN]: "offline",
+    [UNCLAIMED]: "offline",
+  });
+  for (const view of payloads()) {
+    expect(PeopleViewSchema.safeParse(view).success).toBe(true);
+  }
+  // Every view goes out with a higher revision, so the preload drops none.
+  const revisions = payloads().map((view) => view.revision);
+  expect(revisions).toEqual([...new Set(revisions)].sort((a, b) => a - b));
   service.close();
 });
