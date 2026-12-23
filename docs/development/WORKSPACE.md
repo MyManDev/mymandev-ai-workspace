@@ -4,8 +4,8 @@ This document describes the npm workspaces monorepo, the shared root tooling, an
 
 ## Requirements
 
-- Node.js `^24.15.0` (Node.js 24, version 24.15.0 or newer). `.nvmrc` records the major version for version managers.
-- npm `^11.12.1` (npm 11, version 11.12.1 or newer). Node.js 24.15.0 and newer ship a matching npm.
+- Node.js `^24.16.0` (Node.js 24, version 24.16.0 or newer). `.nvmrc` records the major version for version managers. Node.js 24.15.0 is not enough on Windows: its libuv can end the process at a TCP connection to `127.0.0.1` ([desktop tests](../../apps/desktop/docs/development-and-testing.md#nodejs-version-on-windows)).
+- npm `^11.12.1` (npm 11, version 11.12.1 or newer). Node.js 24.16.0 and newer ship a matching npm.
 - Git.
 
 The root `.npmrc` sets two options:

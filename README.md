@@ -16,7 +16,7 @@ The [user guide](docs/user/README.md) explains how to use the desktop applicatio
 
 ## Development
 
-Requirements: Node.js 24 (24.15.0 or newer) and npm 11 (11.12.1 or newer).
+Requirements: Node.js 24 (24.16.0 or newer) and npm 11 (11.12.1 or newer).
 
 ```sh
 npm ci
