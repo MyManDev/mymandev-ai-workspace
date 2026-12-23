@@ -9,6 +9,7 @@ import { expect, test, vi } from "vitest";
 import * as z from "zod";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import { MAX_RECORDED_COMMAND_BYTES } from "../permissions/tool-action-record.ts";
+import { TOOL_CALL_ID_PATTERN } from "../permissions/tool-call-record.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { createShellActivity } from "../shell-activity.ts";
 import type { ShellLimits, ShellOutcome } from "../shell-process.ts";
@@ -498,6 +499,8 @@ function dispatched(
   options: {
     readonly allow?: boolean;
     readonly refuseAction?: boolean;
+    /** The dispatcher's source of call IDs; its own by default. */
+    readonly newCallId?: () => string;
   } = {},
 ) {
   const records: EnforcementRecord[] = [];
@@ -523,6 +526,9 @@ function dispatched(
       },
     },
     now: () => new Date("2026-12-17T12:00:00.000Z"),
+    ...(options.newCallId === undefined
+      ? {}
+      : { newCallId: options.newCallId }),
   });
   const checks: string[] = [];
   const context: ToolCallContext = {
@@ -591,6 +597,8 @@ test("a start is checked as terminal.execute alone and recorded with the command
   ]);
   expect(run.records[1]).toEqual({
     kind: "tool_action_started",
+    // The dispatcher's own ID of the call, which the call's line holds too.
+    callId: expect.stringMatching(TOOL_CALL_ID_PATTERN),
     tool: "run_command",
     capability: "terminal.execute",
     subjectKind: "command",
@@ -612,6 +620,9 @@ test("a start is checked as terminal.execute alone and recorded with the command
     path: null,
     result: "ok",
   });
+  expect((run.records[2] as { callId?: unknown }).callId).toBe(
+    (run.records[1] as { callId?: unknown }).callId,
+  );
 });
 
 test("a long command is recorded by its first kibibyte, and the record says that it was cut", async () => {
@@ -718,6 +729,26 @@ test("a denied check starts no command and records no action", async () => {
   // The enforcement point records the denial itself; the dispatcher records
   // nothing of a call it never allowed.
   expect(run.records).toEqual([]);
+});
+
+test("a source of call IDs that fails after a permitted start runs nothing, and the start's line stays without a call's line", async () => {
+  const harness = setup();
+  const run = dispatched(harness, {
+    newCallId: () => {
+      throw new Error("no randomness");
+    },
+  });
+  expect(
+    await run.dispatcher.call(run.context, "run_command", { command: "ls" }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(harness.runner.calls).toEqual([]);
+  expect(run.checks).toEqual(["terminal.execute"]);
+  // The check wrote the start before the dispatcher made the call's ID. The
+  // dispatcher records nothing of the call, so the start's line stays
+  // without a call's line, as when the clock fails.
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+  ]);
 });
 
 test("a permitted start is still refused by the input rules, and the records say which of the two happened", async () => {
