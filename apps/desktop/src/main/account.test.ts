@@ -683,7 +683,7 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
   }
 });
 
-test("a read of the record that fails after the session read it keeps the account of the device that is signed in", async () => {
+test("a read of the record that fails keeps the account of the device that was signed in, until the session signs it out", async () => {
   const h = harness();
   await h.service.initialize();
   const { account } = h.service.status();
@@ -692,10 +692,8 @@ test("a read of the record that fails after the session read it keeps the accoun
   h.record = new Error("EBUSY");
   h.emit(UNREAD_RECORD);
   await settle();
-  expect(h.service.status()).toMatchObject({
-    account: { kind: "signed_out" },
-    device: "unavailable",
-  });
+  // The session's read and the one here failed: the person did not sign out.
+  expect(h.service.status()).toMatchObject({ account, device: "unavailable" });
 
   h.emit(SESSION_SIGNED_IN);
   await settle();
@@ -708,6 +706,61 @@ test("a read of the record that fails after the session read it keeps the accoun
     account: { kind: "signed_out" },
     device: "sign_in_required",
   });
+});
+
+test("a device whose record cannot be read is signed out by a corrupt record, a missing one, a sign-out, or This is not me", async () => {
+  for (const [name, change, account] of [
+    [
+      "a corrupt record",
+      (h: Harness) => {
+        h.record = { kind: "corrupt" };
+        h.emit(UNREAD_RECORD);
+      },
+      { kind: "signed_out" },
+    ],
+    [
+      "no record",
+      (h: Harness) => {
+        h.record = { kind: "none" };
+        h.emit(UNREAD_RECORD);
+      },
+      { kind: "signed_out" },
+    ],
+    [
+      "a sign-out",
+      (h: Harness) => {
+        h.record = new Error("EBUSY");
+        h.emit({ ...UNREAD_RECORD, signedOut: true } as DeviceSessionState);
+      },
+      { kind: "hidden" },
+    ],
+    [
+      "This is not me",
+      async (h: Harness) => {
+        h.record = new Error("EBUSY");
+        h.sessionState = UNREAD_RECORD;
+        h.emit(UNREAD_RECORD);
+        await settle();
+        // The session finds it corrupt later, which is no other state.
+        h.record = { kind: "corrupt" };
+        await settle();
+        expect(h.service.status().account.kind).toBe("signed_in");
+        expect(await h.service.forgetAccount()).toMatchObject({
+          outcome: "forgotten",
+        });
+      },
+      { kind: "signed_out" },
+    ],
+  ] as const) {
+    const h = harness();
+    await h.service.initialize();
+    await change(h);
+    await settle();
+    expect(h.service.status(), name).toMatchObject({
+      account,
+      device: "unavailable",
+    });
+  }
 });
 
 test("a system resume lets the session read an unread record again, and the close ends its waits, also of a session that is created later", async () => {
@@ -3792,6 +3845,104 @@ test("onReadsResumed tells once, after the lock that held a read back ends, also
   await settle();
   expect(resumed).toBe(2);
   expect(h.errors).toEqual(["A read listener failed."]);
+});
+
+test("while the device record cannot be read, reads and writes are held back and nothing is asked, and both are told once the device is back", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const told: string[] = [];
+  h.service.onReadsResumed(() => told.push("reads"));
+  h.service.onWritesResumed(() => told.push("writes"));
+  h.emit(UNREAD_RECORD);
+  await settle();
+  h.log.length = 0;
+
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  await expect(h.service.readDeviceList()).resolves.toEqual(HELD_BACK);
+  await expect(
+    h.service.sendWorkspaceAction("leaveWorkspace", {
+      workspaceId: WORKSPACE_ID,
+    }),
+  ).resolves.toEqual(HELD_BACK);
+  // The person is not asked to confirm what cannot be sent.
+  for (const action of [
+    () => h.service.revokeOtherDevice(OTHER_DEVICE, "lost"),
+    () => h.service.liftRegistrationLock(LOCK_END),
+  ]) {
+    await expect(action()).resolves.toEqual({
+      outcome: "failed",
+      reason: "record_unreadable",
+    });
+  }
+  await settle();
+  expect(h.log).toEqual([]);
+  expect(told).toEqual([]);
+
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toEqual(["reads", "writes"]);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+});
+
+test("a read for which the session could not read the device record was never sent, so it is held back while the device waits", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  const during = (reason: "record_unreadable" | "no_answer") => async () => {
+    h.emit(UNREAD_RECORD);
+    return { ok: false, reason } as const;
+  };
+  h.request = during("record_unreadable");
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toBe(1);
+
+  // One that was sent failed, also when the record cannot be read after it.
+  h.request = during("no_answer");
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "unavailable" });
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  // The session read the record again right away: the retry can go.
+  h.request = async () => ({ ok: false, reason: "record_unreadable" });
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await settle();
+  expect(told).toBe(1);
+});
+
+test("a read held back while the device record could not be read finds no account once the person signed out", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  h.emit(UNREAD_RECORD);
+  await settle();
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  h.record = { kind: "none" };
+  h.emit({ kind: "no_device" });
+  await settle();
+  expect(told).toBe(1);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "not_signed_in" });
+  expect(h.requests).toEqual([]);
 });
 
 test("onWritesResumed tells once, after the lock that held a write back ends, and never for a read, as onReadsResumed never does for a write", async () => {

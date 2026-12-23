@@ -1182,6 +1182,8 @@ export function createDeviceSession(
         kind: "missing",
         reason: "record_unreadable",
         recordUnread: true,
+        // The device of a person who signed out is not only paused.
+        signedOut: await signOutMarked(),
       };
     }
     if (read.kind !== "record") {

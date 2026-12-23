@@ -111,6 +111,12 @@ const SIGNED_OUT = Object.freeze({
   device: "signed_out",
 }) as AccountStatus;
 
+/** The device record of the signed-in device cannot be read now. */
+const RECORD_UNREAD = Object.freeze({
+  ...accountStatus(),
+  device: "unavailable",
+}) as AccountStatus;
+
 function hex(n: number): string {
   return n.toString(16).padStart(12, "0");
 }
@@ -1248,6 +1254,66 @@ test("waiting messages are dropped without asking on sign-out and on another dev
     expect(h.state.status).toBe("no_project");
     expect(h.state.pending).toEqual([]);
     // Back to the first device: nothing comes back, and nothing is sent.
+    h.setAccount(accountStatus());
+    h.setConnection("connected");
+    h.workspaces.setLive(WS_A, true);
+    expect(h.state.pending).toEqual([]);
+    expect(h.sent).toEqual([]);
+  }
+});
+
+test("while the device record cannot be read, the open chat, its messages, and the waiting messages stay and nothing is sent, and the messages go out once the device is back", async () => {
+  const h = await withChat();
+  const result = h.service.send("Hello from the composer");
+  const eventId = result.kind === "accepted" ? result.eventId : undefined;
+  expect(h.pendingStatuses()).toEqual(["sending"]);
+
+  // The connection client closes the connection for the same status.
+  h.setAccount(RECORD_UNREAD);
+  h.disconnect();
+  expect(h.state).toMatchObject({ status: "ready", projectId: PROJECT_1 });
+  expect(seqsOf(h.state)).toEqual([1, 2, 3]);
+  expect(h.pendingStatuses()).toEqual(["waiting"]);
+  // A message written meanwhile waits too.
+  h.service.send("Hello from the composer");
+  h.advance(60_000);
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.sentIds()).toEqual([eventId]);
+  expect(h.reads).toEqual([]);
+
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page([1, 2, 3])));
+  h.workspaces.setLive(WS_A, true);
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  expect(h.sentIds()).toHaveLength(3);
+  expect(h.sentIds()[1]).toBe(eventId);
+  expect(h.sent.every((event) => event.deviceId === DEVICE_ID)).toBe(true);
+});
+
+test("waiting messages that stayed while the device record could not be read are dropped as soon as the status names a sign-out, no account, another device, or a device that ended", async () => {
+  for (const status of [
+    { ...RECORD_UNREAD, account: { kind: "hidden" } },
+    { ...RECORD_UNREAD, account: { kind: "signed_out" } },
+    { ...RECORD_UNREAD, account: accountStatus(OTHER_DEVICE_ID).account },
+    accountStatus(OTHER_DEVICE_ID),
+    SIGNED_OUT,
+    ...(["sign_in_required", "removal_pending", "removed", "revoked"].map(
+      (device) => ({ ...accountStatus(), device }),
+    ) as AccountStatus[]),
+  ] as AccountStatus[]) {
+    const h = await withChat({ live: false });
+    h.service.send("Hello from the composer");
+    h.setAccount(RECORD_UNREAD);
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    h.setAccount(status);
+    expect(h.state).toMatchObject({
+      status: "no_project",
+      messages: [],
+      pending: [],
+    });
+    // Nothing comes back, and nothing is sent.
     h.setAccount(accountStatus());
     h.setConnection("connected");
     h.workspaces.setLive(WS_A, true);

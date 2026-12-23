@@ -758,6 +758,36 @@ test("a sign-out, another workspace, or another project clears the repositories 
   expect(harness.state.repositories).toEqual([]);
 });
 
+test("while the device record cannot be read, the repositories and an open confirmation stay, and a sign-out then drops them", async () => {
+  const unread = { ...accountStatus(), device: "unavailable" } as AccountStatus;
+  const harness = new Harness();
+  await harness.ready(repository(REPO_1));
+  harness.mount(MOUNT_1, FOLDER_1);
+  const hold = deferred<boolean>();
+  harness.holdConfirm = hold;
+  const answer = harness.service.link(REPO_1, MOUNT_1);
+  await settle();
+
+  harness.setAccount(unread);
+  expect(harness.state).toMatchObject({
+    status: "ready",
+    projectId: PROJECT_1,
+    repositories: [{ repositoryId: REPO_1 }],
+  });
+  harness.setAccount(accountStatus());
+  harness.holdConfirm = null;
+  hold.resolve(true);
+  await expect(answer).resolves.toEqual({ outcome: "linked" });
+
+  harness.setAccount(unread);
+  harness.setAccount(accountStatus(false));
+  expect(harness.state).toMatchObject({
+    status: "no_project",
+    projectId: null,
+    repositories: [],
+  });
+});
+
 test("a device counts as signed in only with its key ready: until then nothing loads, links, or resolves", async () => {
   const harness = new Harness();
   await harness.ready(repository(REPO_1));

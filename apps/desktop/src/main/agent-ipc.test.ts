@@ -529,6 +529,11 @@ test("an agent may be granted only from its host device by its owner while it is
     expect(JSON.stringify(view)).not.toContain(hidden);
   }
 
+  // While the device record cannot be read, the agents are where they were.
+  fake.setStatus({ ...signedIn(), device: "unavailable" } as AccountStatus);
+  fake.fire();
+  expect(flags(payloads().at(-1)!)).toEqual(flags(view));
+
   // Signed in as another device of the account: nothing is grantable here.
   fake.setStatus(signedIn(OTHER_DEVICE));
   fake.fire();
