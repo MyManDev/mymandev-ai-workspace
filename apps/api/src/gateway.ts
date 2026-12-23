@@ -1442,6 +1442,14 @@ export function originGuard(allowedOrigins: readonly string[]) {
 }
 
 /**
+ * Answers a request without a WebSocket handshake with the generic 404. The
+ * WebSocket plugin would answer it with a 404 without a body.
+ */
+const handshakeGuard: preValidationHookHandler = (request, _reply, done) => {
+  done(request.ws ? undefined : new ApiError("not_found"));
+};
+
+/**
  * Refuses a handshake with 429 `rate_limited` while the cap of
  * unauthenticated connections is reached, before the upgrade: no socket,
  * timer, or nonce is created. A place frees up at most 11 seconds later
@@ -1652,6 +1660,7 @@ export function registerGateway(
         // socket carries no cookie or other ambient credential; the device
         // signature authenticates the connection.
         originGuard([...options.allowedOrigins, publicOrigin]),
+        handshakeGuard,
         capGuard(connections),
       ],
     },
