@@ -710,6 +710,8 @@ export function createProviderConnectionService(
   let readWaiting = false;
   /** A read was held back by the account service and waits for `onReadsResumed`. */
   let heldBack = false;
+  /** Reads went on (`onReadsResumed`) since the last read was sent. */
+  let resumed = false;
 
   let list: readonly ProviderConnection[] | null = null;
   let problem: WorkspaceReadFailure | null = null;
@@ -1090,6 +1092,7 @@ export function createProviderConnectionService(
     inFlight = true;
     again = false;
     heldBack = false;
+    resumed = false;
     const sent = epoch;
     void account
       .readWorkspaceData("listProviderConnections", {})
@@ -1121,8 +1124,12 @@ export function createProviderConnectionService(
       return;
     }
     if (!result.ok && result.heldBack === true) {
-      // Never sent: not a failed read. It goes once reads go on.
+      // Never sent: not a failed read. It goes once reads go on, which may
+      // have been told before this answer arrived.
       heldBack = true;
+      if (resumed) {
+        readsResumed();
+      }
       return;
     }
     if (!result.ok) {
@@ -1314,6 +1321,7 @@ export function createProviderConnectionService(
   }
 
   function readsResumed(): void {
+    resumed = true;
     if (heldBack) {
       heldBack = false;
       reload();

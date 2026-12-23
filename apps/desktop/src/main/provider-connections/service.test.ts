@@ -662,6 +662,28 @@ test("a read that the account service held back waits for the reads to go on, wi
   expect(harness.reads).toHaveLength(0);
 });
 
+test("a read that was held back goes again at once when reads went on before its answer arrived", async () => {
+  const harness = new Harness();
+  harness.resumeReads();
+  expect(harness.reads).toHaveLength(1);
+  await harness.answer({ ok: false, reason: "unavailable", heldBack: true });
+  expect(harness.reads).toHaveLength(1);
+  // That notice counts once: held back again, the read waits for the next.
+  await harness.answer({ ok: false, reason: "unavailable", heldBack: true });
+  expect(harness.reads).toHaveLength(0);
+  harness.resumeReads();
+  await harness.ready();
+  expect(harness.readNames).toHaveLength(3);
+
+  // A read that was sent needs no other one.
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  harness.resumeReads();
+  await harness.ready(TWO);
+  expect(harness.reads).toHaveLength(0);
+  expect(harness.openTimers()).toEqual([]);
+});
+
 test("a registration sends the kind and the label only, as they are, and the list is read again", async () => {
   const harness = new Harness();
   await harness.ready();
