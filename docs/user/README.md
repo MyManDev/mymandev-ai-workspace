@@ -29,7 +29,6 @@ You sign in to MyManDev with your GitHub account. MyManDev has no password of it
 
 ## Not available yet
 
-- Showing a workspace's ID in the application, so that a member can pass it on to someone who wants to ask to join.
 - Marking new claims in the sidebar for a workspace that is not selected. Today only the selected workspace's new claims mark the sidebar.
 - Agents that run code on your computer.
 - The content of "Tasks", "Decisions", and "Permissions".
