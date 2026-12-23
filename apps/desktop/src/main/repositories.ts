@@ -95,7 +95,11 @@ export interface RepositoryService {
   mountOf(folder: string): string | undefined;
   /** Calls `listener` with the list after every change. Returns a function that removes it. */
   onChange(listener: (list: RepositoryList) => void): () => void;
-  /** Stops every watcher and cancels every running Git command, for the application's quit. */
+  /**
+   * Stops every watcher and cancels every running Git command, for the
+   * application's quit. A `git version`, which every command waits for once,
+   * ends by itself.
+   */
   close(): void;
 }
 
