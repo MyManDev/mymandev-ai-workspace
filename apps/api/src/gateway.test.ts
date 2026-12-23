@@ -1348,6 +1348,52 @@ test("a refused or timed-out connection is terminated 1 second after its close f
   }
 });
 
+test("an unauthenticated connection whose client began the closing handshake and stays frees its place within 11 seconds too", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3041, connections });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  assert.ok(address !== null && typeof address === "object");
+  /** As `until`, whose own timer is mocked here. */
+  const settled = async (check: () => boolean, label: string) => {
+    const deadline = Date.now() + 10_000;
+    while (!check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await settle();
+    }
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // It keeps its own side open after the server ended the other one.
+  const socket = connectTcp({
+    allowHalfOpen: true,
+    host: "127.0.0.1",
+    port: address.port,
+  });
+  try {
+    let ended = false;
+    socket.on("end", () => {
+      ended = true;
+    });
+    socket.on("error", () => undefined);
+    socket.resume();
+    socket.write(handshakeText());
+    await settled(() => connections.pendingCount === 1, "the place");
+    // A masked close frame with code 1000 and a mask of zeros.
+    socket.write(Uint8Array.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]));
+    await settled(() => ended, "the end of the server's side");
+
+    t.mock.timers.tick(WS_AUTH_TIMEOUT_MS);
+    t.mock.timers.tick(REFUSED_CLOSE_GRACE_MS - 1);
+    await settle();
+    assert.equal(connections.pendingCount, 1);
+    t.mock.timers.tick(1);
+    await settled(() => connections.pendingCount === 0, "the free place");
+  } finally {
+    socket.destroy();
+    t.mock.timers.reset();
+  }
+});
+
 test("one remote address may open 60 handshakes in 10 minutes; the 61st gets 429 with Retry-After before the upgrade", async (t) => {
   const connections = new ConnectionRegistry();
   const { app } = await gatewayApp(t, { githubId: 3018, connections });
