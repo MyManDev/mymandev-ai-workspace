@@ -58,8 +58,10 @@ import {
 // what a test of the fake file system takes, and on a busy machine a single
 // call can take seconds. Vitest's default of five seconds a test then reports a
 // timeout where nothing is wrong, on these tests and on the ones beside them.
-// The bound below is generous enough that only a test that hangs reaches it.
-vi.setConfig({ testTimeout: 30_000 });
+// The bounds below are generous enough that only a test that hangs reaches
+// them, also for the test of the whole deny list, which makes about 150 calls.
+// The second one is for the removal of the folders.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 
 const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009";
 const RUN: HeldRun = Object.freeze({
