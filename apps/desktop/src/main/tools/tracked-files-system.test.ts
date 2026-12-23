@@ -391,8 +391,13 @@ test("a repository of another user fails the list, and a link in place of the fo
   await write(repo, ["README.md"]);
   git(repo, home, "add", "--all");
   // Git's own switch for its tests: every repository is another user's.
+  // Without the system's configuration, which can name every folder as safe
+  // (`safe.directory = *`, as on the machines of a CI service).
   const foreign = trackedLister(home, {
-    environment: { GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" },
+    environment: {
+      GIT_TEST_ASSUME_DIFFERENT_OWNER: "1",
+      GIT_CONFIG_NOSYSTEM: "1",
+    },
   });
   expect(await listIn(foreign.list, repo)).toEqual({
     ok: false,
