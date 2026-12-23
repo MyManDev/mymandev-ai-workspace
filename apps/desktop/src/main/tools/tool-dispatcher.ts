@@ -64,13 +64,14 @@
 // written then. A tool that declares no
 // subject, such as a read tool, is never recorded before it runs: its call
 // is recorded once it has its answer, as above. An abort after the record
-// leaves the record of an action that did not happen, followed in the same
-// file by the record of its call with the result `aborted`, so that a reader
-// sees that nothing happened. The five write tools of #36 use this, each
-// with the kind `path`, the two Git tools that act with it as well, and the
-// shell tool of its third slice with the kind `command`, whose subject is the
-// first `MAX_RECORDED_COMMAND_BYTES` of the command's text and never a byte
-// of its output.
+// leaves the record of an action that did not happen, in the series of the
+// actions, followed by the record of its call with the result `aborted`, in
+// the series of the tool calls, so that a reader sees that nothing
+// happened. The five write tools of #36 use this, each with the kind
+// `path`, the two Git tools that act with it as well, and the shell tool of
+// its third slice with the kind `command`, whose subject is the first
+// `MAX_RECORDED_COMMAND_BYTES` of the command's text and never a byte of its
+// output.
 //
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,

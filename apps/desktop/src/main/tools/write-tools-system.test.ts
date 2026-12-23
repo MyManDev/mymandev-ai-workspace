@@ -34,7 +34,9 @@ import type {
 import {
   createFileEnforcementRecorder,
   ENFORCEMENT_RECORD_FOLDER,
+  enforcementActionFileName,
   enforcementToolCallFileName,
+  nodeRecorderFileSystem,
 } from "../permissions/file-recorder.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import {
@@ -768,21 +770,24 @@ test("through the dispatcher, the action is recorded and flushed before the file
   );
   bases.push(recordRoot);
   const recordFolder = path.join(recordRoot, ENFORCEMENT_RECORD_FOLDER);
-  const recordFile = path.join(recordFolder, enforcementToolCallFileName(1));
+  // The actions have a file series of their own, and the calls' results go
+  // to the series of the tool calls.
+  const actionFile = path.join(recordFolder, enforcementActionFileName(1));
+  const callFile = path.join(recordFolder, enforcementToolCallFileName(1));
   const recorder = createFileEnforcementRecorder({
     folder: () => recordFolder,
     platform: process.platform,
     log: () => undefined,
   });
-  // What the record file holds, and whether the file is there, at the moment
-  // the write creates its temporary file.
+  // What the actions' record file holds, and whether the file is there, at
+  // the moment the write creates its temporary file.
   const atAction: { records: string; written: boolean }[] = [];
   const system = createSystemWriteToolFileSystem();
   const files: WriteToolFileSystem = {
     ...system,
     create: async (target: string) => {
       atAction.push({
-        records: await readFile(recordFile, "utf8").catch(() => ""),
+        records: await readFile(actionFile, "utf8").catch(() => ""),
         written: await lstat(path.join(repo, "src", "new.ts"))
           .then(() => true)
           .catch(() => false),
@@ -855,24 +860,31 @@ test("through the dispatcher, the action is recorded and flushed before the file
     subject: "src/new.ts",
   });
 
-  // The whole series: an action and its call for each tool call, with the
-  // denied write recorded as `path_denied` and nothing written.
-  const written = await readFile(recordFile, "utf8");
-  const records = written
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  // Both series: an action for each tool call in the actions' series, and
+  // the call in the series of the tool calls, with the denied write recorded
+  // as `path_denied` and nothing written.
+  const actionText = await readFile(actionFile, "utf8");
+  const callText = await readFile(callFile, "utf8");
+  const written = `${actionText}${callText}`;
+  const linesOf = (text: string) =>
+    text
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const actions = linesOf(actionText);
+  expect(actions.map((entry) => [entry.kind, entry.tool])).toEqual([
+    ["tool_action_started", "write_file"],
+    ["tool_action_started", "write_file"],
+    ["tool_action_started", "move_path"],
+  ]);
   expect(
-    records.map((entry) => [entry.kind, entry.tool, entry.result ?? null]),
+    linesOf(callText).map((entry) => [entry.kind, entry.tool, entry.result]),
   ).toEqual([
-    ["tool_action_started", "write_file", null],
     ["tool_call_allowed", "write_file", "ok"],
-    ["tool_action_started", "write_file", null],
     ["tool_call_allowed", "write_file", "path_denied"],
-    ["tool_action_started", "move_path", null],
     ["tool_call_allowed", "move_path", "ok"],
   ]);
-  expect(records[4]).toMatchObject({ subject: "src/moved.ts" });
+  expect(actions[2]).toMatchObject({ subject: "src/moved.ts" });
   expect(
     await readFile(path.join(repo, ".githooks", "pre-commit"), "utf8"),
   ).toBe("#!/bin/sh\n");
@@ -1049,11 +1061,32 @@ test("through the dispatcher, an edit is recorded and flushed before the file is
   );
   bases.push(recordRoot);
   const recordFolder = path.join(recordRoot, ENFORCEMENT_RECORD_FOLDER);
-  const recordFile = path.join(recordFolder, enforcementToolCallFileName(1));
+  const actionFile = path.join(recordFolder, enforcementActionFileName(1));
+  const callFile = path.join(recordFolder, enforcementToolCallFileName(1));
+  // The real recorder, whose flush of the actions' files can be made to
+  // fail.
+  const failing = { actions: false };
+  const actionDescriptors = new Set<number>();
   const recorder = createFileEnforcementRecorder({
     folder: () => recordFolder,
     platform: process.platform,
     log: () => undefined,
+    fileSystem: {
+      ...nodeRecorderFileSystem,
+      openSync: (file, flags, mode) => {
+        const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
+        if (path.basename(file).startsWith("enforcement-actions-")) {
+          actionDescriptors.add(fd);
+        }
+        return fd;
+      },
+      fsyncSync: (fd) => {
+        if (failing.actions && actionDescriptors.has(fd)) {
+          throw Object.assign(new Error("EIO"), { code: "EIO" });
+        }
+        nodeRecorderFileSystem.fsyncSync(fd);
+      },
+    },
   });
   const edited = path.join(repo, "src", "edited.ts");
   await writeFile(edited, "const needle_one = 1;\n");
@@ -1066,7 +1099,7 @@ test("through the dispatcher, an edit is recorded and flushed before the file is
     ...system,
     create: async (target: string) => {
       atAction.push({
-        records: await readFile(recordFile, "utf8").catch(() => ""),
+        records: await readFile(actionFile, "utf8").catch(() => ""),
         content: await readFile(edited, "utf8"),
       });
       return system.create(target);
@@ -1114,8 +1147,22 @@ test("through the dispatcher, an edit is recorded and flushed before the file is
     tool: "edit_file",
     result: { path: "src/edited.ts", bytes: 22 },
   });
-  recorder.close();
   expect(await readFile(edited, "utf8")).toBe("const needle_two = 1;\n");
+
+  // An action whose record cannot be flushed in its own series does not
+  // happen, through the real recorder: the edit is refused, the tool never
+  // runs, and the file keeps what it holds.
+  failing.actions = true;
+  expect(
+    await dispatcherWith(recorder).call(allowed, WRITE_TOOL_NAMES.editFile, {
+      ...input,
+      old_text: "needle_two",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(atAction).toHaveLength(1);
+  expect(await readFile(edited, "utf8")).toBe("const needle_two = 1;\n");
+  failing.actions = false;
+  recorder.close();
 
   // The action's record was on disk, flushed, before the file was touched,
   // and the file still held its old content then.
@@ -1133,20 +1180,29 @@ test("through the dispatcher, an edit is recorded and flushed before the file is
     subject: "src/edited.ts",
   });
 
-  // The whole series: the action and its call, with the path and no text of
-  // the edit in either line.
-  const written = await readFile(recordFile, "utf8");
-  const records = written
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  // Both series: each action in its own series and the call that ran in the
+  // series of the tool calls, with the path and no text of the edit in any
+  // line. The refused edit's line was written but not flushed, and its call
+  // has no result, since nothing ran.
+  const actionText = await readFile(actionFile, "utf8");
+  const callText = await readFile(callFile, "utf8");
+  const written = `${actionText}${callText}`;
+  const linesOf = (text: string) =>
+    text
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
   expect(
-    records.map((entry) => [entry.kind, entry.tool, entry.result ?? null]),
+    linesOf(actionText).map((entry) => [entry.kind, entry.tool, entry.subject]),
   ).toEqual([
-    ["tool_action_started", "edit_file", null],
-    ["tool_call_allowed", "edit_file", "ok"],
+    ["tool_action_started", "edit_file", "src/edited.ts"],
+    ["tool_action_started", "edit_file", "src/edited.ts"],
   ]);
-  expect(records[1]).toMatchObject({ path: "src/edited.ts" });
+  const records = linesOf(callText);
+  expect(
+    records.map((entry) => [entry.kind, entry.tool, entry.result]),
+  ).toEqual([["tool_call_allowed", "edit_file", "ok"]]);
+  expect(records[0]).toMatchObject({ path: "src/edited.ts" });
   for (const piece of ["needle", "const "]) {
     expect(written, piece).not.toContain(piece);
   }

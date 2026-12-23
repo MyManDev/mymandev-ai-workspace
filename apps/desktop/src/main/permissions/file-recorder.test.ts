@@ -37,6 +37,7 @@ import {
   type EnforcementRecordFailure,
   EnforcementRecordError,
   type EnforcementRecordLimits,
+  enforcementActionFileName,
   enforcementRecordFileFlags,
   enforcementRecordFileName,
   enforcementToolCallFileName,
@@ -217,6 +218,10 @@ function setup(
     path.join(folder, enforcementToolCallFileName(sequence));
   const readTools = (sequence: number) =>
     readFileSync(toolFile(sequence), "utf8");
+  const actionFile = (sequence: number) =>
+    path.join(folder, enforcementActionFileName(sequence));
+  const readActions = (sequence: number) =>
+    readFileSync(actionFile(sequence), "utf8");
   const files = () => readdirSync(folder).sort();
   return {
     root,
@@ -227,6 +232,8 @@ function setup(
     read,
     toolFile,
     readTools,
+    actionFile,
+    readActions,
     files,
   };
 }
@@ -276,10 +283,12 @@ test("each record is one JSON line with the format version first, in the data fo
   }
 });
 
-test("the defaults are 2 MiB per file, 5 files, and 8 KiB per record", () => {
+test("the defaults are 2 MiB per file and 5 files, 2 MiB per file and 20 files for the actions, and 8 KiB per record", () => {
   expect(ENFORCEMENT_RECORD_LIMITS).toEqual({
     maxFileBytes: 2 * 1024 * 1024,
     maxFiles: 5,
+    maxActionFileBytes: 2 * 1024 * 1024,
+    maxActionFiles: 20,
     maxRecordBytes: 8 * 1024,
   });
   expect(Object.isFrozen(ENFORCEMENT_RECORD_LIMITS)).toBe(true);
@@ -550,12 +559,19 @@ test("a tool calls' file that cannot be flushed at a shell start does not fail t
   expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${TOOL_CALL_LINE}\n`);
 });
 
-// Two series: the tool calls never rotate a denial or a shell start away.
+// Three series: the tool calls never rotate a denial, a shell start, or an
+// action away, and the actions never rotate a denial or a shell start away.
 
-/** Limits of two denial lines per file and two files of each series. */
+/**
+ * Limits of two denial lines per file and two files of the denials and of
+ * the tool calls, and of one action line per file and three files of the
+ * actions.
+ */
 const SERIES_LIMITS: EnforcementRecordLimits = Object.freeze({
   maxFileBytes: (DENIAL_LINE.length + 1) * 2,
   maxFiles: 2,
+  maxActionFileBytes: (DENIAL_LINE.length + 1) * 2,
+  maxActionFiles: 3,
   maxRecordBytes: ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
 });
 
@@ -730,6 +746,21 @@ test("close flushes and closes the open file of each series", () => {
   expect(spy.named("fsyncSync")).toHaveLength(2);
   expect(spy.named("closeSync")).toHaveLength(2);
   expect(failureOf(() => recorder.record(TOOL_CALL))).toBe("recorder_closed");
+
+  // With all three series open, each file is flushed and closed once more.
+  const three = spyFileSystem();
+  const run = setup({ fileSystem: three.fileSystem, platform: "win32" });
+  run.recorder.record(DENIAL);
+  run.recorder.record(TOOL_CALL);
+  run.recorder.record(PATH_ACTION);
+  // The action flushed its own file and the two files pending.
+  expect(three.named("fsyncSync")).toHaveLength(3);
+  run.recorder.close();
+  expect(three.named("fsyncSync")).toHaveLength(6);
+  expect(three.named("closeSync")).toHaveLength(3);
+  expect(failureOf(() => run.recorder.record(PATH_ACTION))).toBe(
+    "recorder_closed",
+  );
 });
 
 test("after two failures in a row a tool call waits as a denial does, and fails at once with the last code", () => {
@@ -851,6 +882,8 @@ const SMALL_LIMITS: EnforcementRecordLimits = Object.freeze({
   // Two denial lines fit, a third does not.
   maxFileBytes: (DENIAL_LINE.length + 1) * 2 + 10,
   maxFiles: 3,
+  maxActionFileBytes: (DENIAL_LINE.length + 1) * 2 + 10,
+  maxActionFiles: 3,
   maxRecordBytes: 1024,
 });
 
@@ -2272,6 +2305,8 @@ test("a file may reach exactly maxFileBytes, and a file of exactly maxFileBytes 
   const limits: EnforcementRecordLimits = Object.freeze({
     maxFileBytes: (DENIAL_LINE.length + 1) * 2,
     maxFiles: 3,
+    maxActionFileBytes: (DENIAL_LINE.length + 1) * 2,
+    maxActionFiles: 3,
     maxRecordBytes: 1024,
   });
   const first = setup({ limits });
@@ -2590,8 +2625,9 @@ test("after two failures of the tool calls' series a walk waits as a tool call d
 });
 
 // An action about to happen (#36, #37, Project Manager decision of
-// 2026-12-07): a new kind of version 1 in the series of the tool calls,
-// flushed to disk before the action runs.
+// 2026-12-07): a new kind of version 1, flushed to disk before the action
+// runs, in a file series of its own (Project Manager decision of
+// 2026-12-14).
 
 const PATH_ACTION: ToolActionRecord = Object.freeze({
   kind: "tool_action_started",
@@ -2630,8 +2666,8 @@ const COMMAND_ACTION_LINE =
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":null,"at":"${AT}"}`;
 
-test("an action about to happen is one line of version 1, with its fields in a fixed order, in the series of the tool calls", () => {
-  const { recorder, readTools, files } = setup();
+test("an action about to happen is one line of version 1, with its fields in a fixed order, in a file series of its own", () => {
+  const { recorder, readActions, files } = setup();
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
   const unnamed = Object.freeze({
@@ -2639,7 +2675,7 @@ test("an action about to happen is one line of version 1, with its fields in a f
     subject: null,
   }) as ToolActionRecord;
   expect(recorder.record(unnamed)).toBeUndefined();
-  expect(readTools(1)).toBe(
+  expect(readActions(1)).toBe(
     `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
       '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
       '"capability":"repo.write","subjectKind":"path","subject":null,' +
@@ -2647,8 +2683,14 @@ test("an action about to happen is one line of version 1, with its fields in a f
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}\n`,
   );
-  // No file of the denials and shell starts is started.
-  expect(files()).toEqual(["enforcement-tool-calls-00000001.jsonl"]);
+  // No file of the denials and shell starts or of the tool calls is started.
+  expect(files()).toEqual(["enforcement-actions-00000001.jsonl"]);
+  expect(enforcementActionFileName(1)).toBe(
+    "enforcement-actions-00000001.jsonl",
+  );
+  expect(enforcementActionFileName(ENFORCEMENT_RECORD_MAX_SEQUENCE)).toBe(
+    "enforcement-actions-99999999.jsonl",
+  );
   // The fields are written in their fixed order, whatever the order given.
   const reordered = Object.fromEntries(
     Object.entries(COMMAND_ACTION).reverse(),
@@ -2766,9 +2808,9 @@ test("an action with the longest command text, in the longest form that JSON wri
   expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(
     ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
   );
-  const { recorder, readTools } = setup();
+  const { recorder, readActions } = setup();
   expect(recorder.record(entry)).toBeUndefined();
-  expect(readTools(1)).toBe(`${line}\n`);
+  expect(readActions(1)).toBe(`${line}\n`);
   expect((JSON.parse(line) as { subject: string }).subject).toBe(longest);
 
   // A command's line separators are escaped, so no reader splits the line.
@@ -2785,7 +2827,7 @@ test("an action with the longest command text, in the longest form that JSON wri
 });
 
 test("a command's text that was cut says so in its line, and a cut and a whole command of the same text are two lines", () => {
-  const { recorder, readTools } = setup();
+  const { recorder, readActions } = setup();
   const short = "a".repeat(MAX_RECORDED_COMMAND_BYTES);
   const whole = { ...COMMAND_ACTION, subject: short } as ToolActionRecord;
   const cut = {
@@ -2795,7 +2837,7 @@ test("a command's text that was cut says so in its line, and a cut and a whole c
   } as ToolActionRecord;
   expect(recorder.record(whole)).toBeUndefined();
   expect(recorder.record(cut)).toBeUndefined();
-  const lines = readTools(1).trimEnd().split("\n");
+  const lines = readActions(1).trimEnd().split("\n");
   expect(lines).toHaveLength(2);
   expect(lines[0]).not.toBe(lines[1]);
   expect(lines[0]).toContain('"subjectTruncated":false');
@@ -2822,45 +2864,61 @@ test("a command's text that was cut says so in its line, and a cut and a whole c
   }
 });
 
-test("an action about to happen is flushed to disk before the record returns, with the lines before it and the other series, unlike a tool call", () => {
+test("an action about to happen is flushed to disk before the record returns, with the lines before it and the other two series, unlike a tool call", () => {
   const descriptors = new Map<number, string>();
+  // Each call of the file system in order, with the file it acts on.
+  const steps: string[] = [];
   const spy = spyFileSystem({
     openSync: (file, flags, mode) => {
       const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
       descriptors.set(fd, path.basename(file));
       return fd;
     },
+    writeSync: (fd, buffer, offset, length) => {
+      steps.push(`write ${descriptors.get(fd) ?? ""}`);
+      return nodeRecorderFileSystem.writeSync(fd, buffer, offset, length);
+    },
+    fsyncSync: (fd) => {
+      steps.push(`flush ${descriptors.get(fd) ?? ""}`);
+      nodeRecorderFileSystem.fsyncSync(fd);
+    },
   });
-  const { recorder, read, readTools } = setup({
+  const { recorder, read, readTools, readActions } = setup({
     fileSystem: spy.fileSystem,
     platform: "win32",
   });
+  const actions = "enforcement-actions-00000001.jsonl";
+  const tools = "enforcement-tool-calls-00000001.jsonl";
+  const denials = "enforcement-00000001.jsonl";
   recorder.record(DENIAL);
   recorder.record(TOOL_CALL);
   expect(spy.named("fsyncSync")).toHaveLength(0);
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
-  // Its own file first, then the file of the denials and shell starts.
-  expect(
-    spy.named("fsyncSync").map((call) => descriptors.get(Number(call.args[0]))),
-  ).toEqual([
-    "enforcement-tool-calls-00000001.jsonl",
-    "enforcement-00000001.jsonl",
+  // Its own file is written and flushed first, then the file of the
+  // denials and shell starts, and then the file of the tool calls, all
+  // before the record returns.
+  expect(steps).toEqual([
+    `write ${denials}`,
+    `write ${tools}`,
+    `write ${actions}`,
+    `flush ${actions}`,
+    `flush ${denials}`,
+    `flush ${tools}`,
   ]);
   expect(read(1)).toBe(`${DENIAL_LINE}\n`);
-  expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n`);
-  // A shell start flushes the other way round: its own file first, then the
-  // file of the tool calls, which has a line pending again.
+  expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n`);
+  expect(readActions(1)).toBe(`${PATH_ACTION_LINE}\n`);
+  // A shell start flushes its own file first, then the file of the tool
+  // calls, which has a line pending again; the actions' file has nothing
+  // pending, and is left alone.
   expect(recorder.record(TOOL_CALL)).toBeUndefined();
   expect(recorder.record(START)).toBeUndefined();
   expect(
     spy
       .named("fsyncSync")
-      .slice(2)
+      .slice(3)
       .map((call) => descriptors.get(Number(call.args[0]))),
-  ).toEqual([
-    "enforcement-00000001.jsonl",
-    "enforcement-tool-calls-00000001.jsonl",
-  ]);
+  ).toEqual([denials, tools]);
 });
 
 test("a durable record flushes the other series only when a line is pending in it: nothing was written to it since its last flush", () => {
@@ -2878,35 +2936,43 @@ test("a durable record flushes the other series only when a line is pending in i
   });
   const flushed = () =>
     spy.named("fsyncSync").map((call) => descriptors.get(Number(call.args[0])));
+  const actions = "enforcement-actions-00000001.jsonl";
   const tools = "enforcement-tool-calls-00000001.jsonl";
   const denials = "enforcement-00000001.jsonl";
-  // A denial is pending, so the first action flushes both files.
+  // A denial is pending, so the first action flushes its own file and the
+  // denials' file; the tool calls have no open file.
   recorder.record(DENIAL);
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
-  expect(flushed()).toEqual([tools, denials]);
-  // Nothing was written to the denials' file since, so the next two actions
+  expect(flushed()).toEqual([actions, denials]);
+  // Nothing was written to another series since, so the next two actions
   // flush their own file only.
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
-  expect(flushed()).toEqual([tools, denials, tools, tools]);
-  // A denial again, and the action after it flushes both.
+  expect(flushed()).toEqual([actions, denials, actions, actions]);
+  // A denial and a tool call, and the action after them flushes all three.
   recorder.record(DENIAL);
+  recorder.record(TOOL_CALL);
   expect(recorder.record(PATH_ACTION)).toBeUndefined();
-  expect(flushed()).toEqual([tools, denials, tools, tools, tools, denials]);
-  // A shell start the same way round: the action above left the tool calls'
-  // file flushed, so the start flushes its own file only.
+  expect(flushed().slice(4)).toEqual([actions, denials, tools]);
+  // A tool call alone, and the next action flushes it and not the denials.
+  recorder.record(TOOL_CALL);
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(flushed().slice(7)).toEqual([actions, tools]);
+  // A shell start the same way round: the action above left the other
+  // files flushed, so the start flushes its own file only.
   expect(recorder.record(START)).toBeUndefined();
-  expect(flushed().slice(6)).toEqual([denials]);
-  // Once a tool call is pending again, the next start flushes both.
+  expect(flushed().slice(9)).toEqual([denials]);
+  // Once a tool call is pending again, the next start flushes it too, and
+  // never the actions' file, which an action always leaves flushed.
   recorder.record(TOOL_CALL);
   expect(recorder.record(START)).toBeUndefined();
-  expect(flushed().slice(7)).toEqual([denials, tools]);
+  expect(flushed().slice(10)).toEqual([denials, tools]);
 });
 
-test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of the other series' flush does not fail it", () => {
+test("an action whose own file cannot be flushed fails with sync_failed, so the action does not run; a failure of another series' flush does not fail it", () => {
   const descriptors = new Map<number, string>();
-  const state = { failTools: false, failRecords: false };
-  let recordFlushes = 0;
+  const state = { failActions: false, failOthers: false };
+  let otherFlushes = 0;
   const spy = spyFileSystem({
     openSync: (file, flags, mode) => {
       const fd = nodeRecorderFileSystem.openSync(file, flags, mode);
@@ -2914,35 +2980,40 @@ test("an action whose own file cannot be flushed fails with sync_failed, so the 
       return fd;
     },
     fsyncSync: (fd) => {
-      const tools = descriptors.get(fd)?.startsWith("enforcement-tool-calls-");
-      if (tools === true && state.failTools) {
+      const actions = descriptors.get(fd)?.startsWith("enforcement-actions-");
+      if (actions === true && state.failActions) {
         throw errno("EIO");
       }
-      if (tools === false) {
-        recordFlushes += 1;
-        if (state.failRecords) {
+      if (actions === false) {
+        otherFlushes += 1;
+        if (state.failOthers) {
           throw errno("EIO");
         }
       }
       nodeRecorderFileSystem.fsyncSync(fd);
     },
   });
-  const { recorder, readTools } = setup({
+  const { recorder, read, readTools, readActions } = setup({
     fileSystem: spy.fileSystem,
     platform: "win32",
   });
   recorder.record(DENIAL);
-  state.failTools = true;
+  recorder.record(TOOL_CALL);
+  state.failActions = true;
   expect(failureOf(() => recorder.record(PATH_ACTION))).toBe("sync_failed");
-  // The other series is never reached, and the file is dropped.
-  expect(recordFlushes).toBe(0);
-  state.failTools = false;
-  state.failRecords = true;
+  // The other series are never reached, and the file is dropped.
+  expect(otherFlushes).toBe(0);
+  state.failActions = false;
+  state.failOthers = true;
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
-  expect(recordFlushes).toBe(1);
+  // Both other series had a line pending; both flushes failed, and neither
+  // failed the action.
+  expect(otherFlushes).toBe(2);
   // The line whose flush failed is in the file, which was dropped and
   // opened again, and the action that followed is appended after it.
-  expect(readTools(1)).toBe(`${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`);
+  expect(readActions(1)).toBe(`${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`);
+  expect(read(1)).toBe(`${DENIAL_LINE}\n`);
+  expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n`);
 });
 
 test("a record folder deleted between the check and the flush of an action fails the record, so the action does not run", () => {
@@ -2964,7 +3035,7 @@ test("a record folder deleted between the check and the flush of an action fails
   );
 });
 
-test("an action about to happen always tries to write, as a shell start does, while a tool call of the same series waits", () => {
+test("an action about to happen always tries to write, as a shell start does: its series never waits, while a tool call waits", () => {
   let time = 1000;
   let broken = true;
   const spy = spyFileSystem({
@@ -2975,7 +3046,7 @@ test("an action about to happen always tries to write, as a shell start does, wh
       return nodeRecorderFileSystem.mkdirSync(folder, options);
     },
   });
-  const { recorder, readTools } = setup({
+  const { recorder, readActions } = setup({
     fileSystem: spy.fileSystem,
     now: () => time,
   });
@@ -2997,15 +3068,25 @@ test("an action about to happen always tries to write, as a shell start does, wh
     "folder_unavailable",
   );
   expect(attempts()).toBe(3);
+  // After two failures of its own series in a row, an action still tries,
+  // at the same time.
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe(
+    "folder_unavailable",
+  );
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe(
+    "folder_unavailable",
+  );
+  expect(attempts()).toBe(5);
   broken = false;
   expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
-  expect(readTools(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
+  expect(readActions(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
 });
 
 test("a record refused as invalid counts for the series that its kind names, and never marks a healthy series as failing", () => {
   const { recorder, logs } = setup();
   // An action whose path subject the lexical rules refuse: refused, and it
-  // is the tool calls' series that is failing, not the denials'.
+  // is the actions' series that is failing, not the denials' or the tool
+  // calls'.
   expect(
     failureOf(() =>
       recorder.record({
@@ -3015,12 +3096,30 @@ test("a record refused as invalid counts for the series that its kind names, and
     ),
   ).toBe("record_invalid");
   expect(logs).toEqual([recordFailureMessage("record_invalid")]);
-  // A denial writes without a log: its series never failed.
+  // A denial and a tool call write without a log: their series never
+  // failed.
   expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
   expect(logs).toEqual([recordFailureMessage("record_invalid")]);
-  // The tool calls' series logs its recovery when it writes again.
+  // The actions' series logs its recovery when it writes again.
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(logs).toEqual([
+    recordFailureMessage("record_invalid"),
+    RECORDS_WRITTEN_AGAIN_MESSAGE,
+  ]);
+  // And a tool call refused as invalid marks the tool calls' series only.
+  expect(
+    failureOf(() =>
+      recorder.record({ ...TOOL_CALL, path: "/etc" } as ToolCallRecord),
+    ),
+  ).toBe("record_invalid");
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs).toHaveLength(3);
   expect(recorder.record(TOOL_CALL)).toBeUndefined();
   expect(logs).toEqual([
+    recordFailureMessage("record_invalid"),
+    RECORDS_WRITTEN_AGAIN_MESSAGE,
     recordFailureMessage("record_invalid"),
     RECORDS_WRITTEN_AGAIN_MESSAGE,
   ]);
@@ -3035,12 +3134,14 @@ test("a record refused as invalid counts for the series that its kind names, and
   expect(failureOf(() => recorder.record(unreadable as never))).toBe(
     "record_invalid",
   );
-  expect(logs).toHaveLength(3);
-  expect(logs[2]).toBe(recordFailureMessage("record_invalid"));
-  expect(recorder.record(DENIAL)).toBeUndefined();
-  expect(logs[3]).toBe(RECORDS_WRITTEN_AGAIN_MESSAGE);
+  expect(logs).toHaveLength(5);
+  expect(logs[4]).toBe(recordFailureMessage("record_invalid"));
   expect(recorder.record(TOOL_CALL)).toBeUndefined();
-  expect(logs).toHaveLength(4);
+  expect(recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(logs).toHaveLength(5);
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(logs[5]).toBe(RECORDS_WRITTEN_AGAIN_MESSAGE);
+  expect(logs).toHaveLength(6);
 });
 
 test("the lines of the earlier kinds stay as they are, and still read, once actions about to happen are recorded", () => {
@@ -3060,12 +3161,15 @@ test("the lines of the earlier kinds stay as they are, and still read, once acti
   second.recorder.record(COMMAND_ACTION);
   second.recorder.record(DENIAL);
   expect(second.read(1)).toBe(`${before}${DENIAL_LINE}\n`);
-  expect(second.readTools(1)).toBe(
-    `${beforeTools}${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
+  // The files of the tool calls are not touched by an action.
+  expect(second.readTools(1)).toBe(beforeTools);
+  expect(second.readActions(1)).toBe(
+    `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
   );
   const lines = [
     ...second.read(1).trimEnd().split("\n"),
     ...second.readTools(1).trimEnd().split("\n"),
+    ...second.readActions(1).trimEnd().split("\n"),
   ];
   expect(
     lines.map((line) => (JSON.parse(line) as { kind: string }).kind),
@@ -3085,25 +3189,32 @@ test("the lines of the earlier kinds stay as they are, and still read, once acti
   }
 });
 
-test("flooding the tool calls' series with actions never deletes or changes a file of the denials and shell starts", () => {
-  const { recorder, read, readTools, files } = setup({
+test("flooding the actions' series never deletes or changes a file of the denials and shell starts or of the tool calls", () => {
+  const { recorder, read, readTools, readActions, files } = setup({
     limits: SERIES_LIMITS,
   });
   recorder.record(DENIAL);
   recorder.record(START);
+  recorder.record(TOOL_CALL);
   const before = read(1);
+  const beforeTools = readTools(1);
+  // Each action fills a file of its own at these limits: 50 rotations.
   for (let index = 0; index < 50; index += 1) {
     expect(recorder.record(PATH_ACTION)).toBeUndefined();
   }
   expect(read(1)).toBe(before);
-  expect(files().filter((name) => name.startsWith("enforcement-0"))).toEqual([
+  expect(readTools(1)).toBe(beforeTools);
+  // Only the newest files of the actions' series are kept, as many as its
+  // own limit says, and not the limit of the other series.
+  expect(files()).toEqual([
     "enforcement-00000001.jsonl",
+    "enforcement-actions-00000048.jsonl",
+    "enforcement-actions-00000049.jsonl",
+    "enforcement-actions-00000050.jsonl",
+    "enforcement-tool-calls-00000001.jsonl",
   ]);
-  // Only the newest files of the tool calls' series are kept.
-  expect(
-    files().filter((name) => name.startsWith("enforcement-tool-calls-")),
-  ).toHaveLength(SERIES_LIMITS.maxFiles);
-  expect(readTools(50)).toBe(`${PATH_ACTION_LINE}\n`);
+  expect(SERIES_LIMITS.maxActionFiles).not.toBe(SERIES_LIMITS.maxFiles);
+  expect(readActions(50)).toBe(`${PATH_ACTION_LINE}\n`);
 });
 
 test("every kind of record is classified into exactly one series, so a kind added later is routed on purpose", () => {
@@ -3118,25 +3229,515 @@ test("every kind of record is classified into exactly one series, so a kind adde
     tool_action_started: PATH_ACTION,
     context_walk: WALK,
   };
-  const expected: Record<EnforcementRecord["kind"], "records" | "tool_calls"> =
-    {
-      denied: "records",
-      shell_start_allowed: "records",
-      tool_call_allowed: "tool_calls",
-      tool_action_started: "tool_calls",
-      context_walk: "tool_calls",
-    };
+  const expected: Record<
+    EnforcementRecord["kind"],
+    "records" | "tool_calls" | "actions"
+  > = {
+    denied: "records",
+    shell_start_allowed: "records",
+    tool_call_allowed: "tool_calls",
+    tool_action_started: "actions",
+    context_walk: "tool_calls",
+  };
+  const fileOf = {
+    records: enforcementRecordFileName,
+    tool_calls: enforcementToolCallFileName,
+    actions: enforcementActionFileName,
+  } as const;
   for (const kind of Object.keys(samples) as EnforcementRecord["kind"][]) {
-    const { recorder, read, readTools, files } = setup();
+    const { recorder, folder, files } = setup();
     expect(recorder.record(samples[kind]), kind).toBeUndefined();
     // One record, one file: the kind went to one series and to no other.
-    const series = expected[kind];
-    expect(files(), kind).toEqual([
-      series === "records"
-        ? enforcementRecordFileName(1)
-        : enforcementToolCallFileName(1),
-    ]);
-    const line = series === "records" ? read(1) : readTools(1);
+    const name = fileOf[expected[kind]](1);
+    expect(files(), kind).toEqual([name]);
+    const line = readFileSync(path.join(folder, name), "utf8");
     expect(JSON.parse(line.trimEnd()), kind).toHaveProperty("kind", kind);
+  }
+});
+
+// The actions' series of its own (Project Manager decision of 2026-12-14):
+// ordinary read traffic can no longer rotate the action records away.
+
+test("read calls, refused attempts, and walks that fill and rotate the tool calls' series leave the actions' series untouched", () => {
+  const { recorder, readTools, readActions, files } = setup({
+    limits: SERIES_LIMITS,
+  });
+  recorder.record(PATH_ACTION);
+  recorder.record(COMMAND_ACTION);
+  const actionFiles = () =>
+    files().filter((name) => name.startsWith("enforcement-actions-"));
+  const before = actionFiles().map((name) => [
+    name,
+    readActions(Number(/(\d{8})/u.exec(name)?.[1])),
+  ]);
+  expect(before).toEqual([
+    [enforcementActionFileName(1), `${PATH_ACTION_LINE}\n`],
+    [enforcementActionFileName(2), `${COMMAND_ACTION_LINE}\n`],
+  ]);
+  // The cheapest flood: a call refused because its subject could not be
+  // recorded, which leaves one `record_refused` line each; and ordinary
+  // reads and walks.
+  const refused = Object.freeze({
+    ...TOOL_CALL,
+    tool: "run_command",
+    capability: "terminal.execute",
+    path: null,
+    result: "record_refused",
+  }) as ToolCallRecord;
+  for (let index = 0; index < 40; index += 1) {
+    expect(recorder.record(refused)).toBeUndefined();
+    expect(recorder.record(TOOL_CALL)).toBeUndefined();
+    expect(recorder.record(WALK)).toBeUndefined();
+  }
+  // The tool calls' series rotated many times and kept its newest 2 files.
+  const toolFiles = files().filter((name) =>
+    name.startsWith("enforcement-tool-calls-"),
+  );
+  expect(toolFiles).toHaveLength(SERIES_LIMITS.maxFiles);
+  expect(Number(/(\d{8})/u.exec(toolFiles.at(-1) ?? "")?.[1])).toBeGreaterThan(
+    50,
+  );
+  expect(readTools(Number(/(\d{8})/u.exec(toolFiles.at(-1) ?? "")?.[1]))).toBe(
+    `${WALK_LINE}\n`,
+  );
+  // Every action record is still there, byte for byte.
+  expect(
+    actionFiles().map((name) => [
+      name,
+      readActions(Number(/(\d{8})/u.exec(name)?.[1])),
+    ]),
+  ).toEqual(before);
+});
+
+test("the actions' series rotates on its own size and keeps its own number of files, which the other series' limits never change", () => {
+  const limits: EnforcementRecordLimits = Object.freeze({
+    // The denials and the tool calls never rotate here, and keep one file.
+    maxFileBytes: 1024 * 1024,
+    maxFiles: 1,
+    // Exactly two lines of `PATH_ACTION` fill a file of the actions.
+    maxActionFileBytes: (PATH_ACTION_LINE.length + 1) * 2,
+    maxActionFiles: 3,
+    maxRecordBytes: ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
+  });
+  const spy = spyFileSystem();
+  const first = setup({ limits, fileSystem: spy.fileSystem });
+  // Five tool calls are longer than an actions' file, and stay in one file.
+  for (let index = 0; index < 5; index += 1) {
+    first.recorder.record(TOOL_CALL);
+  }
+  const closed = new Map<number, string>();
+  for (let index = 0; index < 9; index += 1) {
+    expect(first.recorder.record(PATH_ACTION)).toBeUndefined();
+    if (index % 2 === 1) {
+      closed.set((index + 1) / 2, first.readActions((index + 1) / 2));
+    }
+  }
+  // Files 1 to 5, two actions each and one in the last; only the newest 3
+  // are kept, although the other series keep 1.
+  expect(first.files()).toEqual([
+    enforcementActionFileName(3),
+    enforcementActionFileName(4),
+    enforcementActionFileName(5),
+    enforcementToolCallFileName(1),
+  ]);
+  for (const sequence of [3, 4]) {
+    expect(first.readActions(sequence)).toBe(
+      `${PATH_ACTION_LINE}\n${PATH_ACTION_LINE}\n`,
+    );
+    expect(first.readActions(sequence)).toBe(closed.get(sequence));
+    expect(statSync(first.actionFile(sequence)).size).toBe(
+      limits.maxActionFileBytes,
+    );
+  }
+  expect(first.readActions(5)).toBe(`${PATH_ACTION_LINE}\n`);
+  expect(first.readTools(1)).toBe(`${TOOL_CALL_LINE}\n`.repeat(5));
+  // The full file is flushed before it is closed at each rotation.
+  const closes = spy.named("closeSync").map((call) => call.args[0]);
+  const flushes = spy.named("fsyncSync").map((call) => call.args[0]);
+  for (const fd of closes) {
+    expect(flushes).toContain(fd);
+  }
+  first.recorder.close();
+
+  // A later recorder appends to the newest file that is not full, and moves
+  // past a file of exactly the actions' bound.
+  const second = setup({ root: first.root, limits });
+  second.recorder.record(COMMAND_ACTION);
+  expect(second.readActions(5)).toBe(
+    `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
+  );
+  second.recorder.record(PATH_ACTION);
+  expect(second.files()).toEqual([
+    enforcementActionFileName(4),
+    enforcementActionFileName(5),
+    enforcementActionFileName(6),
+    enforcementToolCallFileName(1),
+  ]);
+  expect(second.readActions(6)).toBe(`${PATH_ACTION_LINE}\n`);
+});
+
+test("after a restart, a newest file of the actions above the other series' file bound but below the actions' own is appended to, and a file of the tool calls of that size is moved past", () => {
+  const limits: EnforcementRecordLimits = Object.freeze({
+    // Two tool calls fill a file of the other series; a file of the actions
+    // holds eight actions, so it may grow past that bound.
+    maxFileBytes: (TOOL_CALL_LINE.length + 1) * 2,
+    maxFiles: 5,
+    maxActionFileBytes: (PATH_ACTION_LINE.length + 1) * 8,
+    maxActionFiles: 3,
+    maxRecordBytes: ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
+  });
+  const first = setup({ limits });
+  for (let index = 0; index < 4; index += 1) {
+    expect(first.recorder.record(PATH_ACTION)).toBeUndefined();
+  }
+  // Four actions in one file, larger than a file of the other series holds.
+  expect(first.files()).toEqual([enforcementActionFileName(1)]);
+  expect(statSync(first.actionFile(1)).size).toBeGreaterThan(
+    limits.maxFileBytes,
+  );
+  expect(statSync(first.actionFile(1)).size).toBeLessThan(
+    limits.maxActionFileBytes,
+  );
+  first.recorder.close();
+  // A file of the tool calls of three lines, larger than its series' bound,
+  // as an earlier run with a larger bound left it.
+  const tools = `${TOOL_CALL_LINE}\n`.repeat(3);
+  writeFileSync(first.toolFile(1), tools);
+  expect(statSync(first.toolFile(1)).size).toBeGreaterThan(limits.maxFileBytes);
+
+  // The next recorder appends an action to the partly filled file of the
+  // actions, measured against the actions' own bound, and starts no file.
+  const second = setup({ root: first.root, limits });
+  expect(second.recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(second.files()).toEqual([
+    enforcementActionFileName(1),
+    enforcementToolCallFileName(1),
+  ]);
+  expect(second.readActions(1)).toBe(
+    `${PATH_ACTION_LINE}\n`.repeat(4) + `${COMMAND_ACTION_LINE}\n`,
+  );
+  // A tool call moves past its series' file of the same kind of size, which
+  // stays as it is.
+  expect(second.recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(second.files()).toEqual([
+    enforcementActionFileName(1),
+    enforcementToolCallFileName(1),
+    enforcementToolCallFileName(2),
+  ]);
+  expect(second.readTools(1)).toBe(tools);
+  expect(second.readTools(2)).toBe(`${TOOL_CALL_LINE}\n`);
+});
+
+test("the actions' series fails on its own: an action whose file cannot be opened fails closed, the other series go on, and failing tool calls never fail an action", () => {
+  let time = 1000;
+  const failing = { actions: true, tools: false };
+  const spy = spyFileSystem({
+    openSync: (file, flags, mode) => {
+      const name = path.basename(file);
+      if (
+        (failing.actions && name.startsWith("enforcement-actions-")) ||
+        (failing.tools && name.startsWith("enforcement-tool-calls-"))
+      ) {
+        throw errno("EMFILE");
+      }
+      return nodeRecorderFileSystem.openSync(file, flags, mode);
+    },
+  });
+  const { recorder, read, readTools, readActions, logs } = setup({
+    fileSystem: spy.fileSystem,
+    now: () => time,
+    platform: "win32",
+  });
+  const actionOpens = () =>
+    spy
+      .named("openSync")
+      .filter((call) =>
+        path.basename(String(call.args[0])).startsWith("enforcement-actions-"),
+      ).length;
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe("open_failed");
+  expect(failureOf(() => recorder.record(PATH_ACTION))).toBe("open_failed");
+  expect(logs).toEqual([recordFailureMessage("open_failed")]);
+  // The denials, the shell starts, and the tool calls go on, and log
+  // nothing.
+  expect(recorder.record(DENIAL)).toBeUndefined();
+  expect(recorder.record(START)).toBeUndefined();
+  expect(recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(logs).toEqual([recordFailureMessage("open_failed")]);
+  // A third action within the wait still tries to write, and fails closed.
+  expect(failureOf(() => recorder.record(COMMAND_ACTION))).toBe("open_failed");
+  expect(actionOpens()).toBe(3);
+  // The actions write again, and log it once.
+  failing.actions = false;
+  expect(recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(logs).toEqual([
+    recordFailureMessage("open_failed"),
+    RECORDS_WRITTEN_AGAIN_MESSAGE,
+  ]);
+  expect(readActions(1)).toBe(`${COMMAND_ACTION_LINE}\n`);
+  expect(read(1)).toBe(`${DENIAL_LINE}\n${START_LINE}\n`);
+  expect(readTools(1)).toBe(`${TOOL_CALL_LINE}\n`);
+
+  // And the other way: the tool calls fail and wait, and an action still
+  // writes at once, without a log of its own.
+  recorder.close();
+  failing.tools = true;
+  const other = setup({
+    fileSystem: spy.fileSystem,
+    now: () => time,
+    platform: "win32",
+  });
+  expect(failureOf(() => other.recorder.record(TOOL_CALL))).toBe("open_failed");
+  expect(failureOf(() => other.recorder.record(TOOL_CALL))).toBe("open_failed");
+  time += 1;
+  expect(failureOf(() => other.recorder.record(TOOL_CALL))).toBe("open_failed");
+  expect(other.recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(other.readActions(1)).toBe(`${PATH_ACTION_LINE}\n`);
+  expect(other.logs).toEqual([recordFailureMessage("open_failed")]);
+});
+
+test("a recorder that starts with files of all three series appends each kind to the newest file of its own series, and deletes old files of that series only", () => {
+  const limits: EnforcementRecordLimits = Object.freeze({
+    maxFileBytes: 1024 * 1024,
+    maxFiles: 2,
+    maxActionFileBytes: 1024 * 1024,
+    maxActionFiles: 3,
+    maxRecordBytes: ENFORCEMENT_RECORD_LIMITS.maxRecordBytes,
+  });
+  const root = dataFolder();
+  const folder = path.join(root, ENFORCEMENT_RECORD_FOLDER);
+  mkdirSync(folder, { recursive: true });
+  // Files as earlier runs left them: each series beyond its bound, and names
+  // of no series.
+  const existing = new Map<string, string>();
+  for (const sequence of [1, 2, 3]) {
+    existing.set(enforcementRecordFileName(sequence), `${DENIAL_LINE}\n`);
+  }
+  for (const sequence of [4, 5, 6]) {
+    existing.set(enforcementToolCallFileName(sequence), `${TOOL_CALL_LINE}\n`);
+  }
+  for (const sequence of [2, 3, 4, 5, 6]) {
+    existing.set(enforcementActionFileName(sequence), `${PATH_ACTION_LINE}\n`);
+  }
+  existing.set("enforcement-actions-7.jsonl", "other\n");
+  existing.set("enforcement-actions-000000008.jsonl", "other\n");
+  existing.set("notes.txt", "other\n");
+  for (const [name, content] of existing) {
+    writeFileSync(path.join(folder, name), content);
+  }
+  const unchanged = (names: readonly string[]) => {
+    for (const name of names) {
+      expect(readFileSync(path.join(folder, name), "utf8"), name).toBe(
+        existing.get(name),
+      );
+    }
+  };
+  const others = [
+    "enforcement-actions-7.jsonl",
+    "enforcement-actions-000000008.jsonl",
+    "notes.txt",
+  ];
+  const run = setup({ root, limits });
+
+  // An action opens its own series only, appends to its newest file, and
+  // keeps that series' newest 3 files.
+  expect(run.recorder.record(COMMAND_ACTION)).toBeUndefined();
+  expect(run.readActions(6)).toBe(
+    `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
+  );
+  expect(run.files()).toEqual(
+    [
+      enforcementRecordFileName(1),
+      enforcementRecordFileName(2),
+      enforcementRecordFileName(3),
+      enforcementActionFileName(4),
+      enforcementActionFileName(5),
+      enforcementActionFileName(6),
+      enforcementToolCallFileName(4),
+      enforcementToolCallFileName(5),
+      enforcementToolCallFileName(6),
+      ...others,
+    ].sort(),
+  );
+  unchanged([
+    enforcementRecordFileName(1),
+    enforcementRecordFileName(2),
+    enforcementRecordFileName(3),
+    enforcementToolCallFileName(4),
+    enforcementToolCallFileName(5),
+    enforcementToolCallFileName(6),
+    enforcementActionFileName(4),
+    enforcementActionFileName(5),
+    ...others,
+  ]);
+
+  // A tool call, and then a denial, do the same in their own series.
+  expect(run.recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(run.readTools(6)).toBe(`${TOOL_CALL_LINE}\n${TOOL_CALL_LINE}\n`);
+  expect(run.recorder.record(DENIAL)).toBeUndefined();
+  expect(run.read(3)).toBe(`${DENIAL_LINE}\n${DENIAL_LINE}\n`);
+  expect(run.files()).toEqual(
+    [
+      enforcementRecordFileName(2),
+      enforcementRecordFileName(3),
+      enforcementActionFileName(4),
+      enforcementActionFileName(5),
+      enforcementActionFileName(6),
+      enforcementToolCallFileName(5),
+      enforcementToolCallFileName(6),
+      ...others,
+    ].sort(),
+  );
+  unchanged([
+    enforcementRecordFileName(2),
+    enforcementToolCallFileName(5),
+    enforcementActionFileName(4),
+    enforcementActionFileName(5),
+    ...others,
+  ]);
+  expect(run.readActions(6)).toBe(
+    `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n`,
+  );
+});
+
+test("files of the layout before the actions had a series of their own stay as they are: their action lines are never moved, and go with the tool calls' files", () => {
+  // A file of the tool calls as a build before this series wrote it, with
+  // action lines between the calls.
+  const root = dataFolder();
+  const folder = path.join(root, ENFORCEMENT_RECORD_FOLDER);
+  mkdirSync(folder, { recursive: true });
+  const old =
+    `${TOOL_CALL_LINE}\n${PATH_ACTION_LINE}\n` +
+    `${COMMAND_ACTION_LINE}\n${TOOL_CALL_LINE}\n`;
+  writeFileSync(path.join(folder, enforcementToolCallFileName(1)), old);
+
+  const first = setup({ root });
+  // A new action starts the actions' series at 1; the old file is not
+  // touched by it.
+  expect(first.recorder.record(PATH_ACTION)).toBeUndefined();
+  expect(first.files()).toEqual([
+    enforcementActionFileName(1),
+    enforcementToolCallFileName(1),
+  ]);
+  expect(first.readTools(1)).toBe(old);
+  expect(first.readActions(1)).toBe(`${PATH_ACTION_LINE}\n`);
+  // A tool call is appended after the old lines, which stay byte for byte,
+  // and each still reads as the line it was.
+  expect(first.recorder.record(TOOL_CALL)).toBeUndefined();
+  expect(first.readTools(1)).toBe(`${old}${TOOL_CALL_LINE}\n`);
+  for (const line of first.readTools(1).trimEnd().split("\n")) {
+    const { version, ...entry } = JSON.parse(line) as Record<string, unknown>;
+    expect(version).toBe(ENFORCEMENT_RECORD_FORMAT_VERSION);
+    expect(enforcementRecordLine(entry)?.line).toBe(line);
+  }
+  first.recorder.close();
+
+  // The old action lines are deleted with their file when the tool calls'
+  // series rotates past it, as every line of that series is; the actions'
+  // series is not touched by it.
+  const second = setup({ root, limits: SERIES_LIMITS });
+  for (let index = 0; index < 3; index += 1) {
+    expect(second.recorder.record(TOOL_CALL)).toBeUndefined();
+  }
+  expect(second.files()).toEqual([
+    enforcementActionFileName(1),
+    enforcementToolCallFileName(3),
+    enforcementToolCallFileName(4),
+  ]);
+  expect(second.readActions(1)).toBe(`${PATH_ACTION_LINE}\n`);
+});
+
+test("on macOS and Linux a file of each of the three series is created for its owner only, restricted again when reopened, and its folder entry flushed", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    const spy = spyFileSystem({
+      // Windows cannot open a folder; this test runs everywhere.
+      openSync: (file, flags, mode) =>
+        flags === "r" ? -1 : nodeRecorderFileSystem.openSync(file, flags, mode),
+      fsyncSync: (fd) =>
+        fd === -1 ? undefined : nodeRecorderFileSystem.fsyncSync(fd),
+      closeSync: (fd) =>
+        fd === -1 ? undefined : nodeRecorderFileSystem.closeSync(fd),
+      fchmodSync: () => undefined,
+    });
+    const { recorder, root, folder } = setup({
+      fileSystem: spy.fileSystem,
+      platform,
+    });
+    recorder.record(START);
+    recorder.record(TOOL_CALL);
+    recorder.record(PATH_ACTION);
+    const created = spy
+      .named("openSync")
+      .filter((call) => String(call.args[0]).endsWith(".jsonl"));
+    expect(created.map((call) => path.basename(String(call.args[0])))).toEqual([
+      enforcementRecordFileName(1),
+      enforcementToolCallFileName(1),
+      enforcementActionFileName(1),
+    ]);
+    for (const call of created) {
+      expect(call.args[1]).toBe(enforcementRecordFileFlags(platform, true));
+      expect(call.args[2]).toBe(0o600);
+    }
+    expect(spy.named("fchmodSync").map((call) => call.args[1])).toEqual([
+      0o600, 0o600, 0o600,
+    ]);
+    expect(spy.named("chmodSync").map((call) => call.args)).toEqual([
+      [folder, 0o700],
+      [folder, 0o700],
+      [folder, 0o700],
+    ]);
+    // The folder is opened and flushed once for each new file.
+    expect(
+      spy.named("openSync").filter((call) => call.args[1] === "r"),
+    ).toHaveLength(3);
+    recorder.close();
+
+    const again = spyFileSystem({
+      fchmodSync: () => undefined,
+      chmodSync: () => undefined,
+    });
+    const second = setup({ fileSystem: again.fileSystem, platform, root });
+    second.recorder.record(DENIAL);
+    second.recorder.record(TOOL_CALL);
+    second.recorder.record(COMMAND_ACTION);
+    expect(again.named("fchmodSync").map((call) => call.args[1])).toEqual([
+      0o600, 0o600, 0o600,
+    ]);
+    expect(
+      again
+        .named("openSync")
+        .filter((call) => String(call.args[0]).endsWith(".jsonl"))
+        .map((call) => call.args[1]),
+    ).toEqual([
+      enforcementRecordFileFlags(platform, false),
+      enforcementRecordFileFlags(platform, false),
+      enforcementRecordFileFlags(platform, false),
+    ]);
+  }
+});
+
+test("a kind named after a property of Object.prototype is refused and counts for the denials and shell starts", () => {
+  for (const kind of [
+    "constructor",
+    "toString",
+    "__proto__",
+    "hasOwnProperty",
+  ]) {
+    const { recorder, logs } = setup();
+    const entry = JSON.parse(`{"kind":${JSON.stringify(kind)}}`) as unknown;
+    expect(
+      failureOf(() => recorder.record(entry as never)),
+      kind,
+    ).toBe("record_invalid");
+    expect(logs, kind).toEqual([recordFailureMessage("record_invalid")]);
+    // The tool calls and the actions never failed; the denials log their
+    // recovery.
+    expect(recorder.record(TOOL_CALL)).toBeUndefined();
+    expect(recorder.record(PATH_ACTION)).toBeUndefined();
+    expect(logs, kind).toHaveLength(1);
+    expect(recorder.record(DENIAL)).toBeUndefined();
+    expect(logs, kind).toEqual([
+      recordFailureMessage("record_invalid"),
+      RECORDS_WRITTEN_AGAIN_MESSAGE,
+    ]);
   }
 });
