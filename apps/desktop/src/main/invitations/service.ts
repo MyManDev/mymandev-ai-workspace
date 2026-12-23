@@ -53,10 +53,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 
@@ -126,7 +130,7 @@ export type InvitationConnection = Pick<
 >;
 
 export interface InvitationServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: InvitationConnection;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -404,8 +408,9 @@ export function createInvitationService(
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listInvitations", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listInvitations", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -422,10 +427,13 @@ export function createInvitationService(
       return;
     }
     inFlight = false;
-    if (again && (result.ok || result.reason !== "rate_limited")) {
-      // A trigger came after this load was sent: only a newer answer
-      // counts. After `rate_limited`, the retry at the end of the wait
-      // reads it instead.
+    if (
+      isHeldBack(result) ||
+      (again && (result.ok || result.reason !== "rate_limited"))
+    ) {
+      // This load was never sent, and reads go on now; or a trigger came
+      // after it was sent: only a newer answer counts. After
+      // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;
     }

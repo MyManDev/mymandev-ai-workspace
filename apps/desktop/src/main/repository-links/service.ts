@@ -75,6 +75,7 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
 import {
   comparableFolder,
   type MountedFolder,
@@ -228,7 +229,11 @@ export const LINK_CANCEL_PAUSE_MS = 3_000;
 /** The part of the account service that this service uses. */
 export type ProjectRepositoryAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData" | "sendWorkspaceAction"
+  | "status"
+  | "onStatusChange"
+  | "readWorkspaceData"
+  | "onReadsResumed"
+  | "sendWorkspaceAction"
 >;
 
 /** The part of the connection client that this service uses; it cannot send. */
@@ -1149,8 +1154,11 @@ export function createProjectRepositoryService(
       projectId,
       generation: begun.generation,
     };
-    void account
-      .readWorkspaceData("listRepositories", { projectId: request.projectId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listRepositories", {
+        projectId: request.projectId,
+      }),
+    )
       .catch(() => ({ ok: false, reason: "unavailable" }) as const)
       .then((answer) => run(() => reloadAnswered(request, answer)));
   }
@@ -1183,6 +1191,13 @@ export function createProjectRepositoryService(
       readonly repositories: readonly ProjectRepository[];
     }>,
   ): void {
+    if (isHeldBack(answer)) {
+      // Never sent: no failure. The events keep waiting, and reads go on now.
+      if (gate.reloadFailed(request.generation)) {
+        reload();
+      }
+      return;
+    }
     if (!answer.ok) {
       reloadFailed(request.generation, answer.reason);
       return;

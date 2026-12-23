@@ -71,10 +71,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 
@@ -208,7 +212,7 @@ export type JoinRequestConnection = Pick<
 >;
 
 export interface JoinRequestServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: JoinRequestConnection;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -769,8 +773,9 @@ export function createJoinRequestService(
     // Every event so far is part of what this load reads.
     replay = [];
     const sent = epoch;
-    void account
-      .readWorkspaceData("listJoinRequests", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listJoinRequests", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -789,10 +794,13 @@ export function createJoinRequestService(
     inFlight = false;
     const events = replay;
     replay = [];
-    if (again && (result.ok || result.reason !== "rate_limited")) {
-      // A trigger came after this load was sent: only a newer answer
-      // counts. After `rate_limited`, the retry at the end of the wait
-      // reads it instead.
+    if (
+      isHeldBack(result) ||
+      (again && (result.ok || result.reason !== "rate_limited"))
+    ) {
+      // This load was never sent, and reads go on now; or a trigger came
+      // after it was sent: only a newer answer counts. After
+      // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;
     }
