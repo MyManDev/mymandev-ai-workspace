@@ -78,7 +78,8 @@ export const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
- * `429`, a `5xx`, or a lost connection (its default; default until the
+ * `429`, a `5xx`, or a lost connection, also one that is lost while a good
+ * answer arrives (`withWholeAnswer`) (its default; default until the
  * Project Manager decides, #450).
  */
 export const CODEX_MAX_RETRIES = 2;

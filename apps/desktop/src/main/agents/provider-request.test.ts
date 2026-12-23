@@ -130,9 +130,9 @@ test("withWholeAnswer rejects with the reason of an abort while the body is on i
   }
 });
 
-test("withWholeAnswer leaves a body that fails without an abort to its reader, which gets the same failure, and returns a refusal without that body", async () => {
-  const lost = new TypeError("terminated");
-  const failing = (status: number) =>
+test("withWholeAnswer rejects with the failure of a good answer's body, as a fetch whose connection is lost, unless the answer forbids another attempt, and returns a refusal without that body", async () => {
+  const lost = new Error("net::ERR_CONNECTION_RESET");
+  const failing = (status: number, headers: Record<string, string> = {}) =>
     withWholeAnswer(
       async () =>
         new Response(
@@ -141,13 +141,20 @@ test("withWholeAnswer leaves a body that fails without an abort to its reader, w
               body.error(lost);
             },
           }),
-          { status, statusText: "text", headers: { "retry-after": "1" } },
+          {
+            status,
+            statusText: "text",
+            headers: { "retry-after": "1", ...headers },
+          },
         ),
     )(ORIGIN, { signal: new AbortController().signal });
 
-  const answer = await failing(200);
-  expect(answer.status).toBe(200);
-  await expect(answer.text()).rejects.toBe(lost);
+  await expect(failing(200)).rejects.toBe(lost);
+  await expect(failing(200, { "x-should-retry": "true" })).rejects.toBe(lost);
+
+  const final = await failing(200, { "x-should-retry": "false" });
+  expect(final.status).toBe(200);
+  await expect(final.text()).rejects.toBe(lost);
 
   const refusal = await failing(503);
   expect(refusal.status).toBe(503);
