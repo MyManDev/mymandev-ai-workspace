@@ -499,7 +499,7 @@ export function createRunContextBuilder(
       !Array.isArray(files) ||
       typeof truncated !== "boolean" ||
       !Number.isSafeInteger(folders) ||
-      // A list read at least the repository's folder.
+      // A list counts at least the repository's folder.
       folders < 1 ||
       folders > REPOSITORY_FILE_LIST_LIMITS.maxFolders
     ) {
