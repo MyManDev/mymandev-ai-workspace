@@ -152,6 +152,12 @@ test("each failed request becomes one verdict, read from the error's code and ne
       }),
       "billing_problem",
     ],
+    [
+      apiError(429, "rate_limit_error", {
+        error_code: "contract_spend_limit_reached",
+      }),
+      "billing_problem",
+    ],
     [apiError(404, "not_found_error"), "model_refused"],
     [apiError(400, "invalid_request_error"), "failed"],
     [apiError(413, "request_too_large"), "failed"],
