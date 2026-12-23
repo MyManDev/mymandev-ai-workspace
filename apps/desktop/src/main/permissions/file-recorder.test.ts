@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   constants,
@@ -63,7 +64,10 @@ import {
   type ToolActionRecord,
   unescapeSubjectText,
 } from "./tool-action-record.ts";
-import type { ToolCallRecord } from "./tool-call-record.ts";
+import {
+  TOOL_CALL_ID_PATTERN,
+  type ToolCallRecord,
+} from "./tool-call-record.ts";
 
 const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001";
 const AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000002";
@@ -84,6 +88,9 @@ const IDS = [
 ];
 
 const AT = "2026-11-25T10:00:00.000Z";
+
+/** The ID of a call, a UUID of version 4 in lower case, as the dispatcher's. */
+const CALL_ID = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 
 const DENIAL: DenialRecord = Object.freeze({
   kind: "denied",
@@ -117,6 +124,7 @@ const START: ShellStartRecord = Object.freeze({
 
 const TOOL_CALL: ToolCallRecord = Object.freeze({
   kind: "tool_call_allowed",
+  callId: CALL_ID,
   tool: "read_file",
   capability: "repo.read",
   path: "src/a.ts",
@@ -129,7 +137,7 @@ const TOOL_CALL: ToolCallRecord = Object.freeze({
 }) as ToolCallRecord;
 
 const TOOL_CALL_LINE =
-  '{"version":2,"kind":"tool_call_allowed","tool":"read_file",' +
+  `{"version":2,"kind":"tool_call_allowed","callId":"${CALL_ID}","tool":"read_file",` +
   '"capability":"repo.read","path":"src/a.ts","result":"ok",' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
@@ -310,7 +318,7 @@ test("an allowed tool call is one line of version 2, with its fields in a fixed 
   expect(recorder.record(without)).toBeUndefined();
   expect(readTools(1)).toBe(
     `${TOOL_CALL_LINE}\n` +
-      '{"version":2,"kind":"tool_call_allowed","tool":"read_file",' +
+      `{"version":2,"kind":"tool_call_allowed","callId":"${CALL_ID}","tool":"read_file",` +
       '"capability":"repo.read","path":null,"result":"path_refused",' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
       `"providerConnectionId":null,"at":"${AT}"}\n`,
@@ -2673,6 +2681,7 @@ test("after two failures of the tool calls' series a walk waits as a tool call d
 
 const PATH_ACTION: ToolActionRecord = Object.freeze({
   kind: "tool_action_started",
+  callId: CALL_ID,
   tool: "write_file",
   capability: "repo.write",
   subjectKind: "path",
@@ -2687,7 +2696,7 @@ const PATH_ACTION: ToolActionRecord = Object.freeze({
 }) as ToolActionRecord;
 
 const PATH_ACTION_LINE =
-  '{"version":2,"kind":"tool_action_started","tool":"write_file",' +
+  `{"version":2,"kind":"tool_action_started","callId":"${CALL_ID}","tool":"write_file",` +
   '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
   '"subjectTruncated":false,"subjectEscaped":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
@@ -2703,7 +2712,7 @@ const COMMAND_ACTION: ToolActionRecord = Object.freeze({
 }) as ToolActionRecord;
 
 const COMMAND_ACTION_LINE =
-  '{"version":2,"kind":"tool_action_started","tool":"run_command",' +
+  `{"version":2,"kind":"tool_action_started","callId":"${CALL_ID}","tool":"run_command",` +
   '"capability":"terminal.execute","subjectKind":"command",' +
   '"subject":"npm run check","subjectTruncated":false,"subjectEscaped":false,' +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
@@ -2720,7 +2729,7 @@ test("an action about to happen is one line of version 2, with its fields in a f
   expect(recorder.record(unnamed)).toBeUndefined();
   expect(readActions(1)).toBe(
     `${PATH_ACTION_LINE}\n${COMMAND_ACTION_LINE}\n` +
-      '{"version":2,"kind":"tool_action_started","tool":"write_file",' +
+      `{"version":2,"kind":"tool_action_started","callId":"${CALL_ID}","tool":"write_file",` +
       '"capability":"repo.write","subjectKind":"path","subject":null,' +
       '"subjectTruncated":false,"subjectEscaped":false,' +
       `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
@@ -3080,7 +3089,7 @@ test("an escaped path of the longest form, every character escaped, fits in one 
 
 test("the lines of version 1 stay readable beside the lines of version 2, and a reader tells them apart by their version", () => {
   // An action's line of version 1, as an earlier build wrote it: no
-  // `subjectEscaped`, and a subject that is never escaped.
+  // `subjectEscaped`, a subject that is never escaped, and no `callId`.
   const before =
     '{"version":1,"kind":"tool_action_started","tool":"write_file",' +
     '"capability":"repo.write","subjectKind":"path","subject":"src/a.ts",' +
@@ -3100,8 +3109,9 @@ test("the lines of version 1 stay readable beside the lines of version 2, and a 
   expect(text).toBe(`${before}${PATH_ACTION_LINE}\n`);
 
   // A reader of both versions: it reads the version first, and takes a
-  // missing `subjectEscaped` of version 1 as false. Both lines then hold
-  // the same record.
+  // missing `subjectEscaped` of version 1 as false. A line of version 1 has
+  // no call ID, so its reader matches the action to its call by the run and
+  // the tool; apart from the ID, both lines then hold the same record.
   const records = text
     .trimEnd()
     .split("\n")
@@ -3114,12 +3124,195 @@ test("the lines of version 1 stay readable beside the lines of version 2, and a 
       return version === 1 ? { ...fields, subjectEscaped: false } : fields;
     });
   expect(records[0]).not.toHaveProperty("version");
-  expect(records[0]).toEqual(records[1]);
-  expect(enforcementRecordLine(records[0])?.line).toBe(PATH_ACTION_LINE);
-  // The two lines differ in their version and the new field only.
-  expect(Object.keys(JSON.parse(before) as object)).not.toContain(
-    "subjectEscaped",
+  expect(records[0]).not.toHaveProperty("callId");
+  expect(records[1]).toHaveProperty("callId", CALL_ID);
+  expect({ ...records[0], callId: CALL_ID }).toEqual(records[1]);
+  expect(enforcementRecordLine({ ...records[0], callId: CALL_ID })?.line).toBe(
+    PATH_ACTION_LINE,
   );
+  // The two lines differ in their version and the new fields only.
+  const keys = Object.keys(JSON.parse(before) as object);
+  expect(keys).not.toContain("subjectEscaped");
+  expect(keys).not.toContain("callId");
+  // This build writes no line of the kind without an ID.
+  expect(enforcementRecordLine(records[0])).toBeNull();
+});
+
+test("a tool call and an action hold the ID of their call: a line of either kind without one, or with one of another form, is refused, and nothing is written", () => {
+  const spy = spyFileSystem();
+  const { recorder } = setup({ fileSystem: spy.fileSystem });
+  const malformed: unknown[] = [
+    null,
+    "",
+    7,
+    { id: CALL_ID },
+    CALL_ID.toUpperCase(),
+    `{${CALL_ID}}`,
+    `${CALL_ID}\n`,
+    ` ${CALL_ID}`,
+    CALL_ID.slice(1),
+    CALL_ID.replaceAll("-", ""),
+    // A UUID of version 7, as the protocol's IDs are, of another version,
+    // and of version 4 with another variant: never the dispatcher's form.
+    RUN_ID,
+    "3f1c2d4e-5a6b-1c7d-8e9f-0a1b2c3d4e5f",
+    "3f1c2d4e-5a6b-4c7d-ce9f-0a1b2c3d4e5f",
+    "00000000-0000-0000-0000-000000000000",
+  ];
+  const refused: unknown[] = [];
+  for (const entry of [TOOL_CALL, PATH_ACTION, COMMAND_ACTION]) {
+    refused.push(
+      Object.fromEntries(
+        Object.entries(entry).filter(([key]) => key !== "callId"),
+      ),
+    );
+    for (const callId of malformed) {
+      refused.push({ ...entry, callId });
+    }
+  }
+  // The kinds that belong to no call hold no call ID.
+  for (const entry of [DENIAL, MALFORMED_DENIAL, START, WALK]) {
+    refused.push({ ...entry, callId: CALL_ID });
+  }
+  for (const entry of refused) {
+    expect(enforcementRecordLine(entry), JSON.stringify(entry)).toBeNull();
+    expect(
+      failureOf(() => recorder.record(entry as EnforcementRecord)),
+      JSON.stringify(entry),
+    ).toBe("record_invalid");
+  }
+  expect(spy.calls).toEqual([]);
+
+  // The dispatcher's IDs are taken, each written right after the kind, and
+  // a call's two lines hold the same one.
+  const taken = setup();
+  for (let index = 0; index < 20; index += 1) {
+    const callId = randomUUID();
+    expect(callId).toMatch(TOOL_CALL_ID_PATTERN);
+    expect(
+      taken.recorder.record({ ...PATH_ACTION, callId } as ToolActionRecord),
+    ).toBeUndefined();
+    expect(
+      taken.recorder.record({ ...TOOL_CALL, callId } as ToolCallRecord),
+    ).toBeUndefined();
+    const action = taken.readActions(1).trimEnd().split("\n").at(-1) ?? "";
+    const call = taken.readTools(1).trimEnd().split("\n").at(-1) ?? "";
+    expect(action).toContain(
+      `"kind":"tool_action_started","callId":"${callId}","tool":`,
+    );
+    expect(call).toContain(
+      `"kind":"tool_call_allowed","callId":"${callId}","tool":`,
+    );
+  }
+});
+
+test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers of lines kept that the documents give hold", () => {
+  const bytesOf = (entry: unknown) =>
+    Buffer.byteLength(`${enforcementRecordLine(entry)?.line ?? ""}\n`, "utf8");
+  const perFile = (bytes: number, fileBytes: number) =>
+    Math.floor(fileBytes / bytes);
+  const actionsKept = (bytes: number) =>
+    perFile(bytes, ENFORCEMENT_RECORD_LIMITS.maxActionFileBytes) *
+    ENFORCEMENT_RECORD_LIMITS.maxActionFiles;
+  const field = `"callId":"${CALL_ID}",`;
+  expect(Buffer.byteLength(field, "utf8")).toBe(48);
+  expect(enforcementRecordLine(PATH_ACTION)?.line).toContain(
+    `"kind":"tool_action_started",${field}"tool":`,
+  );
+  expect(enforcementRecordLine(TOOL_CALL)?.line).toContain(
+    `"kind":"tool_call_allowed",${field}"tool":`,
+  );
+
+  // The longest path that a tool takes, of one character in the longest
+  // segments, and the same path in its escaped form.
+  const longestPath = (unit: string) => {
+    const segment = unit.repeat(MAX_REPOSITORY_PATH_SEGMENT_LENGTH);
+    const joined = [segment, segment, segment, segment].join("/");
+    return `${joined.slice(0, MAX_REPOSITORY_PATH_LENGTH - 2)}/${unit}`;
+  };
+  const escaped = recordableSubject("path", longestPath("\u2028"));
+  const separators = escaped.ok ? escaped.subject : "";
+  const longTool = "a".repeat(64);
+  const controls = "\u0001".repeat(MAX_RECORDED_COMMAND_BYTES);
+  const command = {
+    ...COMMAND_ACTION,
+    providerConnectionId: PROVIDER_CONNECTION_ID,
+  };
+  const sizes = {
+    shortAction: bytesOf(PATH_ACTION),
+    asciiPath: bytesOf({ ...PATH_ACTION, subject: longestPath("a") }),
+    cjkPath: bytesOf({ ...PATH_ACTION, subject: longestPath("\u4e2d") }),
+    longestCommand: bytesOf({ ...command, subject: controls }),
+    longestCommandLongTool: bytesOf({
+      ...command,
+      tool: longTool,
+      subject: controls,
+    }),
+    separatorPath: bytesOf({
+      ...PATH_ACTION,
+      subject: separators,
+      subjectEscaped: true,
+    }),
+    separatorPathLongTool: bytesOf({
+      ...PATH_ACTION,
+      tool: longTool,
+      subject: separators,
+      subjectEscaped: true,
+    }),
+    shortToolCall: bytesOf(TOOL_CALL),
+    cjkToolCall: bytesOf({ ...TOOL_CALL, path: longestPath("\u4e2d") }),
+    // The longest tool call's line: a tool name of 64 characters, and the
+    // longest capability and result.
+    longestToolCall: bytesOf({
+      ...TOOL_CALL,
+      tool: longTool,
+      capability: "terminal.execute",
+      path: longestPath("\u4e2d"),
+      result: "repository_unavailable",
+    }),
+    denial: bytesOf(DENIAL),
+  };
+  // `ENFORCEMENT_RECORD_LIMITS`, permissions.md, and tool-execution.md give
+  // these, rounded: about 470, 1,490, 3,530, 6,620 and 6,670, a path of line
+  // separators below the longest command, about 400 and 3,470 for a tool
+  // call and about 3,550 at most, and about 300 for a denial.
+  expect(sizes).toEqual({
+    shortAction: 471,
+    asciiPath: 1_487,
+    cjkPath: 3_527,
+    longestCommand: 6_617,
+    longestCommandLongTool: 6_670,
+    separatorPath: 6_586,
+    separatorPathLongTool: 6_640,
+    shortToolCall: 409,
+    cjkToolCall: 3_465,
+    longestToolCall: 3_547,
+    denial: 322,
+  });
+  // The actions that the actions' series keeps: about 89,000 short ones,
+  // 28,000 with the longest ASCII paths, 11,900 with the longest CJK paths,
+  // and 6,300 of the longest lines.
+  expect(
+    [
+      sizes.shortAction,
+      sizes.asciiPath,
+      sizes.cjkPath,
+      sizes.longestCommand,
+      sizes.separatorPath,
+    ].map(actionsKept),
+  ).toEqual([89_040, 28_200, 11_880, 6_320, 6_360]);
+  // A file of the other two series: about 6,500 denials or 5,100 tool
+  // calls.
+  expect(
+    [sizes.denial, sizes.shortToolCall].map((bytes) =>
+      perFile(bytes, ENFORCEMENT_RECORD_LIMITS.maxFileBytes),
+    ),
+  ).toEqual([6_512, 5_127]);
+  // The longest line of any kind leaves about 1,500 bytes of the bound.
+  expect(Math.max(...Object.values(sizes))).toBe(sizes.longestCommandLongTool);
+  expect(
+    ENFORCEMENT_RECORD_LIMITS.maxRecordBytes - sizes.longestCommandLongTool,
+  ).toBe(1_522);
 });
 
 test("a command's text that was cut says so in its line, and a cut and a whole command of the same text are two lines", () => {
@@ -3142,6 +3335,7 @@ test("a command's text that was cut says so in its line, and a cut and a whole c
   expect(Object.keys(JSON.parse(lines[1] ?? "") as object)).toEqual([
     "version",
     "kind",
+    "callId",
     "tool",
     "capability",
     "subjectKind",

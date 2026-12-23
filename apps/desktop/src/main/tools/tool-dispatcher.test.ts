@@ -39,6 +39,7 @@ import {
   type ToolActionSubjectKind,
 } from "../permissions/tool-action-record.ts";
 import {
+  TOOL_CALL_ID_PATTERN,
   TOOL_CALL_RECORD_RESULTS,
   type ToolCallRecord,
 } from "../permissions/tool-call-record.ts";
@@ -58,6 +59,8 @@ const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009";
 const OTHER_REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000a";
 const PROVIDER_CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000b";
 const NOW = Date.parse("2026-11-25T12:00:00.000Z");
+/** The ID of every call of `setup`'s dispatcher unless a test makes its own. */
+const CALL_ID = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 
 const FOLDER = "/home/octocat/secret-web";
 const IDENTITY = Object.freeze({ dev: "2049", ino: "131" });
@@ -172,8 +175,14 @@ function setup(
      * was never held to the registry's rules.
      */
     registry?: ToolRegistry;
+    /**
+     * The source of the calls' IDs: `CALL_ID` for every call by default, or
+     * `"dispatcher"` for the dispatcher's own, `crypto.randomUUID`.
+     */
+    newCallId?: (() => string) | "dispatcher";
   } = {},
 ) {
+  const newCallId = options.newCallId ?? (() => CALL_ID);
   const resolutions: RepositoryId[] = [];
   const records: EnforcementRecord[] = [];
   const dispatcher = createToolDispatcher({
@@ -193,6 +202,7 @@ function setup(
       },
     },
     now: options.now ?? (() => new Date(NOW)),
+    ...(newCallId === "dispatcher" ? {} : { newCallId }),
   });
   const checker = fakeCheck(options.decide ?? allowRepo());
   const controller = new AbortController();
@@ -208,6 +218,7 @@ function setup(
 function callRecord(fields: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return {
     kind: "tool_call_allowed",
+    callId: CALL_ID,
     tool: "probe",
     capability: "repo.read",
     path: "x",
@@ -1049,6 +1060,7 @@ test("an allowed call writes exactly one record, with the tool, its capability, 
   expect(Object.isFrozen(entry)).toBe(true);
   expect(Object.keys(entry ?? {})).toEqual([
     "kind",
+    "callId",
     "tool",
     "capability",
     "runId",
@@ -1460,6 +1472,7 @@ function actionRecord(
 ): ToolActionRecord {
   return {
     kind: "tool_action_started",
+    callId: CALL_ID,
     tool: "write_probe",
     capability: "repo.write",
     subjectKind: "path",
@@ -2013,6 +2026,9 @@ test("a record_refused line is not written when no line can be written: a clock 
 test("an abort after the action's record answers aborted and records it: the record of an action that did not happen is followed by the result of its call", async () => {
   const probe = actionProbe("write_probe", "path");
   const aborting: { controller?: AbortController } = {};
+  // A source that makes a new ID on every call, so that a second ID made
+  // for the aborted result would show.
+  const ids = countingIds();
   const harness = setup([probe.tool], {
     decide: allowRepo("repo.write"),
     record: (entry) => {
@@ -2021,6 +2037,7 @@ test("an abort after the action's record answers aborted and records it: the rec
       }
       return undefined;
     },
+    newCallId: ids.next,
   });
   aborting.controller = harness.controller;
   expect(
@@ -2029,14 +2046,19 @@ test("an abort after the action's record answers aborted and records it: the rec
     }),
   ).toEqual({ ok: false, code: "aborted" });
   expect(harness.records).toEqual([
-    actionRecord(),
+    actionRecord({ callId: idNumber(1) }),
     callRecord({
+      callId: idNumber(1),
       tool: "write_probe",
       capability: "repo.write",
       path: null,
       result: "aborted",
     }),
   ]);
+  // The aborted result carries the action's ID: one ID, made once.
+  const [action, call] = harness.records as [ToolActionRecord, ToolCallRecord];
+  expect(call.callId).toBe(action.callId);
+  expect(ids.made).toHaveLength(1);
   expect(probe.runs).toEqual([]);
   await settle();
   expect(harness.checker.ends).toBe(1);
@@ -2101,4 +2123,298 @@ test("a tool that declares no subject records nothing before it runs: the read t
   expect(reads.records.map((entry) => entry.kind)).toEqual([
     "tool_call_allowed",
   ]);
+});
+
+// The ID of a call (#36, Project Manager decision of 2026-12-23: a call ID
+// links an action to its call): made by the dispatcher once for every call
+// that the check allowed, before it records anything of the call, and
+// carried by both its `tool_action_started` line and its
+// `tool_call_allowed` line.
+
+/** A source of call IDs that counts them: the n-th ID ends in n. */
+function countingIds() {
+  const made: string[] = [];
+  return {
+    made,
+    next: () => {
+      const id = idNumber(made.length + 1);
+      made.push(id);
+      return id;
+    },
+  };
+}
+
+/** The n-th ID of `countingIds`, a UUID of version 4 in lower case. */
+function idNumber(n: number): string {
+  return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+}
+
+test("each allowed call gets one ID, made before the dispatcher records anything of it, and its action's line and its call's line carry the same one", async () => {
+  const ids = countingIds();
+  // How many records were taken when each ID was made.
+  const recordsWhenMade: number[] = [];
+  const holder: { harness?: ReturnType<typeof setup> } = {};
+  const write = actionProbe("write_probe", "path");
+  const read = probeTool("probe");
+  // A command whose subject cannot be recorded: the call leaves one
+  // `record_refused` line and no action's line.
+  const refusing = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+    of: () => null,
+  });
+  // A tool whose parse throws: the call leaves one `tool_failed` line.
+  const broken: Tool = Object.freeze({
+    name: "broken",
+    capability: "repo.read",
+    subject: null,
+    parse: () => {
+      throw new Error("the parse failed");
+    },
+  });
+  const harness = setup([write.tool, read.tool, refusing.tool, broken], {
+    decide: (request) => ({ allowed: true, request }),
+    // The last call is aborted once its action is recorded.
+    record: (entry) => {
+      if (
+        entry.kind === "tool_action_started" &&
+        entry.subject === "src/abort.ts"
+      ) {
+        holder.harness?.controller.abort();
+      }
+      return undefined;
+    },
+    newCallId: () => {
+      recordsWhenMade.push(holder.harness?.records.length ?? -1);
+      return ids.next();
+    },
+  });
+  holder.harness = harness;
+  let calls = 0;
+  const call = (name: string, value: unknown) => {
+    calls += 1;
+    return harness.dispatcher.call(harness.context, name, { value });
+  };
+  expect((await call("write_probe", "src/a.ts")).ok).toBe(true);
+  expect((await call("probe", "x")).ok).toBe(true);
+  expect(await call("shell_probe", "rm -rf /")).toEqual({
+    ok: false,
+    code: "record_failed",
+  });
+  expect(await call("write_probe", 7)).toEqual({
+    ok: false,
+    code: "invalid_input",
+  });
+  expect(await call("broken", "x")).toEqual({
+    ok: false,
+    code: "tool_failed",
+  });
+  expect(await call("write_probe", "../outside.ts")).toMatchObject({
+    ok: false,
+    code: "path_refused",
+  });
+  expect(await call("write_probe", "src/b.ts")).toMatchObject({ ok: true });
+  expect(await call("write_probe", "src/abort.ts")).toEqual({
+    ok: false,
+    code: "aborted",
+  });
+
+  // One ID for each call, made once, and before the first record of it.
+  expect(ids.made).toHaveLength(calls);
+  expect(ids.made).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(idNumber));
+  expect(recordsWhenMade).toEqual([0, 2, 3, 4, 5, 6, 7, 9]);
+  const written = { tool: "write_probe", capability: "repo.write" } as const;
+  expect(harness.records).toEqual([
+    // The action and its call: the same ID.
+    actionRecord({ callId: idNumber(1) }),
+    callRecord({ ...written, callId: idNumber(1), path: null }),
+    // A call that records no action: only its call's line holds the ID.
+    callRecord({ callId: idNumber(2), path: "x" }),
+    callRecord({
+      callId: idNumber(3),
+      tool: "shell_probe",
+      capability: "terminal.execute",
+      path: null,
+      result: "record_refused",
+    }),
+    callRecord({
+      ...written,
+      callId: idNumber(4),
+      path: null,
+      result: "invalid_input",
+    }),
+    callRecord({
+      callId: idNumber(5),
+      tool: "broken",
+      path: null,
+      result: "tool_failed",
+    }),
+    callRecord({
+      ...written,
+      callId: idNumber(6),
+      path: null,
+      result: "path_refused",
+    }),
+    actionRecord({ callId: idNumber(7), subject: "src/b.ts" }),
+    callRecord({ ...written, callId: idNumber(7), path: null }),
+    // An aborted call: its result carries the ID of its action.
+    actionRecord({ callId: idNumber(8), subject: "src/abort.ts" }),
+    callRecord({
+      ...written,
+      callId: idNumber(8),
+      path: null,
+      result: "aborted",
+    }),
+  ]);
+  // Each call's lines share its one ID, and no two calls share one.
+  const recordedIds = harness.records.map(
+    (entry) => (entry as ToolActionRecord | ToolCallRecord).callId,
+  );
+  expect(new Set(recordedIds).size).toBe(calls);
+});
+
+test("two calls of the same tool in one run at once get two IDs of the dispatcher's own, and each action's line matches its own call's line by it", async () => {
+  const first = deferred<ToolRunOutcome>();
+  const second = deferred<ToolRunOutcome>();
+  const probe = actionProbe("write_probe", "path", {
+    answer: (input) =>
+      input.value === "src/a.ts" ? first.promise : second.promise,
+  });
+  // The dispatcher's own source of IDs, `crypto.randomUUID`.
+  const harness = setup([probe.tool], {
+    decide: allowRepo("repo.write"),
+    newCallId: "dispatcher",
+  });
+  const a = harness.dispatcher.call(harness.context, "write_probe", {
+    value: "src/a.ts",
+  });
+  const b = harness.dispatcher.call(harness.context, "write_probe", {
+    value: "src/b.ts",
+  });
+  await settle();
+  // Both actions are recorded and both tools run before either answers.
+  expect(probe.runs).toEqual([{ value: "src/a.ts" }, { value: "src/b.ts" }]);
+  // The second call answers first, with a refusal; the first after it.
+  second.resolve({ ok: false, code: "not_found" });
+  expect(await b).toEqual({ ok: false, code: "not_found" });
+  first.resolve({ ok: true, result: { done: true } });
+  expect(await a).toMatchObject({ ok: true });
+
+  expect(harness.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_action_started",
+    "tool_call_allowed",
+    "tool_call_allowed",
+  ]);
+  const actions = harness.records.filter(
+    (entry): entry is ToolActionRecord => entry.kind === "tool_action_started",
+  );
+  const calls = harness.records.filter(
+    (entry): entry is ToolCallRecord => entry.kind === "tool_call_allowed",
+  );
+  // The run, the tool, and the time are the same in all four lines, so
+  // none of them tells the two calls apart.
+  for (const entry of harness.records) {
+    expect(entry).toMatchObject({
+      tool: "write_probe",
+      runId: RUN_ID,
+      at: new Date(NOW).toISOString(),
+    });
+  }
+  // Two IDs, one for each call, in the dispatcher's form.
+  const ids = actions.map((action) => action.callId);
+  for (const id of ids) {
+    expect(id).toMatch(TOOL_CALL_ID_PATTERN);
+  }
+  expect(new Set(ids).size).toBe(2);
+  expect(new Set(calls.map((entry) => entry.callId))).toEqual(new Set(ids));
+  // Each action's line matches exactly its own call's line: the write of
+  // src/a.ts answered ok and the write of src/b.ts not_found, although the
+  // calls' lines came in the other order.
+  const matched = actions.map((action) => [
+    action.subject,
+    calls
+      .filter((entry) => entry.callId === action.callId)
+      .map((entry) => entry.result),
+  ]);
+  expect(matched).toEqual([
+    ["src/a.ts", ["ok"]],
+    ["src/b.ts", ["not_found"]],
+  ]);
+  expect(calls[0]?.callId).toBe(actions[1]?.callId);
+});
+
+test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed: nothing runs and nothing is recorded", async () => {
+  const sources: (() => unknown)[] = [
+    () => {
+      throw new Error("no randomness");
+    },
+    () => "",
+    () => CALL_ID.toUpperCase(),
+    () => `{${CALL_ID}}`,
+    () => `${CALL_ID}\n`,
+    () => ` ${CALL_ID}`,
+    () => CALL_ID.replaceAll("-", ""),
+    // A UUID of version 7, as the protocol's IDs are, and one of version 4
+    // with another variant.
+    () => RUN_ID,
+    () => "3f1c2d4e-5a6b-4c7d-ce9f-0a1b2c3d4e5f",
+    () => 7,
+    () => undefined,
+    () => ({ toString: () => CALL_ID }),
+  ];
+  for (const source of sources) {
+    const write = actionProbe("write_probe", "path");
+    const read = probeTool("probe");
+    const harness = setup([write.tool, read.tool], {
+      decide: (request) => ({ allowed: true, request }),
+      newCallId: source as () => string,
+    });
+    for (const name of ["write_probe", "probe"]) {
+      expect(
+        await harness.dispatcher.call(harness.context, name, {
+          value: "src/a.ts",
+        }),
+        String(source),
+      ).toEqual({ ok: false, code: "record_failed" });
+    }
+    expect(harness.records).toEqual([]);
+    expect(harness.resolutions).toEqual([]);
+    expect(write.runs).toEqual([]);
+    expect(read.runs).toEqual([]);
+    await settle();
+    expect(harness.checker.ends).toBe(2);
+  }
+});
+
+test("a call refused before or at the check gets no ID", async () => {
+  const probe = probeTool("probe");
+  const refusals: NonNullable<Parameters<typeof setup>[1]>[] = [
+    { decide: () => ({ allowed: false, reason: "no_grant" }) },
+    {
+      decide: () => {
+        throw new Error("check failed");
+      },
+    },
+    {
+      decide: () => ({
+        allowed: true,
+        request: {
+          agentId: AGENT_ID,
+          capability: "repo.read",
+          repositoryId: OTHER_REPOSITORY_ID,
+        },
+      }),
+    },
+  ];
+  const ids = countingIds();
+  for (const options of refusals) {
+    const harness = setup([probe.tool], { ...options, newCallId: ids.next });
+    await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    await harness.dispatcher.call(harness.context, "missing", { value: "x" });
+    harness.controller.abort();
+    await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(harness.records).toEqual([]);
+  }
+  expect(ids.made).toEqual([]);
+  expect(probe.runs).toEqual([]);
 });

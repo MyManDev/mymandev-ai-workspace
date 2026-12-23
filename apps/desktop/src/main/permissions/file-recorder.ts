@@ -33,7 +33,11 @@
 //   escaped form of `escapeSubjectText` and says so (`subjectEscaped`;
 //   Project Manager decisions of 2026-12-14 and 2026-12-23), and the
 //   recorder takes it only in exactly that form, by the set of its own
-//   engine's Unicode version.
+//   engine's Unicode version. A tool call and an action hold the ID of their
+//   call (`callId`, exactly of `TOOL_CALL_ID_PATTERN`; Project Manager
+//   decision of 2026-12-23 on #36), the same in both lines of one call, and
+//   a line of either kind without one is refused; a denial, a shell start,
+//   and a walk hold none.
 // - Versions (Project Manager decision of 2026-11-26). The version changes
 //   only when a field of an existing kind is added, removed, or changes its
 //   meaning. A new kind is added under the same version, and the lines of
@@ -48,10 +52,20 @@
 //   `subjectEscaped` of `tool_action_started` (Project Manager decision of
 //   2026-12-23) raised the version to 2, for every line written since, of
 //   every kind. A line of version 1 stays readable: its fields are those of
-//   version 2 without `subjectEscaped`, and its subject is never escaped,
-//   since version 1 refused a format character, so a reader takes a missing
-//   `subjectEscaped` as false. A file may hold lines of both versions, and
-//   a reader tells them apart by `version` alone.
+//   version 2 without `subjectEscaped` and `callId`, and its subject is
+//   never escaped, since version 1 refused a format character, so a reader
+//   takes a missing `subjectEscaped` as false. A file may hold lines of both
+//   versions, and a reader tells them apart by `version`. The field `callId`
+//   of `tool_call_allowed` and `tool_action_started` (Project Manager
+//   decision of 2026-12-23 on #36) joined version 2 before any release had
+//   written a line of version 2, so the version stayed 2. Within version 2,
+//   `callId` is required on those two kinds; a line of version 1 has none.
+//   The only version-2 lines of the two kinds without it were written by
+//   development builds of `develop` between #444, which introduced version
+//   2, and the change that added the call ID (#36); no release wrote one.
+//   `version` does not tell such a line apart, so a reader checks for the
+//   field, and reads such a line as it reads a version-1 line of the kind:
+//   no ID, matched by the run and the tool.
 // - Three series (Project Manager decisions of 2026-11-26 and 2026-12-14).
 //   The denials and the shell starts are written to
 //   `enforcement-<8 digits>.jsonl`, the allowed tool calls and the walks of
@@ -170,6 +184,7 @@ import {
 } from "./tool-action-record.ts";
 import {
   isRecordablePathText,
+  TOOL_CALL_ID_PATTERN,
   TOOL_CALL_RECORD_RESULTS,
   TOOL_NAME_PATTERN,
 } from "./tool-call-record.ts";
@@ -185,7 +200,12 @@ export const ENFORCEMENT_RECORD_FOLDER = "enforcement-records";
  * Apart from that, the lines of every other kind are those of version 1,
  * with the new number. A line of version 1 may therefore hold a
  * default-ignorable character or a line or paragraph separator as it is,
- * in an action's subject or a tool call's path.
+ * in an action's subject or a tool call's path. Before any release wrote a
+ * line of version 2, the version also gained `callId` in
+ * `tool_call_allowed` and `tool_action_started` (Project Manager decision
+ * of 2026-12-23 on #36), so it stayed 2: a line of either kind that a
+ * release writes under version 2 always holds it, and a line of version 1
+ * never does.
  */
 export const ENFORCEMENT_RECORD_FORMAT_VERSION = 2;
 
@@ -208,32 +228,36 @@ export interface EnforcementRecordLimits {
 /**
  * The defaults until the Project Manager decides. For the denials and shell
  * starts, and for the tool calls, each on its own: a file holds at most
- * 2 MiB, about 6,000 records, and the newest 5 files are kept, so each of
- * the two series takes at most 10 MiB. For the actions about to happen: a
- * file holds at most 2 MiB as well, and the newest 20 files are kept, so the
- * series takes at most 40 MiB; all three take at most 60 MiB. No tool call,
- * refused attempt, walk, or denial can rotate an action away, only later
- * actions: about 100,000 short ones (a line of about 420 bytes), about
- * 12,000 writes with the longest paths of CJK characters (about 3,480
- * bytes), or about 6,400 of the longest lines (about 6,570 bytes), a command
- * of control characters, or a path of line separators (U+2028) or of format
- * characters, which the line writes as 6 bytes each, a path's characters in
- * their escaped form (`escapeSubjectText`). The dispatcher records an
- * action before the write deny list runs, so a write that the list refuses,
- * which changes nothing, still counts. A line holds at most 8 KiB, so that
- * an action's record holds the longest path that a tool takes
- * (`MAX_REPOSITORY_PATH_LENGTH`, 1,024 UTF-16 code units, at most 6 bytes
- * each as the line writes them) and the longest command text that it holds
- * (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB of UTF-8, at most 6 bytes each as the
- * line writes them). Escaping does not lengthen the longest line: a
- * command's bound counts its escapes, and an escaped path spends at most 6
- * bytes on a UTF-16 code unit, as JSON does on a control character. A tool
- * call's line is shorter, about 3,470 bytes at most: its path holds no
- * character that the line writes longer than 3 bytes, since the lexical
- * path rules refuse the control characters, `"`, and the backslash, and a
- * path with a character that a reader would not see, U+2028 and U+2029
- * included, is recorded as null. A denial or a shell start is about 300
- * bytes.
+ * 2 MiB, about 6,500 denials or 5,100 tool calls, and the newest 5 files are
+ * kept, so each of the two series takes at most 10 MiB. For the actions
+ * about to happen: a file holds at most 2 MiB as well, and the newest 20
+ * files are kept, so the series takes at most 40 MiB; all three take at most
+ * 60 MiB. No tool call, refused attempt, walk, or denial can rotate an
+ * action away, only later actions: about 89,000 short ones (a line of about
+ * 470 bytes), about 11,900 writes with the longest paths of CJK characters
+ * (about 3,530 bytes), or about 6,300 of the longest lines (about 6,620
+ * bytes), a command of control characters, or a path of line separators
+ * (U+2028) or of format characters, which the line writes as 6 bytes each,
+ * a path's characters in their escaped form (`escapeSubjectText`). The
+ * call's ID (`callId`) takes 48 bytes of every action's and every tool
+ * call's line. The dispatcher records an action before the write deny list
+ * runs, so a write that the list refuses, which changes nothing, still
+ * counts. A line holds at most 8 KiB, so that an action's record holds the
+ * longest path that a tool takes (`MAX_REPOSITORY_PATH_LENGTH`, 1,024
+ * UTF-16 code units, at most 6 bytes each as the line writes them) and the
+ * longest command text that it holds (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB
+ * of UTF-8, at most 6 bytes each as the line writes them): about 6,670
+ * bytes with a tool name of 64 characters, about 1,500 bytes below the
+ * bound. Escaping does not lengthen the longest line: a command's bound
+ * counts its escapes, and an escaped path spends at most 6 bytes on a
+ * UTF-16 code unit, as JSON does on a control character. A tool call's line
+ * is shorter, about 3,550 bytes at most (a path of CJK characters, a tool
+ * name of 64 characters, the capability `terminal.execute`, and the result
+ * `repository_unavailable`): its path holds no character that the line
+ * writes longer than 3 bytes, since the lexical path rules refuse the
+ * control characters, `"`, and the backslash, and a path with a character
+ * that a reader would not see, U+2028 and U+2029 included, is recorded as
+ * null. A denial or a shell start is about 300 bytes.
  */
 export const ENFORCEMENT_RECORD_LIMITS: EnforcementRecordLimits = Object.freeze(
   {
@@ -549,6 +573,15 @@ const ShellStartLineSchema = z.strictObject({
 });
 
 /**
+ * The ID of a call, which the Project Manager's decision of 2026-12-23 on
+ * #36 gives every tool call: exactly a lower-case UUID of version 4
+ * (`TOOL_CALL_ID_PATTERN`), as the dispatcher makes it. A line of
+ * `tool_call_allowed` or `tool_action_started` must hold one; the kinds
+ * that belong to no call hold none.
+ */
+const CallIdSchema = z.string().regex(TOOL_CALL_ID_PATTERN);
+
+/**
  * A tool call's path: exactly a path that passes the lexical rules of
  * `parseRepositoryPath`, so relative to the repository, in POSIX form, and
  * never absolute, a drive, or a UNC path; and text that may be recorded
@@ -626,11 +659,13 @@ function isValidEscapedSubject(
  * text is cut, so it must be false for a path subject and for no subject.
  * `subjectEscaped` says whether the subject is written in the escaped form,
  * which it then must be exactly (`isValidEscapedSubject`); it must be false
- * for no subject.
+ * for no subject. `callId` is the ID of the call that takes the action,
+ * which the call's `tool_call_allowed` line holds as well.
  */
 const ToolActionLineSchema = z
   .strictObject({
     kind: z.literal("tool_action_started"),
+    callId: CallIdSchema,
     tool: z.string().regex(TOOL_NAME_PATTERN),
     capability: CapabilitySchema,
     subjectKind: z.enum(TOOL_ACTION_SUBJECT_KINDS),
@@ -665,6 +700,7 @@ const ToolActionLineSchema = z
 
 const ToolCallLineSchema = z.strictObject({
   kind: z.literal("tool_call_allowed"),
+  callId: CallIdSchema,
   tool: z.string().regex(TOOL_NAME_PATTERN),
   capability: CapabilitySchema,
   path: RecordPathSchema.nullable(),
@@ -790,6 +826,7 @@ export function enforcementRecordLine(
       fields = {
         version,
         kind: record.kind,
+        callId: record.callId,
         tool: record.tool,
         capability: record.capability,
         path: record.path,
@@ -805,6 +842,7 @@ export function enforcementRecordLine(
       fields = {
         version,
         kind: record.kind,
+        callId: record.callId,
         tool: record.tool,
         capability: record.capability,
         subjectKind: record.subjectKind,

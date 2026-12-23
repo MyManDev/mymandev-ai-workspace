@@ -4,6 +4,12 @@
 // (`file-recorder.ts`) writes. It lives with the format of the records, so
 // that the format does not depend on the tools; the dispatcher imports it
 // from here.
+//
+// Its field `callId` (Project Manager decision of 2026-12-23 on #36) is the
+// ID that the dispatcher gives each call, which the `tool_action_started`
+// line of the same call carries as well (`tool-action-record.ts`), so that a
+// reader matches an action to its call. It joined format version 2 before
+// any release had written a line of version 2 (`file-recorder.ts`).
 import type {
   AgentId,
   Capability,
@@ -19,6 +25,22 @@ import { holdsInvisibleCharacter } from "./tool-action-record.ts";
  * tool names accept.
  */
 export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * The form of a call's ID (`callId`), which the Project Manager's decision
+ * of 2026-12-23 on #36 gives every tool call: a UUID of version 4 and the
+ * variant of RFC 9562, in lower case, exactly as `crypto.randomUUID()`
+ * writes it, which is how the dispatcher makes one for every call that the
+ * check allowed. The recorder refuses any other text, an upper-case UUID
+ * and a UUID of another version included. It is the dispatcher's own random
+ * ID, never the tool-use ID of the AI provider, whose form varies by
+ * provider, which the provider controls, and which need not be unique. A
+ * reader compares two call IDs for equality only and reads nothing else
+ * into one: unlike the UUIDv7 IDs of the protocol beside it, it holds no
+ * time.
+ */
+export const TOOL_CALL_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 /**
  * The result code of a recorded call, a closed list: `ok` for an answer with
@@ -78,6 +100,17 @@ export type ToolCallRecordResult = (typeof TOOL_CALL_RECORD_RESULTS)[number];
  */
 export interface ToolCallRecord {
   readonly kind: "tool_call_allowed";
+  /**
+   * The call's ID (`TOOL_CALL_ID_PATTERN`), made by the dispatcher once for
+   * the call before it records anything of it. The `tool_action_started`
+   * record of the same call holds the same ID, so a reader matches the two
+   * by it, also for two calls of one tool in one run at once. Every line of
+   * this kind carries one, also a call that recorded no action: a tool
+   * without a subject, such as a read tool, an input that did not parse, a
+   * path that the lexical rules refused, and a `record_refused` line, whose
+   * ID then matches no action's line.
+   */
+  readonly callId: string;
   /** The tool's name (`TOOL_NAME_PATTERN`). */
   readonly tool: string;
   /** The capability that the tool needs, which the check allowed. */

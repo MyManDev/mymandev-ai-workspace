@@ -18,9 +18,9 @@
 // Every allowed call is recorded (#37, Project Manager decision of
 // 2026-11-26): once the call has its answer, and before the answer is
 // given, one `tool_call_allowed` record goes to the enforcement point's
-// recorder, with the tool, its capability, the path that the call names
-// relative to the repository (or null), the result code (`ok`, or the
-// refusal), the run's IDs, and the time (`ToolCallRecord`, in
+// recorder, with the call's ID (below), the tool, its capability, the path
+// that the call names relative to the repository (or null), the result code
+// (`ok`, or the refusal), the run's IDs, and the time (`ToolCallRecord`, in
 // `permissions/tool-call-record.ts` with the format of the records). It never
 // holds the input, the answer, a file's content, or an absolute path; a path
 // with a lone surrogate or an invisible character (`INVISIBLE_CHARACTER`:
@@ -31,6 +31,25 @@
 // for a shell start). The recorder must be the enforcement point's own
 // instance. A call refused before the check (`unknown_tool`, `aborted`) is not
 // recorded here, and a denial is recorded by the enforcement point.
+//
+// Every call that the check allowed gets an ID of its own (`callId`; #36,
+// Project Manager decision of 2026-12-23: a call ID links an action to its
+// call), made once for the call, before the dispatcher records anything of
+// it, by the dispatcher's own source of random IDs (`newCallId`,
+// `crypto.randomUUID` unless a test gives another), and never taken from
+// the AI provider's tool-use ID, whose form varies, which the provider
+// controls, and which need not be unique. Every record that the dispatcher
+// writes for the call carries it: its `tool_action_started` record and its
+// `tool_call_allowed` record, the `record_refused` one included, so that a
+// reader matches an action to its call by the ID, also for two calls of the
+// same tool in one run at once. A call refused before the check gets none
+// and leaves no line. A source that throws, or gives anything but an ID of
+// `TOOL_CALL_ID_PATTERN`, refuses the call with `record_failed`, and the
+// dispatcher records nothing of the call: no line can be written without
+// the ID. For `run_command`, the `shell_start_allowed` line that the check
+// already wrote stays without a call's line, as when the clock fails. The
+// lines that the enforcement point writes at the check, a denial and an
+// allowed shell start, carry no call ID: the check knows no call.
 //
 // A tool that acts on the device is recorded before it acts as well (#36 and
 // #37, Project Manager decision of 2026-12-07: a write or a shell start is
@@ -73,10 +92,10 @@
 // is recorded once it has its answer, as above. An abort after the record
 // leaves the record of an action that did not happen, in the series of the
 // actions, followed by the record of its call with the result `aborted`, in
-// the series of the tool calls, so that a reader sees that nothing
-// happened. The five write tools of #36 use this, each with the kind
-// `path`, the two Git tools that act with it as well, and the shell tool of
-// its third slice with the kind `command`, whose subject is the first
+// the series of the tool calls, with the same call ID, so that a reader sees
+// that nothing happened. The five write tools of #36 use this, each with the
+// kind `path`, the two Git tools that act with it as well, and the shell
+// tool of its third slice with the kind `command`, whose subject is the first
 // `MAX_RECORDED_COMMAND_BYTES` of the command's text and never a byte of its
 // output.
 //
@@ -84,6 +103,7 @@
 // with a reason of a closed list for some codes, never a message, a path,
 // or an error of the file system. An answer never holds the repository's
 // folder.
+import { randomUUID } from "node:crypto";
 import type { Capability, RepositoryId } from "@mymandev/protocol";
 import {
   CAPABILITY_SCOPE,
@@ -105,6 +125,7 @@ import {
 } from "../permissions/tool-action-record.ts";
 import {
   recordablePath,
+  TOOL_CALL_ID_PATTERN,
   TOOL_CALL_RECORD_RESULTS,
   TOOL_NAME_PATTERN,
   type ToolCallRecord,
@@ -548,6 +569,17 @@ export interface ToolDispatcherOptions {
   readonly recorder: EnforcementRecorder;
   /** The wall clock, read once for each record. */
   readonly now: () => Date;
+  /**
+   * The source of the calls' IDs (`callId`), called once for every call
+   * that the check allowed, before the dispatcher records anything of it.
+   * Defaults to `crypto.randomUUID`; a test gives its own, as it gives the
+   * clock. A source that throws, or gives anything but an ID of
+   * `TOOL_CALL_ID_PATTERN`, refuses the call with `record_failed`: nothing
+   * of it runs, and the dispatcher records nothing of it. For
+   * `run_command`, the `shell_start_allowed` line that the check already
+   * wrote stays without a call's line, as when the clock fails.
+   */
+  readonly newCallId?: () => string;
 }
 
 export interface ToolDispatcher {
@@ -660,6 +692,19 @@ function settleQuietly(value: unknown): void {
   }
 }
 
+/**
+ * A new ID of a call from the source, or null when the source throws or
+ * gives anything but an ID of `TOOL_CALL_ID_PATTERN`.
+ */
+function callIdOf(newCallId: () => string): string | null {
+  try {
+    const id: unknown = newCallId();
+    return typeof id === "string" && TOOL_CALL_ID_PATTERN.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The ISO time of a genuine, valid Date from the clock, or null. */
 function timeOf(now: () => Date): string | null {
   try {
@@ -674,6 +719,7 @@ export function createToolDispatcher(
   options: ToolDispatcherOptions,
 ): ToolDispatcher {
   const { registry, resolveFolder, recorder, now } = options;
+  const newCallId = options.newCallId ?? (() => randomUUID());
 
   /**
    * Whether the recorder took the record: it answered `undefined`, as the
@@ -892,9 +938,23 @@ export function createToolDispatcher(
       return refuse("denied", "check_failed");
     }
 
+    // The call's own ID, made once for it before the dispatcher records
+    // anything of it: every record of the call carries it, so that a reader
+    // matches the action's line to the call's line (#36, Project Manager
+    // decision of 2026-12-23). Without an ID no line can be written, so the
+    // call is refused and the dispatcher records nothing of it, as with a
+    // clock without a valid time. A shell start's line, which the check
+    // already wrote, stays without a call's line.
+    const callId = callIdOf(newCallId);
+    if (callId === null) {
+      end();
+      return refuse("record_failed");
+    }
+
     // From here on, the call is allowed: whatever it answers is recorded
     // first, with the path that its input names when it parsed.
     const shared = {
+      callId,
       tool: tool.name,
       capability: tool.capability,
       runId: run.runId,
