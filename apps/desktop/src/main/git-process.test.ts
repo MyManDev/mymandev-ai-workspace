@@ -110,6 +110,67 @@ test("on Windows, Git is git.exe in an absolute PATH folder, also a quoted one",
   expect(checked).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
 });
 
+test.each([
+  ["a network share", "\\\\server\\share\\bin"],
+  ["a network share with forward slashes", "//server/share/bin"],
+  ["a network share in device form", "\\\\?\\UNC\\server\\share\\bin"],
+  ["a device path", "\\\\.\\pipe\\x"],
+  // A local drive in long-path form, refused on purpose as for the key
+  // folder (#398): only the separator tells a device path from a drive path.
+  ["a local drive in long-path form", "\\\\?\\C:\\Git\\cmd"],
+  ["a quoted network share", '"\\\\server\\share\\Git\\cmd"'],
+])(
+  "on Windows, a PATH folder off any local drive is skipped: %s",
+  async (_name, entry) => {
+    const checked: string[] = [];
+    const found = await findGitExecutable(
+      { Path: `${entry};C:\\Program Files\\Git\\cmd` },
+      "win32",
+      path.win32,
+      async (file) => {
+        checked.push(file);
+        return true;
+      },
+    );
+
+    expect(found).toBe("C:\\Program Files\\Git\\cmd\\git.exe");
+    expect(checked).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
+  },
+);
+
+test("on Windows, a Git only on a network share is not found", async () => {
+  const checked: string[] = [];
+  const found = await findGitExecutable(
+    { Path: "\\\\server\\share\\Git\\cmd;//server/share/bin" },
+    "win32",
+    path.win32,
+    async (file) => {
+      checked.push(file);
+      return true;
+    },
+  );
+
+  expect(found).toBeUndefined();
+  expect(checked).toEqual([]);
+});
+
+test("off Windows, a path that starts with two slashes is an absolute folder", async () => {
+  const checked: string[] = [];
+  const found = await findGitExecutable(
+    { PATH: "//server/share:/usr/bin" },
+    "linux",
+    path.posix,
+    async (file) => {
+      checked.push(file);
+      return true;
+    },
+  );
+
+  // `path.posix.join` folds the leading slashes into one.
+  expect(found).toBe("/server/share/git");
+  expect(checked).toEqual(["/server/share/git"]);
+});
+
 test("without Git on the PATH, nothing is found", async () => {
   expect(
     await findGitExecutable(

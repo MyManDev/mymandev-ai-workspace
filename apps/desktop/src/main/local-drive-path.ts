@@ -1,7 +1,9 @@
 // The one rule for a Windows folder that a variable of the environment names
 // and that must be on a local drive: the device key's local data folder
-// (`device-key/key-folder.ts`, from `LOCALAPPDATA`) and the shell tool's
-// system folder (`shell-process.ts`, from `SYSTEMROOT` or `WINDIR`).
+// (`device-key/key-folder.ts`, from `LOCALAPPDATA`), the shell tool's
+// system folder (`shell-process.ts`, from `SYSTEMROOT` or `WINDIR`), and the
+// folders of `PATH` in which the Git executable is looked up
+// (`findGitExecutable` of `git-process.ts`, #428).
 import path from "node:path";
 
 /**

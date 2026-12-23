@@ -5,6 +5,7 @@
 // (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
 // and run with the same protections.
 import path, { type PlatformPath } from "node:path";
+import { isLocalDrivePath } from "./local-drive-path.ts";
 
 /**
  * Variables that Git may need from the application's environment: where Git
@@ -272,6 +273,19 @@ export function isSupportedGitVersion(
  * without a folder is also looked up in the child's working folder first,
  * which here would be the repository, so Git is always started by its
  * absolute path. A `git.cmd` is never used: a batch file needs a shell.
+ *
+ * On Windows, an entry that is not a folder on a local drive
+ * (`isLocalDrivePath`, #428) is skipped as well, and the search goes on with
+ * the next entry: a network share (`\\server\share`, `//server/share`,
+ * `\\?\UNC\...`) or another device path (`\\.\...`, `\\?\...`, also
+ * `\\?\C:\...`), so that Git itself is never started from a share or a
+ * device path named in `PATH`. A person whose only Git is on a share gets no
+ * Git. The rule reads the text only: a drive letter mapped to a share, or a
+ * folder link on a local drive that points to one, still passes. The `PATH`
+ * that Git is given is unchanged, so a program that Git looks up there and
+ * does not ship itself (a custom credential helper, an `sshCommand` program,
+ * or a `git-*` command) can still come from a share. macOS and Linux keep
+ * every absolute entry.
  */
 export async function findGitExecutable(
   source: Readonly<Record<string, string | undefined>>,
@@ -284,6 +298,9 @@ export async function findGitExecutable(
   for (const entry of searchPath.split(pathApi.delimiter)) {
     const folder = unquote(entry, platform);
     if (folder === "" || !pathApi.isAbsolute(folder)) {
+      continue;
+    }
+    if (platform === "win32" && !isLocalDrivePath(folder)) {
       continue;
     }
     const candidate = pathApi.join(folder, name);
