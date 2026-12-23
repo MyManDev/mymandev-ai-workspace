@@ -167,7 +167,8 @@ test("the paths beside the deny list stay writable", () => {
     "CODEOWNERS",
     "docs/CODEOWNERS",
     // The build configuration that the decision of 2026-12-14 left out, and
-    // that the README states as still open.
+    // that `apps/desktop/docs/tool-execution.md` ("Write deny list") states
+    // as still open.
     "tsconfig.json",
     "apps/desktop/tsconfig.json",
   ];

@@ -141,12 +141,12 @@
 // it is not committed by mistake.
 //
 // What the checks of #369 give and what they do not holds here as it does
-// for a read (README, "TOCTOU"): on Windows, and possibly on macOS, a
-// process of the same user can set a folder's change time back and so pass
-// the change-time checks, and the folders above the repository's folder are
-// not checked by change time. Such a process can write the user's files
-// itself, so a write tool gives it nothing new (Project Manager decisions of
-// 2026-11-26, evening, and of 2026-11-27).
+// for a read (`apps/desktop/docs/tool-execution.md`, "TOCTOU"): on Windows,
+// and possibly on macOS, a process of the same user can set a folder's change
+// time back and so pass the change-time checks, and the folders above the
+// repository's folder are not checked by change time. Such a process can
+// write the user's files itself, so a write tool gives it nothing new
+// (Project Manager decisions of 2026-11-26, evening, and of 2026-11-27).
 //
 // An answer never holds an absolute path and never holds a file's content:
 // it names the path that the call named, and what happened to it. Only
@@ -212,7 +212,8 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
  *   fits is 32 KiB of characters that JSON writes as themselves; a content
  *   with escapes fits until the whole input reaches 64 KiB. A code of its
  *   own for an input that is too large is a question for the Project
- *   Manager, which the desktop README holds, because a new refusal code is
+ *   Manager, which `apps/desktop/docs/tool-execution.md` holds ("Defaults
+ *   that the Project Manager is to settle"), because a new refusal code is
  *   also a new value of the recorded results of a call.
  * - `maxEditedBytes`: the largest file that `edit_file` reads, and the
  *   largest file that it leaves behind, in bytes. It is the read tools'
@@ -1462,7 +1463,9 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         // A folder is never moved into itself: the file system refuses it
         // (`EINVAL`), and refusing it here says so without acting at all.
         // It has no code of its own (`write_failed`), which is a default
-        // and a question for the Project Manager (README).
+        // and a question for the Project Manager
+        // (`apps/desktop/docs/tool-execution.md`, "Defaults that the Project
+        // Manager is to settle").
         if (to.leaf.startsWith(`${from.leaf}${pathApi.sep}`)) {
           return failed("write_failed");
         }

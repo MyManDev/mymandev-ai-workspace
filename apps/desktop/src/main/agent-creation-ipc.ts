@@ -153,7 +153,8 @@ function isOwnAnswer(
     agent.ownerMemberId === sent.ownMemberId &&
     // A server between #325 and #344 (#342) sends no host device; any
     // other device is another request's agent. Remove the exception once
-    // no server of that range can answer (see the README).
+    // no server of that range can answer (see
+    // `apps/desktop/docs/projects-and-chat.md#creating-an-agent`).
     (agent.hostDeviceId === undefined ||
       agent.hostDeviceId === (sent.deviceId as DeviceId))
   );
