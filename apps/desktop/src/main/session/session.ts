@@ -69,6 +69,20 @@ export const ACCESS_TOKEN_RENEW_MARGIN_MS = 60_000;
 export const REPLACEMENT_GRACE_MS = 10 * 60_000;
 
 /**
+ * While a key replacement is pending and a token of the previous key is
+ * cached, `authenticate` asks the API about both keys at most this often: the
+ * connection calls it at every attempt. An ask costs a challenge and a token
+ * request for each key, so the asks take at most 15 of the 30 access tokens
+ * that the API gives a device in 15 minutes, and at most 20 of the 60
+ * challenges and of the 60 token requests that it takes from an address in 10
+ * minutes. The mint that cached the token comes on top: one token and two of
+ * each request. An ask in which the API refuses both keys costs one more of
+ * each request (`mint`); if every ask did, they would take 30 of the 60.
+ * Default until the Project Manager decides (#450).
+ */
+export const REPLACEMENT_ASK_INTERVAL_MS = 60_000;
+
+/**
  * When the API first refuses both keys of a pending replacement, they count
  * as lost only if a round at least this much later refuses both again, so
  * that a short outage of the API (for example its challenges lost in a
@@ -361,8 +375,11 @@ export interface DeviceSession {
   ) => Promise<DeviceSessionState>;
   /**
    * Makes sure that a valid access token is held, minting one if needed,
-   * which resolves a pending key replacement. Resolves with the account.
-   * Refused while a removal is pending.
+   * which resolves a pending key replacement. A cached token of the previous
+   * key says nothing about the new key, so while the replacement is pending
+   * it mints a new token instead of using that one, at most once in
+   * `REPLACEMENT_ASK_INTERVAL_MS`; requests use the cached token all the
+   * time. Resolves with the account. Refused while a removal is pending.
    */
   readonly authenticate: () => Promise<SessionResult<SessionAccount>>;
   /**
@@ -703,6 +720,8 @@ export function createDeviceSession(
   let signedInAtSignIn = false;
   /** A marker that could not be written; it holds until the process ends. */
   let unsavedMarker: SignOutMarker | null = null;
+  /** When `askAboutReplacement` last asked, by the monotonic clock. */
+  let replacementAskedAt: number | null = null;
 
   function exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const result = keyQueue.then(operation);
@@ -1434,7 +1453,8 @@ export function createDeviceSession(
    * Mints an access token. With a pending replacement the new key is tried
    * first and the previous key only after the new key got `auth_failed`.
    * During the grace period of an uncertain sign-in, a token of the previous
-   * key is used but both keys are kept. When both keys are refused, the
+   * key is used but both keys are kept. When both keys are refused, the new
+   * key is tried once more if a token of the previous key is cached. Then the
    * time is noted and both are kept; only a round at least
    * `LOST_KEY_WAIT_MS` and less than `KEYS_REFUSED_MAX_AGE_MS` later that
    * refuses both again, after the grace period and with no key
@@ -1456,12 +1476,18 @@ export function createDeviceSession(
     }
     const held = await loadNotes();
     const keepBoth = graceActive(facts, held);
-    const result = await tryKeys(
+    let result = await tryKeys(
       facts,
       origin,
       [keys.current, keys.previous],
       keepBoth,
     );
+    if (result.kind === "all_refused" && cachedToken() !== null) {
+      // The cached token shows that the API held the previous key a short
+      // time ago, so it most likely took the new key between the two tries.
+      // The connection does not try again on its own after the refusal.
+      result = await tryKeys(facts, origin, [keys.current], keepBoth);
+    }
     if (result.kind !== "all_refused") {
       return result;
     }
@@ -2271,12 +2297,41 @@ export function createDeviceSession(
 
   // ---- Lifecycle ---------------------------------------------------------
 
+  /**
+   * Whether `authenticate` asks the API about both keys of a pending
+   * replacement although a token is cached. The previous key signed that
+   * token, so it says nothing about the new key. While a sign-in runs, the
+   * replacement is not resolved (`mintBlocked`), so the token answers.
+   */
+  function replacementAskDue(): boolean {
+    return (
+      cachedToken() !== null &&
+      lastFacts?.kind === "ready" &&
+      replacementToResolve(lastFacts) &&
+      signInsRunning === 0 &&
+      (replacementAskedAt === null ||
+        now() - replacementAskedAt >= REPLACEMENT_ASK_INTERVAL_MS)
+    );
+  }
+
+  /**
+   * A new mint, which tries the new key first. The cached token stays until
+   * the mint has a new one, so requests neither wait for it nor share it.
+   */
+  function askAboutReplacement(): Promise<TokenResult> {
+    replacementAskedAt = now();
+    const started = epoch;
+    return exclusive(() => mintForSession(started));
+  }
+
   async function authenticate(): Promise<SessionResult<SessionAccount>> {
     const blocked = await removalBlock();
     if (blocked !== null) {
       return blocked;
     }
-    const token = await sessionToken();
+    const token = await (replacementAskDue()
+      ? askAboutReplacement()
+      : sessionToken());
     if (!token.ok) {
       return token;
     }

@@ -29,6 +29,7 @@ import {
 } from "@mymandev/protocol";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import * as z from "zod";
+import { BACKOFF_MAX_MS, backoffDelayMs } from "../connection/client.ts";
 import {
   type KeyFileHandle,
   type KeyFileSystem,
@@ -70,6 +71,7 @@ import {
   KEYS_REFUSED_MAX_AGE_MS,
   LOST_KEY_WAIT_MS,
   REPLACEMENT_GRACE_MS,
+  REPLACEMENT_ASK_INTERVAL_MS,
   type DeviceSession,
   type DeviceSessionDependencies,
   type DeviceSessionState,
@@ -3168,6 +3170,246 @@ describe("the grace period of an uncertain sign-in", () => {
       "key.abandon",
     ]);
     expect(heldKeys(h)).toEqual({ current: previous, previous: null });
+  });
+
+  describe("while the previous key's token is cached", () => {
+    /**
+     * Whether the challenge of a connection gets signed, as the account
+     * service asks for it: once more after an authentication when a
+     * replacement is pending.
+     */
+    async function connects(h: Harness): Promise<boolean> {
+      const first = await h.session.signWebSocketChallenge(challengeFrame());
+      if (first.ok || first.reason !== "replacement_pending") {
+        return first.ok;
+      }
+      return (
+        (await h.session.authenticate()).ok &&
+        (await h.session.signWebSocketChallenge(challengeFrame())).ok
+      );
+    }
+
+    /** An uncertain sign-in, and a read that cached the previous key's token. */
+    async function cachedPreviousToken(
+      h: Harness,
+    ): Promise<{ previous: string; current: string }> {
+      const keys = await uncertainSignIn(h);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(
+        signerOf(h.api, tokenRequests(h.api).at(-1), [
+          keys.previous,
+          keys.current,
+        ]),
+      ).toBe(keys.previous);
+      return keys;
+    }
+
+    test("a connection after a late commit of the sign-in confirms the new key and is signed at once", async () => {
+      const h = harness();
+      const { current } = await cachedPreviousToken(h);
+      // The API commits, ends the tokens of the previous key, and closes the
+      // connection.
+      advance(5_000);
+      h.api.publicKey = current;
+      h.api.tokens.clear();
+
+      expect(await connects(h)).toBe(true);
+
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(await recordKey(h)).toBe(current);
+      // The token of the new key serves the requests from then on.
+      const minted = mints(h);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(mints(h)).toBe(minted);
+    });
+
+    test("a commit of the sign-in between the tries of the two keys confirms the new key and is signed at once, without a refusal", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      h.states.length = 0;
+      const minted = mints(h);
+      // The API refuses the new key, then commits the sign-in, and so refuses
+      // the previous key as well.
+      h.api.intercept = (request) => {
+        if (
+          request.path !== "/auth/access-token" ||
+          h.api.publicKey !== previous
+        ) {
+          return undefined;
+        }
+        const answer = answerApi(h.api, request);
+        h.api.publicKey = current;
+        h.api.tokens.clear();
+        return Promise.resolve(answer);
+      };
+
+      expect(await connects(h)).toBe(true);
+
+      expect(
+        tokenRequests(h.api)
+          .slice(minted)
+          .map((request) => signerOf(h.api, request, [previous, current])),
+      ).toEqual([current, previous, current]);
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(await recordKey(h)).toBe(current);
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+    });
+
+    test("when the API still refuses the new key after it refused both, the refusal is noted, and nothing is asked during the wait", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      const minted = mints(h);
+      h.api.publicKey = FOREIGN_PUBLIC_KEY;
+
+      expect(await connects(h)).toBe(false);
+
+      expect(h.session.state().kind).toBe("auth_failed");
+      expect(mints(h)).toBe(minted + 3);
+      expect(heldKeys(h)).toEqual({ current, previous });
+
+      advance(LOST_KEY_WAIT_MS - 1);
+      expect(await connects(h)).toBe(false);
+      expect((await h.session.authenticate()).ok).toBe(false);
+      expect(mints(h)).toBe(minted + 3);
+    });
+
+    test("a connection that drops during the grace period without a commit is signed soon after it ends", async () => {
+      const h = harness();
+      const { previous } = await uncertainSignIn(h);
+      const started = mono.now;
+      advance(REPLACEMENT_GRACE_MS - 60_000);
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      // The client waits its longest delays between the attempts.
+      for (let attempt = 0; !(await connects(h)); attempt += 1) {
+        expect(attempt).toBeLessThan(20);
+        advance(backoffDelayMs(attempt));
+      }
+
+      const elapsed = mono.now - started;
+      expect(elapsed).toBeGreaterThanOrEqual(REPLACEMENT_GRACE_MS);
+      expect(elapsed).toBeLessThanOrEqual(
+        REPLACEMENT_GRACE_MS + 2 * BACKOFF_MAX_MS,
+      );
+      expect(heldKeys(h)).toEqual({ current: previous, previous: null });
+    });
+
+    test("connections ask the API about the keys at most once in each interval, and requests keep using the cached token", async () => {
+      const h = harness();
+      await cachedPreviousToken(h);
+      const cachedToken = h.api.issued.at(-1);
+
+      // A request does not ask.
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toEqual([cachedToken]);
+
+      expect(await connects(h)).toBe(false);
+      expect(h.api.issued).toHaveLength(2);
+
+      advance(REPLACEMENT_ASK_INTERVAL_MS - 1);
+      expect(await connects(h)).toBe(false);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toHaveLength(2);
+      expect(h.api.requests.at(-1)?.authorization).toBe(
+        `Bearer ${h.api.issued[1]}`,
+      );
+
+      advance(1);
+      expect(await connects(h)).toBe(false);
+      expect(h.api.issued).toHaveLength(3);
+      expect(h.session.state().kind).toBe("signed_in");
+    });
+
+    test("a connection that tries every second for as long as the replacement stays pending keeps within the API's limits", async () => {
+      // The limits of apps/api/src/auth/device-routes.ts: the access tokens
+      // of a device, and the requests of an address for each of the two
+      // routes.
+      const tokensPerDevice = { max: 30, windowMs: 15 * 60_000 };
+      const requestsPerAddress = { max: 60, windowMs: 10 * 60_000 };
+      // The new key cannot be discarded, so the replacement also stays
+      // pending after the grace period.
+      const h = harness(fakeApi(), {}, (store) => ({
+        ...store,
+        abandonReplacement: () => Promise.reject(new Error("disk full")),
+      }));
+      const tokensAt: number[] = [];
+      const challengesAt: number[] = [];
+      /** Notes the time of each token and challenge that `run` costs. */
+      async function counted(run: () => Promise<void>): Promise<void> {
+        const tokens = h.api.issued.length;
+        const challenges = count(h, "POST", "/auth/challenge");
+        await run();
+        for (let i = tokens; i < h.api.issued.length; i += 1) {
+          tokensAt.push(mono.now);
+        }
+        const asked = count(h, "POST", "/auth/challenge");
+        expect(mints(h)).toBe(asked);
+        for (let i = challenges; i < asked; i += 1) {
+          challengesAt.push(mono.now);
+        }
+      }
+
+      // The request that caches the token asks about both keys too.
+      await counted(async () => {
+        await cachedPreviousToken(h);
+      });
+      expect(tokensAt).toHaveLength(1);
+      expect(challengesAt).toHaveLength(2);
+      for (let second = 0; second < 32 * 60; second += 1) {
+        await counted(async () => {
+          expect(await connects(h)).toBe(false);
+        });
+        advance(1_000);
+      }
+
+      /** The most of `times` in any window of the limit. */
+      const most = (times: number[], windowMs: number): number =>
+        Math.max(
+          ...times.map(
+            (start) =>
+              times.filter((at) => at >= start && at < start + windowMs).length,
+          ),
+        );
+      // One ask in each minute, and the request that cached the token. The
+      // rest of each limit is left for the other requests of the device and
+      // for the other devices of the address.
+      const tokens = most(tokensAt, tokensPerDevice.windowMs);
+      expect(tokens).toBeLessThanOrEqual(16);
+      expect(tokens).toBeLessThan(tokensPerDevice.max);
+      const challenges = most(challengesAt, requestsPerAddress.windowMs);
+      expect(challenges).toBeLessThanOrEqual(22);
+      expect(challenges).toBeLessThan(requestsPerAddress.max);
+      expect(tokensAt.length).toBeGreaterThan(1);
+    });
+
+    test("an ask that gets no answer keeps the cached token for the requests", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      h.api.intercept = (request) =>
+        request.path === "/auth/challenge"
+          ? Promise.reject(new Error("offline"))
+          : undefined;
+
+      expect(await h.session.authenticate()).toEqual({
+        ok: false,
+        reason: "no_answer",
+      });
+
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toHaveLength(1);
+      expect(heldKeys(h)).toEqual({ current, previous });
+    });
+
+    test("no ask runs while a sign-in runs, which may still register the new key", async () => {
+      const h = harness();
+      await cachedPreviousToken(h);
+      h.session.signInStarted();
+
+      expect((await h.session.authenticate()).ok).toBe(true);
+
+      expect(h.api.issued).toHaveLength(1);
+    });
   });
 
   async function holdsAcrossRestart(): Promise<void> {
