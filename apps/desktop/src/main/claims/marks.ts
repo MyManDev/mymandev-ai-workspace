@@ -34,6 +34,10 @@
 //   the reads of a newer answer of the list as well. An answer of any kind
 //   for a workspace that was selected while its read was on its way is
 //   ignored: the claim service holds that workspace's claims.
+// - When the selection leaves a workspace while the claim service still owed
+//   a load of its claims (`leftUnloaded`), it is read once after the others,
+//   unless its claims were refused since the list's last answer; offline,
+//   the next answer of the list reads it.
 // - While a workspace is selected, the claim service's claims of it replace
 //   what was held, so that the mark that it has once it is no longer
 //   selected follows the claims as they were last loaded; its `not_allowed`
@@ -102,7 +106,11 @@ export interface ClaimMarkServiceOptions {
     WorkspaceService,
     "state" | "onChange" | "ownMemberId" | "ownRole" | "listGeneration"
   >;
-  readonly claims: Pick<ClaimService, "state" | "onChange" | "seenMemberIds">;
+  /** Created before this service: it follows a new selection first. */
+  readonly claims: Pick<
+    ClaimService,
+    "state" | "onChange" | "seenMemberIds" | "leftUnloaded"
+  >;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
@@ -198,6 +206,11 @@ export function createClaimMarkService(
   /** The wait for the pace before the next read, or null. */
   let cancelPace: (() => void) | null = null;
   const held = new Map<WorkspaceId, HeldClaims>();
+  /**
+   * The workspaces whose claims were refused, to a read or to the claim
+   * service, since the list's last answer.
+   */
+  const refused = new Set<WorkspaceId>();
 
   let marked = NO_MARKS;
   let revision = 0;
@@ -431,9 +444,12 @@ export function createClaimMarkService(
     reason: WorkspaceReadFailure,
   ): void {
     log(`The claims of another workspace did not load (${reason}).`);
+    // The selection may have left it during this read, so that it waits again.
+    queue = queue.filter((id) => id !== workspaceId);
     if (!RETRIED.has(reason)) {
       // Not read again until the list loads again; a member's `forbidden`
       // after a demotion ends here.
+      refused.add(workspaceId);
       held.delete(workspaceId);
       pump();
       return;
@@ -460,6 +476,7 @@ export function createClaimMarkService(
   /** A new answer of the list, or a sign-out or another device. */
   function listLoaded(): void {
     epoch += 1;
+    refused.clear();
     // The roles of the new list decide what may stay; a sign-out and
     // another device empty the list, so nothing does.
     for (const workspaceId of [...held.keys()]) {
@@ -481,6 +498,7 @@ export function createClaimMarkService(
 
   function followWorkspaces(): void {
     const state = workspaces.state();
+    const left = selected;
     selected = state.status === "signed_out" ? null : state.selectedWorkspaceId;
     const next = workspaces.listGeneration();
     if (next !== generation) {
@@ -488,6 +506,26 @@ export function createClaimMarkService(
       listLoaded();
     }
     followClaims();
+    if (left !== null && left !== selected && claims.leftUnloaded() === left) {
+      readLeft(left);
+    }
+  }
+
+  /**
+   * Reads `workspaceId` after the others: the claim service, which was to
+   * read it while it was selected, had not finished. Also while a read of it
+   * is on its way, which may be older than what the claim service missed.
+   */
+  function readLeft(workspaceId: WorkspaceId): void {
+    if (
+      connected &&
+      !refused.has(workspaceId) &&
+      !queue.includes(workspaceId) &&
+      mayRead(workspaceId)
+    ) {
+      queue.push(workspaceId);
+      pump();
+    }
   }
 
   /**
@@ -502,8 +540,10 @@ export function createClaimMarkService(
     }
     const ownMemberId = workspaces.ownMemberId(selected);
     if (state.status === "not_allowed" || ownMemberId === null) {
+      refused.add(selected);
       held.delete(selected);
     } else if (state.status === "ready") {
+      refused.delete(selected);
       hold(
         selected,
         ownMemberId,
