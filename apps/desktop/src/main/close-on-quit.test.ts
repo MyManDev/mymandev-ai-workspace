@@ -290,6 +290,8 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
     "the read tools' file system opens a file or folder only for one call and has no close",
   writeToolFiles:
     "the write tools' file system opens or creates a file only for one call and has no close",
+  gitRunner:
+    "the Git runner starts a process only for one call, which has a time limit, and has no close",
   toolDispatcher:
     "the tool dispatcher keeps nothing between calls and has no close",
   runContextBuilder:
@@ -395,6 +397,7 @@ test("the entry point registers no will-quit listener of its own and adds every 
   ).toBe("(session: GuardedSession) => void");
   for (const [file, name, member] of [
     ["./tools/read-tools.ts", "ReadToolFileSystem", "readdir"],
+    ["./git-process.ts", "GitRunner", "run"],
     ["./tools/tool-dispatcher.ts", "ToolDispatcher", "call"],
     ["./agents/run-context.ts", "RunContextBuilder", "build"],
     ["./agents/run-executor.ts", "RunExecutor", "start"],

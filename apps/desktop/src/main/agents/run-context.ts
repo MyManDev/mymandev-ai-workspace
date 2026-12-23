@@ -27,11 +27,12 @@
 //   out of the context (fail closed), and the context says so with a closed
 //   reason; a failed list is never given in part.
 // - The deadline. The resolution and the list together end after
-//   `REPOSITORY_FILE_LIST_LIMITS.deadlineMs`: the builder aborts the walk
+//   `REPOSITORY_FILE_LIST_LIMITS.deadlineMs`: the builder aborts the lister
 //   through its signal (the run's combined with the deadline's) and ends the
 //   held action. A walk that listed the repository's folder answers the
-//   files found so far, marked `truncated`; before that the repository is
-//   left out (`unavailable`). The run's own abort still fails the build.
+//   files found so far, marked `truncated`; before that, and before Git
+//   answered with the files that it tracks, the repository is left out
+//   (`unavailable`). The run's own abort still fails the build.
 // - The record (#366, Project Manager decision of 2026-11-26: one record per
 //   walk). Once `repo.read` was allowed, the walk is recorded exactly once,
 //   after it settled and before its list is placed in the context: one
@@ -110,8 +111,8 @@ export type RunContextFailure = (typeof RUN_CONTEXT_FAILURES)[number];
  *   the check failed.
  * - `unavailable`: the repository's folder did not resolve on this device
  *   or its resolution could not be read, its file list failed or broke a
- *   rule above, the deadline came before the repository's folder was
- *   listed, or the walk's record was not taken.
+ *   rule above, the deadline came before Git answered or the walk listed
+ *   the repository's folder, or the walk's record was not taken.
  */
 export const RUN_CONTEXT_REPOSITORY_OMISSIONS = Object.freeze([
   "no_repository",
@@ -173,7 +174,10 @@ export interface RunContextBuilderOptions {
   readonly resolveFolder: (
     repositoryId: RepositoryId,
   ) => Promise<RepositoryFolderResolution>;
-  /** The file list: `createRepositoryWalkLister` until the Git slice. */
+  /**
+   * The file list: `createTrackedFilesLister`, the files that Git tracks,
+   * with `createRepositoryWalkLister` where there is no Git repository.
+   */
   readonly listFiles: RepositoryFileLister;
   /**
    * The enforcement point's recorder, which takes the `ContextWalkRecord` of

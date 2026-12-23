@@ -94,13 +94,15 @@ export function fileListText(
 
 /**
  * The first message's block of the request: `listed` while the file list
- * goes with it, false once a recheck of `repo.read` left it out.
+ * goes with it, false once a recheck of `repo.read` left it out. What it
+ * says of the list holds for both listers: the files that Git tracks
+ * (`../tools/tracked-files.ts`) and the walk where there is no repository.
  */
 export function requestText(context: RunContext, listed: boolean): string {
   const repository = context.repository;
   const about = repository.included
     ? listed
-      ? "The repository's files are listed above. You may read them with the tools."
+      ? "The repository's files are listed above. A file that Git does not track yet can be missing from the list, and a deleted file can still be in it: list_directory shows a folder as it is now. You may read the files with the tools."
       : "The repository is no longer available to you; its tools answer as refused."
     : repository.reason === "no_repository"
       ? "This request has no repository."

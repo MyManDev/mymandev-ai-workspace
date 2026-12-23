@@ -219,7 +219,7 @@ function uses(name: string): number {
   return ENTRY.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0;
 }
 
-test("the dispatcher runs the read, write, Git, and shell tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
+test("the dispatcher runs the read, write, Git, and shell tools and the builder lists the files that Git tracks, with the walk where there is no repository, all on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
   const dispatcher = lines(
     callArguments("toolDispatcher", "createToolDispatcher"),
   );
@@ -236,7 +236,7 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
     "...createReadTools({ files: readToolFiles }),",
     "...createWriteTools({ files: writeToolFiles }),",
     "...createGitTools({",
-    "runner: createSystemGitRunner(),",
+    "runner: gitRunner,",
     "pushRunner: createSystemGitPushRunner(),",
     "files: readToolFiles,",
     "}),",
@@ -256,7 +256,13 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   expect(builder).toEqual([
     "account,",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
-    "listFiles: createRepositoryWalkLister({ files: readToolFiles }),",
+    // The files that Git tracks, with the runner that allows no protocol,
+    // and the walk only where there is no Git repository to ask.
+    "listFiles: createTrackedFilesLister({",
+    "runner: gitRunner,",
+    "files: readToolFiles,",
+    "fallback: createRepositoryWalkLister({ files: readToolFiles }),",
+    "}),",
     "recorder: enforcementRecorder,",
     "now: () => new Date(),",
   ]);
@@ -277,6 +283,8 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   // command of the desktop runs with the runner that allows no protocol.
   expect(ENTRY.match(/\bcreateSystemGitPushRunner\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateSystemGitRunner\(/g)).toHaveLength(1);
+  expect(ENTRY).toMatch(/\n {2}const gitRunner = createSystemGitRunner\(\);\n/);
+  expect(ENTRY.match(/\bcreateTrackedFilesLister\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateRepositoryWalkLister\(/g)).toHaveLength(1);
   expect(imports("createToolDispatcher", "./tools/tool-dispatcher.ts")).toBe(
     true,
@@ -301,6 +309,9 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   expect(
     imports("createRepositoryWalkLister", "./tools/repository-files.ts"),
   ).toBe(true);
+  expect(imports("createTrackedFilesLister", "./tools/tracked-files.ts")).toBe(
+    true,
+  );
   expect(imports("createRunContextBuilder", "./agents/run-context.ts")).toBe(
     true,
   );

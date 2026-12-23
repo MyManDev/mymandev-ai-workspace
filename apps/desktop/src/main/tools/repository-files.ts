@@ -1,9 +1,13 @@
 // The file list of a run's context (#34; Project Manager decision of
-// 2026-11-26): the files of the run's repository, found by walking its
-// folder under the rules of the read tools (`read-tools.ts`). It needs no
-// capability of its own: the context builder (`../agents/run-context.ts`)
-// checks `repo.read` before it calls a lister, and holds that action until
-// the lister settled or the deadline of `REPOSITORY_FILE_LIST_LIMITS`.
+// 2026-11-26): what every lister answers and its bounds, and the lister that
+// finds the files of the run's repository by walking its folder under the
+// rules of the read tools (`read-tools.ts`). The files that Git tracks come
+// from `tracked-files.ts`, which leaves the list to the walk only where
+// there is no Git repository to ask (Project Manager decision of
+// 2026-12-23). Neither needs a capability of its own: the context builder
+// (`../agents/run-context.ts`) checks `repo.read` before it calls a lister,
+// and holds that action until the lister settled or the deadline of
+// `REPOSITORY_FILE_LIST_LIMITS`.
 //
 // The walk lists each folder with the `list_directory` tool itself, so every
 // listing passes the same lexical rules (`repository-path.ts`) and the same
@@ -15,9 +19,8 @@
 // what is neither a file nor a folder (`other`), and does not enter a folder
 // named `node_modules`, `dist`, `out`, or `build`, at any depth.
 //
-// `RepositoryFileLister` is the seam of the later swap to `git ls-files`
-// (#36, Git slice): another lister gives the same answer, and the context
-// builder checks every path of any lister again with the lexical rules.
+// Both are a `RepositoryFileLister`, and the context builder checks every
+// path of any lister again with the lexical rules.
 import type { PlatformPath } from "node:path";
 import {
   createReadTools,
@@ -37,17 +40,21 @@ import type {
  *
  * - `maxFiles`: at most this many files are listed; a repository with more
  *   is answered with the first ones and `truncated: true`.
- * - `maxFolders`: at most this many folders are listed, the repository's
- *   folder included, so that a tree of many folders with few files ends
- *   too; a folder left out for it sets `truncated: true`.
- * - `maxDepth`: a folder deeper than this many levels below the
- *   repository's folder is not entered, and sets `truncated: true`. Each
+ * - `maxFolders`: the walk lists at most this many folders, the
+ *   repository's folder included, so that a tree of many folders with few
+ *   files ends too; a folder left out for it sets `truncated: true`. No
+ *   lister answers a greater count of folders.
+ * - `maxDepth`: the walk does not enter a folder deeper than this many
+ *   levels below the repository's folder, and sets `truncated: true`. Each
  *   listing checks every folder from the repository's folder down again, so
- *   a deep chain of folders costs the square of its depth.
+ *   a deep chain of folders costs the square of its depth. Git's index
+ *   costs nothing for its depth, so the files that Git tracks have no such
+ *   bound.
  * - `deadlineMs`: the repository part of a run's context, the folder's
  *   resolution and its list, ends after this long (`../agents/run-context.ts`
- *   aborts the walk): with the files found so far and `truncated: true` once
- *   the repository's folder was listed, and left out before that.
+ *   aborts the lister): the walk answers the files found so far and
+ *   `truncated: true` once the repository's folder was listed, and the
+ *   repository is left out before that, or before Git answered.
  */
 export const REPOSITORY_FILE_LIST_LIMITS = Object.freeze({
   maxFiles: 1_000,
@@ -57,9 +64,10 @@ export const REPOSITORY_FILE_LIST_LIMITS = Object.freeze({
 });
 
 /**
- * The folder names that the walk never enters, at any depth, in exactly this
- * case (Project Manager decision of 2026-11-26). A file of such a name is
- * listed.
+ * The folder names whose files no lister answers, at any depth, in exactly
+ * this case (Project Manager decision of 2026-11-26): the walk never enters
+ * them, and a file that Git tracks in one is left out (default until the
+ * Project Manager decides). A file of such a name is listed.
  */
 export const SKIPPED_FOLDER_NAMES: ReadonlySet<string> = Object.freeze(
   new Set(["node_modules", "dist", "out", "build"]),
@@ -73,19 +81,21 @@ export const SKIPPED_FOLDER_NAMES: ReadonlySet<string> = Object.freeze(
  *   an absolute path.
  * - `folders`: the number of folders whose listing was read, the
  *   repository's folder included, from 1 to `maxFolders`; the context's walk
- *   record holds it (#366). A lister that lists no folder one by one (the
- *   later `git ls-files`) counts the folders that hold its files, the
- *   repository's folder included, capped at `maxFolders`: it answers the
- *   smaller of its count and `maxFolders`, so that 1,000 files in 1,000
- *   folders below the repository's folder stay a valid answer.
+ *   record holds it (#366). The lister of the files that Git tracks lists
+ *   no folder one by one: it counts the folders that hold its files, the
+ *   repository's folder included, capped at `maxFolders`, so that 1,000
+ *   files in 1,000 folders below the repository's folder stay a valid
+ *   answer.
  * - `truncated`: a bound of `REPOSITORY_FILE_LIST_LIMITS` cut the list, a
- *   folder held more entries than one listing reads, a path was too long to
- *   name, a folder below the repository's folder could not be read, or the
- *   signal aborted after the repository's folder was listed (the list then
- *   holds the files found so far).
- * - `aborted`: the signal aborted before the repository's folder was listed.
- * - `failed`: a listing was refused, or the repository's folder could not
- *   be listed; no partial list is answered.
+ *   folder held more entries than one listing reads, Git's output passed its
+ *   bound, Git answered a folder of a sparse index as one entry, a path was
+ *   too long to name or no UTF-8, a folder below the repository's folder
+ *   could not be read, or the signal aborted after the repository's folder
+ *   was listed (the list then holds the files found so far).
+ * - `aborted`: the signal aborted before the repository's folder was listed,
+ *   or before Git answered.
+ * - `failed`: a listing was refused, the repository's folder could not be
+ *   listed, or Git failed; no partial list is answered.
  *
  * A lister answers promptly once its signal aborts, also while a listing of
  * the file system has not returned.
@@ -166,14 +176,14 @@ function skipsFolder(outcome: Extract<ToolRunOutcome, { ok: false }>): boolean {
   );
 }
 
-const STOPPED: unique symbol = Symbol("stopped");
+export const STOPPED: unique symbol = Symbol("stopped");
 
 /**
  * What `work` gives, or `STOPPED` once the signal aborts, whichever comes
  * first, so that a listing that does not return (a stalled network share)
- * never holds the walk after an abort. A rejection rejects.
+ * never holds a lister after an abort. A rejection rejects.
  */
-function untilStopped<T>(
+export function untilStopped<T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<T | typeof STOPPED> {
@@ -196,7 +206,8 @@ function untilStopped<T>(
   });
 }
 
-function sortedList(
+/** A lister's answer with a list, its files sorted by UTF-16 code unit. */
+export function sortedList(
   files: readonly string[],
   folders: number,
   truncated: boolean,
