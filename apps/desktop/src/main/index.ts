@@ -214,7 +214,7 @@ function start(): void {
 
   // Mounted repositories: read with Git and watched, never written. The
   // folder comes from the dialog of the main process, never from the
-  // renderer. Watchers stop and Git commands are cancelled at quit.
+  // renderer. Watchers stop and Git commands in them are cancelled at quit.
   const repositories = createSystemRepositoryService((message, error) =>
     console.error(message, error),
   );

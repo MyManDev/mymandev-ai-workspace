@@ -484,13 +484,16 @@ type LocatedGit =
  * without a shell and without a console window, and is killed after its
  * timeout or when its output exceeds the limit. Output is decoded as UTF-8.
  * Before the first command, `git version` must report `MIN_GIT_VERSION` or
- * later; `git version` reads no repository.
+ * later; `git version` reads no repository. Commands that start meanwhile
+ * share its answer, so it runs apart from all of them, in Git's own folder
+ * and without a signal: an abort ends the wait of its own command only, and
+ * a folder that is gone fails its own command only.
  */
 export function createGitRunner(options: GitRunnerOptions): GitRunner {
   const globalArgs = options.globalArgs ?? GIT_GLOBAL_ARGS;
   let located: Promise<LocatedGit> | undefined;
 
-  const locate = (cwd: string, signal?: AbortSignal): Promise<LocatedGit> => {
+  const locate = (): Promise<LocatedGit> => {
     // A missing or too old Git is checked again on the next command, so
     // installing or updating Git needs no restart.
     located ??= (async (): Promise<LocatedGit> => {
@@ -498,7 +501,13 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
       if (git === undefined) {
         return { ok: false, outcome: failed("git-missing") };
       }
-      const version = await exec(git, cwd, ["version"], VERSION_LIMITS, signal);
+      const version = await exec(
+        git,
+        path.dirname(git),
+        ["version"],
+        VERSION_LIMITS,
+        undefined,
+      );
       if (!version.ok) {
         return { ok: false, outcome: version };
       }
@@ -518,7 +527,7 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
     if (signal?.aborted === true) {
       return failed("aborted");
     }
-    const git = await locate(cwd, signal);
+    const git = await untilAborted(locate(), signal);
     if (!git.ok) {
       return git.outcome;
     }
@@ -577,6 +586,23 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
   };
 
   return Object.freeze({ run });
+}
+
+/** What `git` answers, or `aborted` as soon as `signal` aborts. */
+function untilAborted(
+  git: Promise<LocatedGit>,
+  signal: AbortSignal | undefined,
+): Promise<LocatedGit> {
+  if (signal === undefined) {
+    return git;
+  }
+  return new Promise<LocatedGit>((resolve, reject) => {
+    const abort = () => resolve({ ok: false, outcome: failed("aborted") });
+    signal.addEventListener("abort", abort, { once: true });
+    void git
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 function failed(failure: GitFailure): GitFailureOutcome {

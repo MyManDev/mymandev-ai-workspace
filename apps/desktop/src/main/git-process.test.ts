@@ -1,5 +1,5 @@
 import path from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   BLOCKED_PROTOCOLS,
   buildGitEnvironment,
@@ -420,8 +420,9 @@ test("the runner runs Git by its absolute path, without a shell, with the fixed 
   const [versionCall, call] = fake.calls;
   expect(versionCall?.file).toBe("/usr/bin/git");
   expect(versionCall?.args).toEqual([...GIT_GLOBAL_ARGS, "version"]);
+  // In Git's own folder: the answer is for every command.
   expect(versionCall?.options).toMatchObject({
-    cwd: "/home/user/project",
+    cwd: "/usr/bin",
     shell: false,
     env: ENVIRONMENT,
   });
@@ -599,6 +600,58 @@ test("a command that exits non-zero keeps what it wrote on standard output", asy
     stdout: "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected]\nDone\n",
     stderr: "error: failed to push some refs\n",
   });
+});
+
+test("an abort while Git is looked for ends that call alone: another one gets the same answer of git version and runs", async () => {
+  const started: {
+    readonly args: readonly string[];
+    readonly cwd: string;
+    readonly signal: unknown;
+  }[] = [];
+  let answerVersion: (() => void) | undefined;
+  const runner = createGitRunner({
+    environment: {},
+    locateGit: async () => "/usr/bin/git",
+    execFile: (_file, args, options, callback) => {
+      started.push({
+        args: args.slice(GIT_GLOBAL_ARGS.length),
+        cwd: options.cwd,
+        signal: options.signal,
+      });
+      if (args.at(-1) !== "version") {
+        callback(null, Buffer.from("out"), Buffer.from(""));
+        return;
+      }
+      answerVersion = () =>
+        callback(null, Buffer.from("git version 2.45.1\n"), Buffer.from(""));
+      // As the real `execFile` does with the signal that it is given.
+      options.signal?.addEventListener("abort", () =>
+        callback(
+          Object.assign(new Error("aborted"), { name: "AbortError" }),
+          Buffer.from(""),
+          Buffer.from(""),
+        ),
+      );
+    },
+  });
+  const limits = { timeoutMs: 1_000, maxBytes: 1_000 };
+  const first = new AbortController();
+  const second = new AbortController();
+  const aborted = runner.run("/a", ["status"], limits, first.signal);
+  const other = runner.run("/b", ["ls-files"], limits, second.signal);
+  await vi.waitFor(() => expect(answerVersion).toBeDefined());
+
+  // The aborted call answers at once, while `git version` still runs.
+  first.abort();
+  expect(await aborted).toMatchObject({ ok: false, failure: "aborted" });
+  answerVersion?.();
+  expect(await other).toEqual({ ok: true, stdout: "out" });
+  // One `git version` for both, with the folder and the signal of neither,
+  // and no command of the aborted call.
+  expect(started).toEqual([
+    { args: ["version"], cwd: "/usr/bin", signal: undefined },
+    { args: ["ls-files"], cwd: "/b", signal: second.signal },
+  ]);
 });
 
 test("an aborted signal starts no process, and a throwing execFile is a spawn failure", async () => {
