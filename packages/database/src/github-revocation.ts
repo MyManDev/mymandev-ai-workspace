@@ -86,6 +86,25 @@ async function markSignInRequired(
 }
 
 /**
+ * Whether a delivery of the GitHub webhook is already recorded, so that a
+ * redelivery of it changes nothing. A delivery that is processed at this
+ * moment is not recorded yet; `recordGitHubRevocation` decides that case.
+ */
+export async function isRecordedGitHubDelivery(
+  db: Database,
+  deliveryId: string,
+): Promise<boolean> {
+  const rows = await withDatabaseErrors(() =>
+    db
+      .select({ id: auditEvents.id })
+      .from(auditEvents)
+      .where(eq(auditEvents.githubDeliveryId, deliveryId))
+      .limit(1),
+  );
+  return rows.length > 0;
+}
+
+/**
  * GitHub reported that a person revoked the app's authorization (ADR 0014,
  * "Revocation, sign-out, and recovery"; P-54). In one transaction it finds
  * the account by the GitHub ID in `user_identities`, writes a

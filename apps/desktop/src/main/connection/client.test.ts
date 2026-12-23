@@ -771,6 +771,14 @@ const RECONNECTABLE_CLOSES = [
   [4005, "protocol_violation"],
 ] as const;
 
+/** The closes whose stop a sign-in of the device ends. */
+const SIGN_IN_CLOSES = [
+  ...RECONNECTABLE_CLOSES,
+  [4000, "auth_failed"],
+  [4002, "device_revoked"],
+  [4003, "sign_in_required"],
+] as const;
+
 /** Account statuses without a device to connect as. */
 const NO_DEVICE: readonly [string, AccountStatus][] = [
   [
@@ -1190,8 +1198,8 @@ test("the remembered connection_replaced or protocol_violation is forgotten afte
   }
 });
 
-test("a sign-in that succeeds while connection_replaced or protocol_violation holds and the device stays signed in ends the stop and connects", async () => {
-  for (const [code, reason] of RECONNECTABLE_CLOSES) {
+test("a sign-in that succeeds while any stop but update_required holds and the device stays signed in ends the stop and connects", async () => {
+  for (const [code, reason] of SIGN_IN_CLOSES) {
     for (const deviceFirst of [true, false]) {
       const label = `${reason}, ${String(deviceFirst)}`;
       // The last outcome is `signed_in` from an earlier sign-in.
@@ -1220,8 +1228,27 @@ test("a sign-in that succeeds while connection_replaced or protocol_violation ho
   }
 });
 
-test("a sign-in that was cancelled or failed, or an earlier signed_in outcome, keeps connection_replaced or protocol_violation while the device stays signed in", async () => {
-  for (const [code, reason] of RECONNECTABLE_CLOSES) {
+test("a sign-in that succeeds keeps update_required while the device stays signed in", async () => {
+  const signedIn = accountStatus({ lastOutcome: SIGNED_IN_OUTCOME });
+  const h = harness({ status: signedIn });
+  await h.authenticate();
+  h.last().closed(1008, "unsupported_version");
+  const stopped = h.client.status();
+  expect(stopped).toMatchObject({ reason: "update_required" });
+
+  for (const status of signInStatuses(signedIn, 2, DEVICE_ID, true)) {
+    h.emit(status);
+  }
+
+  expect(h.client.status()).toBe(stopped);
+  expect(h.sockets).toHaveLength(1);
+});
+
+test("a sign-in that was cancelled or failed, or an earlier signed_in outcome, keeps every stop while the device stays signed in", async () => {
+  for (const [code, reason] of [
+    ...SIGN_IN_CLOSES,
+    [1008, "unsupported_version"] as const,
+  ]) {
     for (const outcome of ["cancelled", "sign_in_failed"] as const) {
       const label = `${reason}, ${outcome}`;
       const signedIn = accountStatus({ lastOutcome: SIGNED_IN_OUTCOME });

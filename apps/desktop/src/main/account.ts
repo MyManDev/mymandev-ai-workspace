@@ -221,8 +221,10 @@ export interface AccountServiceOptions {
    * Stops local execution after the API revoked this device (ADR 0014:
    * after `device_revoked` the desktop "stops local execution"). Called
    * each time the device state moves to `revoked`, after the session
-   * published it and before it deletes the key. An error that it throws is
-   * reported.
+   * published it and before it deletes the key. Also called when the
+   * connection closes with `device_revoked` and the session did not apply
+   * that, so it can be called more than once for one revocation. An error
+   * that it throws is reported.
    */
   readonly stopLocalExecution?: () => void;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
@@ -2142,15 +2144,26 @@ export function createAccountService(
       return undefined;
     }
     try {
+      const before = held.state();
       const { state, refusal } = await held.deviceRefused(code, deviceId);
       sessionChanged(state);
+      // ADR 0014: a revoked device stops local execution, also when the
+      // session did not apply the refusal, because it could not read the
+      // device record. A device that it did not hold changes nothing.
+      if (
+        code === "device_revoked" &&
+        state.kind !== "revoked" &&
+        "account" in before &&
+        before.account.deviceId === deviceId
+      ) {
+        stopLocalExecution();
+      }
       return refusal !== "stands" && state.kind === "signed_in"
         ? "still_signed_in"
         : undefined;
     } catch {
       report("The device session could not apply the connection's refusal.");
-      // ADR 0014: a revoked device stops local execution, also when the
-      // session failed to delete the key.
+      // The same holds when the session could not apply the refusal.
       if (code === "device_revoked" && device !== "revoked") {
         stopLocalExecution();
       }

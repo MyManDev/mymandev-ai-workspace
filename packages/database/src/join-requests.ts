@@ -246,7 +246,7 @@ async function limitWait(
  * 2. an active member of it is `already_member`;
  * 3. the account's pending request in the workspace is returned unchanged,
  *    with `created: false`, also while requests are paused (awaiting the
- *    Project Manager's confirmation);
+ *    Project Manager's confirmation, #450);
  * 4. a paused workspace, or a block of the account in force, is
  *    `join_requests_closed`;
  * 5. a limit of ADR 0014 is `rate_limited` with `retryAfterMs`.
@@ -1141,7 +1141,7 @@ async function setPaused(
  * `join_requests_closed`. The pending requests stay pending and can still be
  * approved, denied, blocked, or withdrawn, and a requester who asks again
  * gets their pending request back (awaiting the Project Manager's
- * confirmation). A pause has no expiry: it ends only with
+ * confirmation, #450). A pause has no expiry: it ends only with
  * `resumeJoinRequests`. It locks the acting person, then the workspace row,
  * which a new request locks too, so a request either was stored before the
  * pause or sees it. Inside another transaction it runs as a savepoint.

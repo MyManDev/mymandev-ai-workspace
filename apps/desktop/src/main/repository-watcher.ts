@@ -108,6 +108,19 @@ export function isRelevantChange(
   return !inGitDir || isRelevantGitChange(parts.slice(gitParts.length));
 }
 
+/**
+ * True when the file event `filename` says that the watched folder itself was
+ * deleted. Every other name is relative to that folder; Windows then gives the
+ * folder's absolute path, without an error, and repeats the event as fast as
+ * it can until the watcher is closed.
+ */
+function isWatchedFolderDeleted(
+  filename: string | null,
+  pathApi: PlatformPath,
+): boolean {
+  return filename !== null && pathApi.isAbsolute(filename);
+}
+
 export interface RepositoryWatcherOptions {
   readonly watch: WatchFunction;
   readonly pathApi: PlatformPath;
@@ -153,8 +166,14 @@ export function watchRepository(
     location.gitDir,
     pathApi,
   );
+  const fail = (error: unknown) => {
+    close();
+    callbacks.onError(error);
+  };
   const onWorkTreeEvent = (_eventType: string, filename: string | null) => {
-    if (isRelevantChange(filename, insideGitDir, pathApi)) {
+    if (isWatchedFolderDeleted(filename, pathApi)) {
+      fail(new Error("The watched folder was deleted."));
+    } else if (isRelevantChange(filename, insideGitDir, pathApi)) {
       report();
     }
   };
@@ -178,10 +197,7 @@ export function watchRepository(
   if (workTree === undefined) {
     return undefined;
   }
-  workTree.on("error", (error) => {
-    close();
-    callbacks.onError(error);
-  });
+  workTree.on("error", fail);
   watchers.push(workTree);
 
   // Git directories outside the working tree, without their subfolders.
@@ -193,11 +209,22 @@ export function watchRepository(
   }
   for (const folder of extraFolders) {
     try {
+      // The working tree watcher still reports; this one just stops.
+      const stop = () => {
+        try {
+          watcher.close();
+        } catch {
+          // Already closed.
+        }
+      };
       const watcher = watch(
         folder,
         { recursive: false, persistent: false, encoding: "utf8" },
         (_eventType, filename) => {
-          if (
+          if (isWatchedFolderDeleted(filename, pathApi)) {
+            stop();
+            report();
+          } else if (
             filename === null ||
             isRelevantGitChange(segments(filename, pathApi))
           ) {
@@ -205,14 +232,7 @@ export function watchRepository(
           }
         },
       );
-      // The working tree watcher still reports; this one just stops.
-      watcher.on("error", () => {
-        try {
-          watcher.close();
-        } catch {
-          // Already closed.
-        }
-      });
+      watcher.on("error", stop);
       watchers.push(watcher);
     } catch {
       // Best effort: the working tree is still watched.

@@ -42,6 +42,16 @@ export const SYSTEM_TIMERS: Timers = Object.freeze({
   now: () => Date.now(),
 });
 
+/**
+ * The wait before a status read that failed is tried again. It doubles with
+ * each failed read in a row. After `STATUS_RETRY_LIMIT` retries the next read
+ * waits for a file change: a repository whose status always takes too long
+ * must not be read for as long as it is mounted. Defaults until the Project
+ * Manager decides (#450).
+ */
+export const STATUS_RETRY_BASE_MS = 10_000;
+export const STATUS_RETRY_LIMIT = 5;
+
 export interface RepositoryServiceOptions {
   readonly inspector: GitInspector;
   readonly watch: WatchRepositoryFunction;
@@ -115,6 +125,12 @@ interface Mount {
   watch: RepositoryWatch | undefined;
   refreshing: boolean;
   refreshAgain: boolean;
+  /**
+   * The reads in a row, since the last file change or the end of the
+   * watching, that ended in a problem that can pass.
+   */
+  failedReads: number;
+  /** The next refresh: after a quiet period, or the retry of a failed read. */
   timer: unknown;
   firstChangeAt: number | undefined;
 }
@@ -129,6 +145,14 @@ export function comparableFolder(
   caseInsensitive: boolean,
 ): string {
   return caseInsensitive ? folder.toLowerCase() : folder;
+}
+
+/** True for a failed read that can succeed later although no file changed. */
+function canPass(state: RepositoryState): boolean {
+  return (
+    state.kind === "unavailable" &&
+    (state.problem === "timeout" || state.problem === "failed")
+  );
 }
 
 export function createRepositoryService(
@@ -183,6 +207,23 @@ export function createRepositoryService(
     mount.watch = undefined;
   };
 
+  const scheduleRetry = (mount: Mount) => {
+    // A change that waits for its quiet period reads the status sooner.
+    if (
+      mount.failedReads === 0 ||
+      mount.failedReads > STATUS_RETRY_LIMIT ||
+      mount.timer !== undefined ||
+      !isMounted(mount)
+    ) {
+      return;
+    }
+    const delay = STATUS_RETRY_BASE_MS * 2 ** (mount.failedReads - 1);
+    mount.timer = timers.setTimeout(() => {
+      mount.timer = undefined;
+      void refresh(mount);
+    }, delay);
+  };
+
   const refresh = async (mount: Mount): Promise<void> => {
     if (mount.refreshing) {
       // A change during a refresh refreshes once more afterwards.
@@ -206,11 +247,13 @@ export function createRepositoryService(
         if (!isMounted(mount)) {
           return;
         }
+        mount.failedReads = canPass(state) ? mount.failedReads + 1 : 0;
         if (JSON.stringify(state) !== JSON.stringify(mount.state)) {
           mount.state = state;
           publish();
         }
       } while (mount.refreshAgain && isMounted(mount));
+      scheduleRetry(mount);
     } finally {
       mount.refreshing = false;
     }
@@ -220,6 +263,7 @@ export function createRepositoryService(
     if (!isMounted(mount)) {
       return;
     }
+    mount.failedReads = 0;
     const now = timers.now();
     mount.firstChangeAt ??= now;
     if (mount.timer !== undefined) {
@@ -299,6 +343,7 @@ export function createRepositoryService(
       watch: undefined,
       refreshing: false,
       refreshAgain: false,
+      failedReads: 0,
       timer: undefined,
       firstChangeAt: undefined,
     };
@@ -313,7 +358,9 @@ export function createRepositoryService(
           }
           stopWatching(entry);
           publish();
-          // The folder may be gone; the next status says so.
+          // The folder may be gone; the next status says so. No file change
+          // starts the retries again from here on, so this read gets all.
+          entry.failedReads = 0;
           void refresh(entry);
         },
       });

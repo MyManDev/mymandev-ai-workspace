@@ -4418,6 +4418,34 @@ test("a refusal that the session ignores changes nothing, and one that fails sti
   ]);
 });
 
+test("device_revoked stops local execution also when the session still holds that device, because it could not read the record", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.refuseDevice = async () => ({
+    state: SESSION_SIGNED_IN,
+    refusal: "stands",
+  });
+
+  await h.service.deviceRefused("sign_in_required", DEVICE_ID);
+  expect(h.stopped).toBe(0);
+
+  await h.service.deviceRefused("device_revoked", DEVICE_ID);
+  expect(h.stopped).toBe(1);
+  expect(h.service.status().device).toBe("signed_in");
+
+  // Another read found the record unreadable before the session answered.
+  h.refuseDevice = async () => {
+    const next: DeviceSessionState = {
+      kind: "unavailable",
+      reason: "record_unreadable",
+    };
+    h.emit(next);
+    return { state: next, refusal: "stands" };
+  };
+  await h.service.deviceRefused("device_revoked", DEVICE_ID);
+  expect(h.stopped).toBe(2);
+});
+
 // ---- Workspace reads (#27, #28) ----------------------------------------
 
 /** Waits until the pending promise callbacks and I/O callbacks have run. */

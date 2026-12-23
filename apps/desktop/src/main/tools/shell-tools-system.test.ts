@@ -8,6 +8,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   writeFile,
@@ -16,7 +17,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import type { FileIdentity } from "../repository-links/identity.ts";
-import { createSystemShellRunner, type ShellLimits } from "../shell-process.ts";
+import {
+  createSystemShellRunner,
+  SHELL_EXIT_DRAIN_MS,
+  type ShellLimits,
+} from "../shell-process.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
 import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
 import { createShellTools, SHELL_TOOL_NAMES } from "./shell-tools.ts";
@@ -26,32 +31,50 @@ import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
 // what a test of the fake runner takes, and on a busy machine a single start
 // can take seconds. Vitest's default of five seconds a test then reports a
 // timeout where nothing is wrong, on these tests and on the ones beside
-// them. The bound below is generous enough that only a test that hangs
-// reaches it.
-vi.setConfig({ testTimeout: 30_000 });
+// them. The bounds below are generous enough that only a test that hangs
+// reaches them; the second one is for the removal of the folders, which
+// waits for processes that a test killed.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 60_000 });
 
-/** The bounds of these tests: short, so that a bound is reached at once. */
+/**
+ * The bounds of these tests: an output bound that is reached at once, and a
+ * wall clock that no command here reaches. The clock runs from the start of
+ * the process, so a short one would end a command that a loaded machine has
+ * not even begun, and a test about something else would read `timeout`. The
+ * tests of the wall clock itself use `withWallClock`.
+ */
 const LIMITS: ShellLimits = Object.freeze({
-  timeoutMs: 2_000,
+  timeoutMs: 60_000,
   maxBytes: 32,
 });
 
+/** The wall clocks that `withWallClock` tries, one after the other. */
+const WALL_CLOCKS_MS = [2_000, 8_000, 30_000] as const;
+
+/**
+ * How long before the wall clock a command must have written for its output
+ * to belong into the answer, on a machine that is late with everything.
+ */
+const WRITTEN_IN_TIME_MS = 1_000;
+
 /** How long a test waits for a condition of the file system or a process. */
-const WAIT_MS = 15_000;
+const WAIT_MS = 30_000;
 
 const bases: string[] = [];
 
 afterEach(async () => {
-  for (const base of bases.splice(0)) {
-    // A process that the test killed can hold the folder for a moment
-    // longer on Windows, where a removal then fails with `EBUSY`.
-    await rm(base, {
-      recursive: true,
-      force: true,
-      maxRetries: 20,
-      retryDelay: 200,
-    });
-  }
+  // A process that the test killed can hold the folder for a moment longer
+  // on Windows, where a removal then fails with `EBUSY`.
+  await Promise.all(
+    bases.splice(0).map((base) =>
+      rm(base, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 200,
+      }),
+    ),
+  );
 });
 
 /** A repository folder in a new temporary folder. */
@@ -129,6 +152,38 @@ async function until(
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+}
+
+/**
+ * Runs `attempt` with a short wall clock, and again with a longer one while
+ * nothing of the command was seen when the clock ended it, which `attempt`
+ * answers with false. So the test is quick where a process starts quickly
+ * and still holds where one takes seconds. Something has to be seen within
+ * the last clock.
+ */
+async function withWallClock(
+  attempt: (timeoutMs: number) => Promise<boolean>,
+): Promise<void> {
+  for (const timeoutMs of WALL_CLOCKS_MS) {
+    if (await attempt(timeoutMs)) {
+      return;
+    }
+  }
+  throw new Error("Nothing of the command was seen within any wall clock.");
+}
+
+/**
+ * Waits until no process of a killed command has `repo` as its working
+ * folder any more, which Windows shows by letting the folder be removed. A
+ * process that the kill missed fails the test here, by this name.
+ */
+async function letGo(repo: string): Promise<void> {
+  await until("the killed command to let go of its folder", () =>
+    rm(repo, { recursive: true, force: true }).then(
+      () => true,
+      () => false,
+    ),
+  );
 }
 
 /** Whether a process of this ID is still alive. */
@@ -217,18 +272,46 @@ test("the output bound cuts the output, kills the command, and says so", async (
 });
 
 test("the wall clock kills the command and answers what it wrote until then", async () => {
-  const { repo } = await layout();
-  const answer = resultOf(
-    await runCommand(
-      toolOf(),
-      repo,
-      `${NODE} -e "process.stdout.write('waiting'); setInterval(() => {}, 1000)"`,
-    ),
-  );
-  expect(answer.result).toBe("timeout");
-  expect(answer.stdout).toContain("waiting");
-  expect(answer.exitCode).toBe(null);
-  expect(answer.truncated).toBe(false);
+  await withWallClock(async (timeoutMs) => {
+    const { repo } = await layout();
+    // The command notes when it had written, once the system has the text.
+    const wroteFile = path.join(repo, "wrote.txt");
+    await writeFile(
+      path.join(repo, "waiting.mjs"),
+      [
+        'import { writeFileSync } from "node:fs";',
+        'process.stdout.write("waiting", () => {',
+        `  writeFileSync(${JSON.stringify(wroteFile)}, String(Date.now()));`,
+        "});",
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+    );
+    const clockEnds = Date.now() + timeoutMs;
+    const answer = resultOf(
+      await runCommand(
+        toolOf({ timeoutMs, maxBytes: LIMITS.maxBytes }),
+        repo,
+        `${NODE} waiting.mjs`,
+      ),
+    );
+    // The clock ends the command, whether it had written something or not.
+    expect(answer.result).toBe("timeout");
+    expect(answer.exitCode).toBe(null);
+    expect(answer.truncated).toBe(false);
+    if (answer.stdout !== "") {
+      expect(answer.stdout).toBe("waiting");
+      return true;
+    }
+    // An answer without the text is right only for a command that was late.
+    // One that was killed before it noted the time, 0 here, was late too.
+    const wrote = await readFile(wroteFile, "utf8").then(Number, () => 0);
+    if (wrote > 0) {
+      expect(wrote).toBeGreaterThan(clockEnds - WRITTEN_IN_TIME_MS);
+    }
+    await letGo(repo);
+    return false;
+  });
 });
 
 /**
@@ -261,17 +344,22 @@ async function processTree(repo: string): Promise<string> {
   return pidFile;
 }
 
+/** The process ID that the child wrote to `pidFile`, or 0 without one yet. */
+async function writtenPid(pidFile: string): Promise<number> {
+  try {
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** The process ID in `pidFile`, once it is there. */
 async function startedChild(pidFile: string): Promise<number> {
-  const { readFile } = await import("node:fs/promises");
   let pid = 0;
   await until("the command's own child to start", async () => {
-    try {
-      pid = Number((await readFile(pidFile, "utf8")).trim());
-    } catch {
-      return false;
-    }
-    return Number.isInteger(pid) && pid > 0 && alive(pid);
+    pid = await writtenPid(pidFile);
+    return pid > 0 && alive(pid);
   });
   return pid;
 }
@@ -313,16 +401,28 @@ test("stopping local execution kills every running command, with its whole tree"
 });
 
 test("the wall clock kills the whole process tree as well", async () => {
-  const { repo } = await layout();
-  const pidFile = await processTree(repo);
-  const running = runCommand(
-    toolOf({ timeoutMs: 1_500, maxBytes: 1024 }),
-    repo,
-    `${NODE} tree.mjs`,
-  );
-  const child = await startedChild(pidFile);
-  expect(resultOf(await running).result).toBe("timeout");
-  await until("the command's own child to die", () => !alive(child));
+  await withWallClock(async (timeoutMs) => {
+    // A folder of its own for each clock, so that no process of an earlier
+    // one can write the process ID that this one reads.
+    const { repo } = await layout();
+    const pidFile = await processTree(repo);
+    const answer = resultOf(
+      await runCommand(
+        toolOf({ timeoutMs, maxBytes: 1024 }),
+        repo,
+        `${NODE} tree.mjs`,
+      ),
+    );
+    expect(answer.result).toBe("timeout");
+    // The child writes its ID itself, so it was alive when it did.
+    const child = await writtenPid(pidFile);
+    if (child === 0) {
+      await letGo(repo);
+      return false;
+    }
+    await until("the command's own child to die", () => !alive(child));
+    return true;
+  });
 });
 
 test("a command that prints the repository's folder answers the placeholder, in the real path and in the short name Windows keeps for it", async () => {
@@ -363,7 +463,7 @@ test("a command that leaves a program behind is answered on its own exit, not he
   const started = Date.now();
   const answer = resultOf(
     await runCommand(
-      toolOf({ timeoutMs: 10_000, maxBytes: 1_024 }),
+      toolOf({ timeoutMs: 60_000, maxBytes: 1_024 }),
       repo,
       command,
     ),
@@ -374,8 +474,10 @@ test("a command that leaves a program behind is answered on its own exit, not he
   // the grace of the kill. `result` above already says which of the two
   // happened, so this bound is only the second witness and is kept well
   // clear of the drain, which a loaded machine can make late: what it must
-  // rule out is the wall clock of 10 s.
-  expect(Date.now() - started).toBeLessThan(9_000);
+  // rule out is the wall clock of 60 s. That the drain itself is short is
+  // a matter of its value.
+  expect(Date.now() - started).toBeLessThan(50_000);
+  expect(SHELL_EXIT_DRAIN_MS).toBeLessThan(1_000);
   // The program it left behind outlives the command: on Windows `taskkill
   // /t` reaches only the links that are live, a documented limit of this
   // capability, so the test kills it itself.

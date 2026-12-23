@@ -7,8 +7,8 @@
 // (`createRunAnswerPoster`) sends `POST /projects/:projectId/runs/:runId/answer`
 // (`RUN_ROUTES.postRunAnswer`) through the account service with the device
 // session, so that the API stores the message with the run's agent as its
-// author. The route is a public contract change that waits for the Project
-// Manager's approval.
+// author. The Project Manager approved this public route on 2026-11-27
+// (#30).
 import {
   LIMITS,
   PostRunAnswerRequestSchema,
@@ -20,7 +20,7 @@ import type { AccountService } from "../account.ts";
 
 /**
  * The note that ends an answer cut to fit `LIMITS.messageBody` (default
- * until the Project Manager decides: cut and say so, rather than fail).
+ * until the Project Manager decides, #450: cut and say so, rather than fail).
  */
 export const RUN_ANSWER_CUT_NOTE = "\n\n[The answer was cut to fit the chat.]";
 
