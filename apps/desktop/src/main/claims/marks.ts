@@ -71,10 +71,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 import { MAX_SEEN_CLAIMS_PER_ENTRY } from "./seen-store.ts";
@@ -100,7 +104,7 @@ export interface ClaimMarkState {
 }
 
 export interface ClaimMarkServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: Pick<ConnectionClient, "status" | "onStatusChange">;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -393,8 +397,9 @@ export function createClaimMarkService(
     inFlight = workspaceId;
     lastStart = now();
     const sent = epoch;
-    void account
-      .readWorkspaceData("listClaims", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listClaims", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -418,6 +423,13 @@ export function createClaimMarkService(
       // A newer answer of the list came meanwhile, and its own reads
       // follow; or the workspace was selected meanwhile, and the claim
       // service holds its claims: nothing is held, dropped, or retried.
+      pump();
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Never sent: no failure. It is still the next one to read, and reads
+      // go on now.
+      queue = [workspaceId, ...queue.filter((id) => id !== workspaceId)];
       pump();
       return;
     }

@@ -6,7 +6,10 @@ import {
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import {
   type PersonState,
@@ -270,6 +273,7 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (
       name: string,
@@ -278,8 +282,22 @@ function fakeAccount() {
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as ClaimMarkServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
@@ -685,6 +703,37 @@ test("unavailable and rate_limited are retried with the backoff, the reads after
     expect(line).not.toContain(CLAIMER_USER_ID);
     expect(line).not.toContain(WS_B);
   }
+});
+
+test("a read that the account service held back is no failure: the workspace is read first once reads go on, without a wait, and the others follow", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  expect(live.timers.retries()).toEqual([]);
+  expect(live.logs).toEqual([]);
+  // The others would be held back as well: they wait with it.
+  expect(live.readIds()).toEqual([WS_B]);
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_B]);
+  await live.answer(1, list(WS_B, FIRST));
+  expect(live.marked()).toEqual([WS_B]);
+  expect(live.readIds()).toEqual([WS_B, WS_B, WS_C]);
+  // The first failure in a row: the held-back read does not count.
+  await live.answer(2, { ok: false, reason: "unavailable" });
+  expect(live.timers.retries()).toEqual([WORKSPACE_RETRY_BASE_MS]);
+});
+
+test("a read that was held back is not repeated for a workspace that was selected or left the list meanwhile", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  live.workspaces.set({ selected: WS_B });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C]);
+  await live.answer(1, workspaceReadHeldBack());
+  live.workspaces.set({ list: [{ id: WS_A, role: "owner" }] });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_A]);
 });
 
 test("a transient failure keeps what was held; offline, no retry is scheduled, a lost connection cancels one, and the next list reads again", async () => {

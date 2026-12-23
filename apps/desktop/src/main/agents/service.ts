@@ -46,6 +46,11 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   createResyncGate,
@@ -119,7 +124,7 @@ export type AgentConnection = Pick<
 export type AgentWorkspaces = Pick<WorkspaceService, "state" | "onChange">;
 
 export interface AgentActivityServiceOptions {
-  readonly account: WorkspaceAccount;
+  readonly account: WorkspaceAccount & ReadingAccount;
   readonly connection: AgentConnection;
   readonly workspaces: AgentWorkspaces;
   /** Defaults to `setTimeout`. */
@@ -460,9 +465,11 @@ export function createAgentActivityService(
   }
 
   function read<T>(
-    request: Promise<WorkspaceReadResult<T>>,
+    request: () => Promise<WorkspaceReadResult<T>>,
   ): Promise<WorkspaceReadResult<T>> {
-    return request.catch(() => ({ ok: false, reason: "unavailable" }) as const);
+    return answerOnceReadsGoOn(account, request).catch(
+      () => ({ ok: false, reason: "unavailable" }) as const,
+    );
   }
 
   /** Whether the open project is still the one `request` was sent for. */
@@ -478,27 +485,30 @@ export function createAgentActivityService(
   function send(request: ReloadRequest): void {
     const params = { projectId: request.projectId };
     if (request.scope === "part") {
-      void read(account.readWorkspaceData("listAgents", params)).then(
+      void read(() => account.readWorkspaceData("listAgents", params)).then(
         (agents) => run(() => reloadAnswered(request, null, agents)),
       );
       return;
     }
     // The runs first: every agent of a run that they list already exists
     // when the agents are read afterwards.
-    void read(account.readWorkspaceData("listRuns", params)).then((runs) =>
-      run(() => {
-        if (
-          runs.ok &&
-          stillOpen(request) &&
-          request.generation === gate.generation()
-        ) {
-          void read(account.readWorkspaceData("listAgents", params)).then(
-            (agents) => run(() => reloadAnswered(request, runs, agents)),
-          );
-          return;
-        }
-        reloadAnswered(request, runs, null);
-      }),
+    void read(() => account.readWorkspaceData("listRuns", params)).then(
+      (runs) =>
+        run(() => {
+          if (
+            runs.ok &&
+            stillOpen(request) &&
+            request.generation === gate.generation()
+          ) {
+            void read(() =>
+              account.readWorkspaceData("listAgents", params),
+            ).then((agents) =>
+              run(() => reloadAnswered(request, runs, agents)),
+            );
+            return;
+          }
+          reloadAnswered(request, runs, null);
+        }),
     );
   }
 
@@ -531,6 +541,13 @@ export function createAgentActivityService(
     runs: WorkspaceReadResult<AgentRunListResponse> | null,
     agents: WorkspaceReadResult<AgentListResponse> | null,
   ): void {
+    if (isHeldBack(runs) || isHeldBack(agents)) {
+      // Never sent: no failure. The events keep waiting, and reads go on now.
+      if (gate.reloadFailed(request.generation)) {
+        reload("all");
+      }
+      return;
+    }
     if (runs !== null && !runs.ok) {
       reloadFailed(request.generation, runs.reason);
       return;

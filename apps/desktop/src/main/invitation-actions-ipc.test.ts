@@ -38,7 +38,10 @@ import {
   registerInvitationActionsIpc,
 } from "./invitation-actions-ipc.ts";
 import { registerInvitationIpc } from "./invitation-ipc.ts";
-import { createInvitationService } from "./invitations/service.ts";
+import {
+  createInvitationService,
+  type InvitationServiceOptions,
+} from "./invitations/service.ts";
 import type {
   IpcFrame,
   IpcInvokeEvent,
@@ -1164,8 +1167,9 @@ test("an invitation code appears in exactly one create answer, and never in a pu
   };
   const invitations = createInvitationService({
     account: {
+      onReadsResumed: () => () => undefined,
       readWorkspaceData,
-    } as unknown as Pick<WorkspaceAccount, "readWorkspaceData">,
+    } as unknown as InvitationServiceOptions["account"],
     connection,
     workspaces,
     scheduleTimer: schedule,

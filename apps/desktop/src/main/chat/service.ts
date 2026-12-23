@@ -57,6 +57,7 @@ import type {
   ConnectionIdentity,
   ServerMessage,
 } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "../workspace/resync.ts";
 import {
@@ -194,7 +195,7 @@ export interface ChatSwitchOptions {
 /** The part of the account service that the chat service uses. */
 export type ChatAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the chat service uses. */
@@ -628,7 +629,9 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     stopReloadRetry();
     const at = epoch;
     const { projectId } = timeline.key;
-    account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY).then(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY),
+    ).then(
       (result) => run(() => reloadAnswered(at, projectId, generation, result)),
       () =>
         run(() =>
@@ -652,6 +655,14 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       timeline === null ||
       timeline.key.projectId !== projectId
     ) {
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Never sent: no failure. The events keep waiting, and reads go on now.
+      // It is still the same reload, so an older page asked for since stays.
+      if (gate.generation() === generation) {
+        startReload(generation);
+      }
       return;
     }
     const outcome = result.ok
@@ -737,19 +748,17 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     older = request;
     olderProblem = null;
     touch();
-    account
-      .readWorkspaceData(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData(
         "listMessages",
         { projectId: request.projectId },
         { beforeSeq: query.beforeSeq, limit: query.limit },
-      )
-      .then(
-        (result) => run(() => olderAnswered(request, result)),
-        () =>
-          run(() =>
-            olderAnswered(request, { ok: false, reason: "unavailable" }),
-          ),
-      );
+      ),
+    ).then(
+      (result) => run(() => olderAnswered(request, result)),
+      () =>
+        run(() => olderAnswered(request, { ok: false, reason: "unavailable" })),
+    );
     return "started";
   }
 
@@ -769,6 +778,11 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       gate.generation() !== request.generation
     ) {
       // A reload began, or the project changed, after it was asked for.
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Never sent, and reads go on now.
+      loadOlder();
       return;
     }
     if (!result.ok) {

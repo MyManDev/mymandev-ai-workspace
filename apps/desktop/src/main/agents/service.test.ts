@@ -15,10 +15,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import { MAX_BUFFERED_EVENTS } from "../workspace/resync.ts";
@@ -247,6 +248,7 @@ class Harness {
     openProjectId: null,
   });
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaceListeners = new Set<(state: WorkspaceState) => void>();
@@ -294,7 +296,13 @@ class Harness {
       },
     };
     this.service = createAgentActivityService({
-      account,
+      account: {
+        ...account,
+        onReadsResumed: (listener) => {
+          this.resumeListeners.add(listener);
+          return () => this.resumeListeners.delete(listener);
+        },
+      },
       connection,
       workspaces,
       scheduleTimer: (callback, delayMs) => {
@@ -314,6 +322,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(state: "connected" | "connecting" | "offline"): void {
@@ -982,6 +998,65 @@ test("a failed reload is retried with the workspace service's backoff; events ke
   expect(runStates(h.state)).toEqual(["02 queued", "01 running"]);
   h.fire(2_000);
   expect(h.readNames()).toEqual(["listRuns"]);
+});
+
+test("a reload that the account service held back is no failure: the events keep waiting, and one reload goes once reads go on", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  await h.answer("listRuns", workspaceReadHeldBack());
+  expect(h.state.status).toBe("loading");
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.receive(runEvent(2, null, "queued"));
+  await h.resumeReads();
+  expect(h.readNames()).toEqual(["listRuns"]);
+  // An action that starts between the two reads holds the agents back.
+  await h.answerReload(
+    ok(runList([run(1, "running")])),
+    workspaceReadHeldBack(),
+  );
+  expect(h.state.status).toBe("loading");
+  await h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["02 queued", "01 running"]);
+
+  // The agents alone; what was loaded stays.
+  h.receive(memberRemoved());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  await h.answer("listAgents", workspaceReadHeldBack());
+  expect(h.state.status).toBe("ready");
+  expect(h.openTimers()).toEqual([]);
+  await h.resumeReads();
+  // The first failure in a row: no held-back reload counts.
+  await h.answer("listRuns", failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  h.fire(2_000);
+  await h.answerReload();
+  expect(h.reads).toEqual([]);
+});
+
+test("a reload that was held back goes only for the project that is still open, and not after a lost connection or a sign-out", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setWorkspace(WS_A, PROJECT_2);
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_2 },
+  ]);
+
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setConnection("offline");
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
 });
 
 test("too many waiting events reload the activity after a backoff", async () => {

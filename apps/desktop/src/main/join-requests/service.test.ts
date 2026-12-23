@@ -6,7 +6,10 @@ import {
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import type {
   PersonState,
@@ -142,13 +145,28 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (name: string, params: unknown) =>
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as JoinRequestServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
@@ -870,6 +888,50 @@ test("a failed load keeps what was loaded, shows the problem, and is retried wit
   await settle();
   expect(live.account.reads).toHaveLength(5);
   expect(live.timers.retries()).toEqual([60_000]);
+});
+
+test("a load that the account service held back is no failure: what was shown stays and follows the events, and one load goes once reads go on", async () => {
+  const live = setup();
+  live.service.load();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  expect(live.service.state()).toMatchObject({ status: "loading" });
+  expect(live.service.state()).not.toHaveProperty("problem");
+  expect(live.timers.retries()).toEqual([]);
+  live.connection.receive(subscribed());
+  expect(live.account.reads).toHaveLength(1);
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(2);
+  live.account.reads[1]?.resolve(list(request(FIRST), request(SECOND)));
+  await settle();
+  expect(live.service.state().status).toBe("ready");
+
+  live.service.reload(WORKSPACE);
+  live.account.reads[2]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.connection.receive(resolved(FIRST, "denied"));
+  expect(live.service.state().status).toBe("ready");
+  expect(live.ids().pending).toEqual([SECOND]);
+  await live.account.resumeReads();
+  // The first failure in a row: the held-back load does not count.
+  live.account.reads[3]?.resolve({ ok: false, reason: "unavailable" });
+  await settle();
+  expect(live.service.state().status).toBe("unavailable");
+  expect(live.timers.retries()).toEqual([2_000]);
+});
+
+test("a load that was held back goes only for the workspace that is still selected", async () => {
+  const live = setup();
+  live.service.load();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.workspaces.set({ selected: OTHER_WORKSPACE });
+  live.account.reads[1]?.resolve(workspaceReadHeldBack());
+  await settle();
+  await live.account.resumeReads();
+  expect(live.account.reads.slice(2).map((read) => read.params)).toEqual([
+    { workspaceId: OTHER_WORKSPACE },
+  ]);
 });
 
 test("a read that rejects is unavailable; offline, a failure schedules no retry and the next workspace.subscribed loads", async () => {
