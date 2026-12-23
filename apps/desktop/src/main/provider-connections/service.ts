@@ -65,11 +65,14 @@
 //   (check-store.ts) with the model that was checked, so that it survives a
 //   restart; storing or removing a key drops it, and choosing another model
 //   makes it no longer apply, because the provider answered for the model
-//   that was sent.
+//   that was sent. A key is replaced only after the verdict of the one
+//   before it was taken out of the file, so that a stop in between never
+//   leaves it for the new key; a write that failed holds no key back and is
+//   tried again.
 // - Removal. A connection's key file is deleted only after the server
 //   confirmed its removal (`ok`); every other answer keeps it. From that
-//   answer on, until the next reset, every key action for the connection is
-//   refused as `not_listed`, also while the list read after it waits.
+//   answer on, every key action for the connection is refused as
+//   `not_listed`, also while the list read after it waits.
 // - Reads. The list loads once a device is signed in with a ready key, and
 //   again when the device or the account changes, when the connection
 //   reaches `connected`, and after every write that may have reached the
@@ -141,6 +144,7 @@ import {
   type ProviderModel,
 } from "../provider-keys/models.ts";
 import type { ProviderKeyStore } from "../provider-keys/store.ts";
+import { linkWriteRetryDelayMs } from "../repository-links/service.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { workspaceRetryDelayMs } from "../workspace/service.ts";
 import type { ProviderCheckEntry, ProviderCheckStore } from "./check-store.ts";
@@ -434,7 +438,8 @@ export interface ProviderConnectionService {
    * `model` is required for a kind that has one to choose, and must be a
    * model of that kind's own closed list; it must be null for a kind that
    * has none. A model of another kind is refused (`invalid_model`). It is
-   * stored with the key. Never rejects.
+   * stored with the key. The verdict of the key before it is dropped first,
+   * and stays dropped when the new key could not be stored. Never rejects.
    */
   readonly saveKey: (
     providerConnectionId: string,
@@ -666,8 +671,10 @@ export function createProviderConnectionService(
   /** A key action (`saveKey`, `removeKey`) runs. */
   let keyAction = false;
   /**
-   * The connections whose removal the server confirmed since the last
-   * reset: no key action names them, also while the list still holds them.
+   * The connections whose removal the server confirmed: no key action names
+   * them, also while the list still holds them. A reset keeps them, so that
+   * a `saveKey` that waits while the person signs out stores no key for one
+   * of them; the server never gives an ID again.
    */
   const removedConnections = new Set<string>();
   /** The last signed-in device, kept across a sign-out; only compared. */
@@ -696,15 +703,28 @@ export function createProviderConnectionService(
    * all of them, the removal of a connection only its own.
    */
   const runningChecks = new Map<string, AbortController>();
-  /** A write of the check file runs; `checksDirty` asks for another. */
+  /**
+   * A write of the check file runs; `checksDirty` asks for another, and
+   * stays set after a failed one until a write succeeds.
+   */
   let writingChecks = false;
   let checksDirty = false;
+  /** Ends with the writes on their way, or with the last ones. Never rejects. */
+  let checkWrites: Promise<void> = Promise.resolve();
+  /** The failed writes in a row, for the backoff. */
+  let checkWriteAttempt = 0;
+  let cancelCheckWriteRetry: (() => void) | null = null;
   /**
    * The first read of the check file answered, or failed. No write starts
    * before it: the read deletes the temporary files that a stopped write
    * left, and must not delete the one of a write on its way.
    */
   let checksLoaded = false;
+  /**
+   * That read failed and nothing was written since: the file may hold a
+   * verdict that `checkRecords` does not.
+   */
+  let checksUnread = false;
 
   let revision = 0;
   let dirty = false;
@@ -841,9 +861,12 @@ export function createProviderConnectionService(
    * Writes the verdicts to the data folder, one write at a time; a change
    * while one runs writes again after it. A failure is logged with fixed
    * text and changes nothing that is shown: the verdicts stay in memory
-   * until the process ends. No write starts before the first read of the
-   * file answered (`checksLoaded`); a change made meanwhile is written
-   * then.
+   * until the process ends. A failed write is tried again with the next
+   * change, and with the backoff of a failed write of the repository links
+   * (default until the Project Manager decides, #450), so that the file
+   * does not keep a verdict that was dropped. No write starts before the
+   * first read of the file answered (`checksLoaded`); a change made
+   * meanwhile is written then.
    *
    * A close does not stop the writes, as the seen claims' writes are not
    * stopped (claims/service.ts): the file's write is asynchronous, so a
@@ -852,7 +875,9 @@ export function createProviderConnectionService(
    * after it for a later change still run while the quit is held back for
    * the runtime's stop (`stopRuntimeOnQuit`). No check is recorded after
    * the close, but a key action that was on its way when it came may still
-   * drop a verdict as it ends, which writes once more.
+   * drop a verdict as it ends, which writes once more. A failed write that
+   * waits for its next try is tried once at the close, a write that is on
+   * its way then and fails is tried once more, and neither after that.
    */
   function persistChecks(): void {
     if (checks === undefined) {
@@ -864,37 +889,58 @@ export function createProviderConnectionService(
 
   function writeChecks(): void {
     const store = checks;
-    if (store === undefined || !checksLoaded || writingChecks) {
+    if (store === undefined || !checksLoaded || !checksDirty || writingChecks) {
       return;
     }
+    stopCheckWriteRetry();
     writingChecks = true;
-    void (async () => {
-      try {
-        while (checksDirty) {
-          checksDirty = false;
-          try {
-            await store.write([...checkRecords.values()]);
-          } catch {
-            log("The provider connection checks could not be kept.");
-          }
+    checkWrites = (async () => {
+      let written = false;
+      while (checksDirty) {
+        checksDirty = false;
+        const startedClosed = closed;
+        try {
+          await store.write([...checkRecords.values()]);
+          written = true;
+        } catch {
+          written = false;
+          // The close started no write of its own while this one ran.
+          checksDirty ||= closed && !startedClosed;
+          log("The provider connection checks could not be kept.");
         }
-      } finally {
-        writingChecks = false;
+      }
+      writingChecks = false;
+      if (written) {
+        checksUnread = false;
+        checkWriteAttempt = 0;
+        return;
+      }
+      checksDirty = true;
+      if (!closed) {
+        const delayMs = linkWriteRetryDelayMs(checkWriteAttempt);
+        checkWriteAttempt += 1;
+        cancelCheckWriteRetry = schedule(writeChecks, delayMs);
       }
     })();
+  }
+
+  function stopCheckWriteRetry(): void {
+    cancelCheckWriteRetry?.();
+    cancelCheckWriteRetry = null;
   }
 
   /**
    * Reads the verdicts that the data folder holds, once, at the start. A
    * check made before the read answered wins over the file, and a file that
-   * is not one of this format counts as no verdict.
+   * is not one of this format counts as no verdict. The answer comes once
+   * the read ended, also when it failed.
    */
-  function loadChecks(): void {
+  function loadChecks(): Promise<void> {
     const store = checks;
     if (store === undefined) {
-      return;
+      return Promise.resolve();
     }
-    void store.read().then(
+    return store.read().then(
       (read) =>
         run(() => {
           checksLoaded = true;
@@ -920,6 +966,7 @@ export function createProviderConnectionService(
       () => {
         log("The provider connection checks could not be read.");
         checksLoaded = true;
+        checksUnread = true;
         writeChecks();
       },
     );
@@ -942,6 +989,27 @@ export function createProviderConnectionService(
       touch();
       persistChecks();
     }
+  }
+
+  /**
+   * Forgets one connection's verdict before another key is stored for it,
+   * and answers once the file no longer holds it, or once a write failed.
+   * After the key would be too late: a stop, or a failed write, between the
+   * two would leave the verdict in the file, and the next start would show
+   * it for the new key.
+   */
+  async function dropCheckBeforeKey(id: string): Promise<void> {
+    // Until then, the file may hold a verdict that would be taken in later.
+    await checksRead;
+    run(() => {
+      dropCheck(id);
+      if (checksUnread) {
+        persistChecks();
+      }
+    });
+    // Tries a write that failed before again now.
+    writeChecks();
+    await checkWrites;
   }
 
   /** Forgets one connection's verdict: its key was stored, removed, or gone. */
@@ -969,7 +1037,6 @@ export function createProviderConnectionService(
     rateLimitedUntil = null;
     keyStates.clear();
     keyChecks.clear();
-    removedConnections.clear();
     touch();
   }
 
@@ -1475,6 +1542,18 @@ export function createProviderConnectionService(
     model: ProviderModel | null,
   ): Promise<SaveProviderKeyResult> {
     const generation = deviceGeneration;
+    await dropCheckBeforeKey(target.id);
+    // What `keyTarget` found may have changed meanwhile. A sign-out alone
+    // does not hold the key back (D4).
+    if (generation !== deviceGeneration) {
+      return refused("not_signed_in");
+    }
+    if (
+      list?.some((item) => item.id === target.id) === false ||
+      removedConnections.has(target.id)
+    ) {
+      return refused("not_listed");
+    }
     try {
       await keys?.save(
         { deviceId: target.deviceId, providerConnectionId: target.id },
@@ -1732,7 +1811,7 @@ export function createProviderConnectionService(
   dirty = false;
   // The verdicts of the last checks come from the data folder, so that the
   // status says what the provider answered before the restart.
-  loadChecks();
+  const checksRead = loadChecks();
 
   return Object.freeze({
     state: () => current,
@@ -1755,6 +1834,8 @@ export function createProviderConnectionService(
         return;
       }
       closed = true;
+      stopCheckWriteRetry();
+      writeChecks();
       for (const remover of removers) {
         remover();
       }

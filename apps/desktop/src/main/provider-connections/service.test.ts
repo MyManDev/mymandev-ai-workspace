@@ -3147,6 +3147,271 @@ test("a verdict recorded before the file's first read answered keeps the file's 
   ]);
 });
 
+/** The verdict of the key that `checkable` holds, as the file has it. */
+const OLD_VERDICT: ProviderCheckEntry = {
+  providerConnectionId: CONNECTION_1,
+  model: MODEL,
+  verdict: "accepted",
+  at: AT,
+};
+const NEW_KEY = `${SENTINEL_KEY}-new`;
+
+/** A service whose stored key was checked before this start. */
+async function checkedBefore(checks: FakeCheckStore): Promise<{
+  harness: Harness;
+  keys: FakeKeys;
+}> {
+  checks.entries = [OLD_VERDICT];
+  const made = checkable({ check: new FakeCheck().check, checks });
+  await made.harness.ready(ONE);
+  await settle();
+  expect(statuses(made.harness)).toEqual(["accepted"]);
+  return made;
+}
+
+/** What the next start shows with the files as they are now. */
+async function afterRestart(
+  keys: FakeKeys,
+  checks: FakeCheckStore,
+): Promise<{ status: string | undefined; checkedAt: string | null }> {
+  const files = new FakeCheckStore();
+  files.entries = checks.entries;
+  const harness = new Harness(accountStatus(), "connected", keys, {
+    checks: files,
+  });
+  await harness.ready(ONE);
+  await settle();
+  const [entry] = harness.service.state().connections;
+  return { status: entry?.status, checkedAt: entry?.checkedAt ?? null };
+}
+
+test("a key is replaced only once the file no longer holds the verdict of the key before it, so that a stop at any moment leaves no verdict for the new key", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.held.add("write");
+  keys.held.add("save");
+  const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  // The write of the file is on its way: the old key is still the stored one,
+  // and no check and no other key action comes between.
+  expect(checks.writes).toEqual([[]]);
+  expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([]);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toMatchObject({
+    reason: "busy",
+  });
+  expect(await harness.service.removeKey(CONNECTION_1)).toMatchObject({
+    reason: "busy",
+  });
+
+  checks.held.clear();
+  checks.release();
+  await vi.waitFor(() => expect(keys.waiting).toHaveLength(1));
+  expect(checks.entries).toEqual([]);
+  keys.held.clear();
+  keys.release();
+  expect(await saving).toEqual({ outcome: "ok" });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(await afterRestart(keys, checks)).toEqual({
+    status: "not_checked",
+    checkedAt: null,
+  });
+});
+
+test("a check file that cannot be written does not keep a key from being replaced, and the write is tried again until the old verdict is out of the file", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.writeFails = true;
+  expect(await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL)).toEqual({
+    outcome: "ok",
+  });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.logs).toEqual([
+    "The provider connection checks could not be kept.",
+  ]);
+
+  // The wait doubles with each failure.
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([1_000]);
+  harness.fire();
+  await settle();
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([2_000]);
+
+  // Another replacement does not wait for that time, and tries at once.
+  const writes = checks.writes.length;
+  checks.writeFails = false;
+  expect(
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  expect(checks.writes).toHaveLength(writes + 1);
+  expect(checks.entries).toEqual([]);
+  await settle();
+  expect(harness.openTimers()).toEqual([]);
+  expect((await afterRestart(keys, checks)).status).toBe("not_checked");
+
+  // The verdict of the new key is kept like any other, and a write that
+  // failed waits as long as after a first failure again.
+  checks.writeFails = true;
+  await harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(checks.entries).toEqual([]);
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([1_000]);
+  checks.writeFails = false;
+  harness.fire();
+  await settle();
+  expect(checks.entries.map((entry) => entry.at)).toEqual([CHECKED_AT]);
+  expect(harness.openTimers()).toEqual([]);
+});
+
+test("a close writes the check file once more when its last write failed, and waits for no other time", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.writeFails = true;
+  await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  const writes = checks.writes.length;
+  checks.writeFails = false;
+  harness.service.close();
+  await settle();
+  expect(checks.writes).toHaveLength(writes + 1);
+  expect(checks.entries).toEqual([]);
+  expect(harness.openTimers()).toEqual([]);
+  expect((await afterRestart(keys, checks)).status).toBe("not_checked");
+
+  // Nothing is tried again after the close.
+  const failing = new FakeCheckStore();
+  const { harness: closing } = await checkedBefore(failing);
+  failing.writeFails = true;
+  await closing.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  closing.service.close();
+  await settle();
+  expect(closing.openTimers()).toEqual([]);
+});
+
+test("a write of the check file that is on its way at the close and then fails is tried once more, before the new key is stored, and not again after that", async () => {
+  for (const [secondFails, status] of [
+    [false, "not_checked"],
+    // The file still holds the old verdict then, and names no key.
+    [true, "accepted"],
+  ] as const) {
+    const checks = new FakeCheckStore();
+    const { harness, keys } = await checkedBefore(checks);
+    checks.held.add("write");
+    const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+    await settle();
+    expect(checks.writes).toHaveLength(1);
+    harness.service.close();
+    checks.writeFails = true;
+    checks.release();
+    await settle();
+    expect(checks.writes).toHaveLength(2);
+    expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([]);
+
+    checks.writeFails = secondFails;
+    checks.held.clear();
+    checks.release();
+    expect(await saving).toEqual({ outcome: "ok" });
+    await settle();
+    expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+    expect(checks.writes).toHaveLength(2);
+    expect(harness.openTimers()).toEqual([]);
+    expect((await afterRestart(keys, checks)).status).toBe(status);
+  }
+});
+
+test("a new key that cannot be stored leaves the key before it not checked", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  keys.failures.save = "write_failed";
+  expect(
+    await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL),
+  ).toMatchObject({ outcome: "refused", reason: "failed" });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(SENTINEL_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(checks.entries).toEqual([]);
+});
+
+test("a key replaced before the check file was read, or after that read failed, gets no verdict from the file", async () => {
+  const reading = new FakeCheckStore();
+  reading.entries = [OLD_VERDICT];
+  reading.held.add("read");
+  const early = checkable({ checks: reading });
+  await early.harness.ready(ONE);
+  await settle();
+  const saving = early.harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  reading.held.clear();
+  reading.release();
+  expect(await saving).toEqual({ outcome: "ok" });
+  await settle();
+  expect(statuses(early.harness)).toEqual(["not_checked"]);
+  expect(reading.entries).toEqual([]);
+
+  const unreadable = new FakeCheckStore();
+  unreadable.entries = [OLD_VERDICT];
+  unreadable.readFails = true;
+  const blind = checkable({ checks: unreadable });
+  await blind.harness.ready(ONE);
+  await settle();
+  expect(
+    await blind.harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  await settle();
+  expect(await afterRestart(blind.keys, unreadable)).toEqual({
+    status: "not_checked",
+    checkedAt: null,
+  });
+});
+
+test("while a replacement waits for the check file, a connection that was removed or left the list, or another device, ends it before the key is stored, and a sign-out does not", async () => {
+  for (const [meanwhile, answer, stored] of [
+    ["removed", { outcome: "refused", reason: "not_listed" }, undefined],
+    // The sign-out drops the list, but the connection stays removed.
+    [
+      "removed, signed out",
+      { outcome: "refused", reason: "not_listed" },
+      undefined,
+    ],
+    ["left the list", { outcome: "refused", reason: "not_listed" }, "old"],
+    ["other device", { outcome: "refused", reason: "not_signed_in" }, "old"],
+    ["signed out", { outcome: "ok" }, "new"],
+  ] as const) {
+    const checks = new FakeCheckStore();
+    const { harness, keys } = await checkedBefore(checks);
+    checks.held.add("write");
+    const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+    await settle();
+    if (meanwhile.startsWith("removed")) {
+      const removing = harness.service.remove(CONNECTION_1);
+      harness.writes[0]?.answer({ ok: true, value: null });
+      expect(await removing).toEqual({ outcome: "ok" });
+    }
+    if (meanwhile === "left the list") {
+      harness.setConnection("offline");
+      harness.setConnection("connected");
+      await harness.ready(listOf());
+    }
+    if (meanwhile.endsWith("signed out")) {
+      harness.setAccount(SIGNED_OUT);
+    }
+    if (meanwhile === "other device") {
+      harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+    }
+    checks.held.clear();
+    checks.release();
+    expect(await saving, meanwhile).toMatchObject(answer);
+    const key = keys.files.get(CONNECTION_1)?.key;
+    expect(
+      key === undefined ? undefined : key === NEW_KEY ? "new" : "old",
+      meanwhile,
+    ).toBe(stored);
+  }
+});
+
 test("end to end, a 401 whose body repeats the key reaches no state, result, log, record, or IPC answer", async () => {
   const PROVIDER_TEXT = "invalid x-api-key";
   let requests = 0;
