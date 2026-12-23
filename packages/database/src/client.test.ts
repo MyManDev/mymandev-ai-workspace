@@ -99,7 +99,9 @@ async function fakeServer(
   t: TestContext,
   onQuery: (text: string, socket: net.Socket) => boolean,
 ): Promise<string> {
+  const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    sockets.add(socket);
     let started = false;
     let received = Buffer.alloc(0);
     socket.on("error", () => undefined);
@@ -132,6 +134,9 @@ async function fakeServer(
   await once(server, "listening");
   t.after(() => {
     server.close();
+    for (const socket of sockets) {
+      socket.destroy();
+    }
   });
   const address = server.address();
   assert.ok(address !== null && typeof address === "object");
@@ -198,6 +203,23 @@ test("a connection that ends at a query outside a transaction rejects it, and th
     assert.equal(ended, 1);
     await connection.db.execute(sql`select 1`);
     assert.equal(poolErrors, 0);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("a query that never gets an answer rejects after the silence, and the pool goes on", async (t) => {
+  // The server takes each of these once and says nothing to it, as one whose
+  // host is gone.
+  const silent = new Set(["select 1", "select 2"]);
+  const url = await fakeServer(t, (text) => silent.delete(text));
+  const connection = createDatabase(url, { max: 1, silenceTimeoutMs: 2_000 });
+  const { db } = connection;
+  try {
+    await assert.rejects(db.execute(sql`select 1`));
+    await db.execute(sql`select 1`);
+    await assert.rejects(db.transaction((tx) => tx.execute(sql`select 2`)));
+    await db.transaction((tx) => tx.execute(sql`select 1`));
   } finally {
     await connection.close();
   }
