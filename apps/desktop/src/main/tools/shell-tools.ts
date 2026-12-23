@@ -266,8 +266,7 @@ const WHITESPACE = /^\s$/u;
  * decision of 2026-12-23 on #36). A command of nothing but whitespace would
  * start a process for nothing, and one of nothing but such characters would
  * show a reader nothing of what it runs. The rule of a commit message
- * (`git-tools.ts`) still counts whitespace and the format characters
- * alone.
+ * (`git-tools.ts`) holds a message to the same set.
  */
 function hasVisibleCharacter(text: string): boolean {
   for (const character of text) {
