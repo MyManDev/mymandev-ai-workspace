@@ -89,6 +89,7 @@ function person(
     login: "octocat",
     verifiedAt: VERIFIED_AT,
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -220,6 +221,41 @@ test("a ready state lists each person with the name, the role, and the login wit
       "</ul>" +
       END,
   );
+});
+
+test("an active, claimed person's presence shows after the role as a dot and a text, and none shows while it is unknown, for an unclaimed person, or for a former member (#29)", () => {
+  const presence = (state: "online" | "offline", text: string) =>
+    `<p class="person-meta person-presence" data-presence="${state}"><span class="person-presence-dot" aria-hidden="true"></span>${text}</p>`;
+  const html = render(
+    known({
+      people: READY.people.map((entry) => ({
+        ...entry,
+        presence: entry.memberId === OWNER ? "online" : "offline",
+      })),
+    }),
+  );
+
+  expect(html).toContain(
+    '<p class="person-meta">Owner</p>' +
+      presence("online", "Online") +
+      '<p class="person-meta">GitHub <span class="person-login" translate="no">ada-l</span>',
+  );
+  expect(html).toContain(
+    '<span dir="auto">Linus</span></p><p class="person-meta">Member</p>' +
+      presence("offline", "Offline") +
+      '<p class="person-meta">GitHub',
+  );
+  // Only the two active, claimed people: not Margaret, Alan, or Barbara.
+  expect(html.match(/ data-presence=/g)).toHaveLength(2);
+  expect(html).toContain(
+    '<span dir="auto">Margaret</span></p><p class="person-meta">Member</p><p class="person-meta">Not claimed yet</p>',
+  );
+  // The text says it; the dot is hidden from assistive technology.
+  expect(
+    html.match(/<span class="person-presence-dot" aria-hidden="true">/g),
+  ).toHaveLength(2);
+  // While the presence is unknown, nobody shows one.
+  expect(render(known())).not.toContain("person-presence");
 });
 
 test("the hint to make someone an admin shows to the owner only, when someone could become an admin", () => {

@@ -737,6 +737,15 @@ function PersonItem({
       {person.role === null ? null : (
         <p className="person-meta">{person.role}</p>
       )}
+      {person.presence === null ? null : (
+        <p
+          className="person-meta person-presence"
+          data-presence={person.presence}
+        >
+          <span className="person-presence-dot" aria-hidden="true" />
+          {PEOPLE_MESSAGES[person.presence]}
+        </p>
+      )}
       {github === null ? (
         <p className="person-meta">{person.note}</p>
       ) : (

@@ -1405,6 +1405,20 @@ export const PERSON_ROLES = Object.freeze([
 export type PersonRoleView = (typeof PERSON_ROLES)[number];
 
 /**
+ * A person's presence (#29): `online` or `offline`, the protocol's
+ * `PRESENCE_STATUSES`, while the selected workspace is subscribed, and
+ * `unknown` for everyone while it is not: before its first
+ * `workspace.subscribed`, and from a lost connection or another end of
+ * the subscription until the next one. A former member is never `online`.
+ */
+export const PERSON_PRESENCES = Object.freeze([
+  "online",
+  "offline",
+  "unknown",
+] as const);
+export type PersonPresenceView = (typeof PERSON_PRESENCES)[number];
+
+/**
  * A person of the selected workspace (ADR 0014, "People and roles"). Its
  * member ID crosses, because the actions of the people screen will name
  * it; the user ID of the account that claimed it never does.
@@ -1424,6 +1438,8 @@ export const PersonViewSchema = z.object({
   verifiedAt: TimestampSchema.nullable(),
   /** Whether the person was removed or left: a former member. */
   former: z.boolean(),
+  /** Whether the person is online (#29); see `PERSON_PRESENCES`. */
+  presence: z.enum(PERSON_PRESENCES),
 });
 export type PersonView = z.infer<typeof PersonViewSchema>;
 
@@ -1492,7 +1508,7 @@ const PeopleViewFields = {
  * `{ revision, status, problem?, workspaceId, workspaceName, ownMemberId,
  * people, morePeople, ownershipOffer, maxUnclaimedMembers }`, with a problem
  * only while `unavailable`. It holds member IDs, names, roles, logins,
- * times, and a count only: no user ID and nothing secret.
+ * times, presence codes, and a count only: no user ID and nothing secret.
  */
 export const PeopleViewSchema = z.discriminatedUnion("status", [
   z.object({

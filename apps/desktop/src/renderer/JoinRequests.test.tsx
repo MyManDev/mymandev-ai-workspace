@@ -94,6 +94,7 @@ function person(
     login: "octocat",
     verifiedAt: "2026-11-06T22:30:00.000Z",
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }

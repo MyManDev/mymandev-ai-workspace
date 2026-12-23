@@ -918,6 +918,7 @@ async function liveService(account = fakeAccount()) {
     view: () =>
       peopleView(
         service.state(),
+        0,
         service.people(),
         service.ownMemberId(WORKSPACE),
         {

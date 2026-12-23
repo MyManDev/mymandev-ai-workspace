@@ -1,6 +1,6 @@
 # Two-account test on two computers
 
-The manual test of #29 and of the device list of #95: two installations of the desktop application on two computers, signed in with two GitHub accounts, against one local API. The Project Manager ran scenarios 1 to 11 below on 2026-11-20, on Windows and macOS against PostgreSQL 18, and all passed. The [device list checks](#device-list-checks) have not been run yet. The check with one GitHub account on two clients is in [Two clients with one account](../../packages/database/README.md#two-clients-with-one-account).
+The manual test of #29 and of the device list of #95: two installations of the desktop application on two computers, signed in with two GitHub accounts, against one local API. The Project Manager ran scenarios 1 to 11 below on 2026-11-20, on Windows and macOS against PostgreSQL 18, and all passed. The [presence check](#presence-check) and the [device list checks](#device-list-checks) have not been run yet. The check with one GitHub account on two clients is in [Two clients with one account](../../packages/database/README.md#two-clients-with-one-account).
 
 Names used below:
 
@@ -84,6 +84,19 @@ Each step names the installation that acts. "Expected" is what passing looks lik
     - Take installation 2's connection down, for example by ending the SSH port forward. Installation 2 sends a message. Expected: it shows under "Messages waiting to be sent" as "Waiting for the connection".
     - Open the port forward again. Installation 2 reconnects on its own, or at once with "Retry now". Expected: the message is sent, and installation 1 shows it.
 
+## Presence check
+
+The presence item of #29. Run it right after scenario 4, in the workspace of scenario 2, of which both accounts are members since scenario 3. Not earlier: opening "People" on installation 1 before scenario 4 would show the claim and take the sidebar's dot away.
+
+The "People" screen shows "Online" after the role of an active person who has joined while at least one of their devices is connected with this workspace selected, and "Offline" otherwise. An installation that is not connected shows neither, for anyone.
+
+1. Both installations select the workspace of scenario 2 and keep "People" open.
+   - Expected: on each installation, the first account's person and the second account's person both show "Online", without a restart.
+2. Take installation 2's connection down, for example by ending the SSH port forward.
+   - Expected: installation 1 shows the second account's person as "Offline" and its own person as "Online", without a restart. Installation 2 shows neither "Online" nor "Offline" for anyone.
+3. Open the port forward again. Installation 2 reconnects on its own, or at once with "Retry now".
+   - Expected: both installations show both people as "Online" again.
+
 ## Device list checks
 
 These checks of #95 are still open: sign-out, "Remove this device", revoking another device as lost, and lifting the registration lock, each of which must update the device list without a restart. The device list loads again when `account.device_registered` or `account.device_revoked` arrives, when the connection reaches `connected`, and after a device action on the same installation (`apps/desktop/src/main/devices/service.ts`).
@@ -115,7 +128,6 @@ Keep "Account" open on both installations for the checks.
 
 ## What the application cannot show yet
 
-- **Presence.** The desktop does not show presence. Its workspace service ignores `presence.changed` and the `onlineMemberIds` of `workspace.subscribed` (`apps/desktop/src/main/workspace/service.ts`), although the API sends both. The presence item of #29 therefore cannot be checked in the application today.
 - **Project events.** The desktop creates projects but has no way to rename one, so `workspace.project.renamed` cannot be caused from the application. In scenario 2 the project is created before the second account joins, so installation 2 loads it with the workspace; the run of 2026-11-20 recorded no step in which a project created while both accounts are members appears on the other installation.
 
 ## Recording a run
@@ -125,7 +137,7 @@ Record each run in #29 or in a comment on the issue that the run is for, without
 - the date;
 - for each computer: the operating system and its version, the Electron version (the "About" screen shows it), and the commit of its checkout (`git rev-parse --short HEAD`), which should be the same on both;
 - the PostgreSQL version;
-- for each scenario and each device list check: pass or fail, with the issue number of any problem found.
+- for each scenario, the presence check, and each device list check: pass or fail, with the issue number of any problem found.
 
 | Step                                    | Result | Notes |
 | --------------------------------------- | ------ | ----- |
@@ -133,6 +145,7 @@ Record each run in #29 or in a comment on the issue that the run is for, without
 | 2. Workspace, project, and workspace ID |        |       |
 | 3. Invitation                           |        |       |
 | 4. Recent claims                        |        |       |
+| Presence check, after 4                 |        |       |
 | 5. Approved join request                |        |       |
 | 6. Denied join request                  |        |       |
 | 7. Blocking and unblocking              |        |       |
