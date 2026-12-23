@@ -122,6 +122,7 @@ test("every reason why no credential was loaded is a refusal of the status's own
     credential_missing: "credential_missing",
     model_missing: "model_missing",
     unreadable: "unreadable",
+    credential_unavailable: "unreadable",
   };
   for (const reason of CLAUDE_CREDENTIAL_FAILURES) {
     const { calls, client } = fakeClient();

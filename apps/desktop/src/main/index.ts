@@ -745,7 +745,8 @@ function start(): void {
   // The API key and the model of a Claude connection for a run (#30, second
   // slice), read from the provider key store at the run's start, only for a
   // connection that the provider connection service lists now as a Claude
-  // connection, and only for the device signed in now. Nothing caches the
+  // connection, and only for the device signed in now. A run that starts
+  // before that service read its first list waits for it. Nothing caches the
   // key. The key check above reads the same loader, through a call that is
   // made when the person presses the button and never while this starts,
   // because the check needs the service that needs the loader.
@@ -753,6 +754,7 @@ function start(): void {
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
     connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
   });
 
   // The API key and the model of a Codex connection for a run (#31), read
@@ -764,6 +766,7 @@ function start(): void {
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
     connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
   });
 
   // The executor of the runs of a Claude connection (#30): it builds the

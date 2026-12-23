@@ -562,6 +562,58 @@ test("the loader's module never logs, and never imports Electron or anything of 
 // The credential of a Codex connection (#31): the same steps as the Claude
 // loader's, for the kind `codex` and the Codex list, with `not_codex`.
 
+test("the loader waits for the list of the connections before it asks for the kind or reads a key, and a list that stays unknown is credential_unavailable, not not_listed", async () => {
+  const asked: string[] = [];
+  function loaderWith(listKnown: () => Promise<boolean>) {
+    const options = {
+      keys: {
+        read: async () => {
+          asked.push("read");
+          return { key: SENTINEL_KEY, model: "claude-opus-5-5" as const };
+        },
+      },
+      deviceId: () => DEVICE_ID,
+      connectionKind: () => {
+        asked.push("kind");
+        return "claude";
+      },
+      listKnown: () => {
+        asked.push("list");
+        return listKnown();
+      },
+    };
+    return createClaudeCredentialLoader(options);
+  }
+
+  let known: (value: boolean) => void = () => undefined;
+  const pending = loaderWith(
+    () =>
+      new Promise((resolve) => {
+        known = resolve;
+      }),
+  )(CONNECTION);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(asked).toEqual(["list"]);
+  known(true);
+  expect(await pending).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: "claude-opus-5-5",
+  });
+  expect(asked).toEqual(["list", "kind", "read", "kind"]);
+
+  for (const listKnown of [
+    () => Promise.resolve(false),
+    () => Promise.reject(new Error(`list failed ${SENTINEL_KEY}`)),
+  ]) {
+    asked.length = 0;
+    const result = await loaderWith(listKnown)(CONNECTION);
+    expect(result).toEqual({ ok: false, reason: "credential_unavailable" });
+    expectNoKeyIn(result);
+    expect(asked).toEqual(["list"]);
+  }
+});
+
 /** The provider connection service's answer for a listed Codex connection. */
 const listedCodex = () => "codex";
 

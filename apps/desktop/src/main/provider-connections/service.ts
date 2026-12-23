@@ -83,6 +83,9 @@
 //   backoff while connected; after `rate_limited`, also as the answer of a
 //   dropped read, nothing reads until its wait ended. A read that the
 //   account service held back (`heldBack`) waits for `onReadsResumed`.
+//   Until the first read succeeded, no list is held, which is not the same
+//   as a connection that is not listed: a run that needs a key meanwhile
+//   waits for the list (`listKnown`).
 // - Writes. One at a time: a second registration or removal while the
 //   first waits is refused as `busy` and never sent. A removal is accepted
 //   only for a connection of the list held now (`not_listed`). Every write
@@ -142,7 +145,10 @@ import {
 } from "../provider-keys/models.ts";
 import type { ProviderKeyStore } from "../provider-keys/store.ts";
 import type { ScheduleTimer } from "../runtime.ts";
-import { workspaceRetryDelayMs } from "../workspace/service.ts";
+import {
+  RATE_LIMITED_RETRY_MS,
+  workspaceRetryDelayMs,
+} from "../workspace/service.ts";
 import type { ProviderCheckEntry, ProviderCheckStore } from "./check-store.ts";
 import {
   type CheckProviderKey,
@@ -151,6 +157,15 @@ import {
   type ProviderKeyCheckAnswer,
   type ProviderKeyCheckRefusal,
 } from "./key-check.ts";
+
+/**
+ * The longest wait for the first list of this device's connections
+ * (`listKnown`): the pause after a read that the server answered with
+ * `rate_limited`, and the 30 seconds that the request after it may take
+ * (`API_REQUEST_TIMEOUT_MS`). A default until the Project Manager decides
+ * (#450).
+ */
+export const PROVIDER_LIST_WAIT_MS = RATE_LIMITED_RETRY_MS + 30_000;
 
 /**
  * The status of one connection; see `PROVIDER_CONNECTION_STATUSES` of the
@@ -486,11 +501,21 @@ export interface ProviderConnectionService {
    * device is signed in, and after `close`. It reads nothing and never
    * throws. The Claude credential loader (credential.ts) asks it before it
    * opens a key, so that a run only ever reads the key of a listed Claude
-   * connection.
+   * connection. It is null for every ID until the first list was read, too:
+   * `listKnown` tells the two apart.
    */
   readonly connectionKind: (
     providerConnectionId: string,
   ) => ProviderConnection["kind"] | null;
+  /**
+   * Answers true once a list of the connections of the device signed in now
+   * is held: at once when it is held already, also after a later read
+   * failed, otherwise when the first read succeeds. It answers false when
+   * none came within `PROVIDER_LIST_WAIT_MS`, and at once when the device
+   * signs out or changes, when none is signed in, and after `close`. It
+   * asks for no read: the list is read again by itself. Never rejects.
+   */
+  readonly listKnown: () => Promise<boolean>;
   /** Stops listening and cancels the retry, for the quit. */
   readonly close: () => void;
 }
@@ -670,6 +695,8 @@ export function createProviderConnectionService(
    * reset: no key action names them, also while the list still holds them.
    */
   const removedConnections = new Set<string>();
+  /** Ends each wait for the first list (`listKnown`) with its answer. */
+  const listWaits = new Set<(known: boolean) => void>();
   /** The last signed-in device, kept across a sign-out; only compared. */
   let lastDevice: string | null = null;
   /**
@@ -952,9 +979,17 @@ export function createProviderConnectionService(
     }
   }
 
+  function endListWaits(known: boolean): void {
+    for (const end of [...listWaits]) {
+      end(known);
+    }
+  }
+
   /** Forgets everything: a sign-out, another account, or another device. */
   function reset(): void {
     epoch += 1;
+    // A wait never goes on for the list of another device.
+    endListWaits(false);
     // A check of the device that is leaving answers for a key that this
     // device may no longer open.
     abortChecks();
@@ -1062,6 +1097,7 @@ export function createProviderConnectionService(
     attempt = 0;
     rateLimitedUntil = null;
     touch();
+    endListWaits(true);
     checkNewKeys();
   }
 
@@ -1718,6 +1754,24 @@ export function createProviderConnectionService(
     return listed.kind;
   }
 
+  function listKnown(): Promise<boolean> {
+    if (closed || device === null) {
+      return Promise.resolve(false);
+    }
+    if (list !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const end = (known: boolean) => {
+        listWaits.delete(end);
+        cancelWait();
+        resolve(known);
+      };
+      listWaits.add(end);
+      const cancelWait = schedule(() => end(false), PROVIDER_LIST_WAIT_MS);
+    });
+  }
+
   const removers = [
     account.onStatusChange((status) => run(() => accountChanged(status))),
     account.onReadsResumed(() => run(readsResumed)),
@@ -1750,6 +1804,7 @@ export function createProviderConnectionService(
     removeKey,
     checkConnection,
     connectionKind,
+    listKnown,
     close: () => {
       if (closed) {
         return;
@@ -1761,6 +1816,7 @@ export function createProviderConnectionService(
       listeners.clear();
       stopRetry();
       abortChecks();
+      endListWaits(false);
     },
   });
 }

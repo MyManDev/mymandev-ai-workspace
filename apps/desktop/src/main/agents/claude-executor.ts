@@ -148,8 +148,9 @@ import {
  * - `model_missing`: no model of the closed list is stored with the key;
  *   the executor also gives it for a model outside `CLAUDE_MODEL_PATTERN`.
  * - `unreadable`: the key could not be read now.
- * - `credential_unavailable`: the executor's own: the source rejected, or
- *   answered something that is not a credential or a reason of this list.
+ * - `credential_unavailable`: the source rejected, or answered something
+ *   that is not a credential or a reason of this list; the loader also gives
+ *   it when the list of this device's connections was not read in time.
  */
 export const CLAUDE_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
   "invalid_connection",
@@ -180,11 +181,10 @@ export type ClaudeCredential =
  * with the key store (#357), which keeps the model next to the key (the
  * second slice of #30). It reads the key on demand, for the main process
  * only; nothing caches it. The loader of that slice,
- * `createClaudeCredentialLoader({ keys, deviceId, connectionKind })`, fits
- * it as it is: it takes the connection ID as a string and answers `{ ok:
- * true, apiKey, model }` or `{ ok: false, reason }` with one of its seven
- * reasons. A source that rejects fails the run with
- * `credential_unavailable`.
+ * `createClaudeCredentialLoader`, fits it as it is: it takes the connection
+ * ID as a string and answers `{ ok: true, apiKey, model }` or `{ ok: false,
+ * reason }` with one of its closed list of reasons. A source that rejects
+ * fails the run with `credential_unavailable`.
  */
 export type ClaudeCredentialSource = (
   providerConnectionId: ProviderConnectionId,
