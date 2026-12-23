@@ -1462,6 +1462,54 @@ test("a message that attributes the commit to an AI runs no Git command and reco
   ]);
 });
 
+test("a message of nothing but whitespace and invisible characters is invalid input, and one with them beside its text parses", async () => {
+  // The set is the one that an action's record escapes and that the shell
+  // tool holds a command to (`isInvisibleCharacter`: `\p{Cf}`, `\p{DI}`,
+  // `\p{Zl}`, `\p{Zp}`; Project Manager decision of 2026-12-23 on #36), so
+  // a message of Hangul fillers or of a variation selector shows a reader
+  // of `git log` as little as one of zero-width characters does.
+  const harness = setup();
+  readyToCommit(harness);
+  const run = dispatched(harness);
+  const refused = [
+    ["the Hangul filler U+3164", "\u3164"],
+    ["the variation selector U+FE0F", "\ufe0f"],
+    ["whitespace and the Hangul choseong filler U+115F", " \u115f\n"],
+    ["the line separator U+2028", "\u2028"],
+  ] as const;
+  for (const [label, message] of refused) {
+    expect(
+      await run.dispatcher.call(run.context, "git_commit", { message }),
+      label,
+    ).toEqual({ ok: false, code: "invalid_input" });
+  }
+  // Refused by the schema: no Git command ran, no folder was resolved, and
+  // the one record of each call is of the call itself.
+  expect(harness.read.calls).toEqual([]);
+  expect(run.resolutions).toEqual([]);
+  expect(run.records).toMatchObject(
+    refused.map(() => ({
+      kind: "tool_call_allowed",
+      tool: "git_commit",
+      result: "invalid_input",
+    })),
+  );
+
+  // A character of the set beside a visible one is text and parses: the
+  // U+FE0F of an emoji, the zero-width joiner of an emoji sequence, and the
+  // zero-width non-joiner of a Persian word.
+  for (const [label, message] of [
+    ["an emoji with U+FE0F", "docs: \u2764\ufe0f the guide"],
+    ["an emoji sequence with U+200D", "feat: \u{1f468}\u200d\u{1f4bb} setup"],
+    [
+      "a Persian word with U+200C",
+      "docs: \u0646\u0627\u0645\u0647\u200c\u0647\u0627",
+    ],
+  ] as const) {
+    expect(parses(harness, "git_commit", { message }), label).toBe(true);
+  }
+});
+
 test("git_push goes only to the branch's configured upstream, with no force of any kind", async () => {
   const harness = setup();
   harness.read.answer("symbolic-ref", ok("main\n"));

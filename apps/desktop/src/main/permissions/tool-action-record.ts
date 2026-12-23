@@ -219,9 +219,10 @@ const REFUSED: ToolActionSubjectText = Object.freeze({ ok: false } as const);
  * The set is defined here once, for every rule that holds a text to it: an
  * action's subject writes each of these characters visibly
  * (`escapeSubjectText`), a tool call's path that holds one is recorded as
- * null (`isRecordablePathText` of `tool-call-record.ts`), and the shell tool
+ * null (`isRecordablePathText` of `tool-call-record.ts`), the shell tool
  * takes no command of nothing but these characters and whitespace
- * (`shell-tools.ts`).
+ * (`shell-tools.ts`), and the Git tools take no commit message of nothing
+ * but them and whitespace (`git-tools.ts`).
  *
  * It is the writer's set, at the Unicode version of the engine that runs
  * it: a later version may give these properties more characters, so a line
