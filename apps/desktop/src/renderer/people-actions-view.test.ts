@@ -812,6 +812,28 @@ test("a definition sends the trimmed name, empties the field once confirmed, and
   });
 });
 
+test("a confirmed definition takes only the name that it sent out of the field, so a name typed meanwhile stays", async () => {
+  for (const [typed, left] of [
+    ["Margaret", "Margaret"],
+    // The same name, compared trimmed, was added.
+    [" Grace ", ""],
+  ] as const) {
+    const { answer, resolve } = pending();
+    const { actions, calls, last } = controllerWith(answer);
+    actions.editDefineDraft("Grace");
+    const defined = actions.define(WORKSPACE);
+    actions.editDefineDraft(typed);
+    resolve({ outcome: "ok", memberId: UNCLAIMED });
+    await defined;
+    expect(calls).toEqual([{ name: "define", args: [WORKSPACE, "Grace"] }]);
+    expect(last()).toMatchObject({
+      running: false,
+      message: "The person was added.",
+      defineDraft: left,
+    });
+  }
+});
+
 // 64 characters outside the Basic Multilingual Plane are 64 code points and
 // 128 UTF-16 code units: the most that the contract and the protocol's zod
 // `.max` allow, because zod counts a string's code points.
@@ -1046,10 +1068,11 @@ test("an answer after a switch away and back to its workspace counts as after a 
   const defined = actions.define(WORKSPACE);
   actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
   actions.listChanged(known(), NOW);
-  actions.editDefineDraft("Edsger");
+  // Also the name that was sent, typed again since the switch, stays.
+  actions.editDefineDraft("Grace");
   resolve({ outcome: "ok", memberId: UNCLAIMED });
   await defined;
-  expect(last()).toMatchObject({ message: undefined, defineDraft: "Edsger" });
+  expect(last()).toMatchObject({ message: undefined, defineDraft: "Grace" });
 
   const promotion = pending();
   const other = controllerWith(promotion.answer);
@@ -1140,10 +1163,11 @@ test("an answer that arrives after another workspace was selected or after a sig
   actions.editDefineDraft("Grace");
   const defined = actions.define(WORKSPACE);
   actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
-  actions.editDefineDraft("Edsger");
+  // Also the name that was sent, typed again since the switch, stays.
+  actions.editDefineDraft("Grace");
   resolve({ outcome: "ok", memberId: UNCLAIMED });
   await defined;
-  expect(last()).toMatchObject({ message: undefined, defineDraft: "Edsger" });
+  expect(last()).toMatchObject({ message: undefined, defineDraft: "Grace" });
 });
 
 test("an open question that the screen stops offering ends in the controller, never comes back on its own, and sends nothing", async () => {

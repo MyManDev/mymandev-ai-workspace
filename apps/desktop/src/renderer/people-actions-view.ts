@@ -669,7 +669,8 @@ export interface PeopleActions {
   /**
    * Defines a person in `workspaceId` with the trimmed name of the field,
    * once it passes `namePrompt`, and keeps the problem otherwise; empties
-   * the field once the API confirmed it. Resolves to false.
+   * the field once the API confirmed it, unless another name was typed
+   * meanwhile. Resolves to false.
    */
   readonly define: (workspaceId: string) => Promise<boolean>;
   /**
@@ -755,6 +756,8 @@ export function createPeopleActions(
     show();
     const startSelection = selection;
     const startSession = session;
+    /** The name in the field at the start: the one that a definition sends. */
+    const startName = defineDraft.trim();
     let ok = false;
     let sentence: string;
     try {
@@ -771,7 +774,8 @@ export function createPeopleActions(
     if (still || left) {
       message = sentence;
     }
-    if (still && ok && kind === "define") {
+    // Another name typed meanwhile is for the next person, so it stays.
+    if (still && ok && kind === "define" && defineDraft.trim() === startName) {
       defineDraft = "";
     }
     keepThroughSwitch = still && left;
