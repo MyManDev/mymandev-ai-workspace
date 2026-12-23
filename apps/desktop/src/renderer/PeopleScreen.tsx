@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ClaimsBridge,
   InvitationActionsBridge,
@@ -28,10 +28,12 @@ import {
   type InvitationActionHandlers,
 } from "./InvitationActions.tsx";
 import {
+  createInvitationActions,
   describeInvitations,
   IDLE_INVITATION_ACTIONS,
   isInvitationOffered,
   type InvitationActionRequest,
+  type InvitationActions,
   type InvitationActionsView,
   type InvitationsScreenView,
 } from "./invitations-view.ts";
@@ -44,9 +46,11 @@ import {
   type JoinRequestActionHandlers,
 } from "./JoinRequests.tsx";
 import {
+  createJoinRequestActions,
   describeJoinRequests,
   IDLE_JOIN_REQUEST_ACTIONS,
   isJoinRequestOffered,
+  type JoinRequestActions,
   type JoinRequestActionsView,
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
@@ -77,6 +81,7 @@ import {
   type WorkspaceIdCopyControls,
 } from "./WorkspaceIdPart.tsx";
 import { describeWorkspaceId } from "./workspace-id-view.ts";
+import type { WorkspacePanelView } from "./workspace-view.ts";
 import {
   callingFirst,
   describeMorePeople,
@@ -101,6 +106,103 @@ import {
 } from "./RecentClaims.tsx";
 
 /**
+ * The invitation actions and the join request actions, which the shell holds
+ * for the people screen, each with what it shows; a controller is undefined
+ * without its bridges.
+ */
+export interface HeldPeopleActions {
+  readonly invitations: InvitationActions | undefined;
+  readonly invitationsView: InvitationActionsView;
+  readonly joinRequests: JoinRequestActions | undefined;
+  readonly joinRequestsView: JoinRequestActionsView;
+}
+
+const NO_HELD_ACTIONS: HeldPeopleActions = Object.freeze({
+  invitations: undefined,
+  invitationsView: IDLE_INVITATION_ACTIONS,
+  joinRequests: undefined,
+  joinRequestsView: IDLE_JOIN_REQUEST_ACTIONS,
+});
+
+/**
+ * Holds the invitation actions and the join request actions of the people
+ * screen while the shell is mounted. An action's answer can come after the
+ * person left the screen: the actions then know it, because `shown` says
+ * whether the shell shows the screen, and they still say what is left to say
+ * once the screen is shown again. A sign-out, which ends that too, comes
+ * from `workspaces`, because the people are followed only while the screen
+ * is shown. The invitations need two bridges, and the join requests three
+ * (the Project Manager's decision of 2026-11-13): their list, their actions,
+ * and the invitation actions, which create the invitation of "Deny and
+ * invite instead".
+ */
+export function useHeldPeopleActions(
+  bridges: {
+    readonly invitations?: InvitationsBridge | undefined;
+    readonly invitationActions?: InvitationActionsBridge | undefined;
+    readonly joinRequests?: JoinRequestsBridge | undefined;
+    readonly joinRequestActions?: JoinRequestActionsBridge | undefined;
+  },
+  shown: boolean,
+  workspaces: WorkspacePanelView,
+): HeldPeopleActions {
+  const {
+    invitations: invitationList,
+    invitationActions,
+    joinRequests: joinRequestList,
+    joinRequestActions,
+  } = bridges;
+  const [invitationsView, setInvitationsView] = useState(
+    IDLE_INVITATION_ACTIONS,
+  );
+  const invitations = useMemo(
+    () =>
+      invitationActions === undefined || invitationList === undefined
+        ? undefined
+        : createInvitationActions(
+            invitationActions,
+            invitationList,
+            setInvitationsView,
+          ),
+    [invitationActions, invitationList],
+  );
+  const [joinRequestsView, setJoinRequestsView] = useState(
+    IDLE_JOIN_REQUEST_ACTIONS,
+  );
+  const joinRequests = useMemo(
+    () =>
+      joinRequestActions === undefined ||
+      joinRequestList === undefined ||
+      invitationActions === undefined
+        ? undefined
+        : createJoinRequestActions(
+            {
+              joinRequestActions,
+              joinRequests: joinRequestList,
+              invitationActions,
+            },
+            setJoinRequestsView,
+          ),
+    [joinRequestActions, joinRequestList, invitationActions],
+  );
+  useEffect(() => {
+    if (!shown) {
+      invitations?.screenLeft();
+      joinRequests?.screenLeft();
+    }
+  }, [shown, invitations, joinRequests]);
+  const signedOut =
+    workspaces.kind === "known" && workspaces.state.status === "signed_out";
+  useEffect(() => {
+    if (signedOut) {
+      invitations?.sessionEnded();
+      joinRequests?.sessionEnded();
+    }
+  }, [signedOut, invitations, joinRequests]);
+  return { invitations, invitationsView, joinRequests, joinRequestsView };
+}
+
+/**
  * The people of the selected workspace (#95, decision D3): the active
  * people with their roles and GitHub logins, the account's own person
  * marked, and the former members apart. The main process keeps them
@@ -120,9 +222,8 @@ export function PeopleScreen({
   people,
   peopleActions,
   invitations,
-  invitationActions,
   joinRequests,
-  joinRequestActions,
+  heldActions = NO_HELD_ACTIONS,
   claims,
   shellDialogOpen = false,
 }: {
@@ -137,12 +238,13 @@ export function PeopleScreen({
   readonly peopleActions: PeopleActionsBridge | undefined;
   /** The live invitations from the preload script; undefined outside Electron. */
   readonly invitations?: InvitationsBridge | undefined;
-  /** The invitation actions from the preload script; undefined outside Electron. */
-  readonly invitationActions?: InvitationActionsBridge | undefined;
   /** The join requests from the preload script; undefined outside Electron. */
   readonly joinRequests?: JoinRequestsBridge | undefined;
-  /** The join request actions from the preload script; undefined outside Electron. */
-  readonly joinRequestActions?: JoinRequestActionsBridge | undefined;
+  /**
+   * The invitation and the join request actions, which the shell holds
+   * (`useHeldPeopleActions`); none without it.
+   */
+  readonly heldActions?: HeldPeopleActions | undefined;
   /** The recent claims from the preload script; undefined outside Electron. */
   readonly claims?: ClaimsBridge | undefined;
   /**
@@ -168,14 +270,15 @@ export function PeopleScreen({
   const peopleParts = usePeopleActions(peopleActions, view, now);
   const { actions } = peopleParts;
   const invitationParts = useInvitationActions(
-    invitationActions,
-    invitations,
+    heldActions.invitations,
+    heldActions.invitationsView,
     view,
     invitationsView,
     now,
   );
   const joinRequestParts = useJoinRequestActions(
-    { joinRequestActions, joinRequests, invitationActions },
+    heldActions.joinRequests,
+    heldActions.joinRequestsView,
     view,
     joinRequestsView,
   );
