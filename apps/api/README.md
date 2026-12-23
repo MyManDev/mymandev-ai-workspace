@@ -16,7 +16,7 @@ The API listens on `http://127.0.0.1:3000` and writes JSON log lines to standard
 curl http://127.0.0.1:3000/health
 ```
 
-Stop it with Ctrl+C. The API logs "shutting down", closes every WebSocket connection with code 1001, and exits with code 0. A request that is still running is answered first, for up to 8 seconds; a connection without one is ended after 2 seconds. With `API_HOST=localhost`, Fastify listens on the IPv4 and the IPv6 address, and this holds for the connections of one of them only. On Windows, SIGTERM is never delivered; Ctrl+C sends SIGINT, which runs the same shutdown. When npm runs through `npm.cmd` on Windows, `cmd.exe` may then ask "Terminate batch job (Y/N)?"; the API has already stopped at that point.
+Stop it with Ctrl+C. The API logs "shutting down", closes every WebSocket connection with code 1001, and exits with code 0. A request that is still running is answered first, for up to 8 seconds; a connection without one is ended after 2 seconds. Another Ctrl+C or SIGTERM during the shutdown changes nothing, because npm and `node --watch` pass the terminal's Ctrl+C on once more; a shutdown that takes longer than 10 seconds ends with code 1. With `API_HOST=localhost`, Fastify listens on the IPv4 and the IPv6 address, and this holds for the connections of one of them only. On Windows, SIGTERM is never delivered; Ctrl+C sends SIGINT, which runs the same shutdown. When npm runs through `npm.cmd` on Windows, `cmd.exe` may then ask "Terminate batch job (Y/N)?"; the API has already stopped at that point.
 
 For development, `npm run dev -w @mymandev/api` restarts the API when a source file changes, including a file in `packages/protocol`, and reads `apps/api/.env` if it exists. On Windows, a restart by `--watch` stops the process without running the shutdown handler; on Linux and macOS, `--watch` sends SIGTERM, which runs it.
 
@@ -514,7 +514,7 @@ The listener (`ErasureListener`, `src/erasure-listener.ts`) holds one dedicated 
 - Credentials never appear in URLs, including the WebSocket URL. A browser `WebSocket` cannot set headers, which invites `/ws?token=...`; the query string would then reach proxies and browser history. WebSocket authentication uses the first message, `auth.response`.
 - Logs contain the request method, the path without the query string, and the remote address. Errors are logged with their type, codes, message, and stack; an error that may carry query data (an own `query`, `params`, or `detail` property), or that names the server of a connection (an own `hostname` or `host` property, or a failed `connect`), is logged without message and stack.
 - An event from a device stays `UnverifiedEvent` until `bindIdentity` has bound it to the authenticated connection. Never cast it to `ProtocolEvent` or to `VerifiedEvent`; only `bindIdentity` creates a `VerifiedEvent`, and the event handler accepts only that type with an `AuthenticatedConnectionContext`.
-- `src/server.ts` is the only module with side effects. Tests build the application with `buildApp` from `src/app.ts` and use `inject` and `injectWS` without a network.
+- `src/server.ts` is the only module with side effects. Tests build the application with `buildApp` from `src/app.ts` and use `inject` and `injectWS` without a network; `src/server.test.ts` starts `src/server.ts` in a process of its own for the signals.
 
 ## Not included
 

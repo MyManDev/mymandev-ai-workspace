@@ -54,8 +54,11 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
 }
 
 // On Windows, Ctrl+C sends SIGINT; SIGTERM is never delivered there.
+// The handlers stay during the shutdown, because a signal without one ends
+// the process at once: npm and `node --watch` pass on a Ctrl+C that the
+// terminal has already sent to this process.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, (received) => void shutdown(received));
+  process.on(signal, (received) => void shutdown(received));
 }
 
 try {
