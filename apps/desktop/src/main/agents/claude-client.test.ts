@@ -151,6 +151,16 @@ test("each error of the SDK maps to its code, never to the provider's text", () 
       }),
       "provider_spend_limit",
     ],
+    [
+      apiError(429, "rate_limit_error", {
+        error_code: "contract_spend_limit_reached",
+      }),
+      "provider_spend_limit",
+    ],
+    [
+      apiError(429, "rate_limit_error", { error_code: "ramp_limit_exceeded" }),
+      "provider_rate_limited",
+    ],
     [apiError(500, "api_error"), "provider_unavailable"],
     [apiError(503, "api_error"), "provider_unavailable"],
     [apiError(529, "overloaded_error"), "provider_overloaded"],
