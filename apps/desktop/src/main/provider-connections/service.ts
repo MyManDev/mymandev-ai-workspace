@@ -47,9 +47,13 @@
 //   that kind's own closed list (#30, #31); and otherwise what the last
 //   check said: `not_checked`, `accepted`, `key_refused`,
 //   `billing_problem`, `model_refused`, or `check_failed`. The key file of
-//   each listed connection is checked once after a list read lists it, and
-//   again after its key was stored or removed; that check reads this
-//   device only and calls no provider.
+//   each listed connection is checked after the first list read that lists
+//   it, and again after its key was stored or removed. A check that failed
+//   for a reason that may pass is made again with the next list read, but
+//   only once when the system may have been asked to decrypt the key,
+//   because that can bring up a system prompt that the person refused
+//   (`DECRYPTION_RECHECKS`). The check reads this device only and calls no
+//   provider.
 // - Checking a key against the provider (the Project Manager's decision of
 //   2026-12-22). `checkConnection` sends one request to the provider with
 //   the connection's own key, through the provider's adapter
@@ -284,6 +288,26 @@ export function providerKeyStateAfterFailure(error: unknown): ProviderKeyState {
     isProviderKeyError(error, "bound_elsewhere")
     ? "missing"
     : "unknown";
+}
+
+/**
+ * How often list reads repeat a check that failed when the system may have
+ * been asked to decrypt the key. A system that asks the person first gives
+ * `unreadable` when they refuse, so a repetition with every list read would
+ * ask them again at every reconnect. A default until the Project Manager
+ * decides (#450).
+ */
+const DECRYPTION_RECHECKS = 1;
+
+/**
+ * Whether a check failed because the folder or the file could not be read,
+ * so that the system was not asked to decrypt the key.
+ */
+function folderOrFileUnread(error: unknown): boolean {
+  return (
+    isProviderKeyError(error, "folder_unavailable") ||
+    isProviderKeyError(error, "read_failed")
+  );
 }
 
 /** The fixed code of a key store failure for a log line, never a value. */
@@ -565,10 +589,23 @@ const DEVICE_KEY_ENDED_STATES: ReadonlySet<AccountStatus["device"]> = new Set([
 interface KeyFacts {
   readonly state: ProviderKeyState;
   readonly model: ProviderModel | null;
+  /**
+   * The checks of the stored key in a row, up to the last one, that failed
+   * when the system may have been asked to decrypt it.
+   */
+  readonly decryptionFailures: number;
 }
 
-const UNCHECKED: KeyFacts = Object.freeze({ state: "unknown", model: null });
-const NO_KEY: KeyFacts = Object.freeze({ state: "missing", model: null });
+const UNCHECKED: KeyFacts = Object.freeze({
+  state: "unknown",
+  model: null,
+  decryptionFailures: 0,
+});
+const NO_KEY: KeyFacts = Object.freeze({
+  state: "missing",
+  model: null,
+  decryptionFailures: 0,
+});
 
 /**
  * The refusals of a check adapter that say what the key file holds now:
@@ -1067,7 +1104,8 @@ export function createProviderConnectionService(
 
   /**
    * Forgets the key state of connections that the list no longer holds, and
-   * checks the key of each listed connection that was not checked yet.
+   * checks the key of each listed connection that was not checked yet, or
+   * whose check failed for a reason that may have passed.
    */
   function checkNewKeys(): void {
     const listed = new Set<string>(list?.map((item) => item.id) ?? []);
@@ -1078,10 +1116,20 @@ export function createProviderConnectionService(
     }
     pruneChecks();
     for (const id of listed) {
-      if (!keyStates.has(id) && !keyChecks.has(id)) {
+      if (keyCheckDue(id) && !keyChecks.has(id)) {
         checkKey(id);
       }
     }
+  }
+
+  /** Whether a list read checks the key of a listed connection. */
+  function keyCheckDue(id: string): boolean {
+    const facts = keyStates.get(id);
+    return (
+      facts === undefined ||
+      (facts.state === "unknown" &&
+        facts.decryptionFailures <= DECRYPTION_RECHECKS)
+    );
   }
 
   /**
@@ -1123,6 +1171,7 @@ export function createProviderConnectionService(
                   kind !== undefined && modelFits(kind, found.model)
                     ? found.model
                     : null,
+                decryptionFailures: 0,
               })
             : NO_KEY,
         (error: unknown): KeyFacts => {
@@ -1130,6 +1179,9 @@ export function createProviderConnectionService(
           return Object.freeze({
             state: providerKeyStateAfterFailure(error),
             model: null,
+            decryptionFailures: folderOrFileUnread(error)
+              ? 0
+              : (keyStates.get(id)?.decryptionFailures ?? 0) + 1,
           });
         },
       )
@@ -1499,9 +1551,17 @@ export function createProviderConnectionService(
       return refused("not_signed_in");
     }
     // The key that was checked is gone: the new one is unchecked, whatever
-    // the provider said of the one before it.
+    // the provider said of the one before it, and however often the system
+    // did not decrypt that one.
     run(() => {
       dropCheck(target.id);
+      const facts = keyStates.get(target.id);
+      if (facts !== undefined) {
+        keyStates.set(
+          target.id,
+          Object.freeze({ ...facts, decryptionFailures: 0 }),
+        );
+      }
     });
     // A sign-out meanwhile keeps the key (D4): it is bound to this device,
     // and the next sign-in of this device checks it with the list.
