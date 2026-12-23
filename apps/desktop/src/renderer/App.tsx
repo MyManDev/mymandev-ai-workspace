@@ -72,7 +72,11 @@ import {
   WorkspaceNav,
   type WorkspaceSidebar,
 } from "./Navigation.tsx";
-import { PeopleScreen } from "./PeopleScreen.tsx";
+import {
+  PeopleScreen,
+  useHeldPeopleActions,
+  type HeldPeopleActions,
+} from "./PeopleScreen.tsx";
 import { ProjectPanel } from "./ProjectPanel.tsx";
 import { useClaimsScreen } from "./RecentClaims.tsx";
 import {
@@ -250,6 +254,11 @@ export function App({
     state.view.screen === "home",
     openPaths,
   );
+  const heldPeopleActions = useHeldPeopleActions(
+    { invitations, invitationActions, joinRequests, joinRequestActions },
+    state.view.screen === "people",
+    workspaceSidebar.view,
+  );
   // The shell follows the claims for the sidebar's marker; the people
   // screen follows them on its own while it is shown.
   const claimsView = useClaimsScreen(claims, initialClaimsState);
@@ -319,7 +328,7 @@ export function App({
           invitations={invitations}
           invitationActions={invitationActions}
           joinRequests={joinRequests}
-          joinRequestActions={joinRequestActions}
+          heldPeopleActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
           ownJoinRequests={ownJoinRequests}
@@ -373,7 +382,7 @@ function ScreenContent({
   invitations,
   invitationActions,
   joinRequests,
-  joinRequestActions,
+  heldPeopleActions,
   claims,
   shellDialogOpen,
   ownJoinRequests,
@@ -403,7 +412,8 @@ function ScreenContent({
   readonly invitations: InvitationsBridge | undefined;
   readonly invitationActions: InvitationActionsBridge | undefined;
   readonly joinRequests: JoinRequestsBridge | undefined;
-  readonly joinRequestActions: JoinRequestActionsBridge | undefined;
+  /** The people screen's actions that outlive it. */
+  readonly heldPeopleActions: HeldPeopleActions;
   readonly claims: ClaimsBridge | undefined;
   /** Whether a modal dialog of the shell is open, for the people screen. */
   readonly shellDialogOpen: boolean;
@@ -458,9 +468,8 @@ function ScreenContent({
           people={people}
           peopleActions={peopleActions}
           invitations={invitations}
-          invitationActions={invitationActions}
           joinRequests={joinRequests}
-          joinRequestActions={joinRequestActions}
+          heldActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
         />

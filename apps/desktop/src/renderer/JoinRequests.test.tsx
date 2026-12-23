@@ -2,7 +2,12 @@
 // screen use no hooks except the dialogs' boxes, so the tests render the
 // markup and also call the components as functions, walk the returned
 // elements, and invoke their event handlers. No DOM is used.
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import {
+  isValidElement,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
 import type {
@@ -42,7 +47,11 @@ import {
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
 import type { PeopleActionHandlers } from "./PeopleActions.tsx";
-import { PeopleScreen, PeopleScreenContent } from "./PeopleScreen.tsx";
+import {
+  PeopleScreen,
+  PeopleScreenContent,
+  useHeldPeopleActions,
+} from "./PeopleScreen.tsx";
 import {
   IDLE_PEOPLE_ACTIONS,
   offerTimeFormat,
@@ -968,15 +977,32 @@ test("the screen has the join request actions only with the three bridges that t
       resume: call,
     } satisfies JoinRequestActionsBridge,
   };
+  /** The screen with the actions that the shell holds for it. */
+  function Screen({
+    invitationActions,
+    joinRequestActions,
+    ...screen
+  }: Omit<ComponentProps<typeof PeopleScreen>, "heldActions"> & {
+    readonly invitationActions?: InvitationActionsBridge | undefined;
+    readonly joinRequestActions?: JoinRequestActionsBridge | undefined;
+  }) {
+    const { invitations, joinRequests } = screen;
+    const held = useHeldPeopleActions(
+      { invitations, invitationActions, joinRequests, joinRequestActions },
+      true,
+      { kind: "unavailable" },
+    );
+    return <PeopleScreen {...screen} heldActions={held} />;
+  }
   // With the handlers, the paragraph of the actions' sentence is there; the
   // part itself follows the people, which a server render does not load.
   const paragraph =
     '<p class="people-status" id="join-request-action-message" role="status"></p>';
-  const html = renderToString(<PeopleScreen {...bridges} />);
+  const html = renderToString(<Screen {...bridges} />);
   expect(html).toContain(paragraph);
   expect(html).not.toContain("people-action-message");
   expect(
-    renderToString(<PeopleScreen {...bridges} peopleActions={peopleActions} />),
+    renderToString(<Screen {...bridges} peopleActions={peopleActions} />),
   ).toContain(paragraph);
   for (const name of [
     "invitationActions",
@@ -984,7 +1010,7 @@ test("the screen has the join request actions only with the three bridges that t
     "joinRequestActions",
   ] as const) {
     const without = renderToString(
-      <PeopleScreen {...bridges} {...{ [name]: undefined }} />,
+      <Screen {...bridges} {...{ [name]: undefined }} />,
     );
     expect(without, name).not.toContain("join-request-action-message");
   }
