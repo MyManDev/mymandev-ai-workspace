@@ -263,6 +263,33 @@ test("with the runner and a fake execFile, a folder that is not a repository is 
   ]);
 });
 
+test("a Git that does not work, from the start or since its version was read, is what a mount is refused for, not the folder", async () => {
+  for (const versionWorks of [false, true]) {
+    for (const code of [1, 69]) {
+      const runner = createGitRunner({
+        execFile: (_file, args, _options, callback) => {
+          if (versionWorks && args.at(-1) === "version") {
+            callback(null, "git version 2.55.0\n", "");
+            return;
+          }
+          callback(
+            Object.assign(new Error("Command failed"), { code }),
+            "",
+            "a note about Git\n",
+          );
+        },
+        environment: { GIT_OPTIONAL_LOCKS: "0" },
+        locateGit: async () => "/usr/bin/git",
+      });
+
+      expect(await inspectorWith(runner).locate("/home/user/project")).toEqual({
+        kind: "refused",
+        reason: "git-unsupported",
+      });
+    }
+  }
+});
+
 const STATUS_OUTPUT = [
   `# branch.oid ${OID}`,
   "# branch.head main",
