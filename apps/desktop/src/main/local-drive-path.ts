@@ -3,7 +3,8 @@
 // (`device-key/key-folder.ts`, from `LOCALAPPDATA`), the shell tool's
 // system folder (`shell-process.ts`, from `SYSTEMROOT` or `WINDIR`), and the
 // folders of `PATH` in which the Git executable is looked up
-// (`findGitExecutable` of `git-process.ts`, #428).
+// (`findGitExecutable` of `git-process.ts`, #428) and that Git is given
+// (`gitPathEntries` of `git-process.ts`, #430).
 import path from "node:path";
 
 /**
