@@ -12,7 +12,7 @@ import {
   type Ref,
 } from "react";
 import { renderToString } from "react-dom/server";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type {
   AgentBridge,
   GrantBridge,
@@ -22,21 +22,26 @@ import type {
   AgentActivityView,
   GrantCapabilityResult,
   GrantView,
+  RevokeGrantResult,
 } from "../shared/ipc-contract.ts";
 import { agentTimeFormat } from "./agent-view.ts";
 import {
+  createHeldGrantActions,
   GRANT_LIST_STATUS_ID,
   GRANT_RESULT_ID,
   grantAgentNoteId,
   GrantSectionContent,
   grantSectionHandlers,
   type GrantSectionHandlers,
+  type HeldGrantActionsView,
   sectionGrantActions,
 } from "./PermissionGrants.tsx";
 import { PermissionsScreen } from "./ProjectScreens.tsx";
 import {
   createGrantActions,
+  describeGrantResult,
   describeGrantSection,
+  describeRevokeResult,
   EXPIRY_CHOICES,
   expiryChoices,
   AGENT_GRANTS_PROBLEM_MESSAGES,
@@ -1082,4 +1087,227 @@ test("every revocation that ended, whatever its outcome, bumps the section's ref
   expect(bumps).toHaveLength(2);
   // Each bump counts one more, from whatever count the section holds.
   expect(bumps.map((bump) => bump(3))).toEqual([4, 4]);
+});
+
+const PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1";
+const OTHER_PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e2";
+const READ_WEB = {
+  capability: "repo.read",
+  scopeId: WEB,
+  lifetimeSeconds: null,
+} as const;
+
+/** The actions that the shell holds, over calls that the test answers. */
+function heldHarness() {
+  const answers: ((result: unknown) => void)[] = [];
+  const calls: string[] = [];
+  const call = (name: string) => () =>
+    new Promise<never>((resolve) => {
+      calls.push(name);
+      answers.push(resolve as (result: unknown) => void);
+    });
+  const held = createHeldGrantActions({
+    grant: call("grant"),
+    revoke: call("revoke"),
+  });
+  return {
+    held,
+    calls,
+    answer: async (result: GrantCapabilityResult | RevokeGrantResult) => {
+      answers.shift()!(result);
+      await settled();
+    },
+    /**
+     * Opens the project's screen; `view` is what it gets last. With `draws`
+     * false, the section draws no sentence, as while the agents load.
+     */
+    open: (projectId: string, draws = true) => {
+      let view: HeldGrantActionsView | undefined;
+      const leave = held.show(projectId, (next) => {
+        view = next;
+        if (draws && next.message !== undefined) {
+          held.answerShown(projectId);
+        }
+      });
+      return {
+        view: () => view,
+        leave: async () => {
+          leave();
+          await settled();
+        },
+      };
+    },
+  };
+}
+
+/** Lets the promises that wait settle. */
+async function settled(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) {
+    await Promise.resolve();
+  }
+}
+
+test("the answer of a grant or a revocation that comes after the person left the screen shows when the person comes back, once", async () => {
+  const harness = heldHarness();
+  const granted: GrantCapabilityResult = { outcome: "ok", grantId: GRANT_1 };
+  const refused: RevokeGrantResult = {
+    outcome: "refused",
+    reason: "conflict",
+    retryAfterMs: null,
+  };
+  for (const [act, result, message] of [
+    [
+      () => harness.held.actions(PROJECT).grant(HERE, READ_WEB),
+      granted,
+      describeGrantResult(granted),
+    ],
+    [
+      () => harness.held.actions(PROJECT).revoke(HERE, GRANT_1),
+      refused,
+      describeRevokeResult(refused),
+    ],
+  ] as const) {
+    const first = harness.open(PROJECT);
+    void act();
+    expect(first.view()).toMatchObject({ running: true });
+    await first.leave();
+    await harness.answer(result);
+
+    const second = harness.open(PROJECT);
+    expect(second.view()).toMatchObject({ running: false, message });
+    await second.leave();
+    // The person saw it: the next opening starts without it.
+    const third = harness.open(PROJECT);
+    expect(third.view()).toMatchObject({ running: false, message: undefined });
+    await third.leave();
+  }
+});
+
+test("an action that still runs when the person comes back waits on, sends no second one, and shows its answer there", async () => {
+  const harness = heldHarness();
+  const first = harness.open(PROJECT);
+  void harness.held.actions(PROJECT).revoke(HERE, GRANT_1);
+  await first.leave();
+
+  const second = harness.open(PROJECT);
+  expect(second.view()).toMatchObject({ running: true, message: undefined });
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  expect(harness.calls).toEqual(["revoke"]);
+  // The end of the revocation tells the screen to read the grants again.
+  const { revocations } = second.view()!;
+  await harness.answer({ outcome: "ok" });
+  expect(second.view()).toMatchObject({
+    running: false,
+    message: GRANT_RESULT_MESSAGES.revoked,
+    revocations: revocations + 1,
+  });
+});
+
+test("an answer that the person saw ends with the screen, also when the screen starts its effects twice", async () => {
+  const harness = heldHarness();
+  const first = harness.open(PROJECT);
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  await harness.answer({ outcome: "ok", grantId: GRANT_1 });
+  expect(first.view()).toMatchObject({
+    message: GRANT_RESULT_MESSAGES.granted,
+  });
+  await first.leave();
+  const second = harness.open(PROJECT);
+  expect(second.view()).toMatchObject({ message: undefined });
+
+  // An answer that came while the person was away stays for the whole
+  // opening, although React's development mode starts each effect twice.
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  await second.leave();
+  await harness.answer({ outcome: "ok", grantId: GRANT_1 });
+  harness.held.show(PROJECT, () => {})();
+  const third = harness.open(PROJECT);
+  await settled();
+  expect(third.view()).toMatchObject({
+    message: GRANT_RESULT_MESSAGES.granted,
+  });
+  await third.leave();
+  expect(harness.open(PROJECT).view()).toMatchObject({ message: undefined });
+});
+
+test("an answer that the screen got but did not draw, as while the agents load, waits for the next return", async () => {
+  const harness = heldHarness();
+  const first = harness.open(PROJECT);
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  await first.leave();
+  await harness.answer({ outcome: "ok", grantId: GRANT_1 });
+
+  const loading = harness.open(PROJECT, false);
+  await loading.leave();
+  const drawn = harness.open(PROJECT);
+  expect(drawn.view()).toMatchObject({
+    message: GRANT_RESULT_MESSAGES.granted,
+  });
+  // The next action's answer is a new one, which was not drawn yet.
+  void harness.held.actions(PROJECT).revoke(HERE, GRANT_1);
+  await drawn.leave();
+  await harness.answer({ outcome: "ok" });
+  await harness.open(PROJECT, false).leave();
+  const revoked = harness.open(PROJECT);
+  expect(revoked.view()).toMatchObject({
+    message: GRANT_RESULT_MESSAGES.revoked,
+  });
+  await revoked.leave();
+  expect(harness.open(PROJECT).view()).toMatchObject({ message: undefined });
+});
+
+test("the answer shows in its own project only", async () => {
+  const harness = heldHarness();
+  const first = harness.open(PROJECT);
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  await first.leave();
+  const other = harness.open(OTHER_PROJECT);
+  expect(other.view()).toMatchObject({ running: false, message: undefined });
+  await harness.answer({ outcome: "unknown" });
+  expect(other.view()).toMatchObject({ running: false, message: undefined });
+  await other.leave();
+  expect(harness.open(PROJECT).view()).toMatchObject({
+    message: GRANT_RESULT_MESSAGES.grantUnknown,
+  });
+});
+
+test("a sign-out ends the answers of every project, and one that comes later shows nowhere", async () => {
+  const harness = heldHarness();
+  const answered = harness.open(PROJECT);
+  void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+  await answered.leave();
+  await harness.answer({ outcome: "ok", grantId: GRANT_1 });
+  const waiting = harness.open(OTHER_PROJECT);
+  void harness.held.actions(OTHER_PROJECT).revoke(HERE, GRANT_1);
+
+  harness.held.sessionEnded();
+  expect(waiting.view()).toMatchObject({ running: false, message: undefined });
+  await harness.answer({ outcome: "ok" });
+  expect(waiting.view()).toMatchObject({ running: false, message: undefined });
+  await waiting.leave();
+  for (const projectId of [PROJECT, OTHER_PROJECT]) {
+    expect(harness.open(projectId).view()).toMatchObject({
+      running: false,
+      message: undefined,
+    });
+  }
+});
+
+test("the wait that a refusal names counts from its answer when the person comes back", async () => {
+  vi.useFakeTimers();
+  try {
+    const harness = heldHarness();
+    const first = harness.open(PROJECT);
+    void harness.held.actions(PROJECT).grant(HERE, READ_WEB);
+    await first.leave();
+    const refused = (retryAfterMs: number) =>
+      ({ outcome: "refused", reason: "rate_limited", retryAfterMs }) as const;
+    await harness.answer(refused(600_000));
+    vi.advanceTimersByTime(240_000);
+    expect(harness.open(PROJECT).view()).toMatchObject({
+      message: describeGrantResult(refused(360_000)),
+    });
+  } finally {
+    vi.useRealTimers();
+  }
 });

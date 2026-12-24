@@ -41,7 +41,7 @@ import {
   ownAgentLabels,
   repositoryLabels,
 } from "./repeated-names.ts";
-import { describeWait } from "./wait-text.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 // The grant form and the grant list of the permission screen (#342): which
 // agents this device may grant for, one capability on one scope with an
@@ -1497,6 +1497,11 @@ export function focusAfterConfirmation(
 export interface GrantActionsView {
   readonly running: boolean;
   readonly message: string | undefined;
+  /**
+   * The last sentence as it reads at `now`, while it names a wait, which
+   * counts from the answer; undefined otherwise.
+   */
+  readonly messageAt?: ((now: number) => string) | undefined;
 }
 
 export const IDLE_GRANT_ACTIONS: GrantActionsView = Object.freeze({
@@ -1525,7 +1530,7 @@ export function createGrantActions(
   onRevoked: (agentId: string) => void = () => {},
 ): GrantActions {
   let running = false;
-  async function run<T>(
+  async function run<T extends { readonly outcome: string }>(
     call: () => Promise<T>,
     describe: (result: T) => string,
     notDone: string,
@@ -1536,14 +1541,20 @@ export function createGrantActions(
     running = true;
     onView({ running, message: undefined });
     let message: string;
+    let messageAt: GrantActionsView["messageAt"];
     try {
       // A bridge that throws at once counts as a call that failed too.
-      message = describe(await call());
+      const result = await call();
+      message = describe(result);
+      if ("retryAfterMs" in result && result.retryAfterMs !== null) {
+        const at = Date.now();
+        messageAt = (now) => describe(afterWait(result, now - at));
+      }
     } catch {
       message = `${notDone} ${GRANT_RESULT_MESSAGES.notSent}`;
     }
     running = false;
-    onView({ running, message });
+    onView({ running, message, messageAt });
   }
   return Object.freeze({
     grant: (agentId: string, request: GrantRequestView) =>

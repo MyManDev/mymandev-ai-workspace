@@ -102,6 +102,10 @@ import {
   type HeldPeopleActions,
 } from "./PeopleScreen.tsx";
 import { watchClockReads } from "./people-actions-view.ts";
+import {
+  useHeldGrantActions,
+  type HeldGrantActions,
+} from "./PermissionGrants.tsx";
 import { ProjectPanel } from "./ProjectPanel.tsx";
 import {
   useHeldProviderConnectionActions,
@@ -256,6 +260,9 @@ export function App({
   // The forms that create an agent, which outlive the agent panel.
   const agentForms = useHeldAgentCreateForms();
   const endAgentForms = agentForms.sessionEnded;
+  // The grant and revoke actions, which outlive the permission screen.
+  const heldGrantActions = useHeldGrantActions(grants);
+  const endGrantActions = heldGrantActions?.sessionEnded;
   // The people actions, which outlive the people screen.
   const heldPeople = useHeldPeople(peopleActions);
   const endPeopleSession = heldPeople.people?.sessionEnded;
@@ -265,9 +272,16 @@ export function App({
   const onSignedOut = useCallback(() => {
     chatDrafts.sessionEnded();
     endAgentForms();
+    endGrantActions?.();
     endPeopleSession?.();
     endJoinSession?.();
-  }, [chatDrafts, endAgentForms, endPeopleSession, endJoinSession]);
+  }, [
+    chatDrafts,
+    endAgentForms,
+    endGrantActions,
+    endPeopleSession,
+    endJoinSession,
+  ]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
     chat,
@@ -418,6 +432,7 @@ export function App({
           projectRepositories={projectRepositories}
           grants={grants}
           connection={connection}
+          heldGrantActions={heldGrantActions}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
           onStartSignIn={homeStart.onStart}
@@ -474,6 +489,7 @@ function ScreenContent({
   projectRepositories,
   grants,
   connection,
+  heldGrantActions,
   homeSignIn,
   homeStart,
   onStartSignIn,
@@ -514,6 +530,8 @@ function ScreenContent({
   readonly grants: GrantBridge | undefined;
   /** For the permission screen's reads after a failed one (#559). */
   readonly connection: ConnectionBridge | undefined;
+  /** The permission screen's actions that outlive it. */
+  readonly heldGrantActions: HeldGrantActions | undefined;
   /** What the home screen says about the sign-in. */
   readonly homeSignIn: HomeSignIn;
   /** The sign-in that the home screen started. */
@@ -589,8 +607,8 @@ function ScreenContent({
     case "decisions":
       return <DecisionsScreen />;
     case "permissions":
-      // Each project gets its own screen, so no choice of the form or
-      // sentence of an answer moves to another one.
+      // Each project gets its own screen, so no choice of the form moves to
+      // another one; the shell holds each project's actions.
       return (
         <PermissionsScreen
           key={view.projectId}
@@ -599,6 +617,8 @@ function ScreenContent({
           grants={grants}
           providerConnections={providerConnections}
           connection={connection}
+          heldGrantActions={heldGrantActions}
+          projectId={view.projectId}
         />
       );
   }
