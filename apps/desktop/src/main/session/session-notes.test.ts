@@ -46,7 +46,7 @@ test("round trip in the key folder; empty notes delete the file", async () => {
   const store = createSessionNotesStore({ folder, platform: process.platform });
   const keys: [string, string] = [publicKey(), publicKey()];
   const notes: SessionNotes = {
-    removal: { deviceId: DEVICE_ID },
+    removal: { deviceId: DEVICE_ID, publicKeys: keys },
     uncertainSignIn: { publicKey: keys[0], at: AT },
     keysRefused: { publicKeys: keys, at: AT },
   };
@@ -56,15 +56,47 @@ test("round trip in the key folder; empty notes delete the file", async () => {
   expect(await store.read()).toEqual({ kind: "notes", notes });
   expect(
     JSON.parse(await readFile(path.join(folder, SESSION_NOTES_FILE), "utf8")),
-  ).toEqual({ version: 1, ...notes });
+  ).toEqual({ version: 2, ...notes });
 
   await store.write(NO_SESSION_NOTES);
   expect(await store.read()).toEqual({ kind: "none" });
   await store.write(NO_SESSION_NOTES);
 });
 
+const KEY = "a".repeat(64);
+
+/** A file as version 1 wrote it. */
+const VERSION_1 = `{"version":1,"removal":{"deviceId":"${DEVICE_ID}"},"uncertainSignIn":{"publicKey":"${KEY}","at":"${AT}"},"keysRefused":null}\n`;
+
+test("a file of version 1 is read, its removal names no key, and the next write uses version 2", async () => {
+  const store = createSessionNotesStore({
+    folder: root,
+    platform: process.platform,
+  });
+  const file = path.join(root, SESSION_NOTES_FILE);
+  await writeFile(file, VERSION_1);
+
+  const read = await store.read();
+
+  const notes: SessionNotes = {
+    removal: { deviceId: DEVICE_ID, publicKeys: null },
+    uncertainSignIn: { publicKey: KEY, at: AT },
+    keysRefused: null,
+  };
+  expect(read).toEqual({ kind: "notes", notes });
+  // Reading alone changes nothing.
+  expect(await readFile(file, "utf8")).toBe(VERSION_1);
+
+  await store.write(notes);
+  expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+    version: 2,
+    ...notes,
+  });
+  expect(await store.read()).toEqual({ kind: "notes", notes });
+});
+
 const valid = {
-  version: 1,
+  version: 2,
   removal: null,
   uncertainSignIn: null,
   keysRefused: null,
@@ -72,25 +104,45 @@ const valid = {
 
 test.each([
   ["not JSON", Buffer.from("{", "utf8")],
-  ["another version", bytes({ ...valid, version: 2 })],
+  ["another version", bytes({ ...valid, version: 3 })],
   ["an extra field", bytes({ ...valid, token: "x" })],
-  ["a missing field", bytes({ version: 1, removal: null })],
+  ["a missing field", bytes({ version: 2, removal: null })],
   [
     "a device ID outside the format",
-    bytes({ ...valid, removal: { deviceId: "x" } }),
+    bytes({ ...valid, removal: { deviceId: "x", publicKeys: [KEY] } }),
+  ],
+  [
+    "a removal that does not say which keys it names",
+    bytes({ ...valid, removal: { deviceId: DEVICE_ID } }),
+  ],
+  [
+    "a removal that names a key outside the format",
+    bytes({ ...valid, removal: { deviceId: DEVICE_ID, publicKeys: ["x"] } }),
+  ],
+  [
+    "a removal with an empty list of keys",
+    bytes({ ...valid, removal: { deviceId: DEVICE_ID, publicKeys: [] } }),
+  ],
+  [
+    "a removal of version 1 with keys",
+    bytes({
+      ...valid,
+      version: 1,
+      removal: { deviceId: DEVICE_ID, publicKeys: [KEY] },
+    }),
   ],
   [
     "a time outside the format",
     bytes({
       ...valid,
-      uncertainSignIn: { publicKey: "a".repeat(64), at: "yesterday" },
+      uncertainSignIn: { publicKey: KEY, at: "yesterday" },
     }),
   ],
   [
     "one refused key only",
     bytes({
       ...valid,
-      keysRefused: { publicKeys: ["a".repeat(64)], at: AT },
+      keysRefused: { publicKeys: [KEY], at: AT },
     }),
   ],
   ["a file too large", Buffer.alloc(5000, 0x20)],
@@ -107,7 +159,10 @@ test.each([
 test("notes outside the format are not written, and the error names no value", async () => {
   const store = createSessionNotesStore({ folder, platform: process.platform });
   await expect(
-    store.write({ ...NO_SESSION_NOTES, removal: { deviceId: "secret-value" } }),
+    store.write({
+      ...NO_SESSION_NOTES,
+      removal: { deviceId: "secret-value", publicKeys: [KEY] },
+    }),
   ).rejects.toThrow(/^Invalid session notes field removal\.deviceId$/);
   expect(await store.read()).toEqual({ kind: "none" });
 });
@@ -127,7 +182,10 @@ function undeletable(overrides: Partial<KeyFileSystem> = {}): KeyFileSystem {
 }
 
 test("empty notes replace a file that cannot be deleted", async () => {
-  const removal = { ...NO_SESSION_NOTES, removal: { deviceId: DEVICE_ID } };
+  const removal = {
+    ...NO_SESSION_NOTES,
+    removal: { deviceId: DEVICE_ID, publicKeys: [KEY] },
+  };
   const platform = process.platform;
   await createSessionNotesStore({ folder, platform }).write(removal);
 
@@ -145,7 +203,10 @@ test("empty notes replace a file that cannot be deleted", async () => {
 });
 
 test("empty notes that can neither delete nor replace the file reject, and the file keeps the earlier notes", async () => {
-  const removal = { ...NO_SESSION_NOTES, removal: { deviceId: DEVICE_ID } };
+  const removal = {
+    ...NO_SESSION_NOTES,
+    removal: { deviceId: DEVICE_ID, publicKeys: [KEY] },
+  };
   const platform = process.platform;
   await createSessionNotesStore({ folder, platform }).write(removal);
 

@@ -453,7 +453,8 @@ export type DeviceState = (typeof DEVICE_STATES)[number];
  * - `not_replaced`: the API accepted such a sign-in, but the file still holds
  *   the earlier notes. The device goes on once it is replaced, which the main
  *   process tries again on its own; if that does not happen before the
- *   application quits, a removal in them removes the device at the next start.
+ *   application quits, a removal in them can still remove the device at the
+ *   next start.
  */
 export const DEVICE_NOTES_PROBLEMS = Object.freeze([
   "unreadable",

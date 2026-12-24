@@ -5,6 +5,11 @@
 //
 // - `removal`: the person removed this device, and the API has not
 //   confirmed it yet. Until it does, the key is used only for the revoke.
+//   It names the public keys that the device held then. Every GitHub
+//   sign-in stores a new key, so once the record names a key that the
+//   removal does not, a sign-in came after it, and it has ended, also when
+//   this file could not be replaced (Project Manager decision of
+//   2026-12-24).
 // - `uncertainSignIn`: the new key of a sign-in whose outcome is unknown,
 //   and when that outcome arrived. The API may still commit that sign-in,
 //   so the new key is not discarded during a grace period.
@@ -36,15 +41,20 @@ import {
 /** The file of the notes, next to the device record and the key files. */
 export const SESSION_NOTES_FILE = "device-session.json";
 
-/** The format version that this build writes and reads. */
-export const SESSION_NOTES_VERSION = 1;
+/**
+ * The format version that this build writes: 2, which adds the keys of a
+ * removal. It still reads version 1, so that an update of the application
+ * loses no removal that waits; an earlier build takes version 2 as corrupt.
+ */
+export const SESSION_NOTES_VERSION = 2;
+
+/** The version before the keys of a removal, which this build only reads. */
+const SESSION_NOTES_VERSION_WITHOUT_KEYS = 1;
 
 /** A notes file is far smaller; a larger one is corrupt. */
 const MAX_NOTES_BYTES = 4096;
 
-const SessionNotesFileSchema = z.strictObject({
-  version: z.literal(SESSION_NOTES_VERSION),
-  removal: z.strictObject({ deviceId: DeviceIdSchema }).nullable(),
+const OtherNotesFields = {
   uncertainSignIn: z
     .strictObject({ publicKey: DevicePublicKeySchema, at: UtcTimestampSchema })
     .nullable(),
@@ -54,11 +64,41 @@ const SessionNotesFileSchema = z.strictObject({
       at: UtcTimestampSchema,
     })
     .nullable(),
+};
+
+const SessionNotesFileSchema = z.strictObject({
+  version: z.literal(SESSION_NOTES_VERSION),
+  removal: z
+    .strictObject({
+      deviceId: DeviceIdSchema,
+      // The keys that a sign-out marker names too.
+      publicKeys: z.array(DevicePublicKeySchema).min(1).max(3).nullable(),
+    })
+    .nullable(),
+  ...OtherNotesFields,
 });
+
+const SessionNotesFileWithoutKeysSchema = z.strictObject({
+  version: z.literal(SESSION_NOTES_VERSION_WITHOUT_KEYS),
+  removal: z.strictObject({ deviceId: DeviceIdSchema }).nullable(),
+  ...OtherNotesFields,
+});
+
+const ReadableNotesFileSchema = z.discriminatedUnion("version", [
+  SessionNotesFileSchema,
+  SessionNotesFileWithoutKeysSchema,
+]);
 
 export interface SessionNotes {
   /** The device whose removal the API has not confirmed yet. */
-  readonly removal: { readonly deviceId: string } | null;
+  readonly removal: {
+    readonly deviceId: string;
+    /**
+     * The public keys that the device held when the person removed it. Null
+     * for a removal of version 1, which names the device whatever its key.
+     */
+    readonly publicKeys: readonly string[] | null;
+  } | null;
   /** The new key of a sign-in whose outcome is unknown, and when it ended. */
   readonly uncertainSignIn: {
     readonly publicKey: string;
@@ -109,7 +149,13 @@ function frozenNotes(notes: SessionNotes): SessionNotes {
     removal:
       notes.removal === null
         ? null
-        : Object.freeze({ deviceId: notes.removal.deviceId }),
+        : Object.freeze({
+            deviceId: notes.removal.deviceId,
+            publicKeys:
+              notes.removal.publicKeys === null
+                ? null
+                : Object.freeze([...notes.removal.publicKeys]),
+          }),
     uncertainSignIn:
       notes.uncertainSignIn === null
         ? null
@@ -152,8 +198,22 @@ export function decodeSessionNotes(bytes: Uint8Array): SessionNotes | null {
   } catch {
     return null;
   }
-  const parsed = SessionNotesFileSchema.safeParse(value);
-  return parsed.success ? frozenNotes(parsed.data) : null;
+  const parsed = ReadableNotesFileSchema.safeParse(value);
+  if (!parsed.success) {
+    return null;
+  }
+  const { data } = parsed;
+  return frozenNotes(
+    data.version === SESSION_NOTES_VERSION
+      ? data
+      : {
+          ...data,
+          removal:
+            data.removal === null
+              ? null
+              : { deviceId: data.removal.deviceId, publicKeys: null },
+        },
+  );
 }
 
 /** Encodes notes as the bytes of a notes file. */
