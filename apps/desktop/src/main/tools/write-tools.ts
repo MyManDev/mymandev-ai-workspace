@@ -195,8 +195,9 @@ import {
 import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
 
 /**
- * The bounds of the write tools (defaults until the Project Manager
- * decides):
+ * The bounds of the write tools (`maxContentBytes` by the Project Manager's
+ * decision of 2026-12-14; the others defaults until the Project Manager
+ * decides, #450):
  *
  * - `maxContentBytes`: the longest content that `write_file` writes, in
  *   bytes of UTF-8, and so the largest file that it leaves behind; a longer
@@ -212,9 +213,9 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
  *   fits is 32 KiB of characters that JSON writes as themselves; a content
  *   with escapes fits until the whole input reaches 64 KiB. A code of its
  *   own for an input that is too large is a question for the Project
- *   Manager, which `apps/desktop/docs/tool-execution.md` holds ("Defaults
- *   that the Project Manager is to settle"), because a new refusal code is
- *   also a new value of the recorded results of a call.
+ *   Manager (#450), which `apps/desktop/docs/tool-execution.md` holds
+ *   ("Defaults that the Project Manager is to settle"), because a new refusal
+ *   code is also a new value of the recorded results of a call.
  * - `maxEditedBytes`: the largest file that `edit_file` reads, and the
  *   largest file that it leaves behind, in bytes. It is the read tools'
  *   `READ_TOOL_LIMITS.maxFileBytes` (128 KiB), the ceiling of what
@@ -245,7 +246,10 @@ export const WRITE_TOOL_LIMITS = Object.freeze({
   tempPrefix: ".mymandev-write-",
 });
 
-/** The names of the write tools (defaults until the Project Manager decides). */
+/**
+ * The names of the write tools (defaults until the Project Manager
+ * decides, #450).
+ */
 export const WRITE_TOOL_NAMES = Object.freeze({
   writeFile: "write_file",
   editFile: "edit_file",
@@ -542,7 +546,7 @@ async function foldersHold(
  * `changed` although the action already happened, because after the action
  * nothing can be started again: the action's own record is on the device,
  * and the agent reads the path again to see what is there (default until the
- * Project Manager decides).
+ * Project Manager decides, #450).
  */
 async function foldersUnchanged(
   files: WriteToolFileSystem,
@@ -656,7 +660,7 @@ const NANOSECONDS_PER_MILLISECOND = 1_000_000n;
  * and the subject is the path that the call names, as the call wrote it: the
  * dispatcher holds it to the lexical path rules itself and refuses the call
  * when it does not pass. For `move_path` it is the destination, the path
- * that the move creates (default until the Project Manager decides: one
+ * that the move creates (default until the Project Manager decides, #450: one
  * record holds one path, and the record format has one subject).
  */
 function pathSubject<Input>(of: (input: Input) => string) {
@@ -1333,7 +1337,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       const { root, target } = ready;
       if (target.existing !== null) {
         // A folder that is already there is the answer of this call too
-        // (default until the Project Manager decides).
+        // (default until the Project Manager decides, #450).
         return target.existing.kind === "directory"
           ? { ok: true, result: { path: target.text, created: false } }
           : failed("not_a_directory");
@@ -1407,7 +1411,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       } catch (error) {
         const code = errorCode(error);
         // A folder with entries is never deleted (default until the Project
-        // Manager decides): the call names each path that it deletes.
+        // Manager decides, #450): the call names each path that it deletes.
         if (code === "ENOTEMPTY" || code === "EEXIST") {
           return failed("not_empty");
         }
@@ -1455,7 +1459,8 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       if (existing.kind !== "file" && existing.kind !== "directory") {
         return failed("not_a_file");
       }
-      // A move never overwrites (default until the Project Manager decides).
+      // A move never overwrites (default until the Project Manager
+      // decides, #450).
       if (to.existing !== null) {
         return failed("exists");
       }
@@ -1463,7 +1468,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         // A folder is never moved into itself: the file system refuses it
         // (`EINVAL`), and refusing it here says so without acting at all.
         // It has no code of its own (`write_failed`), which is a default
-        // and a question for the Project Manager
+        // and a question for the Project Manager (#450)
         // (`apps/desktop/docs/tool-execution.md`, "Defaults that the Project
         // Manager is to settle").
         if (to.leaf.startsWith(`${from.leaf}${pathApi.sep}`)) {
@@ -1598,11 +1603,12 @@ const CREATE_FLAGS =
  * temporary file to them before the rename (`writeAtomically` above). The
  * earlier claim here, that no executable file of a repository is writable
  * because every path that runs code is on the deny list, was wrong: the list
- * holds declarations, not the files they run, so `scripts/check-text.mjs`,
- * any `*.sh`, and `gradlew` are all writable (`write-deny-list.ts`, "What
- * the list does not do"). Defaults until the Project Manager decides: this
- * mode for a new file, the nine permission bits of a replaced file carried
- * over, and `setuid`, `setgid`, and the sticky bit never carried over.
+ * holds declarations and the files that this repository's own checks and its
+ * CI run, not every file that runs code, so any `*.sh` outside a denied folder
+ * and `gradlew` are writable (`write-deny-list.ts`, "What the list does not
+ * do"). Defaults until the Project Manager decides (#450): this mode for a new
+ * file, the nine permission bits of a replaced file carried over, and `setuid`,
+ * `setgid`, and the sticky bit never carried over.
  */
 const CREATE_MODE = 0o666;
 

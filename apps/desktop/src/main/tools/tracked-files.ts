@@ -93,7 +93,7 @@ export const TRACKED_FILES_ARGS_BEFORE_SPARSE: readonly string[] =
 const USAGE_ERROR = 129;
 
 /**
- * What the command may take (defaults until the Project Manager decides).
+ * What the command may take (defaults until the Project Manager decides, #450).
  * The time is that of the whole repository part of a context, whose deadline
  * aborts the command through the signal in any case. An index with more
  * output is cut at the bound: the entries that were read are used, and the

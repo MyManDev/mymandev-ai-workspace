@@ -66,7 +66,7 @@
 // to leave that folder; the check is of where it starts.
 //
 // What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`,
-// defaults until the Project Manager decides):
+// defaults until the Project Manager decides, #450):
 //
 // - A wall clock of 10 minutes. At it the process tree is killed and the
 //   call is answered with `result: "timeout"`, the output the command wrote
@@ -170,13 +170,17 @@ import {
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/** The name of the shell tool (default until the Project Manager decides). */
+/**
+ * The name of the shell tool (default until the Project Manager
+ * decides, #450).
+ */
 export const SHELL_TOOL_NAMES = Object.freeze({
   runCommand: "run_command",
 } as const);
 
 /**
- * The bounds of the shell tool (defaults until the Project Manager decides):
+ * The bounds of the shell tool (defaults until the Project Manager
+ * decides, #450):
  *
  * - `timeoutMs`: the wall clock of one command, 10 minutes. The process tree
  *   is killed at it and the call is answered `timeout`.
@@ -279,10 +283,11 @@ function hasVisibleCharacter(text: string): boolean {
 }
 
 /**
- * The command of `run_command` (defaults until the Project Manager decides):
- * text of at most `maxCommandLength` UTF-16 code units that is well-formed
- * (no lone surrogate, which UTF-8 cannot hold and which the record of the
- * action refuses), holds at least one character a reader can see, and holds
+ * The command of `run_command` (defaults until the Project Manager
+ * decides, #450): text of at most `maxCommandLength` UTF-16 code units that is
+ * well-formed (no lone surrogate, which UTF-8 cannot hold and which the record
+ * of the action refuses), holds at least one character a reader can see
+ * (Project Manager decision of 2026-12-23, `hasVisibleCharacter`), and holds
  * no control character but the line feed and the tab. A command that these
  * rules refuse is an invalid input (`invalid_input`), as any other input
  * that does not parse, and nothing is recorded and nothing runs.
