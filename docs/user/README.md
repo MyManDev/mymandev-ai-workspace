@@ -14,7 +14,7 @@ This guide is for people who use the MyManDev desktop application. It describes 
 
 The sidebar on the left lists the screens of the selected workspace: "Home", "Account", "People", "Join", and "About". Below them it lists your workspaces, and the projects of the selected workspace.
 
-- "Home" asks you to sign in while this device is not signed in, and offers to create your first workspace once it is.
+- "Home" shows the selected workspace and its projects: choose a project to open it. It also says when new claims are on the "People" screen. While this device is not signed in, "Home" asks you to sign in, and while you have no workspace, it offers to create one or to join one.
 - "Account" shows this device and its sign-in, every device of your account, and the AI provider connections of this device.
 - "People" shows the people of the selected workspace, and for the owner and the admins also the recent claims, the open invitations, and the join requests.
 - "Join" lets you join a workspace with an invitation code, or ask to join one with its ID.

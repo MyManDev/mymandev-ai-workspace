@@ -6,7 +6,8 @@
 // call, and a state change calls it again. The returned elements are not
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
-// button offered, the click, and the focus once the button leaves. The last
+// button offered, the click, and the focus once the button leaves, and the
+// same for a project that the home screen lists. The last
 // eleven tests check when `App` forgets the texts of the chat composers, the
 // forms that create an agent, the people action that waits, a pasted
 // invitation code, and the answers for the join screen, for the devices
@@ -172,6 +173,7 @@ const {
   PROJECTS_HEADING_ID,
   WORKSPACES_HEADING_ID,
 } = await import("./Creation.tsx");
+const { HomeScreen } = await import("./WorkspaceScreens.tsx");
 const { describeProviderConnections, PROVIDER_CONNECTION_UNKNOWN_MESSAGES } =
   await import("./provider-connection-view.ts");
 const { AGENT_CREATE_MESSAGES, agentCreateControls, idleAgentCreate } =
@@ -201,7 +203,7 @@ function workspaceState(overrides: Partial<WorkspaceView> = {}): WorkspaceView {
   } as WorkspaceView;
 }
 
-/** The elements that took the focus, by ID. */
+/** The elements that took the focus, by ID, and whether without a scroll. */
 const focused: string[] = [];
 
 /** The IDs of the elements that are not on the page; every other one is. */
@@ -227,8 +229,10 @@ beforeEach(() => {
               return !missing.has(id);
             },
             contains: () => false,
-            focus: () => {
-              focused.push(id);
+            focus: (options?: FocusOptions) => {
+              focused.push(
+                options?.preventScroll === true ? `${id}, no scroll` : id,
+              );
               page.activeElement = { id };
             },
           },
@@ -370,6 +374,7 @@ function shell(
     question: () =>
       propsWith<{
         question: import("./workspace-view.ts").SwitchQuestion | undefined;
+        onKeep: () => void;
         onDiscard: () => void;
       }>("onDiscard"),
     openView: () =>
@@ -381,6 +386,46 @@ function shell(
       propsWith<{ chatDrafts: import("./chat-view.ts").ChatDrafts }>(
         "chatDrafts",
       ).chatDrafts,
+    /** Presses the row of a project on the home screen. */
+    openFromHome: (name: string) => {
+      const { home, dispatch, focusAfterShow } =
+        propsWith<Parameters<typeof HomeScreen>[0]>("home");
+      const search = (node: ReactNode): (() => void) | undefined => {
+        if (Array.isArray(node)) {
+          return (node as ReactNode[])
+            .map(search)
+            .find((found) => found !== undefined);
+        }
+        if (node === null || typeof node !== "object" || !("props" in node)) {
+          return undefined;
+        }
+        const { type, props } = node as ReactElement<{
+          children?: ReactNode;
+          onClick?: () => void;
+        }>;
+        return typeof type === "function"
+          ? search((type as (own: typeof props) => ReactNode)(props))
+          : props.children === name
+            ? props.onClick
+            : search(props.children);
+      };
+      const press = search(
+        HomeScreen({
+          home,
+          unseenClaims: false,
+          signIn: "none",
+          start: { running: false, message: undefined },
+          onStartSignIn: () => undefined,
+          dispatch,
+          focusAfterShow,
+        }),
+      );
+      if (press === undefined) {
+        throw new Error(`The home screen does not list ${name}.`);
+      }
+      press();
+      render();
+    },
     /** Shows another screen, as the sidebar does. */
     show: (screen: "account" | "people" | "join" | "about") => {
       propsWith<{
@@ -745,6 +790,98 @@ test("App moves the focus to the Workspaces heading when Open this project leave
   expect(app.creation().created).toBeUndefined();
   expect(focused).toEqual([WORKSPACES_HEADING_ID]);
 });
+
+test("a project's row on the home screen opens it as the sidebar does, which asks while chat messages wait, and moves the focus to the chat's title", async () => {
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge);
+  fake.publish(workspaceState());
+  app.render();
+  expect(app.openView().screen).toBe("home");
+  const before = fake.calls.length;
+  app.openFromHome("Launch Plan");
+  expect(app.openView()).toMatchObject({ screen: "chat", projectId: PROJECT });
+  expect(focused).toEqual(["chat-title, no scroll"]);
+  await settle();
+  app.render();
+  expect(fake.calls.slice(before)).toEqual([`openProject ["${PROJECT}"]`]);
+  expect(app.question().question).toEqual({
+    kind: "project",
+    count: 1,
+    mayBeStoredCount: 0,
+  });
+
+  app.question().onDiscard();
+  await settle();
+  app.render();
+  expect(fake.calls.at(-1)).toBe(
+    `openProject ["${PROJECT}",{"discardWaiting":true}]`,
+  );
+  expect(app.question().question).toBeUndefined();
+});
+
+test.each([
+  {
+    shown: "the main process's open project",
+    openProjectId: PROJECT,
+    view: { screen: "chat", projectId: PROJECT },
+    gone: [],
+    left: true,
+    target: ["chat-title, no scroll"],
+  },
+  {
+    shown: "the home screen, because the main process holds no open project",
+    openProjectId: null,
+    view: { screen: "home" },
+    gone: ["chat-title"],
+    left: true,
+    target: [`${HOME_TITLE_ID}, no scroll`],
+  },
+  {
+    shown: "a focus that the dialog gave back",
+    openProjectId: PROJECT,
+    view: { screen: "chat", projectId: PROJECT },
+    gone: [],
+    left: false,
+    target: [],
+  },
+])(
+  "Keep after a project's row on the home screen takes the shell back, and a focus that fell to the page with the other chat goes to the title of what is shown, and only such a one: $shown",
+  async ({ openProjectId, view, gone, left, target }) => {
+    const fake = fakeWorkspaces({ outcome: "unknown" });
+    const app = shell(fake.bridge);
+    // The report that no project is open has not reached the main process.
+    fake.publish(
+      workspaceState({
+        projects: [
+          { id: PROJECT, name: "Launch Plan" },
+          { id: NEW_PROJECT, name: "Roadmap" },
+        ],
+        openProjectId,
+      }),
+    );
+    app.render();
+    app.openFromHome("Roadmap");
+    await settle();
+    app.render();
+    expect(app.question().question).toEqual({
+      kind: "project",
+      count: 1,
+      mayBeStoredCount: 0,
+    });
+    expect(focused).toEqual(["chat-title, no scroll"]);
+
+    focused.length = 0;
+    gone.forEach((id) => missing.add(id));
+    Object.assign(document, {
+      activeElement: left ? document.body : { id: "a project in the sidebar" },
+    });
+    app.question().onKeep();
+    app.render();
+    expect(app.question().question).toBeUndefined();
+    expect(app.openView()).toMatchObject(view);
+    expect(focused).toEqual(target);
+  },
+);
 
 test("App keeps the text of each project's chat through a switch of the workspace, and forgets all of them with a state without a signed-in device, also when the next state comes before App renders again", () => {
   const fake = fakeWorkspaces({ outcome: "unknown" });

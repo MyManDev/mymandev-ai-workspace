@@ -23,13 +23,23 @@ export type CreateKind = "workspace" | "project";
 
 /**
  * Where a create starts, and where its sentence shows: the home screen's
- * form and the sidebar's "New workspace" make a workspace, and the
- * sidebar's "New project" a project in the selected workspace.
+ * form and the sidebar's "New workspace" make a workspace, and "New
+ * project" of the sidebar and of the home screen a project in the selected
+ * workspace.
  */
-export type CreatePlace = "home" | "workspaces" | "projects";
+export type CreatePlace = "home" | "workspaces" | "projects" | "home-projects";
+
+/** The places whose button opens the dialog that asks for the name. */
+export type CreateDialogPlace = Exclude<CreatePlace, "home">;
 
 function kindOf(place: CreatePlace): CreateKind {
-  return place === "projects" ? "project" : "workspace";
+  return place === "projects" || place === "home-projects"
+    ? "project"
+    : "workspace";
+}
+
+function isOnHome(place: CreatePlace | undefined): boolean {
+  return place === "home" || place === "home-projects";
 }
 
 /** The labels and the other fixed texts of the creates. */
@@ -110,9 +120,10 @@ export interface CreationOffer {
    */
   readonly workspace: boolean;
   /**
-   * The sidebar's "New project": the selected workspace's ID and its name
-   * from the list, or null for a workspace that the list does not hold;
-   * null without a selected workspace. Any active member of a workspace may
+   * "New project" of the sidebar and of the home screen: the selected
+   * workspace's ID and its name from the list, or null for a workspace that
+   * the list does not hold; null without a selected workspace. It stays while
+   * a load runs and when one fails. Any active member of a workspace may
    * create a project in it (ADR 0005, #155), and the list holds only the
    * workspaces of which the account is an active member, so every role is
    * offered it.
@@ -271,9 +282,9 @@ export function describeCreateResult(
   }
 }
 
-/** The open dialog of the sidebar, which asks for the name. */
+/** The open dialog, which asks for the name. */
 export interface CreateDialog {
-  readonly place: "workspaces" | "projects";
+  readonly place: CreateDialogPlace;
   /**
    * For a project, the selected workspace's ID when the button was shown,
    * and its name, or null; null for a workspace.
@@ -490,7 +501,7 @@ export interface CreationView {
    * does nothing (`aria-disabled`), so that only one runs at a time.
    */
   readonly running: boolean;
-  /** The open dialog of the sidebar, or undefined. */
+  /** The open dialog, or undefined. */
   readonly dialog: CreateDialog | undefined;
   /** The name in the home screen's field. */
   readonly homeDraft: string;
@@ -513,14 +524,14 @@ export const IDLE_CREATION: CreationView = Object.freeze({
 
 export interface Creation {
   /**
-   * Opens the sidebar's dialog for a workspace, or for a project in
+   * Opens the dialog for a workspace, or for a project in
    * `workspaceId`, the selected workspace that the button was shown for,
    * with the name that was left in it: after a cancel or a refusal it
    * comes back, and after a confirmed create it is empty. While a create
    * runs, nothing opens.
    */
   readonly open: (
-    place: "workspaces" | "projects",
+    place: CreateDialogPlace,
     workspaceId?: string,
     workspaceName?: string | null,
   ) => void;
@@ -557,8 +568,8 @@ export interface Creation {
   readonly viewChanged: (view: WorkspacePanelView) => void;
   /**
    * Passes on whether the shell shows the home screen. Leaving it ends the
-   * home screen's sentence and problem, which are about its form only; the
-   * name stays.
+   * home screen's sentence and problem, which are about its own creates
+   * only; the name stays.
    */
   readonly homeShown: (shown: boolean) => void;
   /**
@@ -641,7 +652,7 @@ export function createCreation(
     }
     selection += 1;
     let changed = false;
-    if (dialog?.place === "projects") {
+    if (dialog !== undefined && kindOf(dialog.place) === "project") {
       dialog = undefined;
       changed = true;
     }
@@ -649,7 +660,7 @@ export function createCreation(
     projectDraftIn = null;
     if (
       message !== undefined &&
-      (message.place === "projects" || createdSelected !== selected)
+      (kindOf(message.place) === "project" || createdSelected !== selected)
     ) {
       message = undefined;
       changed = true;
@@ -696,7 +707,7 @@ export function createCreation(
     const ok = counts && result?.outcome === "ok";
     // The home screen's sentence shows only on the home screen that
     // started it, never when the shell shows it again later.
-    if (counts && (place !== "home" || home)) {
+    if (counts && (!isOnHome(place) || home)) {
       message = Object.freeze({
         place,
         text: sentence,
@@ -727,7 +738,7 @@ export function createCreation(
     workspaceId: string | null,
     name: string,
   ): Promise<CreateWorkspaceResult | CreateProjectResult> {
-    return place === "projects" && workspaceId !== null
+    return kindOf(place) === "project" && workspaceId !== null
       ? bridge.createProject(workspaceId, name)
       : bridge.create(name);
   }
@@ -752,14 +763,14 @@ export function createCreation(
 
   return Object.freeze({
     open: (
-      place: "workspaces" | "projects",
+      place: CreateDialogPlace,
       workspaceId?: string,
       workspaceName: string | null = null,
     ) => {
       if (running) {
         return;
       }
-      if (place === "projects") {
+      if (kindOf(place) === "project") {
         if (workspaceId === undefined) {
           return;
         }
@@ -789,7 +800,7 @@ export function createCreation(
       if (dialog === undefined) {
         return;
       }
-      if (dialog.place === "projects") {
+      if (kindOf(dialog.place) === "project") {
         projectDraft = text;
       } else {
         workspaceDraft = text;
@@ -870,8 +881,9 @@ export function createCreation(
         return;
       }
       home = shown;
-      if (!shown && (message?.place === "home" || homeProblem !== undefined)) {
-        if (message?.place === "home") {
+      const ended = isOnHome(message?.place);
+      if (!shown && (ended || homeProblem !== undefined)) {
+        if (ended) {
           message = undefined;
         }
         homeProblem = undefined;

@@ -670,15 +670,18 @@ textarea:disabled {
   font-weight: var(--font-weight-strong);
 }
 
-/* The square before a project's name, in one of five colors by its ID. */
-.nav-projects .nav-item {
+/*
+ * The square before a project's name, in one of five colors by its ID, in
+ * the sidebar and on the home screen.
+ */
+[data-tint] > button {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   column-gap: var(--space-2);
   align-items: baseline;
 }
 
-.nav-projects .nav-item::before {
+[data-tint] > button::before {
   width: var(--size-dot);
   height: var(--size-dot);
   border-radius: var(--radius-mark);
@@ -686,19 +689,19 @@ textarea:disabled {
   content: "";
 }
 
-.nav-projects [data-tint="2"] .nav-item::before {
+[data-tint="2"] > button::before {
   background: var(--color-tint-2);
 }
 
-.nav-projects [data-tint="3"] .nav-item::before {
+[data-tint="3"] > button::before {
   background: var(--color-tint-3);
 }
 
-.nav-projects [data-tint="4"] .nav-item::before {
+[data-tint="4"] > button::before {
   background: var(--color-tint-4);
 }
 
-.nav-projects [data-tint="5"] .nav-item::before {
+[data-tint="5"] > button::before {
   background: var(--color-tint-5);
 }
 
@@ -1043,6 +1046,7 @@ textarea:disabled {
 .repository-list,
 .remote-list,
 .device-list,
+.home-projects,
 .message-list,
 .pending-list,
 .capability-list,
@@ -1143,6 +1147,56 @@ textarea:disabled {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
+}
+
+/* Home */
+
+/* The live region of the creates takes no room while empty. */
+.home > .account-message:empty {
+  margin: 0;
+}
+
+/* A sentence, with the button that leads to the screen that it names. */
+.home-way {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  margin-block-end: var(--space-3);
+}
+
+.home-way p {
+  margin: 0;
+}
+
+.home-way .nav-marker {
+  margin-inline: 0 var(--space-2);
+}
+
+.home-projects li {
+  border-block-end: var(--border-width) solid var(--color-divider);
+}
+
+.home-projects li:last-child {
+  border-block-end: none;
+}
+
+/*
+ * A row is one button. Its ground reaches past the text on both sides, so
+ * that the squares stand in line with the title. The transparent border shows
+ * in forced colors.
+ */
+.home-project {
+  --row-reach: calc(var(--space-2) + var(--border-width));
+
+  width: calc(100% + 2 * var(--row-reach));
+  margin-inline: calc(-1 * var(--row-reach));
+  padding: var(--space-3) var(--space-2);
+  border-color: transparent;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-strong);
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 
 /* Account and devices */
@@ -2227,5 +2281,18 @@ textarea:disabled {
   .nav-marker {
     forced-color-adjust: none;
     background: ButtonText;
+  }
+
+  /*
+   * Each project's row on the home screen shows its border here, so a small
+   * gap, like the sidebar's, takes the place of the dividers.
+   */
+  .home-projects {
+    display: grid;
+    gap: var(--space-half);
+  }
+
+  .home-projects li {
+    border-block-end: none;
   }
 }

@@ -4,7 +4,7 @@ A workspace holds people and projects. You can belong to several workspaces. The
 
 ## Create a workspace
 
-- If you have no workspace yet, the "Home" screen shows "Create a workspace". Enter a name and choose "Create".
+- If you have no workspace yet, the "Home" screen shows "Create a workspace". Enter a name and choose "Create". "Go to Join" leads to the screen where you join a workspace instead.
 - Otherwise, choose "New workspace" in the sidebar, below your workspaces. Enter a name and choose "Create".
 
 You become the owner of the new workspace. Its people see you under your account's name. An owner cannot leave a workspace without handing the ownership over first (see [People and roles](people-and-roles.md)).
@@ -13,7 +13,7 @@ A name has at most 100 characters. You can create at most 10 workspaces in 24 ho
 
 ## Create a project
 
-Select a workspace, then choose "New project" in the sidebar, below its projects. Enter a name and choose "Create".
+Select a workspace, then choose "New project" on the "Home" screen or in the sidebar, below its projects. Enter a name and choose "Create".
 
 - Every member of the workspace may create a project, whatever their role.
 - Everyone in the workspace sees the project.
@@ -23,9 +23,9 @@ Select a workspace, then choose "New project" in the sidebar, below its projects
 ## Open what you created
 
 - A new workspace is usually selected at once. When it is not, for example because chat messages still wait to be sent, the screen says "The workspace was created." and offers "Open this workspace".
-- A new project shows in the list of projects once the server reports it. Then the screen says "The project was created." and offers "Open this project".
+- A new project shows in the list of projects once the server reports it. Then the screen says "The project was created.", and the sidebar offers "Open this project" when you created it there.
 
-You can also select a workspace or open a project in the sidebar at any time. If chat messages still wait to be sent, the application asks first whether to keep them or to discard them and switch. Discarding a message does not take it back if it was already sent.
+You can also select a workspace or open a project in the sidebar at any time, and open a project on the "Home" screen. If chat messages still wait to be sent, the application asks first whether to keep them or to discard them and switch. Discarding a message does not take it back if it was already sent.
 
 ## Not available yet
 

@@ -5,11 +5,17 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { expect, test } from "vitest";
 import type { WorkspaceView } from "../shared/ipc-contract.ts";
 import { ACCOUNT_SCREEN_TITLE_ID } from "./AccountScreen.tsx";
+import { CHAT_TITLE_ID } from "./ChatScreen.tsx";
+import { IDLE_CREATION } from "./creation-view.ts";
+import type { CreationControls } from "./Creation.tsx";
+import type { HomeView } from "./home-view.ts";
+import { JOIN_TITLE_ID } from "./JoinScreen.tsx";
 import {
   ProjectNav,
   WorkspaceNav,
   type WorkspaceSidebar,
 } from "./Navigation.tsx";
+import { PEOPLE_TITLE_ID } from "./PeopleActions.tsx";
 import { ProjectPanelContent } from "./ProjectPanel.tsx";
 import {
   describeProjectRepositories,
@@ -312,6 +318,8 @@ test("Go to Account on the home screen shows the account screen and moves the fo
     const { dispatch, take } = recorder();
     const steps: string[] = [];
     const home = HomeScreen({
+      home: { kind: "signed_out" },
+      unseenClaims: false,
       signIn,
       start: IDLE_HOME_SIGN_IN_START,
       onStartSignIn: () => {
@@ -350,6 +358,8 @@ test("Go to Account on the home screen shows the account screen and moves the fo
   expect(
     clickEveryButton(
       HomeScreen({
+        home: { kind: "unknown", workspaceName: undefined },
+        unseenClaims: false,
         signIn: "none",
         start: IDLE_HOME_SIGN_IN_START,
         onStartSignIn: () => focused.push("start"),
@@ -362,10 +372,61 @@ test("Go to Account on the home screen shows the account screen and moves the fo
   expect(focused).toEqual([]);
 });
 
+test("each way that the home screen offers moves the focus to the title of the screen that it shows: a project's row to the chat, which it does not scroll, Go to People, and Go to Join", () => {
+  const { dispatch, take } = recorder();
+  const requests: unknown[][] = [];
+  const click = (home: HomeView, creation?: CreationControls) =>
+    clickEveryButton(
+      HomeScreen({
+        home,
+        unseenClaims: home.kind === "projects",
+        signIn: "none",
+        start: IDLE_HOME_SIGN_IN_START,
+        onStartSignIn: () => undefined,
+        dispatch,
+        focusAfterShow: (...request) => {
+          requests.push(request);
+        },
+        creation,
+      }),
+      take,
+    );
+
+  expect(
+    click({
+      kind: "projects",
+      workspaceName: "Workspace A",
+      projects: PROJECTS,
+    }),
+  ).toEqual([
+    ["Go to People", [{ type: "show-screen", screen: "people" }]],
+    ["Project A", [{ type: "open-project", projectId: "project-a" }]],
+    ["Project B", [{ type: "open-project", projectId: "project-b" }]],
+  ]);
+  expect(requests).toEqual([
+    [PEOPLE_TITLE_ID],
+    [CHAT_TITLE_ID, { preventScroll: true }],
+    [CHAT_TITLE_ID, { preventScroll: true }],
+  ]);
+
+  requests.length = 0;
+  const creation = {
+    view: IDLE_CREATION,
+    offer: { home: true, workspace: true, projectIn: null },
+  } as CreationControls;
+  expect(click({ kind: "no_workspace" }, creation)).toEqual([
+    ["Go to Join", [{ type: "show-screen", screen: "join" }]],
+    ["Create", []],
+  ]);
+  expect(requests).toEqual([[JOIN_TITLE_ID]]);
+});
+
 test("while its start runs, Sign in with GitHub on the home screen stays focusable and does nothing", () => {
   const { dispatch, take } = recorder();
   const started: string[] = [];
   const home = HomeScreen({
+    home: { kind: "signed_out" },
+    unseenClaims: false,
     signIn: "sign_in",
     start: { running: true, message: undefined },
     onStartSignIn: () => started.push("start"),

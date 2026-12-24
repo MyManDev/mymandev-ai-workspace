@@ -216,6 +216,28 @@ test("a GitHub login on the people screen and a workspace ID on the join screen 
   expect(rule(".people-workspace")).toContain("overflow-wrap: anywhere;");
 });
 
+test("a project's row on the home screen wraps a long name, and its border shows in forced colors", () => {
+  const row = rule(".home-project");
+  expect(row).toContain("overflow-wrap: anywhere;");
+  expect(row).toContain("border-color: transparent;");
+  expect(row).not.toMatch(/border(-width)?: 0/);
+});
+
+test("in forced colors, where each project's row on the home screen shows its border, a gap like the sidebar's takes the place of the dividers", () => {
+  expect(rulesWith(".home-projects li")).toEqual([
+    expect.stringContaining("border-block-end: var(--border-width) solid"),
+    expect.stringMatching(/^\s*border-block-end: none;\s*$/),
+  ]);
+  expect(rulesWith(".home-projects").at(-1)).toMatch(
+    /^\s*display: grid;\s*gap: var\(--space-half\);\s*$/,
+  );
+  expect(rule(".nav-list")).toContain("gap: var(--space-half);");
+  // The block for forced colors is the last one of the sheet.
+  const forced = CSS.slice(CSS.indexOf("@media (forced-colors: active)"));
+  expect(forced).toContain(".home-projects li {");
+  expect(forced).toContain(".home-projects {");
+});
+
 test("no scrolling is animated (#575)", () => {
   expect(CSS).not.toMatch(/scroll-behavior/);
 });
