@@ -49,6 +49,7 @@ import {
   type PendingRow,
 } from "./chat-view.ts";
 import { keepHeldEnter } from "./held-enter.ts";
+import { MarkdownText } from "./MarkdownText.tsx";
 import {
   canRunWith,
   createRunFormFocus,
@@ -266,7 +267,8 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
  * rendered, empty when there is nothing to say, so that a screen reader
  * announces a new text. Names and bodies are text that people and agents
  * entered: each one takes its direction from its own content
- * (`dir="auto"`), and a body keeps its line breaks. "Retry", "Discard", and
+ * (`dir="auto"`), and a body keeps its line breaks. A person's body shows as
+ * it was typed, and an agent's with its format. "Retry", "Discard", and
  * "Load older messages" leave the page with a state of the chat, and "New
  * messages" once the end is reached; when one has the focus then, the
  * element after it takes the focus without a tab stop (`tabIndex={-1}`,
@@ -514,9 +516,15 @@ function MessageItem({
           {formatChatTime(message.createdAt, formats.time)}
         </time>
       </p>
-      <p className="message-body" id={bodyId} dir="auto">
-        {message.body}
-      </p>
+      {message.authorKind === "agent" ? (
+        <div className="message-body message-markdown" id={bodyId}>
+          <MarkdownText text={message.body} />
+        </div>
+      ) : (
+        <p className="message-body" id={bodyId} dir="auto">
+          {message.body}
+        </p>
+      )}
       {offered ? (
         <button
           type="button"

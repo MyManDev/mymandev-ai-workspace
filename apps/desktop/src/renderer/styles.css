@@ -1385,6 +1385,97 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+/*
+ * An agent's message shows its format (MarkdownText.tsx) in the size of every
+ * other message, and a code block and a table one step smaller. Its blocks
+ * stand closer together than two messages, and code and a table wrap, so that
+ * no text is out of view.
+ */
+.message-markdown {
+  justify-self: stretch;
+}
+
+.message-markdown :where(p, ul, ol, li, blockquote, pre, hr, .markdown-code) {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+}
+
+.message-markdown li,
+.message-markdown li > * {
+  margin-block-end: var(--space-1);
+}
+
+.message-markdown :is(.markdown-code, blockquote, li) > :last-child,
+.message-markdown > :last-child,
+.message-markdown li:last-child {
+  margin-block-end: 0;
+}
+
+.message-markdown ul {
+  list-style: disc;
+}
+
+.message-markdown strong {
+  font-weight: var(--font-weight-strong);
+}
+
+/*
+ * The indent is a margin of the item, not of the list, because each item
+ * has its own direction.
+ */
+.message-markdown li {
+  margin-inline-start: var(--space-6);
+}
+
+/* The number is text of the item, in the space beside it. */
+.message-markdown ol {
+  list-style: none;
+}
+
+.markdown-number {
+  display: inline-block;
+  min-width: var(--space-6);
+  margin-inline-start: calc(-1 * var(--space-6));
+  padding-inline-end: var(--space-1);
+}
+
+.message-markdown blockquote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: var(--focus-width) solid var(--color-border-field);
+  color: var(--color-text-secondary);
+}
+
+.message-markdown hr {
+  border: 0;
+  border-block-start: var(--border-width) solid var(--color-border);
+}
+
+.message-markdown pre {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-control);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-markdown code {
+  background: var(--color-raised);
+}
+
+/* The border shows the block's extent also in forced colors. */
+.message-markdown .markdown-code {
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--color-divider);
+  border-radius: var(--radius-mark);
+  background: var(--color-raised);
+}
+
+.message-markdown .markdown-code-info {
+  margin-block-end: var(--space-1);
+  color: var(--color-text-muted);
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-small);
+}
+
 /* A message that waits to be sent, aligned with the bodies above it. */
 .pending-heading {
   margin: 0;

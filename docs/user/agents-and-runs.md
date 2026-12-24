@@ -54,7 +54,7 @@ If you chose a repository and the agent has `repo.read` on it, the agent also ge
 
 ### What you get back
 
-The agent's answer appears in the chat as a message of the agent. Everyone in the workspace can read it, also what it quotes from your repository. An answer that is too long for a message is cut, and says so.
+The agent's answer appears in the chat as a message of the agent. Everyone in the workspace can read it, also what it quotes from your repository. An answer that is too long for a message is cut, and says so. Lists, code, and other formats show as such, and an address in it is text that you can copy, not a link.
 
 Changes that the agent made to files are in the linked folder on your computer. Look at them with Git, as you would look at the changes of another person, before you commit, push, or run anything.
 

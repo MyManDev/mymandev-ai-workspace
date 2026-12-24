@@ -301,6 +301,35 @@ test("each message shows its author's name and kind, its time, and its body as t
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
 });
 
+test("an agent's message shows its format, and a person's message with the same text, sent or waiting, shows as it was typed", () => {
+  const body = "**Done** in `a.ts`:\n- [b](c)";
+  const [person, agent] = READY.messages;
+  const html = render({
+    view: known({
+      messages: [
+        { ...person!, body },
+        { ...agent!, body },
+      ],
+      pending: [
+        { eventId: WAITING, body, status: "waiting", mayBeStored: false },
+      ],
+    }),
+  });
+
+  expect(html).toContain(
+    `<p class="message-body" id="message-body-${person!.id}" dir="auto">${body}</p>`,
+  );
+  expect(html).toContain(
+    `<p class="message-body" id="pending-body-${WAITING}" dir="auto">${body}</p>`,
+  );
+  // The ID stays on the element around the whole body.
+  expect(html).toContain(
+    `<div class="message-body message-markdown" id="message-body-${agent!.id}">` +
+      '<p dir="auto"><strong>Done</strong> in <code dir="ltr">a.ts</code>:</p>' +
+      '<ul><li dir="auto"><div>b (c)</div></li></ul></div></li>',
+  );
+});
+
 test("each day stands once, as an item of the list above its first message", () => {
   const first = READY.messages[0]!;
   const html = render({
