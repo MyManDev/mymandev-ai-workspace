@@ -208,6 +208,50 @@ function changed(code: string, file: string): string {
   return `1 ${code} N... 100644 100644 100644 ${SHA} ${OTHER_SHA} ${file}`;
 }
 
+/** The setting that turns every hook off in the test's folder. */
+const HOOKS_OFF = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`;
+
+/** The settings that turn off a filter driver named `zz`. */
+const ZZ_OFF = Object.freeze([
+  "filter.zz.clean=",
+  "filter.zz.smudge=",
+  "filter.zz.process=",
+  "filter.zz.required=false",
+]);
+
+/** Answers that the repository configures a filter driver named `zz`. */
+function filterConfigured(harness: Harness): void {
+  harness.read.answer(
+    "--get-regexp",
+    ok("filter.zz.clean\0filter.zz.smudge\0"),
+  );
+}
+
+/**
+ * The name of a call's Git command and the `-c` settings in front of it,
+ * where `-c` with its setting and `--literal-pathspecs` are the only options
+ * that these tools put before a command's name.
+ */
+function commandOf(one: GitCall): {
+  readonly name: string;
+  readonly settings: readonly string[];
+} {
+  const settings: string[] = [];
+  let index = 0;
+  while (index < one.args.length) {
+    const option = one.args[index];
+    if (option === "-c") {
+      settings.push(one.args[index + 1] ?? "");
+      index += 2;
+    } else if (option === "--literal-pathspecs") {
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return { name: one.args[index] ?? "", settings };
+}
+
 test("the four tools name one capability each, and only a commit and a push are recorded before they act", () => {
   const harness = setup();
   const tools = [...harness.tools.values()];
@@ -680,11 +724,15 @@ test("git_diff runs with every program of a diff turned off, and shows the worki
   expect(patch.args).toContain("--no-ext-diff");
   expect(patch.args).toContain("--no-textconv");
   expect(patch.args).toContain("--ignore-submodules=all");
-  // Every command of a diff takes its pathspecs literally.
-  for (const entry of harness.read.calls.filter((one) =>
-    one.args.includes("diff"),
-  )) {
+  // Every command of a diff takes its pathspecs literally, and runs with the
+  // hooks off: a diff of the working tree writes the index when it finds a
+  // file whose timestamp changed while its content did not, and Git runs
+  // `post-index-change` for that.
+  const diffs = harness.read.calls.filter((one) => one.args.includes("diff"));
+  expect(diffs).toHaveLength(2);
+  for (const entry of diffs) {
     expect(entry.args).toContain("--literal-pathspecs");
+    expect(commandOf(entry).settings).toContain(HOOKS_OFF);
   }
   expect(patch.args).not.toContain("--staged");
   // The paths come after `--`, never as an option.
@@ -947,11 +995,13 @@ test("git_commit commits a file that Git does not track yet: only its name goes 
     result: { commit: SHA, branch: "main", paths: ["fresh.ts"] },
   });
   // The one `git add` these tools run: the name of the new file and nothing
-  // of its content, over the paths of this call alone.
+  // of its content, over the paths of this call alone, with the hooks off.
   const add = harness.read.call("add");
   expect(add.cwd).toBe(FOLDER);
   expect(add.args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "add",
     "--intent-to-add",
     "--",
@@ -1213,6 +1263,8 @@ test("a commit that failed while HEAD moved puts the index back as well, without
   ).toMatchObject({ ok: true, result: { commit: OTHER_SHA } });
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1289,6 +1341,8 @@ test("a commit that was not made leaves no index entry of a new file behind", as
   const undone = failing.read.call("reset");
   expect(undone.args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1353,6 +1407,8 @@ test("a commit whose HEAD cannot be read afterwards puts the index back all the 
   ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1364,6 +1420,57 @@ test("a commit whose HEAD cannot be read afterwards puts the index back all the 
   expect(
     harness.read.calls.filter((one) => one.args.includes("--verify")),
   ).toHaveLength(2);
+});
+
+test("the intent-to-add and the reset that puts the index back run with the hooks and the filter drivers off, on every path that puts the index back", async () => {
+  // Both write the index, for which Git runs `post-index-change`, and
+  // whenever Git writes the index, whatever its version, it reads again each
+  // tracked file whose timestamp is not older than the index and runs a
+  // filter driver's `clean` program for it; a reset of Git 2.36 or later also
+  // refreshes the index first, which does the same for a tracked file whose
+  // timestamp changed.
+  const failures: readonly ((harness: Harness) => void)[] = [
+    // The commit failed and `HEAD` did not move.
+    (harness) => harness.read.answer("commit", exited(1, "fatal: x")),
+    // The commit failed while `HEAD` moved.
+    (harness) => {
+      let reads = 0;
+      harness.read.answer("--verify", () => {
+        reads += 1;
+        return ok(`${reads === 1 ? SHA : OTHER_SHA}\n`);
+      });
+      harness.read.answer("commit", exited(1, "fatal: x"));
+    },
+    // `HEAD` could not be read after the commit.
+    (harness) => {
+      let reads = 0;
+      harness.read.answer("--verify", () => {
+        reads += 1;
+        return reads === 2 ? broke("timeout") : ok(`${SHA}\n`);
+      });
+    },
+    // The intent-to-add failed, after Git had written the index.
+    (harness) =>
+      harness.read.answer("add", exited(1, "fatal: unable to write index")),
+  ];
+  for (const fail of failures) {
+    const harness = setup({ "/repo/fresh.ts": statOf() });
+    // Registered first, so that it answers before the ready-made replies.
+    fail(harness);
+    readyToCommit(harness, ["? fresh.ts"]);
+    filterConfigured(harness);
+    await call(harness, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    });
+    for (const name of ["add", "reset"]) {
+      const { settings } = commandOf(harness.read.call(name));
+      expect(settings, name).toContain(HOOKS_OFF);
+      for (const setting of ZZ_OFF) {
+        expect(settings, name).toContain(setting);
+      }
+    }
+  }
 });
 
 test("git_commit refuses a named path that the lexical rules refuse before anything runs", async () => {
@@ -1952,6 +2059,92 @@ test("git_commit turns the filter drivers of the repository off, as every other 
   ]) {
     expect(before).toContain(setting);
   }
+});
+
+test("every command of the four tools that writes the index or a ref runs with the hooks off, and every one that reads the working tree with the filter drivers off", async () => {
+  // The audit of every Git command these tools run. Git runs
+  // `post-index-change` whenever it writes the index, `reference-transaction`
+  // whenever it changes a ref, and a filter driver's `clean` program whenever
+  // it reads a file of the working tree to compare it with the index or to
+  // stage it, which a command that writes the index does for each tracked
+  // file whose timestamp is not older than the index. The status writes no
+  // index (`GIT_OPTIONAL_LOCKS=0`), a staged diff writes none either and is
+  // held to the hooks off all the same, as every diff is, and the other
+  // commands neither write the index or a ref nor read the working tree. A
+  // command that this table does not place fails the test, so that a new one
+  // is placed before it runs.
+  const writes = ["diff", "add", "commit", "reset", "push"];
+  const readsWorkingTree = ["status", "diff", "add", "commit", "reset"];
+  const neither = ["rev-parse", "config", "var", "ls-files", "symbolic-ref"];
+  const calls: GitCall[] = [];
+
+  const status = setup();
+  filterConfigured(status);
+  status.read.answer("status", ok(porcelain([])));
+  expect(await call(status, "git_status")).toMatchObject({ ok: true });
+  calls.push(...status.read.calls);
+
+  for (const staged of [false, true]) {
+    const diff = setup({ "/repo/src/a.ts": statOf() });
+    filterConfigured(diff);
+    diff.read.answer("--name-only", ok("src/a.ts\0"));
+    expect(await call(diff, "git_diff", { staged })).toMatchObject({
+      ok: true,
+      result: { files: 1 },
+    });
+    calls.push(...diff.read.calls);
+  }
+
+  // A commit of a new file that fails, so that the index is put back, and
+  // one that is made.
+  for (const fails of [true, false]) {
+    const commit = setup({ "/repo/fresh.ts": statOf() });
+    readyToCommit(commit, ["? fresh.ts"]);
+    filterConfigured(commit);
+    if (fails) {
+      commit.read.answer("commit", exited(1, "fatal: x"));
+    }
+    expect(
+      await call(commit, "git_commit", {
+        message: "feat: fresh",
+        paths: ["fresh.ts"],
+      }),
+    ).toMatchObject({ ok: !fails });
+    calls.push(...commit.read.calls);
+  }
+
+  const push = setup();
+  filterConfigured(push);
+  push.read.answer("symbolic-ref", ok("main\n"));
+  push.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("origin\0")
+      : ok("refs/heads/main\0"),
+  );
+  push.read.answer("status", ok(porcelain([])));
+  push.push.answer(
+    "push",
+    ok(`To remote\n\trefs/heads/main:refs/heads/main\tok\nDone\n`),
+  );
+  expect(await call(push, "git_push")).toMatchObject({ ok: true });
+  calls.push(...push.read.calls, ...push.push.calls);
+
+  const seen = new Set<string>();
+  for (const one of calls) {
+    const { name, settings } = commandOf(one);
+    seen.add(name);
+    if (writes.includes(name)) {
+      expect(settings, name).toContain(HOOKS_OFF);
+    }
+    if (readsWorkingTree.includes(name)) {
+      for (const setting of ZZ_OFF) {
+        expect(settings, name).toContain(setting);
+      }
+    }
+  }
+  expect([...seen].sort()).toEqual(
+    [...new Set([...writes, ...readsWorkingTree, ...neither])].sort(),
+  );
 });
 
 test("a commit that Git wrote before it was killed is answered as made, and one that moved nothing is the failure", async () => {
