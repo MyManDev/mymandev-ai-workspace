@@ -24,16 +24,25 @@
 //   without it Git invents `user@host` from the machine wherever the host
 //   name carries a domain, which `git var` then answers instead of failing,
 //   and the commit would land under an identity that the repository never
-//   configured.
+//   configured. The read, write, and Git tools of an agent cannot change
+//   the identity: `.git` is refused for reading and for writing at every
+//   depth, and these tools set none. A terminal command can, under
+//   `terminal.execute` (`shell-tools.ts`), as it can change any file that
+//   the person can, with `git config user.name` for example, and a commit
+//   then uses whatever identity the configuration names at that moment.
 // - Hooks are off, because a hook runs code, which would need
 //   `terminal.execute`. Both switches are used, and they are not equivalent:
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
 //   `pre-push` for a push, and nothing else, so `prepare-commit-msg` and
 //   `post-commit` would still run; `core.hooksPath` pointed at a folder that
 //   does not exist turns off every hook, whatever its name. The folder is
-//   `<repository>/.git/<NO_HOOKS_FOLDER>`, which no tool can create: `.git`
-//   is refused for reading and for writing at every depth, and an agent that
-//   could create it has `terminal.execute` already.
+//   `<repository>/.git/<NO_HOOKS_FOLDER>`, which the read, write, and Git
+//   tools of an agent cannot create: `.git` is refused for reading and for
+//   writing at every depth. A terminal command can, under
+//   `terminal.execute`, so an agent that creates it holds that capability
+//   already, and a hook placed there would then run in a later command of
+//   these tools, such as the `prepare-commit-msg` or `post-commit` of a
+//   commit, which needs `git.commit` alone.
 // - A push goes only to the branch's configured upstream, with the person's
 //   existing Git credentials, never a force, and no credential is stored.
 //   The remote and the ref come from `branch.<name>.remote` and
@@ -99,11 +108,12 @@
 //   repository, and a status would list its paths or a commit would land in
 //   it.
 // - Never through a shell, and never with agent text in an option. Every
-//   command is an argument array (`execFile` with `shell: false`,
-//   `git-process.ts`), a path argument comes after `--` and passed
-//   `parseRepositoryPath` first, `--literal-pathspecs` turns off pathspec
-//   magic, and a message reaches Git as the value of `-m`, so a message that
-//   begins with a dash is a message and not an option.
+//   command is an argument array (`spawn` with `shell: false`, through
+//   `git-exec.ts` for the runner of `git-process.ts`), a path argument comes
+//   after `--` and passed `parseRepositoryPath` first, `--literal-pathspecs`
+//   turns off pathspec magic, and a message reaches Git as the value of
+//   `-m`, so a message that begins with a dash is a message and not an
+//   option.
 // - With the hardened environment of `git-process.ts`: a fixed executable
 //   path, a minimal environment with no `GIT_` variable from the
 //   application's own environment, `GIT_TERMINAL_PROMPT=0`, no pager, the C
@@ -215,10 +225,12 @@ export const GIT_TOOL_NAMES = Object.freeze({
 
 /**
  * The folder that `core.hooksPath` points at while a Git tool runs: a name
- * under the repository's `.git` folder that nothing creates, so Git finds no
- * hook of any name. `.git` is refused for reading and for writing at every
- * depth, so no tool of an agent can create it, and a `.git` that is a file,
- * as a linked worktree has, makes the path unreachable as well.
+ * under the repository's `.git` folder that the desktop never creates, so
+ * Git finds no hook of any name. `.git` is refused for reading and for
+ * writing at every depth, so the read, write, and Git tools of an agent
+ * cannot create it, although a terminal command can, under
+ * `terminal.execute` (see the header); a `.git` that is a file, as a linked
+ * worktree has, makes the path unreachable as well.
  */
 export const NO_HOOKS_FOLDER = "mymandev-tools-no-hooks";
 
@@ -1154,9 +1166,12 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * (`tracksUnderName`), so a pathspec of it reaches that one entry, where a
    * pathspec that named a folder would reach every entry under it. An unborn
    * `HEAD` is no special case, since Git takes the empty tree for it. It runs
-   * with a signal of its own, so that the index is put back even when the run
-   * aborted while the commit ran, and nothing is answered from it: what the
-   * call answers is the commit's own refusal.
+   * with a signal of its own, so that an abort of the run while the commit
+   * ran does not keep it from running, and nothing is answered from it: what
+   * the call answers is the commit's own refusal. It fails where the commit
+   * was stopped while Git held `index.lock`, and the entries then stay: a
+   * killed Git cannot remove the lock, and a reset that starts before the
+   * kill has ended meets the lock of the commit that still runs.
    *
    * It runs no command for an empty list of paths, which is the one form of
    * this command that would not be harmless: `reset` with no pathspec sets
@@ -1222,7 +1237,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // identity Git would really write, which `git var` answers from
     // `author.*` and `committer.*` as well as `user.*`, and which it refuses
     // to answer at all when it would have to invent one from the machine's
-    // user and host name. The agent never sets one.
+    // user and host name. These tools never set one; a terminal command can,
+    // under `terminal.execute`.
     const identity = await identityIsSet(root, context);
     if (identity !== null) {
       return identity;
@@ -1309,8 +1325,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // The write deny list over a new file, before anything is read. A
       // commit may still carry a change of a tracked
       // `.github/workflows/ci.yml`, which is in the repository already and
-      // which no tool of an agent could have written; it never adds a file
-      // of the deny list to the repository.
+      // which the read, write, and Git tools of an agent cannot write,
+      // although a terminal command can, under `terminal.execute`; a commit
+      // of named paths never adds a file of the deny list to the repository.
       for (const target of fresh) {
         if (isDeniedWritePath(target.segments)) {
           return failed("path_denied");
@@ -1362,7 +1379,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // it names exactly the new files that this call named and no other path,
     // and the entries are taken out again when no commit was made
     // (`putIndexBack`). After a refusal nothing of the index was written at
-    // all; after a failure nothing staged and nothing tracked is left changed.
+    // all; after a failure nothing staged and nothing tracked is left changed,
+    // unless `putIndexBack` itself fails, as it does where the commit was
+    // stopped while Git held `index.lock`: a killed Git leaves the lock
+    // behind, and the reset fails at that same lock.
     // Git writes an entry of one name only, with the one exception that
     // `tracksUnderName` refuses before this: a name that tracked paths lie
     // under, whose entries Git replaces with the file's. What the commit
