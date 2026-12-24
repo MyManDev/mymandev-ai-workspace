@@ -318,17 +318,30 @@ export function describeOlder(lists: ChatLists): string | undefined {
   }
 }
 
+/** How the chat writes the messages' days and times. */
+export interface ChatTimeFormats {
+  /** The day above its first message, for example "Friday, November 6, 2026". */
+  readonly day: Intl.DateTimeFormat;
+  /** The time beside a name, for example "9:30 AM". */
+  readonly time: Intl.DateTimeFormat;
+  /** Both, for the tooltip of a time, for example "Nov 6, 2026, 9:30 AM". */
+  readonly full: Intl.DateTimeFormat;
+}
+
 /**
- * The format of the messages' times: the date and the time in the person's
- * locale and time zone, for example "Nov 6, 2026, 9:30 AM". The screen makes
- * a new one for each render, so that a changed time zone of the system shows
- * at the next change.
+ * The formats of the messages' days and times, in the person's locale and
+ * time zone. The screen makes new ones for each render, so that a changed
+ * time zone of the system shows at the next change.
  */
-export function chatTimeFormat(): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+export function chatTimeFormats(): ChatTimeFormats {
+  return {
+    day: new Intl.DateTimeFormat(undefined, { dateStyle: "full" }),
+    time: new Intl.DateTimeFormat(undefined, { timeStyle: "short" }),
+    full: new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }),
+  };
 }
 
 /**
@@ -341,6 +354,24 @@ export function formatChatTime(
 ): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);
+}
+
+/**
+ * The day that starts with a message: the text of its day when the message
+ * before it, if there is one, is of another day. Undefined for a message of
+ * the same day, and for a timestamp that is not a date.
+ */
+export function dayBefore(
+  message: Pick<ChatMessageView, "createdAt">,
+  previous: Pick<ChatMessageView, "createdAt"> | undefined,
+  format: Intl.DateTimeFormat,
+): string | undefined {
+  const dayOf = ({ createdAt }: Pick<ChatMessageView, "createdAt">) => {
+    const date = new Date(createdAt);
+    return Number.isNaN(date.getTime()) ? undefined : format.format(date);
+  };
+  const day = dayOf(message);
+  return previous !== undefined && dayOf(previous) === day ? undefined : day;
 }
 
 /** What a key in the composer does. */

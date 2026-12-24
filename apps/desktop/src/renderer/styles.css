@@ -1235,6 +1235,22 @@ textarea:disabled {
   gap: var(--space-5);
 }
 
+/* The day above its first message, between two lines. */
+.message-day {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+.message-day::before,
+.message-day::after {
+  flex: 1;
+  border-block-start: var(--border-width) solid var(--color-divider);
+  content: "";
+}
+
 .message {
   display: grid;
   grid-template-columns: var(--size-avatar) minmax(0, 1fr);
@@ -1268,6 +1284,7 @@ textarea:disabled {
 .message-kind,
 .message-time {
   color: var(--color-text-muted);
+  font-size: var(--font-size-small);
 }
 
 /* A body is text: its line breaks and spaces stay, and a long word wraps. */

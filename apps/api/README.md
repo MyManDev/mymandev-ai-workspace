@@ -343,6 +343,18 @@ A run's answer is posted over HTTP by its agent's host device (#30; the Project 
 - The answer is not rate limited beyond the account's request limit: a run has one answer, and the run limits of the creation bound the runs.
 - An answer writes no audit record: it is not an administrative action of ADR 0014.
 
+### Decisions
+
+An agent's run asks the agent's owner a question, and the owner answers it once (#43). **This is a public contract change, approved by the Project Manager on 2026-12-24**; the [protocol README](../../packages/protocol/README.md#decisions) holds the contract.
+
+- The routes (`DECISION_ROUTES`, `src/workspaces/decision-routes.ts`): `POST /projects/:projectId/runs/:runId/decisions` stores a question, `GET /projects/:projectId/decisions` lists the project's decisions, and `POST /projects/:projectId/decisions/:decisionId/answer` stores the answer. They lie in the scope of the run routes, under the same check (`requireProjectMember`). So a project that does not exist, a project of a workspace that the account is not an active member of, also after a removal, and a malformed project ID get the same `404` with `not_found` before the rest of the path and the body are validated. A malformed run ID or decision ID then answers `400`.
+- The question, the choices, and the answer are untrusted text. The body schemas refuse control and invisible characters, as for a chat message, and hold the limits: 2,000 characters for a question, 200 for a choice, 4,000 for an answer.
+- Every active member reads the list. Only the account that owns the run's agent asks and answers, and only from the agent's host device; everyone else gets `403` with `forbidden`, also the workspace's owner.
+- A question and an answer each run in one transaction that checks the account and the device again (`lockActor`) and then decides in the database (`createDecision`, `answerDecision`). A question of a run that is not `running` and an answer to a decision that is not open answer `409` with `conflict`. A run with 3 questions and a project with 100 open decisions answer `409` with `decision_limit` and no `Retry-After`.
+- A request sent again with the same `clientEventId` answers `200` with the stored decision, and stores and sends nothing.
+- After the commit and before the HTTP answer, `workspace.decision.created` and `workspace.decision.answered` go through the membership event delivery to the connections subscribed to the workspace, with a `system` actor and `deviceId: null`. They name the people by person, and never an account or a device. A decision that expires, or whose run finished, sends no event of its own.
+- An answer creates no grant, and no permission check reads it. No route writes an audit record: a decision is not an administrative action of ADR 0014.
+
 ### Provider connections
 
 A host device registers, lists, and removes its own provider connections over HTTP (#295; the Project Manager's decisions of 2026-11-20, whose defaults the Project Manager accepted on 2026-11-23). The [protocol README](../../packages/protocol/README.md#provider-connections) holds the contract.

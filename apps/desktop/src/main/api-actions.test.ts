@@ -952,6 +952,8 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     // `failed`.
     run_limit: "failed",
     run_daily_limit: "failed",
+    // Only a question of a run answers it (#43), which is no write yet.
+    decision_limit: "failed",
     // A registration in a full project (#286, decision of 2026-11-14).
     repository_limit: "repository_limit",
     // A grant over a count limit (#75, #342), without a wait.

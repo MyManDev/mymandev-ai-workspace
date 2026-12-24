@@ -52,9 +52,10 @@ export type ApproverEvent = Extract<ProtocolEvent, { type: ApproverEventType }>;
  * operator's erasure (`src/workspaces/erasure-events.ts`). The project
  * events `workspace.project.created` and `workspace.project.renamed` (#155),
  * the repository events `workspace.repository.registered` and
- * `workspace.repository.removed` (#286), and the agent events
- * `workspace.agent.created` and `workspace.agent.disabled` (#294) share the
- * type and its delivery.
+ * `workspace.repository.removed` (#286), the agent events
+ * `workspace.agent.created` and `workspace.agent.disabled` (#294), and the
+ * decision events `workspace.decision.created` and
+ * `workspace.decision.answered` (#43) share the type and its delivery.
  * Other events that only the server originates, such as
  * `chat.message.created`, are not membership events, and neither are the
  * events of `APPROVER_EVENT_TYPES` (`ApproverEvent`), which only the owner
