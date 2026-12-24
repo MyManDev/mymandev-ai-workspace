@@ -12,7 +12,7 @@ import {
   request as requestHttp,
   STATUS_CODES,
 } from "node:http";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { text } from "node:stream/consumers";
 import { checkServerIdentity } from "node:tls";
 import { test, type TestContext } from "node:test";
@@ -700,6 +700,66 @@ test("a request sent right behind one that offers another protocol never gets th
       [...raw.matchAll(/HTTP\/1\.1 (\d{3}) /gu)].map((match) => match[1]),
       [String(status)],
       path,
+    );
+  }
+});
+
+test("every WebSocket handshake that is refused ends its connection, whatever the client does", async (t) => {
+  const app = await appFor(t);
+  app.get("/items/:id", async () => ({ ok: true }));
+  app.get("/slow", async () => {
+    await delay(100);
+    return { ok: true };
+  });
+  const port = await listeningPort(app);
+  const crlf = String.fromCharCode(13, 10);
+  const get = (path: string, ...headers: string[]) =>
+    [`GET ${path} HTTP/1.1`, "Host: 127.0.0.1", ...headers, "", ""].join(crlf);
+  const handshake = (path: string) =>
+    get(
+      path,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==",
+    );
+  const cases: [name: string, sent: string, statuses: number[]][] = [
+    ["another path", handshake("/health"), [404]],
+    ["a malformed URL", handshake("/%zz"), [400]],
+    ["an over-long parameter", handshake(`/items/${"x".repeat(200)}`), [414]],
+    // Sent before the answer to the request in front of it.
+    ["behind a request", get("/slow") + handshake("/ws"), [200, 404]],
+    ["behind a refusal", get("/health", "Expect: x") + handshake("/ws"), [417]],
+  ];
+  for (const [name, sent, statuses] of cases) {
+    const accepted = once(app.server, "connection");
+    // The client never ends the connection by itself.
+    const client = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+    t.after(() => client.destroy());
+    client.on("error", () => undefined);
+    client.setEncoding("utf8");
+    let raw = "";
+    client.on("data", (chunk: string) => {
+      raw += chunk;
+    });
+    const [socket] = (await accepted) as [Socket];
+    const closed = new Promise((resolve) => socket.on("close", resolve));
+    const ended = new Promise((resolve) => client.on("end", resolve));
+    client.write(sent);
+    await closesSoon(closed);
+    await closesSoon(ended);
+    assert.deepEqual(
+      [...raw.matchAll(/HTTP\/1\.1 (\d{3}) /gu)].map((match) =>
+        Number(match[1]),
+      ),
+      statuses,
+      name,
+    );
+    const body = raw.slice(raw.lastIndexOf(crlf + crlf) + 4);
+    assert.equal(
+      ApiErrorBodySchema.parse(JSON.parse(body)).statusCode,
+      statuses.at(-1),
+      name,
     );
   }
 });

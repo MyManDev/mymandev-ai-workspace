@@ -914,6 +914,28 @@ test("a request of /ws that offers another protocol than WebSocket is answered a
   assert.equal(body, plain.body);
 });
 
+test("a WebSocket handshake is accepted on a connection whose earlier request is answered", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3047, connections });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const socket = await rawConnection(app);
+  t.after(() => socket.destroy());
+  let raw = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
+    raw += chunk;
+  });
+  const crlf = String.fromCharCode(13, 10);
+  socket.write(["GET /health HTTP/1.1", "Host: 127.0.0.1", "", ""].join(crlf));
+  await until(() => raw.endsWith("}"), "the answer of /health");
+  assert.match(raw, /^HTTP\/1\.1 200 /u);
+  raw = "";
+  socket.write(handshakeText());
+  await until(() => raw.includes(crlf + crlf), "the upgrade");
+  assert.match(raw, /^HTTP\/1\.1 101 /u);
+  assert.equal(connections.pendingCount, 1);
+});
+
 test("the 201st unauthenticated connection gets 429 with Retry-After before the upgrade", async (t) => {
   const connections = new ConnectionRegistry();
   const { app } = await gatewayApp(t, { githubId: 3009, connections });

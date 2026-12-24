@@ -13,7 +13,7 @@ import Fastify, {
   type FastifyReply,
   type FastifyRequest,
 } from "fastify";
-import { STATUS_CODES } from "node:http";
+import { type ServerResponse, STATUS_CODES } from "node:http";
 import type { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -294,10 +294,14 @@ export async function buildApp(
     // ignore such an offer (RFC 9110, section 7.8), so a request that offers
     // HTTP/2, as `curl --http2` does, gets the answer of its route. While the
     // API closes, the plugin listens no more, and Node.js would end the
-    // connection of a handshake without the 503.
+    // connection of a handshake without the 503. While an earlier request of
+    // the same connection runs, the plugin could not answer a handshake, and
+    // nothing would end the connection, so it counts as a plain request too.
     http: {
       shouldUpgradeCallback: (request) =>
-        !closing && request.headers.upgrade?.toLowerCase() === "websocket",
+        !closing &&
+        request.headers.upgrade?.toLowerCase() === "websocket" &&
+        !openConnections.isRunning(request.socket),
     },
     requestTimeout: REQUEST_TIMEOUT_MS,
     // A HEAD route per GET route would get its own rate-limit budget and run
@@ -305,12 +309,18 @@ export async function buildApp(
     exposeHeadRoutes: false,
     // The default answers to a bad URL and to an over-long path parameter
     // echo the path and carry a Fastify code instead of an API error code.
-    frameworkErrors: (error, _request, reply) => {
+    // No hook runs for them, and the WebSocket plugin ends the connection of a
+    // refused handshake in one, so that is done here.
+    frameworkErrors: (error, request, reply) => {
       const received = statusCodeOf(error);
       const statusCode = received >= 400 && received <= 499 ? received : 400;
-      void (reply as FastifyReply)
-        .code(statusCode)
-        .send(genericBody(statusCode));
+      const answer = reply as FastifyReply;
+      const { headers, socket } = (request as FastifyRequest).raw;
+      if (endsWithAnswer(headers)) {
+        answer.header("connection", "close");
+        answer.raw.once("finish", () => socket.destroySoon());
+      }
+      void answer.code(statusCode).send(genericBody(statusCode));
     },
     clientErrorHandler,
     // Fastify's own 503 while closing has no code; the onRequest hook below
@@ -366,6 +376,19 @@ export async function buildApp(
   // before the process is ended by force, because the server waits for each
   // open connection, and the onClose hooks wait for the server.
   const openConnections = trackConnections(app.server);
+  // Node.js answers an `Expect` header that it does not know by itself, without
+  // a body, and tells nobody, so a handshake right behind it would come while
+  // that answer is still on its way. This answer ends the connection.
+  app.server.on("checkExpectation", (_request, response: ServerResponse) => {
+    const body = JSON.stringify(genericBody(417));
+    response
+      .writeHead(417, {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+        connection: "close",
+      })
+      .end(body);
+  });
   const closeTimers: NodeJS.Timeout[] = [];
   app.addHook("preClose", async () => {
     closing = true;
