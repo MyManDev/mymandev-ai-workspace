@@ -144,7 +144,10 @@ export type DeviceRefusalCode =
 
 /** What the service uses once the application is ready. */
 export interface AccountSystem {
-  readonly keyStore: Pick<DeviceKeyStore, "load" | "status" | "delete">;
+  readonly keyStore: Pick<
+    DeviceKeyStore,
+    "load" | "status" | "keys" | "delete"
+  >;
   /** The record store over the file that the flow writes. */
   readonly deviceRecords: Pick<DeviceRecordStore, "read" | "delete">;
   /**
@@ -1034,12 +1037,43 @@ export function createAccountService(
     }
   }
 
+  /**
+   * Whether the key store holds a previous key that may still be the one
+   * that the API holds. Once the record names the current key, the API has
+   * accepted that key (the rule of the flow and the session), and the
+   * previous one is only a file that could not be deleted yet, for example
+   * because another program holds it. Without a record, the installation
+   * holds no device whose key could be open, and the next sign-in deletes
+   * the keys that are left. Without the loaded keys, or with a record that
+   * cannot be read, it is not known which key the API holds, so the
+   * replacement is pending. Rejects when the key store cannot be read.
+   */
+  async function replacementUnresolved(
+    opened: AccountSystem,
+  ): Promise<boolean> {
+    const keyStatus = await opened.keyStore.status();
+    if (keyStatus.protection === "none" || !keyStatus.replacementPending) {
+      return false;
+    }
+    const keys = opened.keyStore.keys();
+    if (keys === null) {
+      return true;
+    }
+    try {
+      const read = await opened.deviceRecords.read();
+      return read.kind === "record"
+        ? read.record.publicKey !== keys.current.publicKey
+        : read.kind === "corrupt";
+    } catch {
+      return true;
+    }
+  }
+
   async function readReplacementPending(
     opened: AccountSystem,
   ): Promise<boolean> {
     try {
-      const keyStatus = await opened.keyStore.status();
-      return keyStatus.protection !== "none" && keyStatus.replacementPending;
+      return await replacementUnresolved(opened);
     } catch {
       return false;
     }
@@ -1431,8 +1465,8 @@ export function createAccountService(
    * After the flow answered `replacement_pending`: authenticates, which
    * resolves the pending replacement as far as the API's answers allow (the
    * new key confirmed, the replacement abandoned after the grace period, or
-   * both keys deleted as lost), and tells whether the key store still holds
-   * a replacement. Every failure counts as unresolved.
+   * both keys deleted as lost), and tells whether it is resolved now. Every
+   * failure counts as unresolved.
    */
   async function replacementResolved(
     opened: AccountSystem,
@@ -1440,8 +1474,7 @@ export function createAccountService(
   ): Promise<boolean> {
     try {
       await held.authenticate();
-      const keyStatus = await opened.keyStore.status();
-      return keyStatus.protection === "none" || !keyStatus.replacementPending;
+      return !(await replacementUnresolved(opened));
     } catch {
       report("The pending key replacement could not be resolved.");
       return false;
@@ -1610,6 +1643,18 @@ export function createAccountService(
       // The flow opened the browser, or offers the URL: it could not open
       // it, or the person asked for the URL.
       lastBrowserStart = now();
+      if (replacementPending) {
+        // The flow starts only once the replacement that was pending before
+        // is resolved: by the authentication above, or by the flow itself,
+        // which writes a record that it kept. So the status and `renewing`
+        // must not use the value from before the start.
+        accountReads += 1;
+        account = await readAccount(opened);
+        replacementPending = await readReplacementPending(opened);
+        if (!replacementPending) {
+          dropLostKeyWait();
+        }
+      }
       attempt = Object.freeze({ cancel: started.cancel });
       // #233: the reads and writes of a renewal go on while the browser is
       // open, until the code arrives (`callback`), which can be before

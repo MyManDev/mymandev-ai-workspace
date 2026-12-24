@@ -59,7 +59,7 @@ import {
   type DeviceKeyErrorCode,
 } from "./device-key/errors.ts";
 import { PASSPHRASE_MAX_CHARACTERS } from "./device-key/key-file.ts";
-import type { DeviceKeyStatus } from "./device-key/store.ts";
+import type { DeviceKeys, DeviceKeyStatus } from "./device-key/store.ts";
 import type { DeviceRecord, DeviceRecordRead } from "./device-record.ts";
 import {
   ACTION_RATE_LIMITED_WAIT_MS,
@@ -88,6 +88,8 @@ const DEVICE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3" as DeviceId;
 const OTHER_DEVICE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b7" as DeviceId;
 const USER_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a4" as UserId;
 const PUBLIC_KEY = "ab".repeat(32);
+/** The key that replaces the one of `RECORD` while a replacement is pending. */
+const NEW_PUBLIC_KEY = "cd".repeat(32);
 const AUTHORIZE_URL =
   "https://api.mymandev.example/auth/github/authorize?code_challenge=c&state=s";
 const PASSPHRASE = "correct horse battery staple";
@@ -301,6 +303,24 @@ interface Harness {
   createSession: () => AccountSession;
 }
 
+/**
+ * The keys that the store holds with `status`: the key of `RECORD`, which a
+ * pending replacement makes the previous one.
+ */
+function keysOf(status: DeviceKeyStatus | Error): DeviceKeys | null {
+  if (
+    status instanceof Error ||
+    status.protection === "none" ||
+    !status.loaded
+  ) {
+    return null;
+  }
+  const key = (publicKey: string) => ({ publicKey, sign: () => "" });
+  return status.replacementPending
+    ? { current: key(NEW_PUBLIC_KEY), previous: key(PUBLIC_KEY) }
+    : { current: key(PUBLIC_KEY), previous: null };
+}
+
 function harness(
   overrides: Partial<
     Pick<
@@ -468,6 +488,7 @@ function harness(
         }
         return state.keyStatus;
       },
+      keys: () => keysOf(state.keyStatus),
       delete: async () => {
         state.log.push("delete key");
         await state.keyDelete();
@@ -806,6 +827,36 @@ test("a pending key replacement and the API origin reach the status", async () =
     [{ ok: false, reason: "api_origin_invalid" }, "invalid"],
   ] as const) {
     expect(harness({ apiOrigin }).service.status().apiOrigin).toBe(state);
+  }
+});
+
+test("a previous key whose file is still there is a pending replacement until the record names the new key or is gone", async () => {
+  const names = (publicKey: string): DeviceRecordRead => ({
+    kind: "record",
+    record: { ...RECORD, publicKey },
+  });
+  const cases: [string, DeviceRecordRead | Error, boolean, boolean][] = [
+    ["the new key", names(NEW_PUBLIC_KEY), true, false],
+    ["the previous key", names(PUBLIC_KEY), true, true],
+    ["another key", names("ef".repeat(32)), true, true],
+    ["a record that cannot be read", new Error("EBUSY"), true, true],
+    ["a corrupt record", { kind: "corrupt" }, true, true],
+    // "This is not me" deleted it, and could not delete the keys.
+    ["no record", { kind: "none" }, true, false],
+    // Which keys the files hold is not known before the passphrase.
+    ["keys that are not loaded", names(NEW_PUBLIC_KEY), false, true],
+  ];
+  for (const [name, record, loaded, pending] of cases) {
+    const h = harness();
+    h.record = record;
+    h.keyStatus = {
+      protection: "passphrase",
+      loaded,
+      replacementPending: true,
+      passphraseRequired: !loaded,
+    };
+    await h.service.initialize();
+    expect(h.service.status().replacementPending, name).toBe(pending);
   }
 });
 
@@ -1724,6 +1775,7 @@ test("a listener that throws and a window that cannot come up are reported and c
       keyStore: {
         load: async () => null,
         status: async () => ({ protection: "none" }),
+        keys: () => null,
         delete: async () => undefined,
       },
       deviceRecords: {
@@ -2540,6 +2592,33 @@ test("a pending replacement that an authentication resolves starts the flow once
   expect(h.flows).toBe(1);
 });
 
+test("after an authentication that confirmed the new key, the flow is asked once more, also when the store still holds the previous key", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const starts = [REPLACEMENT_PENDING, startedSignIn().start];
+  h.start = async () => starts.shift() ?? REPLACEMENT_PENDING;
+  h.keyStatus = {
+    protection: "system",
+    loaded: true,
+    replacementPending: true,
+    passphraseRequired: false,
+  };
+  h.authenticate = async () => {
+    // The new key authenticated: the session wrote the record with it, and
+    // the store still holds the previous key.
+    h.record = {
+      kind: "record",
+      record: { ...RECORD, publicKey: NEW_PUBLIC_KEY },
+    };
+    return { ok: true, value: SESSION_ACCOUNT };
+  };
+
+  await expect(h.service.startSignIn()).resolves.toEqual({
+    outcome: "started",
+  });
+  expect(h.log.filter((step) => step === "start")).toHaveLength(2);
+});
+
 test("a start in another browser keeps its option when the flow starts once more after a resolved replacement", async () => {
   const h = harness();
   await h.service.initialize();
@@ -2910,7 +2989,7 @@ test("a read of the end of the wait that was on its way when the device was revo
   expect(forgotten.h.service.status()).not.toHaveProperty("lostKeyWaitEnd");
 });
 
-test("a sign-in that finishes, or a start that is refused, with no replacement pending any more drops the end of the wait at once (#303)", async () => {
+test("a sign-in that starts or finishes, or a start that is refused, with no replacement pending any more drops the end of the wait at once (#303)", async () => {
   const WAIT_END = "2026-11-06T10:10:00.000Z";
   /**
    * A harness during the wait, whose later reads of the end never answer,
@@ -2942,6 +3021,26 @@ test("a sign-in that finishes, or a start that is refused, with no replacement p
     replacementPending: false,
     passphraseRequired: false,
   };
+
+  // A start whose authentication resolved the replacement, while the sign-in
+  // waits in the browser.
+  const started = await waiting();
+  const open = startedSignIn();
+  const starts = [REPLACEMENT_PENDING, open.start];
+  started.start = async () => starts.shift() ?? REPLACEMENT_PENDING;
+  started.authenticate = async () => {
+    started.keyStatus = resolved;
+    return { ok: true, value: SESSION_ACCOUNT };
+  };
+  await expect(started.service.startSignIn()).resolves.toEqual({
+    outcome: "started",
+  });
+  expect(started.service.status()).toMatchObject({
+    signIn: { kind: "waiting" },
+    replacementPending: false,
+  });
+  expect(started.service.status()).not.toHaveProperty("lostKeyWaitEnd");
+  open.settle({ kind: "cancelled" });
 
   // A sign-in that finishes: the flow resolved the replacement.
   const finished = await waiting();
