@@ -175,7 +175,9 @@ export function ChatScreenContent({
         };
   return (
     <section className="chat" aria-labelledby="chat-title">
-      <h2 id="chat-title">Chat</h2>
+      <h2 id="chat-title" tabIndex={-1}>
+        Chat
+      </h2>
       <p className="chat-status" role="status">
         {status}
       </p>

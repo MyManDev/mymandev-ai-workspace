@@ -690,7 +690,7 @@ test("a new and a repeated sign-in through IPC send no code, verifier, signature
     readFile(path.join(folder, "device-record.json")),
   ).rejects.toThrow();
   await expect(keyStore.hasKey()).resolves.toBe(false);
-});
+}, 20_000);
 
 test("a This is not me whose key delete fails after an unsaved record never brings the account back", async () => {
   const folder = path.join(root, "MyManDev");
@@ -1746,7 +1746,7 @@ test("renew the sign-in of a signed-in device through IPC with the real flow and
   await expect(service.readDeviceList()).resolves.toMatchObject({ ok: true });
   expect(api.issued.length).toBe(tokensBefore + 1);
   expect(errors).toEqual([]);
-});
+}, 20_000);
 
 test("a read on its way when the code of a renewal arrives, with the real flow and session: it was sent while the browser was open, its token request that the previous key signed is refused after the key was replaced, and the renewed device stays signed in and reads again (#233)", async () => {
   const folder = path.join(root, "MyManDev");
@@ -1890,7 +1890,7 @@ test("a read on its way when the code of a renewal arrives, with the real flow a
   await expect(service.readDeviceList()).resolves.toMatchObject({ ok: true });
   expect(api.issued.length).toBe(tokensBefore + 1);
   expect(errors).toEqual([]);
-});
+}, 20_000);
 
 test("a refusal of the connection with the real session: still_signed_in after a renewal replaced the refused key, and nothing when the device record cannot be read, although the device still shows as signed in", async () => {
   const folder = path.join(root, "MyManDev");

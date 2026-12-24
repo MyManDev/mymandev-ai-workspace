@@ -89,7 +89,8 @@
 //   state is built. A failed read is retried with the workspace service's
 //   backoff while connected; after `rate_limited`, also as the answer of a
 //   dropped read, nothing reads until its wait ended. A read that the
-//   account service held back (`heldBack`) waits for `onReadsResumed`.
+//   account service held back (`heldBack`), or whose answer an account
+//   action overtook (`overtaken`), waits for `onReadsResumed`.
 //   Until the first read succeeded, no list is held, which is not the same
 //   as a connection that is not listed: a run that needs a key meanwhile
 //   waits for the list (`listKnown`).
@@ -139,10 +140,9 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient } from "../connection/client.ts";
-import {
-  type GrantStoreService,
-  signedInDevice,
-} from "../permissions/grant-store.ts";
+import { isHeldBack } from "../held-back-reads.ts";
+import { heldDevice, signedInDevice } from "../held-device.ts";
+import type { GrantStoreService } from "../permissions/grant-store.ts";
 import { isProviderKeyError } from "../provider-keys/errors.ts";
 import { isProviderKeyShape } from "../provider-keys/key-file.ts";
 import {
@@ -1190,9 +1190,9 @@ export function createProviderConnectionService(
       reload();
       return;
     }
-    if (!result.ok && result.heldBack === true) {
-      // Never sent: not a failed read. It goes once reads go on, which may
-      // have been told before this answer arrived.
+    if (isHeldBack(result)) {
+      // Held back or overtaken: not a failed read. It goes once reads go on,
+      // which may have been told before this answer arrived.
       heldBack = true;
       if (resumed) {
         readsResumed();
@@ -1336,7 +1336,7 @@ export function createProviderConnectionService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== null && lastDevice !== null && next !== lastDevice) {
       deviceGeneration += 1;
     }
@@ -1829,7 +1829,8 @@ export function createProviderConnectionService(
     if ("outcome" in target) {
       return target;
     }
-    if (check === undefined) {
+    // While the device is paused, no key is opened and nothing is sent.
+    if (check === undefined || signedInDevice(account.status()) === null) {
       return refused("failed");
     }
     // A check is a key action: one runs at a time, and no key is stored or

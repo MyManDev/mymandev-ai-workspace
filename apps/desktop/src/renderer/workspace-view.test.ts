@@ -1,12 +1,14 @@
 import { expect, test } from "vitest";
 import type {
   AccountBridge,
+  ChatBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import {
   START_SIGN_IN_REFUSALS,
   WORKSPACE_STATUSES,
   type AccountStatus,
+  type ChatView,
   type StartSignInResult,
   type WorkspaceActionResult,
   type WorkspaceSwitchOptions,
@@ -138,12 +140,58 @@ function fakeBridge() {
   return fake;
 }
 
+/** A chat bridge whose states the test publishes to every open subscription. */
+function fakeChat() {
+  const listeners = new Set<(state: ChatView) => void>();
+  let revision = 0;
+  return {
+    listeners,
+    /** Publishes a chat in which `count` messages wait to be sent. */
+    publish: (count: number) => {
+      revision += 1;
+      const state: ChatView = {
+        revision,
+        status: count === 0 ? "no_project" : "ready",
+        workspaceId: null,
+        projectId: null,
+        messages: [],
+        moreMessages: 0,
+        older: "none",
+        // The view leaves out the messages that do not fit.
+        pending:
+          count === 0
+            ? []
+            : [
+                {
+                  eventId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1",
+                  body: "Hello",
+                  status: "waiting",
+                },
+              ],
+        morePending: Math.max(0, count - 1),
+      };
+      for (const listener of [...listeners]) {
+        listener(state);
+      }
+    },
+    bridge: {
+      subscribeState: (listener: (state: ChatView) => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    } satisfies Pick<ChatBridge, "subscribeState">,
+  };
+}
+
 /**
  * A controller on a fake bridge and a shell that runs every dispatched
  * action through the reducer, with the views and messages it reported.
  */
 function harness(initial: ShellState = createShellState(READY.projects)) {
   const fake = fakeBridge();
+  const chat = fakeChat();
   const app = {
     state: initial,
     actions: [] as ShellAction[],
@@ -160,8 +208,9 @@ function harness(initial: ShellState = createShellState(READY.projects)) {
     (view) => app.views.push(view),
     (message) => app.messages.push(message),
     (question) => app.questions.push(question),
+    chat.bridge,
   );
-  return { fake, app, controller };
+  return { fake, chat, app, controller };
 }
 
 /** Waits until every pending promise callback has run. */
@@ -587,6 +636,125 @@ test("a newer report or switch replaces the question, and a stale waiting answer
   ]);
   controller.discardWaiting();
   expect(fake.selects).toHaveLength(1);
+});
+
+test("a sign-out closes the question, which has no message left to keep, and leaves the shown screen", async () => {
+  const { fake, app, controller } = harness();
+  controller.start();
+  fake.listener?.({ ...READY, openProjectId: PROJECT_A });
+  app.state = shellReducer(app.state, {
+    type: "show-screen",
+    screen: "people",
+  });
+  controller.openProjectChanged(null);
+  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  await settle();
+  expect(app.questions).toEqual([{ kind: "close", count: 1 }]);
+
+  fake.listener?.({
+    revision: 4,
+    status: "signed_out",
+    workspaces: [],
+    selectedWorkspaceId: null,
+    projects: [],
+    openProjectId: null,
+  });
+  expect(app.questions).toEqual([{ kind: "close", count: 1 }, undefined]);
+  controller.keepWaiting();
+  await settle();
+  expect(app.state.view).toEqual({ screen: "people" });
+  expect(fake.reports).toHaveLength(1);
+});
+
+test("the question about a workspace closes when that workspace leaves the list", async () => {
+  const { fake, app, controller } = harness();
+  controller.start();
+  const other = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a4";
+  const workspaces = [...READY.workspaces, { id: other, name: "Other" }];
+  fake.listener?.({ ...READY, workspaces, openProjectId: PROJECT_A });
+  controller.select(other);
+  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  await settle();
+
+  // A state that still lists it, such as one after a rename, changes nothing.
+  fake.listener?.({
+    ...READY,
+    revision: 4,
+    workspaces,
+    openProjectId: PROJECT_A,
+  });
+  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }]);
+  fake.listener?.({ ...READY, revision: 5, openProjectId: PROJECT_A });
+  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(fake.selects).toHaveLength(1);
+});
+
+test("the question names the messages that still wait, and once none does it closes and the switch goes on without the discard option", async () => {
+  const { fake, chat, app, controller } = harness();
+  controller.start();
+  fake.listener?.({ ...READY, openProjectId: PROJECT_A });
+  app.actions.length = 0;
+
+  for (const [index, projectId] of [null, PROJECT_B].entries()) {
+    const kind = projectId === null ? "close" : "project";
+    app.questions.length = 0;
+    controller.openProjectChanged(projectId);
+    fake.reports[2 * index]?.answer.resolve({ outcome: "waiting", count: 3 });
+    await settle();
+    chat.publish(3);
+    expect(app.questions).toEqual([{ kind, count: 3 }]);
+    chat.publish(1);
+    expect(app.questions).toEqual([
+      { kind, count: 3 },
+      { kind, count: 1 },
+    ]);
+    chat.publish(0);
+    expect(app.questions.slice(2)).toEqual([undefined]);
+    expect(fake.reports).toHaveLength(2 * index + 2);
+    expect(fake.reports[2 * index + 1]).toMatchObject({
+      argument: projectId,
+      options: undefined,
+    });
+    fake.reports[2 * index + 1]?.answer.resolve({ outcome: "ok" });
+    await settle();
+  }
+
+  app.questions.length = 0;
+  controller.select(WORKSPACE_ID);
+  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  await settle();
+  chat.publish(0);
+  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(fake.selects.map((call) => [call.argument, call.options])).toEqual([
+    [WORKSPACE_ID, undefined],
+    [WORKSPACE_ID, undefined],
+  ]);
+  expect(app.actions).toEqual([]);
+});
+
+test("the chat is followed only while a question is open", async () => {
+  const { fake, chat, app, controller } = harness();
+  const stop = controller.start();
+  expect(chat.listeners.size).toBe(0);
+
+  controller.openProjectChanged(PROJECT_B);
+  controller.select(WORKSPACE_ID);
+  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  await settle();
+  // The second question replaced the first one.
+  expect(chat.listeners.size).toBe(1);
+  chat.publish(1);
+  expect(app.questions.at(-1)).toEqual({ kind: "workspace", count: 1 });
+  controller.keepWaiting();
+  expect(chat.listeners.size).toBe(0);
+
+  controller.select(WORKSPACE_ID);
+  fake.selects[1]?.answer.resolve({ outcome: "waiting", count: 1 });
+  await settle();
+  expect(chat.listeners.size).toBe(1);
+  stop();
+  expect(chat.listeners.size).toBe(0);
 });
 
 test("the end of the subscription closes the question and drops a waiting answer", async () => {

@@ -796,22 +796,33 @@ async function rawConnection(app: FastifyInstance): Promise<Socket> {
   return socket;
 }
 
-/** The text of a WebSocket handshake. */
-function handshakeText(): string {
+/** The text of a WebSocket handshake, valid unless `fields` replaces a header. */
+function handshakeText(
+  fields: Readonly<Record<string, string | null>> = {},
+): string {
+  const headers = {
+    Host: "127.0.0.1",
+    Connection: "Upgrade",
+    Upgrade: "websocket",
+    "Sec-WebSocket-Version": "13",
+    "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+    ...fields,
+  };
   return [
     "GET /ws HTTP/1.1",
-    "Host: 127.0.0.1",
-    "Connection: Upgrade",
-    "Upgrade: websocket",
-    "Sec-WebSocket-Version: 13",
-    `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+    ...Object.entries(headers).flatMap(([name, value]) =>
+      value === null ? [] : [`${name}: ${value}`],
+    ),
     "",
     "",
   ].join(String.fromCharCode(13, 10));
 }
 
 /** Sends a WebSocket handshake to the listening app and returns the raw HTTP answer. */
-async function rawHandshake(app: FastifyInstance): Promise<string> {
+async function rawHandshake(
+  app: FastifyInstance,
+  handshake: string = handshakeText(),
+): Promise<string> {
   const socket = await rawConnection(app);
   let raw = "";
   socket.setEncoding("utf8");
@@ -819,10 +830,111 @@ async function rawHandshake(app: FastifyInstance): Promise<string> {
     raw += chunk;
   });
   const closed = once(socket, "close");
-  socket.write(handshakeText());
+  socket.write(handshake);
   await closed;
   return raw;
 }
+
+test("a handshake that breaks the WebSocket rules gets 400 with the error body, and its request is logged to its end", async (t) => {
+  const logLines: string[] = [];
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, {
+    githubId: 3045,
+    connections,
+    logLines,
+    env: { API_LOG_LEVEL: "info" },
+  });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const refused: Readonly<Record<string, string | null>>[] = [
+    { "Sec-WebSocket-Key": null },
+    { "Sec-WebSocket-Key": "short" },
+    { "Sec-WebSocket-Version": null },
+    { "Sec-WebSocket-Version": "7" },
+    { "Sec-WebSocket-Protocol": "a,,b" },
+  ];
+  const crlf = String.fromCharCode(13, 10);
+  for (const fields of refused) {
+    logLines.length = 0;
+    const label = JSON.stringify(fields);
+    const raw = await rawHandshake(app, handshakeText(fields));
+    const [head = "", body = ""] = raw.split(crlf + crlf);
+    assert.match(head, /^HTTP\/1\.1 400 /u, label);
+    assert.match(head, /^content-type: application\/json/imu, label);
+    assert.deepEqual(
+      JSON.parse(body),
+      {
+        statusCode: 400,
+        error: "Bad Request",
+        message: "Bad Request",
+        code: "bad_request",
+      },
+      label,
+    );
+    // RFC 6455 (section 4.4): the answer to an unknown version names the
+    // known ones.
+    assert.equal(
+      /^sec-websocket-version: 13, 8$/imu.test(head),
+      "Sec-WebSocket-Version" in fields,
+      label,
+    );
+    const logged = logLines.map((line) => JSON.parse(line) as Json);
+    assert.deepEqual(
+      logged.map((entry) => entry.msg),
+      ["incoming request", "request completed"],
+      label,
+    );
+    assert.deepEqual(logged[1]?.res, { statusCode: 400 }, label);
+  }
+  assert.equal(connections.pendingCount, 0, "no request became a connection");
+
+  // The Origin check still comes first.
+  const foreign = await rawHandshake(
+    app,
+    handshakeText({
+      Origin: "https://evil.example",
+      "Sec-WebSocket-Key": null,
+    }),
+  );
+  assert.match(foreign, /^HTTP\/1\.1 403 /u);
+});
+
+test("a request of /ws that offers another protocol than WebSocket is answered as one without a handshake", async (t) => {
+  const { app } = await gatewayApp(t, { githubId: 3046 });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const plain = await app.inject({ method: "GET", url: "/ws" });
+  assert.equal(plain.statusCode, 404);
+  const crlf = String.fromCharCode(13, 10);
+  const [head = "", body = ""] = (
+    await rawHandshake(
+      app,
+      handshakeText({ Connection: "Upgrade, close", Upgrade: "h2c" }),
+    )
+  ).split(crlf + crlf);
+  assert.match(head, /^HTTP\/1\.1 404 /u);
+  assert.equal(body, plain.body);
+});
+
+test("a WebSocket handshake is accepted on a connection whose earlier request is answered", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3047, connections });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const socket = await rawConnection(app);
+  t.after(() => socket.destroy());
+  let raw = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
+    raw += chunk;
+  });
+  const crlf = String.fromCharCode(13, 10);
+  socket.write(["GET /health HTTP/1.1", "Host: 127.0.0.1", "", ""].join(crlf));
+  await until(() => raw.endsWith("}"), "the answer of /health");
+  assert.match(raw, /^HTTP\/1\.1 200 /u);
+  raw = "";
+  socket.write(handshakeText());
+  await until(() => raw.includes(crlf + crlf), "the upgrade");
+  assert.match(raw, /^HTTP\/1\.1 101 /u);
+  assert.equal(connections.pendingCount, 1);
+});
 
 test("the 201st unauthenticated connection gets 429 with Retry-After before the upgrade", async (t) => {
   const connections = new ConnectionRegistry();

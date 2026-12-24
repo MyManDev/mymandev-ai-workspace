@@ -144,7 +144,9 @@ export function AboutScreen({
 }) {
   return (
     <section aria-labelledby="about-title">
-      <h2 id="about-title">About</h2>
+      <h2 id="about-title" tabIndex={-1}>
+        About
+      </h2>
       <p>{PRODUCT_NAME}</p>
       <p>
         {electronVersion === undefined

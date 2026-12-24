@@ -283,6 +283,54 @@ test("editing the text ends its problem, its preview, and the question", async (
   });
 });
 
+test("editing the text ends the sentence of a preview, which was about the text as it was, and keeps the sentence of an accept", async () => {
+  // A shown invitation, then a text that is not a code.
+  const shown = controllerWith();
+  shown.join.editCode(CODE);
+  await shown.join.preview();
+  expect(shown.last().message).toBe(JOIN_RESULT_MESSAGES.previewShown);
+  shown.join.editCode(`${CODE}x`);
+  expect(shown.last().message).toBeUndefined();
+  await shown.join.preview();
+  expect(shown.last()).toMatchObject({
+    problem: JOIN_MESSAGES.notACode,
+    message: undefined,
+  });
+
+  // An invitation that expired while it was shown.
+  const expired = controllerWith();
+  expired.join.editCode(CODE);
+  await expired.join.preview();
+  expired.setNow(EXPIRES_AT);
+  expired.join.clockChanged();
+  expect(expired.last().message).toBe(JOIN_RESULT_MESSAGES.previewExpired);
+  expired.join.editCode(OTHER_CODE);
+  expect(expired.last().message).toBeUndefined();
+
+  // A code that did not work.
+  const invalid = controllerWith(() =>
+    Promise.resolve(refused("invitation_invalid")),
+  );
+  invalid.join.editCode(CODE);
+  await invalid.join.preview();
+  expect(invalid.last().message).toBe(
+    describePreviewFailure(refused("invitation_invalid")),
+  );
+  invalid.join.editCode(OTHER_CODE);
+  expect(invalid.last().message).toBeUndefined();
+
+  // The accept took its code from the field, so its sentence is not about
+  // the text that the person types afterwards.
+  const joined = await asking(() => Promise.resolve(ACCEPTED));
+  await joined.join.confirm();
+  joined.join.editCode(OTHER_CODE);
+  expect(joined.last()).toMatchObject({
+    code: OTHER_CODE,
+    message: "You joined the workspace.",
+    joined: { workspaceId: JOINED, workspaceName: "Team" },
+  });
+});
+
 test("a preview shows the invitation's facts and a sentence, and keeps nothing else of the answer", async () => {
   const { join, last } = controllerWith(() =>
     Promise.resolve({

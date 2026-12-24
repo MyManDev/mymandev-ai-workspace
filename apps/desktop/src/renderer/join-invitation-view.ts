@@ -372,9 +372,10 @@ export const IDLE_JOIN_INVITATION: JoinInvitationView = Object.freeze({
 
 export interface JoinInvitation {
   /**
-   * Changes the text of the field, and ends its problem, its preview, and
-   * the question, which were about the text as it was. Nothing while a
-   * request runs, when the field is read-only.
+   * Changes the text of the field, and ends its problem, its preview, the
+   * question, and the sentence of a preview, which were about the text as
+   * it was. The sentence of an accept stays. Nothing while a request runs,
+   * when the field is read-only.
    */
   readonly editCode: (text: string) => void;
   /**
@@ -452,7 +453,7 @@ export function createJoinInvitation(
   let expired = false;
   let asking = false;
   let message: string | undefined;
-  /** Whether the sentence is about an accept, which a switch keeps. */
+  /** Whether the sentence is about an accept, which a switch and an edit keep. */
   let messageOfAccept = false;
   let joined: JoinedWorkspace | undefined;
   /** The selected workspace of the latest state; undefined before one. */
@@ -529,6 +530,9 @@ export function createJoinInvitation(
       checksExpiry = false;
       expired = false;
       asking = false;
+      if (!messageOfAccept) {
+        setMessage(undefined, false);
+      }
       show();
     },
     preview: async () => {

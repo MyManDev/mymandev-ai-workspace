@@ -1264,6 +1264,8 @@ export function createDeviceSession(
         kind: "missing",
         reason: "record_unreadable",
         recordUnread: true,
+        // The device of a person who signed out is not only paused.
+        signedOut: await signOutMarked(),
       };
     }
     if (read.kind !== "record") {
@@ -1470,6 +1472,46 @@ export function createDeviceSession(
   }
 
   /**
+   * Whether another device took the place of the one of `facts`, so that a
+   * late answer that ends that one changes nothing. A new device always has
+   * a new key: while the keys are the same, nothing is read, and the answer
+   * applies at once. Otherwise the record names another device, or a sign-in
+   * registers a new one. That sign-in stores its key before the record, and
+   * keeps the key when it got no answer; until then the record is gone, or,
+   * when it could not be deleted, still names the earlier device, but no key
+   * that the store holds. After a renewal of the same device it names one of
+   * them. A record that cannot be read does not show another device.
+   */
+  async function deviceReplaced(facts: ReadyFacts): Promise<boolean> {
+    if (keysUnchanged(facts)) {
+      return false;
+    }
+    let read: DeviceRecordRead;
+    try {
+      read = await deps.deviceRecords.read();
+    } catch {
+      return false;
+    }
+    if (read.kind === "corrupt") {
+      return false;
+    }
+    const held = deps.keyStore.keys();
+    if (read.kind === "record") {
+      const { deviceId, publicKey } = read.record;
+      if (deviceId !== facts.record.deviceId) {
+        return true;
+      }
+      if (
+        held?.current.publicKey === publicKey ||
+        held?.previous?.publicKey === publicKey
+      ) {
+        return false;
+      }
+    }
+    return signInsRunning > 0 || held !== null;
+  }
+
+  /**
    * Stops the device: publishes `revoked` or `removed` first, so the caller
    * stops local execution, then deletes the key, then the record, then the
    * sign-out marker. The record stays when the key could not be deleted.
@@ -1553,12 +1595,13 @@ export function createDeviceSession(
   /**
    * Tries `candidates` in order, each with a new challenge, and applies a
    * certain answer: a token or `sign_in_required` proves that the API holds
-   * the key that signed (`keyHeld`), `device_revoked` deletes the device,
-   * and `auth_failed` moves on to the next candidate. Resolves with
-   * `all_refused` when every candidate got `auth_failed`. An answer that is
-   * not certain (no answer, a `5xx`, an answer that is not the API's, or a
-   * refused challenge) changes nothing, and neither does `auth_failed` or
-   * `sign_in_required` when the key store changed meanwhile.
+   * the key that signed (`keyHeld`), `device_revoked` deletes the device
+   * unless another one took its place (`deviceReplaced`), and `auth_failed`
+   * moves on to the next candidate. Resolves with `all_refused` when every
+   * candidate got `auth_failed`. An answer that is not certain (no answer, a
+   * `5xx`, an answer that is not the API's, or a refused challenge) changes
+   * nothing, and neither does `auth_failed` or `sign_in_required` when the
+   * key store changed meanwhile.
    */
   async function tryKeys(
     facts: ReadyFacts,
@@ -1613,11 +1656,18 @@ export function createDeviceSession(
           // resent copy of a request that it already answered.
           continue;
         case "device_revoked":
+          if (await deviceReplaced(facts)) {
+            return { kind: "failure", failure: failure("no_device") };
+          }
           await deviceGone("revoked");
           return { kind: "failure", failure: refused("device_revoked") };
         case "sign_in_required": {
           // The signature was verified first, so the API holds this key.
           const notHeld = await keyHeld(facts, key, keepBoth);
+          if (notHeld?.reason === "no_device") {
+            // The device or its key changed since the check above.
+            return { kind: "failure", failure: notHeld };
+          }
           if (notHeld !== null) {
             report("The device needs a sign-in, and its record was not saved.");
           }
@@ -2276,7 +2326,7 @@ export function createDeviceSession(
     // In the key queue, so that the removal starts only after a mint or a
     // sign-out report that runs, and reads what that left behind.
     const noted = await exclusive(
-      async (): Promise<DeviceId | SessionFailure> => {
+      async (): Promise<ReadyFacts | SessionFailure> => {
         if (gone !== null) {
           return failure("no_device");
         }
@@ -2297,10 +2347,10 @@ export function createDeviceSession(
         // Noted first, so that the removal holds across a restart.
         await changeNotes((held) => ({ ...held, removal: { deviceId } }));
         await settle();
-        return deviceId;
+        return facts;
       },
     );
-    if (typeof noted !== "string") {
+    if ("ok" in noted) {
       return noted;
     }
     // Outside the queue: the request mints its token in the queue itself.
@@ -2339,18 +2389,20 @@ export function createDeviceSession(
   ]);
 
   async function attemptRemoval(
-    deviceId: DeviceId,
+    facts: ReadyFacts,
   ): Promise<SessionResult<"removed" | "pending">> {
     const body: RevokeDeviceRequest = { reason: "removed" };
     const result = await sendAuthorized({
       route: AUTH_ROUTES.revokeDevice,
-      params: { deviceId },
+      params: { deviceId: facts.record.deviceId },
       body,
       answer: "empty",
     });
     if (result.ok) {
       // The API confirmed: only now are the key and the record deleted.
-      await deviceGone("removed");
+      if (!(await deviceReplaced(facts))) {
+        await deviceGone("removed");
+      }
       return succeeded("removed");
     }
     if (gone !== null) {
@@ -2635,7 +2687,7 @@ export function createDeviceSession(
       removalNoted(facts.record)
     ) {
       // A removal that the API has not confirmed yet is retried.
-      await attemptRemoval(facts.record.deviceId);
+      await attemptRemoval(facts);
       return current;
     }
     return state;

@@ -19,6 +19,7 @@ import type {
 import {
   type WorkspaceReadFailure,
   workspaceReadHeldBack,
+  workspaceReadOvertaken,
   type WorkspaceReadName,
   type WorkspaceReadResult,
 } from "../api-reads.ts";
@@ -107,6 +108,9 @@ const SIGNED_OUT = accountStatus({
   account: Object.freeze({ kind: "signed_out" }),
   device: "signed_out",
 });
+
+/** The device record of the signed-in device cannot be read now. */
+const RECORD_UNREAD = accountStatus({ device: "unavailable" });
 
 function memberOf(
   workspaceId: string,
@@ -2679,6 +2683,26 @@ test("a list load that the account service held back is no failure: the list say
   expect(h.reads).toEqual([]);
 });
 
+test("a list load or a reload of the workspace whose answer an account action overtook is no failure, and loads as soon as reads go on", async () => {
+  const h = await withLiveWorkspace();
+  const shown = h.state;
+  h.service.reloadList();
+  await h.answer("listWorkspaces", workspaceReadOvertaken());
+  h.receive(subscribed(WS_A));
+  await h.answer("getWorkspace", workspaceReadOvertaken());
+  await h.answer("listProjects", workspaceReadOvertaken());
+  expect(h.state.status).toBe(shown.status);
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.resumeReads();
+  expect(h.readNames()).toEqual([
+    "listWorkspaces",
+    "getWorkspace",
+    "listProjects",
+  ]);
+});
+
 test("a list load that was held back keeps what was loaded, and a failure from before it, until reads go on", async () => {
   const h = await withLiveWorkspace();
   const shown = h.state;
@@ -2920,6 +2944,82 @@ test("another device resets the state and loads again once connected", async () 
   const revision = h.state.revision;
   h.setAccount(accountStatus({ revision: 7 }, OTHER_DEVICE_ID));
   expect(h.state.revision).toBe(revision);
+});
+
+test("while the device record cannot be read, the workspaces, the selection, and the open project stay and nothing is read, and the list loads again once the device is back", async () => {
+  const h = await withLiveWorkspace();
+  h.service.select(WS_B);
+  h.receive(subscribed(WS_B));
+  await h.answerReload(
+    ok(workspaceView(WS_B)),
+    ok(projectList([PROJECT_1], WS_B)),
+  );
+  h.service.openProject(PROJECT_1);
+  h.states.length = 0;
+
+  // The connection client closes the connection for the same status.
+  h.setAccount(RECORD_UNREAD);
+  h.setConnection("offline");
+  expect(h.state).toMatchObject({
+    status: "ready",
+    selectedWorkspaceId: WS_B,
+    openProjectId: PROJECT_1,
+  });
+  expect(h.state.workspaces.map((held) => held.id)).toEqual([WS_A, WS_B]);
+  expect([...h.requested]).toEqual([WS_B]);
+  expect(h.reads).toEqual([]);
+
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+  h.receive(subscribed(WS_B));
+  await h.answerReload(
+    ok(workspaceView(WS_B)),
+    ok(projectList([PROJECT_1], WS_B)),
+  );
+  expect(h.service.gateLive(WS_B)).toBe(true);
+  // No state on the way named another selection, or no device: the screens
+  // drop what the person typed then.
+  for (const state of [...h.states, h.state]) {
+    expect(state).toMatchObject({
+      status: "ready",
+      selectedWorkspaceId: WS_B,
+      openProjectId: PROJECT_1,
+    });
+  }
+});
+
+test("what stayed while the device record could not be read is dropped as soon as the status names a sign-out, no account, another device, or a device that ended", async () => {
+  for (const status of [
+    accountStatus({ ...RECORD_UNREAD, account: { kind: "hidden" } }),
+    accountStatus({ ...RECORD_UNREAD, account: { kind: "signed_out" } }),
+    accountStatus({ device: "unavailable" }, OTHER_DEVICE_ID),
+    accountStatus({}, OTHER_DEVICE_ID),
+    SIGNED_OUT,
+    accountStatus({ device: "sign_in_required" }),
+    accountStatus({ device: "removal_pending" }),
+    accountStatus({ device: "removed" }),
+    accountStatus({ device: "revoked" }),
+  ]) {
+    const h = await withLiveWorkspace();
+    h.setAccount(RECORD_UNREAD);
+    h.setConnection("offline");
+    expect(h.state.selectedWorkspaceId).toBe(WS_A);
+    h.setAccount(status);
+    expect(h.state).toMatchObject({
+      workspaces: [],
+      selectedWorkspaceId: null,
+      projects: [],
+    });
+    expect([...h.requested]).toEqual([]);
+  }
+});
+
+test("a device whose record cannot be read is not signed in for a service that holds no device", () => {
+  const h = new Harness(RECORD_UNREAD);
+  h.setConnection("connected");
+  expect(h.state.status).toBe("signed_out");
+  expect(h.reads).toEqual([]);
 });
 
 test("a renewal of the sign-in, also after an attempt refused for another GitHub account, keeps the workspaces, the selection, the subscription, and the open project (D4)", async () => {

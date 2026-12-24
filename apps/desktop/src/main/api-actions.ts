@@ -745,9 +745,10 @@ export type WorkspaceActionResult<
       readonly sent?: true;
       /**
        * Set only on an `unavailable` that the account service gave without
-       * sending anything, because an action of the person, a sign-in, or the
-       * key's load held the writes back (`workspaceActionHeldBack`). Its
-       * `onWritesResumed` tells when they may go on.
+       * sending anything, because an action of the person, a sign-in, the
+       * key's load, or a pause of the device (`pausedDevice`) held the
+       * writes back (`workspaceActionHeldBack`). Its `onWritesResumed` tells
+       * when they may go on.
        */
       readonly heldBack?: true;
     }

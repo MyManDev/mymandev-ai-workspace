@@ -261,6 +261,16 @@ export function signInRetryNote(
   return `A new sign-in can start after ${format.format(shown)}.`;
 }
 
+/**
+ * Whether a new sign-in cannot start yet at `now` (milliseconds), so that
+ * the panel shows the time of `signInRetryNote`: the header then asks for
+ * none either. False without a known account status.
+ */
+export function signInMustWait(view: AccountView, now: number): boolean {
+  const at = view.kind === "known" ? signInRetryAt(view.status) : undefined;
+  return at !== undefined && now < at;
+}
+
 /** The clock and the timer of `watchSignInRetry`; the tests replace them. */
 export interface SignInRetryClock {
   /** The time in milliseconds, as `Date.now()` reads it. */

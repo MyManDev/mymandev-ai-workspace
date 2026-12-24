@@ -76,6 +76,7 @@ import type {
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
 import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import {
   comparableFolder,
   type MountedFolder,
@@ -474,22 +475,6 @@ function isRepositoryEvent(
     event.type === "workspace.repository.registered" ||
     event.type === "workspace.repository.removed"
   );
-}
-
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
 }
 
 function scheduleWithSetTimeout(
@@ -1192,7 +1177,8 @@ export function createProjectRepositoryService(
     }>,
   ): void {
     if (isHeldBack(answer)) {
-      // Never sent: no failure. The events keep waiting, and reads go on now.
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
       if (gate.reloadFailed(request.generation)) {
         reload();
       }
@@ -1345,7 +1331,7 @@ export function createProjectRepositoryService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

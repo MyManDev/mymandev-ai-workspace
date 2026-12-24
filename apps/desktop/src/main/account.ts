@@ -79,11 +79,13 @@ import {
   workspaceReadFailed,
   workspaceReadFailureOf,
   workspaceReadHeldBack,
+  workspaceReadOvertaken,
   workspaceReadRequest,
 } from "./api-reads.ts";
 import { isDeviceKeyError } from "./device-key/errors.ts";
 import type { DeviceKeyStore } from "./device-key/store.ts";
 import type { DeviceRecordStore } from "./device-record.ts";
+import { heldDevice, pausedDevice } from "./held-device.ts";
 import type { ScheduleTimer } from "./runtime.ts";
 import type {
   SignedInAccount,
@@ -391,9 +393,12 @@ export interface AccountService {
    * the account or the device changed
    * meanwhile; a failure carries no data and is answered as it is, also when
    * its own refusal changed the device. The `unavailable` of a read held
-   * back by such an action, a sign-in, or the key's load, which sends
-   * nothing, carries `heldBack: true` (#318), and `onReadsResumed` tells
-   * when reads go on. Never rejects.
+   * back by such an action, a sign-in, the key's load, or a device whose
+   * record cannot be read now (`pausedDevice`), which sends nothing,
+   * carries `heldBack: true` (#318), and `onReadsResumed` tells when reads
+   * go on. It tells the same for data that was dropped while the same
+   * device stays signed in, whose `unavailable` carries `overtaken: true`.
+   * Never rejects.
    */
   readonly readWorkspaceData: <N extends WorkspaceReadName>(
     name: N,
@@ -402,11 +407,12 @@ export interface AccountService {
   ) => Promise<WorkspaceReadResult<WorkspaceReadAnswer[N]>>;
   /**
    * Calls `listener`, without arguments, once reads go on after a read was
-   * held back (`heldBack` of `readWorkspaceData` and `readDeviceList`):
-   * after the action, the sign-in, or the key's load that held it back
-   * ended, in a later microtask, when no other one holds the reads by then
-   * (#318). The grant store reads again then. A listener that throws is
-   * reported and changes nothing. The result removes the listener.
+   * held back (`heldBack` of `readWorkspaceData` and `readDeviceList`) or
+   * its answer was dropped (`overtaken`): after the action, the sign-in, the
+   * key's load, or the pause of the device that did it ended, in a later
+   * microtask, when nothing else holds the reads by then (#318). The grant
+   * store reads again then. A listener that throws is reported and changes
+   * nothing. The result removes the listener.
    */
   readonly onReadsResumed: (listener: () => void) => () => void;
   /**
@@ -439,8 +445,9 @@ export interface AccountService {
    * while a device action of the device list holds the lock), but not
    * during the browser part of a renewal (#233), as a read; and it waits
    * for the startup refresh and a background refresh, as a read does. That
-   * `unavailable`, and the one while the key loads, carries
-   * `heldBack: true`, because the write was never sent, and
+   * `unavailable`, and the one while the key loads or the device is paused
+   * (`pausedDevice`), carries `heldBack: true`, because the write was never
+   * sent, and
    * `onWritesResumed` tells when writes go on.
    * It is sent once: an uncertain answer is never sent again and answers
    * `unknown`, as does a successful answer when the account or the device
@@ -814,7 +821,10 @@ export function createAccountService(
   const deviceActionListeners = new Set<() => void>();
   const readsResumedListeners = new Set<() => void>();
   const writesResumedListeners = new Set<() => void>();
-  /** A read was held back since the listeners of `onReadsResumed` were told. */
+  /**
+   * A read was held back, or its answer overtaken, since the listeners of
+   * `onReadsResumed` were told.
+   */
   let readsHeldBack = false;
   /** A write was held back since the listeners of `onWritesResumed` were told. */
   let writesHeldBack = false;
@@ -1011,11 +1021,21 @@ export function createAccountService(
       return read.kind === "record" ? signedIn(read.record) : SIGNED_OUT;
     } catch {
       report("The device record could not be read.");
-      // The session holds the device as signed in only after it read the same
-      // record. Nothing would read the account again then, so the signed-in
-      // device would stay offline until the next start.
       const state = session?.state();
-      return state?.kind === "signed_in" ? signedIn(state.account) : SIGNED_OUT;
+      switch (state?.kind) {
+        case "signed_in":
+          // The session holds the device as signed in only after it read the
+          // same record. Nothing would read the account again then, so the
+          // signed-in device would stay offline until the next start.
+          return signedIn(state.account);
+        case "unavailable":
+          // The session could not read it either, so nothing says that the
+          // account changed: it stays until a read succeeds, or until the
+          // session names a state that ends it.
+          return account;
+        default:
+          return SIGNED_OUT;
+      }
     }
   }
 
@@ -1984,13 +2004,20 @@ export function createAccountService(
    * Starts a device action of the device list (`revokeOtherDevice`,
    * `liftRegistrationLock`): `unavailable` while an action of the person or
    * a sign-in runs or the key loads, and otherwise the `operation` lock, a
-   * wait for a background refresh, and `not_signed_in` unless a signed-in
-   * device with a ready key acts. The caller releases the lock in `finally`
-   * when the answer is not `unavailable`.
+   * wait for a background refresh, the session's reason while its device
+   * cannot be read, and `not_signed_in` unless a signed-in device with a
+   * ready key acts. The caller releases the lock in `finally` when the
+   * answer is not `unavailable`.
    */
   async function beginDeviceListAction(
     kind: "revoking" | "lifting",
-  ): Promise<SignedInDevice | "unavailable" | "not_signed_in"> {
+  ): Promise<
+    | SignedInDevice
+    | "unavailable"
+    | "not_signed_in"
+    | "record_unreadable"
+    | "key_store_failed"
+  > {
     if (operation !== null || attempt !== null || deviceKey === "loading") {
       return "unavailable";
     }
@@ -1999,6 +2026,10 @@ export function createAccountService(
     // These actions change no device of this installation and no account,
     // so they do not count as changes for the reads (`accountChanges`); a
     // read or a write meanwhile answers `unavailable` while the lock holds.
+    const state = session?.state();
+    if (state?.kind === "unavailable") {
+      return state.reason;
+    }
     // A device that is `signed_in` is never signed out: the device state and
     // the sign-out flag come from the same state of the session, and that
     // state carries no `signedOut`. The key's state comes from the key
@@ -2040,6 +2071,9 @@ export function createAccountService(
     try {
       if (begun === "not_signed_in") {
         return Object.freeze({ outcome: "refused", reason: "not_signed_in" });
+      }
+      if (typeof begun === "string") {
+        return Object.freeze({ outcome: "failed", reason: begun });
       }
       // "Remove this device" removes this installation's own device; a
       // revocation here would leave its key and record behind.
@@ -2099,6 +2133,9 @@ export function createAccountService(
     try {
       if (begun === "not_signed_in") {
         return Object.freeze({ outcome: "refused", reason: "not_signed_in" });
+      }
+      if (typeof begun === "string") {
+        return Object.freeze({ outcome: "failed", reason: begun });
       }
       let confirmed: boolean;
       try {
@@ -2173,13 +2210,18 @@ export function createAccountService(
 
   /**
    * Whether an action of the person or a sign-in runs that may change or end
-   * the account: a read is then left out. The browser part of a renewal
-   * changes neither, so its reads go on (#233, `attemptKeepsReads`); its
-   * start still pauses them, because the flow may finish an earlier key
-   * replacement or write a record that it kept.
+   * the account, or the device is paused (`pausedDevice`): a read is then
+   * left out. The browser part of a renewal changes neither, so its reads go
+   * on (#233, `attemptKeepsReads`); its start still pauses them, because the
+   * flow may finish an earlier key replacement or write a record that it
+   * kept.
    */
   function readsPaused(): boolean {
-    return operation !== null || (attempt !== null && !attemptKeepsReads);
+    return (
+      operation !== null ||
+      (attempt !== null && !attemptKeepsReads) ||
+      pausedDevice(current) !== null
+    );
   }
 
   /**
@@ -2229,6 +2271,16 @@ export function createAccountService(
     // the request's own refusal (for example `sign_in_required`) changed
     // the device meanwhile.
     if (!result.ok) {
+      if (
+        (result.reason === "record_unreadable" ||
+          result.reason === "key_store_failed") &&
+        pausedDevice(current) !== null
+      ) {
+        // The session could not read its files for this read, so it was
+        // never sent, and the device is paused since.
+        readsHeldBack = true;
+        return workspaceReadHeldBack();
+      }
       return workspaceReadFailed(workspaceReadFailureOf(result));
     }
     // Data is dropped when the account or the device changed meanwhile,
@@ -2236,7 +2288,15 @@ export function createAccountService(
     // since (`accountChanges`). Actions do not wait for a read on its
     // way; this check makes its answer harmless instead.
     if (accountChanges !== changes) {
-      return workspaceReadFailed("unavailable");
+      if (heldDevice(deviceId, current) !== deviceId) {
+        return workspaceReadFailed("unavailable");
+      }
+      // The server did not fail, and the same device goes on, so the read
+      // can go again. When the action has ended already, nothing else would
+      // tell the listeners.
+      readsHeldBack = true;
+      readsMayResume();
+      return workspaceReadOvertaken();
     }
     if (result.value === null) {
       return workspaceReadFailed("failed");
@@ -2298,8 +2358,13 @@ export function createAccountService(
         : undefined;
     } catch {
       report("The device session could not apply the connection's refusal.");
-      // The same holds when the session could not apply the refusal.
-      if (code === "device_revoked" && device !== "revoked") {
+      // The same holds when the session could not apply the refusal, unless
+      // the installation holds another device now.
+      if (
+        code === "device_revoked" &&
+        device !== "revoked" &&
+        !(account.kind === "signed_in" && account.deviceId !== deviceId)
+      ) {
         stopLocalExecution();
       }
       return undefined;

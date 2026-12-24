@@ -58,6 +58,7 @@ import {
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
+  SIGN_IN_WAIT_DETAIL,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
@@ -176,31 +177,31 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   },
   {
     view: { screen: "about" },
-    title: '<h2 id="about-title">About</h2>',
+    title: '<h2 id="about-title" tabindex="-1">About</h2>',
     placeholder: "Electron 44.9.0",
     current: ["About (page)", "Workspace B (true)"],
   },
   {
     view: { screen: "chat", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="chat-title">Chat</h2>',
+    title: '<h2 id="chat-title" tabindex="-1">Chat</h2>',
     placeholder: "The chat is not available.",
     current: ["Workspace B (true)", "Project B (true)", "Chat (page)"],
   },
   {
     view: { screen: "tasks", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="tasks-title">Tasks</h2>',
+    title: '<h2 id="tasks-title" tabindex="-1">Tasks</h2>',
     placeholder: "No tasks yet.",
     current: ["Workspace B (true)", "Project A (true)", "Tasks (page)"],
   },
   {
     view: { screen: "decisions", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="decisions-title">Decisions</h2>',
+    title: '<h2 id="decisions-title" tabindex="-1">Decisions</h2>',
     placeholder: "No decisions yet.",
     current: ["Workspace B (true)", "Project A (true)", "Decisions (page)"],
   },
   {
     view: { screen: "permissions", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="permissions-title">Permissions</h2>',
+    title: '<h2 id="permissions-title" tabindex="-1">Permissions</h2>',
     placeholder: "Granting permissions is not available here.",
     current: ["Workspace B (true)", "Project B (true)", "Permissions (page)"],
   },
@@ -212,6 +213,10 @@ test.each(SCREEN_CASES)(
     const html = render({ initialView: view, electronVersion: "44.9.0" });
 
     expect(html).toContain(title);
+    // The title is the first `h2` of the main area, where the focus goes
+    // once the last stopped command has left with its button.
+    const main = html.slice(html.indexOf("<main"));
+    expect(main.slice(main.indexOf("<h2"))).toMatch(new RegExp(`^${title}`));
     expect(html).toContain(placeholder);
     expect(currentItems(html)).toEqual(current);
 
@@ -294,7 +299,7 @@ test("without the bridge, the chat is not available and its composer is disabled
   });
 
   expect(html).toContain(
-    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
+    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
   );
   expect(html).not.toContain("<ol");
   expect(html).toContain('<form class="composer" aria-label="New message">');
@@ -1072,6 +1077,30 @@ test("the shell renders the project panel once, in one place, and without a key,
   expect(code).toContain(
     "{open === undefined ? null : (<ProjectPanel panel={open.view.panel}",
   );
+});
+
+test("the header says that a new sign-in cannot start yet instead of asking for one, while the shell says that it must wait", () => {
+  const end = "2026-11-03T10:09:30.000Z";
+  const header = (signInWaits: boolean) =>
+    renderToString(
+      <ConnectionStatusIndicator
+        view={{
+          kind: "known",
+          status: { state: "stopped", reason: "auth_failed", revision: 1 },
+        }}
+        account={knownAccount({
+          ...SIGNED_IN_STATUS,
+          device: "auth_failed",
+          replacementPending: true,
+          lostKeyWaitEnd: end,
+        })}
+        signInWaits={signInWaits}
+      />,
+    );
+  expect(header(true)).toContain(SIGN_IN_WAIT_DETAIL);
+  expect(header(true)).not.toContain("Sign in with GitHub");
+  expect(header(false)).toContain("Sign in with GitHub again.");
+  expect(header(false)).not.toContain(SIGN_IN_WAIT_DETAIL);
 });
 
 test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {

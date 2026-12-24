@@ -431,8 +431,8 @@ export function createInvitationService(
       isHeldBack(result) ||
       (again && (result.ok || result.reason !== "rate_limited"))
     ) {
-      // This load was never sent, and reads go on now; or a trigger came
-      // after it was sent: only a newer answer counts. After
+      // This load was held back or overtaken, and reads go on now; or a
+      // trigger came after it was sent: only a newer answer counts. After
       // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;

@@ -223,7 +223,7 @@ test("each state without anything to list shows its text in the status paragraph
 
   for (const [overrides, text] of cases) {
     expect(render(overrides)).toBe(
-      '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title">Chat</h2>' +
+      '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2>' +
         status(text) +
         DISABLED_COMPOSER +
         "</section>",

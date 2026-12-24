@@ -1,5 +1,6 @@
 import type {
   AccountBridge,
+  ChatBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
@@ -402,6 +403,12 @@ type WaitingSwitch =
  *   had not changed the shell. Discarding them repeats the switch with
  *   `{ discardWaiting: true }`. A newer switch or report replaces the
  *   question.
+ * - The question follows the chat state while it is open, so its count is
+ *   the number of messages that still wait. Once none does, because the
+ *   server stored them or the main process dropped them, the question
+ *   closes and the switch is repeated without the option, so it goes on
+ *   and can drop nothing. A sign-out, and a workspace that left the list,
+ *   leave no switch to ask about: the question closes and nothing follows.
  */
 export function createWorkspaceSidebar(
   workspaces: Pick<
@@ -412,6 +419,8 @@ export function createWorkspaceSidebar(
   onView: (view: WorkspacePanelView) => void,
   onMessage: (message: string | undefined) => void,
   onQuestion: (question: SwitchQuestion | undefined) => void,
+  /** The chat that the question follows; required, so that no caller forgets it. */
+  chat: Pick<ChatBridge, "subscribeState"> | undefined,
 ): WorkspaceSidebarController {
   /** The revision of the last state, or -1 before the first one. */
   let revision = -1;
@@ -424,15 +433,40 @@ export function createWorkspaceSidebar(
   let selectToken = 0;
   /** The switch that the shown question belongs to, or undefined. */
   let waiting: WaitingSwitch | undefined;
+  /** Ends the subscription to the chat that the shown question follows. */
+  let stopFollowing: (() => void) | undefined;
 
   const setMessage = (message: string | undefined) => {
     messageRevision = message === undefined ? undefined : revision;
     onMessage(message);
   };
 
+  /** Asks again whenever the number of waiting messages changes. */
+  const followWaiting = (asked: WaitingSwitch, question: SwitchQuestion) => {
+    let shown = question.count;
+    stopFollowing?.();
+    stopFollowing = chat?.subscribeState((state) => {
+      const count = state.pending.length + state.morePending;
+      if (waiting !== asked || count === shown) {
+        return;
+      }
+      shown = count;
+      if (count > 0) {
+        onQuestion({ ...question, count });
+        return;
+      }
+      closeQuestion();
+      if (asked.kind === "open") {
+        report(asked.projectId);
+      } else {
+        switchTo(asked.workspaceId);
+      }
+    });
+  };
+
   const ask = (next: WaitingSwitch, count: number) => {
     waiting = next;
-    onQuestion({
+    const question: SwitchQuestion = {
       kind:
         next.kind === "select"
           ? "workspace"
@@ -440,15 +474,25 @@ export function createWorkspaceSidebar(
             ? "close"
             : "project",
       count,
-    });
+    };
+    onQuestion(question);
+    followWaiting(next, question);
   };
 
   const closeQuestion = () => {
     if (waiting !== undefined) {
       waiting = undefined;
+      stopFollowing?.();
+      stopFollowing = undefined;
       onQuestion(undefined);
     }
   };
+
+  /** Whether the switch of the shown question can still happen in `state`. */
+  const canStillSwitch = (state: WorkspaceView, asked: WaitingSwitch) =>
+    state.status !== "signed_out" &&
+    (asked.kind === "open" ||
+      state.workspaces.some((entry) => entry.id === asked.workspaceId));
 
   const report = (
     projectId: string | null,
@@ -501,6 +545,9 @@ export function createWorkspaceSidebar(
         (state) => {
           revision = state.revision;
           mainOpenProjectId = state.openProjectId;
+          if (waiting !== undefined && !canStillSwitch(state, waiting)) {
+            closeQuestion();
+          }
           onView({ kind: "known", state });
           dispatch({ type: "replace-projects", projects: state.projects });
           if (messageRevision !== undefined && revision > messageRevision) {

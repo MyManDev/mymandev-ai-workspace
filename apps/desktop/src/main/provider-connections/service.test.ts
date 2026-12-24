@@ -562,6 +562,41 @@ test("a read waits for a sign-in that runs, and another device drops the list an
   expect(harness.service.state().connections).toHaveLength(1);
 });
 
+test("while the device record cannot be read, the list stays, a check on its way answers, and no other one starts, and a sign-out then drops the list", async () => {
+  const check = new FakeCheck();
+  check.answer = null;
+  const { harness } = await readyCheckable({ check: check.check });
+  const pending = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  const before = harness.service.state();
+
+  harness.setAccount(accountStatus({ device: "unavailable" }));
+  expect(harness.service.state()).toBe(before);
+  expect(check.signals[0]?.aborted).toBe(false);
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await pending).toEqual({ outcome: "ok", verdict: "accepted" });
+  // The device cannot open the key now, and it is not signed out either.
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  expect(check.signals).toHaveLength(1);
+
+  harness.setAccount(accountStatus());
+  expect(harness.service.state()).toMatchObject({
+    status: "ready",
+    connections: [{ id: CONNECTION_1, status: "accepted" }],
+  });
+  expect(harness.reads).toEqual([]);
+  harness.setAccount(accountStatus({ device: "unavailable" }));
+  harness.setAccount(SIGNED_OUT);
+  expect(harness.service.state()).toMatchObject({
+    status: "signed_out",
+    connections: [],
+  });
+});
+
 test("offline, every connection is unknown, and the next connection reads the list again", async () => {
   const harness = new Harness();
   await harness.ready();
@@ -660,6 +695,16 @@ test("a read that the account service held back waits for the reads to go on, wi
   // Without a held-back read, a resume reads nothing.
   harness.resumeReads();
   expect(harness.reads).toHaveLength(0);
+});
+
+test("a read whose answer an account action overtook waits for the reads to go on, without a problem", async () => {
+  const harness = new Harness();
+  await harness.answer({ ok: false, reason: "unavailable", overtaken: true });
+  expect(harness.service.state().status).toBe("loading");
+  expect(harness.openTimers()).toEqual([]);
+  harness.resumeReads();
+  await harness.ready();
+  expect(harness.service.state().status).toBe("ready");
 });
 
 test("a read that was held back goes again at once when reads went on before its answer arrived", async () => {
