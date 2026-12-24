@@ -706,7 +706,7 @@ export function ProviderConnectionQuestionContent({
           <button type="button" className="panel-action" onClick={onCancel}>
             {PROVIDER_CONNECTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button type="submit" className="panel-action button-danger">
             {texts.confirm}
           </button>
         </div>

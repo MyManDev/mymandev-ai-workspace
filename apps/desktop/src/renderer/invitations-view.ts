@@ -146,6 +146,11 @@ export interface InvitationQuestion {
   readonly text: string;
   /** The confirming button. */
   readonly confirm: string;
+  /**
+   * Whether the action ends or removes something, so that the confirming
+   * button has the danger color.
+   */
+  readonly danger?: true;
   /** The person's name, shown as text below the title. */
   readonly name: string;
 }
@@ -171,6 +176,7 @@ export function describeInvitationQuestion(
         title: "Revoke this invitation?",
         text: "Its code stops working at once. The person stays listed as not claimed, and you can invite them again.",
         confirm: "Revoke",
+        danger: true,
         name: request.name ?? INVITATION_MESSAGES.unlisted,
       };
   }

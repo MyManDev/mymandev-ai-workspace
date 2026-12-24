@@ -570,7 +570,12 @@ export function JoinRequestQuestionContent({
           <button type="button" className="panel-action" onClick={onCancel}>
             {PEOPLE_ACTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button
+            type="submit"
+            className={
+              question.danger ? "panel-action button-danger" : "panel-action"
+            }
+          >
             {question.confirm}
           </button>
         </div>

@@ -119,6 +119,11 @@ export interface PeopleActionQuestion {
   /** The confirming button. */
   readonly confirm: string;
   /**
+   * Whether the action ends or removes something, so that the confirming
+   * button has the danger color.
+   */
+  readonly danger?: true;
+  /**
    * The person's or the workspace's name, shown as text below the title, or
    * null.
    */
@@ -153,6 +158,7 @@ export function describePeopleActionQuestion(
             title: "Remove this person?",
             text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
             confirm: "Remove",
+            danger: true,
             name: request.name,
             login: request.login,
           }
@@ -160,6 +166,7 @@ export function describePeopleActionQuestion(
             title: "Remove this unclaimed person?",
             text: "Their invitation, if there is one, stops working, and nobody can claim this person any more. They are listed as a former member.",
             confirm: "Remove",
+            danger: true,
             name: request.name,
             login: request.login,
           };
@@ -168,6 +175,7 @@ export function describePeopleActionQuestion(
         title: "Make this admin a member?",
         text: "They can no longer manage the workspace's people, and the invitations that they created and that are still open are revoked.",
         confirm: "Make member",
+        danger: true,
         name: request.name,
         login: request.login,
       };
@@ -192,6 +200,7 @@ export function describePeopleActionQuestion(
         title: "Leave this workspace?",
         text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
         confirm: "Leave",
+        danger: true,
         name: request.workspaceName,
         login: null,
       };

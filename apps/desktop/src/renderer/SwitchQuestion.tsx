@@ -73,11 +73,7 @@ export function SwitchQuestionContent({
         <button type="button" className="switch-question-keep" onClick={onKeep}>
           {texts.keep}
         </button>
-        <button
-          type="button"
-          className="switch-question-discard"
-          onClick={onDiscard}
-        >
+        <button type="button" className="button-danger" onClick={onDiscard}>
           {texts.discard}
         </button>
       </div>
