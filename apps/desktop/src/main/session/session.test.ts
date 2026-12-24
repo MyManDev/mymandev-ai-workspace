@@ -27,7 +27,7 @@ import {
   SignInRequestSchema,
   type UserId,
 } from "@mymandev/protocol";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as z from "zod";
 import { BACKOFF_MAX_MS, backoffDelayMs } from "../connection/client.ts";
 import {
@@ -903,6 +903,27 @@ function waitForRequest(
     h.api.arrivals.add(check);
     check();
   });
+}
+
+/**
+ * Holds the requests to `route`, from the `first`-th one of all on, until
+ * the returned function lets the API answer them. Later ones get through.
+ */
+function holdRequests(h: Harness, route: string, first = 1): () => void {
+  let answer: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  h.api.intercept = (request) =>
+    request.path === route && count(h, request.method, route) >= first
+      ? gate.then(() => answerApi(h.api, request))
+      : undefined;
+  return answer;
+}
+
+/** Waits until `check` no longer throws, bounded by real time. */
+function eventually(check: () => void | Promise<void>): Promise<void> {
+  return vi.waitFor(check, { timeout: 10_000, interval: 5 });
 }
 
 /** Posts the sign-in code to the flow's loopback listener, as the API's page does. */
@@ -3279,7 +3300,7 @@ describe("sign-out", () => {
 
     expect(await failing.session.signOut()).toEqual({
       ok: true,
-      value: "pending",
+      value: "not_saved",
     });
     expect(failing.session.state().kind).toBe("signed_out");
     expect(failing.errors).toContain(
@@ -3288,6 +3309,715 @@ describe("sign-out", () => {
     expect(await failing.session.listDevices()).toEqual({
       ok: false,
       reason: "signed_out",
+    });
+  });
+
+  /** The markers of `h`, whose writes wait until `write` is called. */
+  function heldMarkerWrite(h: Harness): {
+    readonly store: SignOutMarkerStore;
+    readonly writing: () => boolean;
+    readonly write: () => void;
+  } {
+    let writing = false;
+    let write: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      write = resolve;
+    });
+    return {
+      store: {
+        ...h.markers,
+        write: async (marker) => {
+          writing = true;
+          await gate;
+          await h.markers.write(marker);
+        },
+      },
+      writing: () => writing,
+      write: () => write(),
+    };
+  }
+
+  /** A signed-in device whose first `failures` writes of the marker fail. */
+  async function failingMarkerWrites(failures: number): Promise<Harness> {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    let writes = 0;
+    const failing = harness(api, {
+      signOutMarkers: {
+        read: () => h.markers.read(),
+        write: (marker) => {
+          writes += 1;
+          return writes <= failures
+            ? Promise.reject(new Error("disk full"))
+            : h.markers.write(marker);
+        },
+        delete: () => h.markers.delete(),
+      },
+    });
+    await failing.keyStore.load();
+    await failing.session.refresh();
+    return failing;
+  }
+
+  test("a sign-out that the API confirmed but that is not on the disk is not called saved", async () => {
+    const h = await failingMarkerWrites(Number.POSITIVE_INFINITY);
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+
+    // Shares the report of the sign-out, which still runs.
+    expect(await h.session.reportSignOut()).toEqual({
+      ok: true,
+      value: "reported",
+    });
+    expect(count(h, "POST", "/auth/sign-out")).toBe(1);
+    expect(h.api.signedOut).toBe(true);
+    expect(h.session.state().kind).toBe("signed_out");
+    expect(await h.markers.read()).toEqual({ kind: "none" });
+  });
+
+  test.each([
+    ["online", "reported"],
+    ["offline", "pending"],
+  ] as const)(
+    "a marker whose first write fails is written again at once, %s",
+    async (network, value) => {
+      const h = await failingMarkerWrites(1);
+      if (network === "offline") {
+        h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      }
+
+      expect(await h.session.signOut()).toEqual({ ok: true, value });
+
+      expect(await h.markers.read()).toMatchObject({
+        kind: "marker",
+        marker: { reported: value === "reported" },
+      });
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    },
+  );
+
+  test("a marker whose first write fails is on the disk while the network does not answer", async () => {
+    const h = await failingMarkerWrites(1);
+    h.api.intercept = hang;
+
+    const result = h.session.signOut();
+    await waitForRequest(h, "POST", "/auth/challenge");
+
+    // As after a quit at this moment.
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { reported: false },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+    expect(h.errors).toEqual([]);
+
+    h.timers.at(-1)?.callback();
+    expect(await result).toEqual({ ok: true, value: "pending" });
+  });
+
+  test("a sign-out that cannot be saved says so before the network answers, and is tried once more after the report", async () => {
+    const h = await failingMarkerWrites(2);
+    h.api.intercept = hang;
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+
+    expect(h.session.state()).toMatchObject({
+      kind: "signed_out",
+      reportPending: true,
+    });
+    expect(await h.markers.read()).toEqual({ kind: "none" });
+
+    // The report has no answer until its time limit ends it.
+    await waitForRequest(h, "POST", "/auth/challenge");
+    const report = h.session.reportSignOut();
+    h.timers.at(-1)?.callback();
+    expect(await report).toEqual({ ok: false, reason: "no_answer" });
+    expect(count(h, "POST", "/auth/challenge")).toBe(1);
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { reported: false },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  test("a second sign-out that cannot be saved holds in memory over the marker of the first", async () => {
+    const h = await failingMarkerWrites(Number.POSITIVE_INFINITY);
+    const previous = h.keyStore.keys()?.current.publicKey ?? "";
+    await h.markers.write({ publicKeys: [previous], reported: true });
+    // The answer of the sign-in after it was lost, and the API committed it.
+    const keys = await h.keyStore.replace();
+    h.api.publicKey = keys.current.publicKey;
+    await h.session.refresh();
+    h.api.intercept = () => Promise.reject(new TypeError("offline"));
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+    expect((await h.session.reportSignOut()).ok).toBe(false);
+
+    h.api.intercept = null;
+    expect(await h.session.authenticate()).toEqual({
+      ok: false,
+      reason: "signed_out",
+    });
+    expect(h.session.state().kind).toBe("signed_out");
+  });
+
+  test("a read that finds the marker of an earlier sign-out ended does not delete the marker of a later one", async () => {
+    const api = fakeApi();
+    const first = harness(api);
+    const key = await existingDevice(first);
+    // A marker that a sign-in ended: it names no key of this device.
+    await first.markers.write({
+      publicKeys: [FOREIGN_PUBLIC_KEY],
+      reported: true,
+    });
+    let deliver: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      deliver = resolve;
+    });
+    let reads = 0;
+    const h = harness(api, {
+      signOutMarkers: {
+        ...first.markers,
+        read: async () => {
+          reads += 1;
+          const held = reads === 1;
+          const read = await first.markers.read();
+          if (held) {
+            await gate;
+          }
+          return read;
+        },
+      },
+    });
+    await h.keyStore.load();
+    const refreshed = h.session.refresh();
+    await eventually(() => expect(reads).toBe(1));
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "reported" });
+    deliver();
+    await refreshed;
+
+    expect(await h.markers.read()).toEqual({
+      kind: "marker",
+      marker: { publicKeys: [key], reported: true },
+    });
+    expect(h.session.state().kind).toBe("signed_out");
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  test("while the marker is being written the state does not say signed out yet, and nothing uses the key", async () => {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    const marker = heldMarkerWrite(h);
+    const slow = harness(api, { signOutMarkers: marker.store });
+    await slow.keyStore.load();
+    await slow.session.refresh();
+    api.intercept = () => Promise.reject(new TypeError("offline"));
+
+    // One signature whose read of the files began before the sign-out.
+    let readFiles: () => void = () => undefined;
+    const files = new Promise<void>((resolve) => {
+      readFiles = resolve;
+    });
+    const readRecord = slow.readRecord;
+    slow.readRecord = async () => {
+      slow.readRecord = readRecord;
+      await files;
+      return readRecord();
+    };
+    const earlier = slow.session.signWebSocketChallenge(challengeFrame());
+    await eventually(() => expect(slow.readRecord).toBe(readRecord));
+
+    const signedOut = slow.session.signOut();
+    await eventually(() => expect(marker.writing()).toBe(true));
+    readFiles();
+    const read = slow.session.listDevices();
+    const signature = slow.session.signWebSocketChallenge(challengeFrame());
+    await idle();
+
+    // The sign-out is not on the disk yet.
+    expect(slow.session.state().kind).toBe("signed_in");
+    marker.write();
+    const refused = { ok: false, reason: "signed_out" };
+    expect(await earlier).toEqual(refused);
+    expect(await signature).toEqual(refused);
+    expect(await read).toEqual(refused);
+    expect(await signedOut).toEqual({ ok: true, value: "pending" });
+    expect(slow.session.state().kind).toBe("signed_out");
+    // Only the report asked the API.
+    expect(count(slow, "POST", "/auth/challenge")).toBe(1);
+  });
+
+  test("a removal that is not confirmed stays noted on the disk until the sign-out is written", async () => {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    api.intercept = () => Promise.reject(new TypeError("offline"));
+    expect(await h.session.removeDevice()).toEqual({
+      ok: true,
+      value: "pending",
+    });
+    const marker = heldMarkerWrite(h);
+    const slow = harness(api, { signOutMarkers: marker.store });
+    await slow.keyStore.load();
+    await slow.session.refresh();
+
+    const signedOut = slow.session.signOut();
+    await eventually(() => expect(marker.writing()).toBe(true));
+    await idle();
+
+    // A quit now finds the removal, not a device that is just signed in.
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+    marker.write();
+    expect(await signedOut).toEqual({ ok: true, value: "pending" });
+    expect(await notesFile()).toBeNull();
+  });
+
+  test("a sign-out while a finished sign-in reads the corrupt marker that it ends keeps its own marker", async () => {
+    const api = fakeApi();
+    const first = harness(api);
+    const key = await existingDevice(first);
+    await writeText(SIGN_OUT_MARKER_FILE, "{not json");
+    let deliver: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      deliver = resolve;
+    });
+    let reads = 0;
+    const h = harness(api, {
+      signOutMarkers: {
+        ...first.markers,
+        read: async () => {
+          reads += 1;
+          const held = reads === 1;
+          const read = await first.markers.read();
+          if (held) {
+            await gate;
+          }
+          return read;
+        },
+      },
+    });
+    await h.keyStore.load();
+    const finished = h.session.signInFinished({ kind: "signed_in" });
+    await eventually(() => expect(reads).toBe(1));
+
+    expect((await h.session.signOut()).ok).toBe(true);
+    deliver();
+
+    expect((await finished).kind).toBe("signed_out");
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { publicKeys: [key] },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  describe("while a token request has no answer", () => {
+    /** Presses "Sign out" and waits until the state says it. */
+    async function signOutHeld(
+      h: Harness,
+    ): Promise<{ readonly result: ReturnType<DeviceSession["signOut"]> }> {
+      const result = h.session.signOut();
+      await eventually(() =>
+        expect(h.session.state()).toMatchObject({
+          kind: "signed_out",
+          reportPending: true,
+        }),
+      );
+      h.states.length = 0;
+      return { result };
+    }
+
+    /** Every state since `signOutHeld` said that the person signed out. */
+    function expectStillSignedOut(h: Harness): void {
+      expect(h.states.map((state) => state.kind)).toEqual(
+        h.states.map(() => "signed_out"),
+      );
+      expect(h.session.state()).toMatchObject({
+        kind: "signed_out",
+        reportPending: false,
+      });
+    }
+
+    test.each(["/auth/challenge", "/auth/access-token"])(
+      "the sign-out is on the disk and in the state at once, and the API learns it after the answer (%s)",
+      async (route) => {
+        const h = harness();
+        const key = await existingDevice(h);
+        const answer = holdRequests(h, route);
+        const read = h.session.listDevices();
+        const connection = h.session.authenticate();
+        await waitForRequest(h, "POST", route);
+
+        const { result } = await signOutHeld(h);
+
+        // As after a quit at this moment.
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys: [key], reported: false },
+        });
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+        const refused = { ok: false, reason: "signed_out" };
+        expect(
+          await h.session.signWebSocketChallenge(challengeFrame()),
+        ).toEqual(refused);
+        expect(count(h, "POST", "/auth/sign-out")).toBe(0);
+
+        answer();
+        expect(await read).toEqual(refused);
+        expect(await connection).toEqual(refused);
+        expect(await result).toEqual({ ok: true, value: "reported" });
+        expect(count(h, "GET", "/devices")).toBe(0);
+        // The key signed once, and that token only reported the sign-out.
+        expect(mints(h)).toBe(1);
+        expect(h.api.signedOut).toBe(true);
+        expectStillSignedOut(h);
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+      },
+    );
+
+    test("the sign-out holds when the request never gets an answer", async () => {
+      const h = harness();
+      await existingDevice(h);
+      h.api.intercept = hang;
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/challenge");
+
+      const { result } = await signOutHeld(h);
+
+      // The time limit of the read's request ends it, and then the report's.
+      h.timers.at(-1)?.callback();
+      expect(await read).toEqual({ ok: false, reason: "no_answer" });
+      await waitForRequest(h, "POST", "/auth/challenge", 2);
+      h.timers.at(-1)?.callback();
+      expect(await result).toEqual({ ok: true, value: "pending" });
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_out");
+    });
+
+    test("a sign-out after the token arrived, while the session still reads its files, keeps the request back", async () => {
+      const h = harness();
+      await existingDevice(h);
+      let read: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        read = resolve;
+      });
+      let held = false;
+      const readRecord = h.readRecord;
+      h.readRecord = async () => {
+        // The first read after the record was read for the token's answer.
+        if (h.api.issued.length > 0 && !held) {
+          held = true;
+          const record = await readRecord();
+          h.readRecord = async () => {
+            h.readRecord = readRecord;
+            const last = await readRecord();
+            await gate;
+            return last;
+          };
+          return record;
+        }
+        return readRecord();
+      };
+      const devices = h.session.listDevices();
+      await eventually(() => {
+        expect(held).toBe(true);
+        expect(h.readRecord).toBe(readRecord);
+      });
+
+      const { result } = await signOutHeld(h);
+      read();
+
+      expect(await devices).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(count(h, "GET", "/devices")).toBe(0);
+      expectStillSignedOut(h);
+    });
+
+    test.each(["current", "previous"] as const)(
+      "the sign-out holds when the answer shows that the API holds the %s key of a pending replacement",
+      async (accepted) => {
+        const h = harness();
+        const keys = await pendingReplacement(h);
+        h.api.publicKey = keys[accepted];
+        const answer = holdRequests(h, "/auth/access-token");
+        const read = h.session.listDevices();
+        await waitForRequest(h, "POST", "/auth/access-token");
+
+        const { result } = await signOutHeld(h);
+        answer();
+
+        expect(await read).toEqual({ ok: false, reason: "signed_out" });
+        expect(await result).toEqual({ ok: true, value: "reported" });
+        expect(heldKeys(h)).toEqual({
+          current: keys[accepted],
+          previous: null,
+        });
+        expect(await recordKey(h)).toBe(keys[accepted]);
+        expectStillSignedOut(h);
+        expect(await h.session.authenticate()).toEqual({
+          ok: false,
+          reason: "signed_out",
+        });
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+      },
+    );
+
+    test("a second sign-out holds when the answer accepts the key of a sign-in that came between the two", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      // The sign-in replaced the key, its answer was lost, and the API
+      // committed it.
+      const keys = await h.keyStore.replace();
+      const current = keys.current.publicKey;
+      h.api.publicKey = current;
+      h.api.signedOut = false;
+      await h.session.refresh();
+      const answer = holdRequests(h, "/auth/access-token", mints(h) + 1);
+      const resolving = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", mints(h) + 1);
+
+      const result = h.session.signOut();
+      await eventually(async () =>
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys: [current, previous], reported: false },
+        }),
+      );
+      h.states.length = 0;
+      answer();
+
+      expect(await resolving).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(h.api.signedOut).toBe(true);
+      expectStillSignedOut(h);
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a second sign-out keeps its keys when the answer reports the first one", async () => {
+      const api = fakeApi();
+      const h = harness(api);
+      const previous = await existingDevice(h);
+      api.intercept = () => Promise.reject(new TypeError("offline"));
+      await h.session.signOut();
+      api.intercept = null;
+      // The sign-in replaced the key, and the API may still commit it.
+      const keys = await h.keyStore.replace();
+      const current = keys.current.publicKey;
+      await h.session.refresh();
+      api.deviceState = "sign_in_required";
+      // The new key is refused, and the answer for the previous key waits.
+      const second = mints(h) + 2;
+      const answer = holdRequests(h, "/auth/access-token", second);
+      const resolving = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", second);
+
+      const result = h.session.signOut();
+      const publicKeys = [current, previous];
+      await eventually(async () =>
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys, reported: false },
+        }),
+      );
+      answer();
+
+      expect((await resolving).ok).toBe(false);
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(heldKeys(h)).toEqual({ current, previous });
+      expect(await h.markers.read()).toEqual({
+        kind: "marker",
+        marker: { publicKeys, reported: true },
+      });
+
+      // The API commits the sign-in from between the two sign-outs.
+      api.publicKey = current;
+      api.deviceState = "ok";
+      expect(await h.session.authenticate()).toEqual({
+        ok: false,
+        reason: "signed_out",
+      });
+      expect(h.session.state().kind).toBe("signed_out");
+    });
+
+    test("a second sign-out while the first waits for its report changes nothing", async () => {
+      const h = harness();
+      const key = await existingDevice(h);
+      const answer = holdRequests(h, "/auth/challenge");
+      const first = await signOutHeld(h);
+      await waitForRequest(h, "POST", "/auth/challenge");
+      const second = h.session.signOut();
+      await idle();
+      expect(await h.markers.read()).toEqual({
+        kind: "marker",
+        marker: { publicKeys: [key], reported: false },
+      });
+      answer();
+
+      const reported = { ok: true, value: "reported" };
+      expect(await second).toEqual(reported);
+      expect((await first.result).ok).toBe(true);
+      expect(count(h, "POST", "/auth/sign-out")).toBe(1);
+      expectStillSignedOut(h);
+    });
+
+    test("a removal of this device that waits for its token ends with the sign-out, and the API is not asked to remove it", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/challenge");
+      const removal = h.session.removeDevice();
+      await waitForRequest(h, "POST", "/auth/challenge");
+
+      const { result } = await signOutHeld(h);
+      expect(await notesFile()).toBeNull();
+      answer();
+
+      expect(await removal).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(h.api.revokedReason).toBeNull();
+      expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+      expectStillSignedOut(h);
+    });
+
+    test("a device that the answer calls revoked ends as revoked, without a marker", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+
+      const { result } = await signOutHeld(h);
+      h.api.deviceState = "revoked";
+      answer();
+
+      expect(await read).toMatchObject({ code: "device_revoked" });
+      expect((await result).ok).toBe(false);
+      expect(h.session.state().kind).toBe("revoked");
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+    });
+
+    test("both keys of a pending replacement that the answer makes count as lost still say that the person signed out", async () => {
+      const h = harness();
+      await pendingReplacement(h);
+      h.api.publicKey = FOREIGN_PUBLIC_KEY;
+      expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+      advance(LOST_KEY_WAIT_MS);
+      // The token request of the second key in the second round.
+      const last = mints(h) + 2;
+      const answer = holdRequests(h, "/auth/access-token", last);
+      const round = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", last);
+
+      const { result } = await signOutHeld(h);
+      answer();
+
+      expect(await round).toEqual({ ok: false, reason: "key_lost" });
+      expect(await result).toEqual({ ok: true, value: "pending" });
+      expect(h.states).toMatchObject([{ kind: "key_lost", signedOut: true }]);
+      expect((await restart(h)).session.state()).toMatchObject({
+        kind: "key_lost",
+        signedOut: true,
+      });
+    });
+
+    test("both keys that count as lost while the marker is being written say that the person signed out", async () => {
+      const api = fakeApi();
+      const h = harness(api);
+      await pendingReplacement(h);
+      api.publicKey = FOREIGN_PUBLIC_KEY;
+      expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+      advance(LOST_KEY_WAIT_MS);
+      const marker = heldMarkerWrite(h);
+      const slow = harness(api, { signOutMarkers: marker.store });
+      await slow.keyStore.load();
+      await slow.session.refresh();
+      const last = mints(slow) + 2;
+      const answer = holdRequests(slow, "/auth/access-token", last);
+      const round = slow.session.authenticate();
+      await waitForRequest(slow, "POST", "/auth/access-token", last);
+
+      const result = slow.session.signOut();
+      await eventually(() => expect(marker.writing()).toBe(true));
+      slow.states.length = 0;
+      answer();
+      await idle();
+      marker.write();
+
+      expect(await round).toEqual({ ok: false, reason: "key_lost" });
+      expect((await result).ok).toBe(true);
+      const lost = slow.states.filter((state) => state.kind === "key_lost");
+      expect(lost).not.toEqual([]);
+      expect(lost).toMatchObject(lost.map(() => ({ signedOut: true })));
+    });
+
+    test("a sign-out whose read of the record was overtaken by the answer that confirms the new key holds", async () => {
+      const h = harness();
+      const { current } = await pendingReplacement(h);
+      h.api.publicKey = current;
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+
+      let deliver: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        deliver = resolve;
+      });
+      let record: DeviceRecordRead | null = null;
+      const readRecord = h.readRecord;
+      h.readRecord = async () => {
+        h.readRecord = readRecord;
+        record = await readRecord();
+        await gate;
+        return record;
+      };
+      const result = h.session.signOut();
+      await eventually(() => expect(record).not.toBeNull());
+      answer();
+      expect((await read).ok).toBe(true);
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      // The record that the sign-out read still names the previous key.
+      deliver();
+
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(h.session.state().kind).toBe("signed_out");
+      expect(await h.markers.read()).toMatchObject({
+        kind: "marker",
+        marker: { publicKeys: [current] },
+      });
+    });
+
+    test("a GitHub sign-in right after the sign-out ends it, and neither the late answer nor the report signs the device out again", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+      const { result } = await signOutHeld(h);
+
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      h.api.publicKey = keys.current.publicKey;
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await h.keyStore.confirmReplacement();
+      expect((await h.session.signInFinished({ kind: "signed_in" })).kind).toBe(
+        "signed_in",
+      );
+      h.states.length = 0;
+      answer();
+
+      expect((await read).ok).toBe(false);
+      await result;
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(count(h, "POST", "/auth/sign-out")).toBe(0);
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+      expect((await h.session.listDevices()).ok).toBe(true);
     });
   });
 
@@ -3307,7 +4037,7 @@ describe("sign-out", () => {
     api.intercept = () => Promise.reject(new TypeError("offline"));
     expect(await failing.session.signOut()).toEqual({
       ok: true,
-      value: "pending",
+      value: "not_saved",
     });
     expect(await h.markers.read()).toEqual({ kind: "none" });
 
