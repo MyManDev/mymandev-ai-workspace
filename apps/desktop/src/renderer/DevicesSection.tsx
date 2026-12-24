@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { DeviceListBridge } from "../shared/desktop-bridge.ts";
 import type { OtherDeviceRevocation } from "../shared/ipc-contract.ts";
+import type { AccountView } from "./account-view.ts";
 import {
   createDeviceActions,
   DEVICE_ACTION_LABELS,
@@ -35,6 +36,49 @@ const LOCK_LINE_ID = "registration-lock-line";
 const ADVICE_TITLE_ID = "lost-device-advice-title";
 
 /**
+ * The device actions, which the shell holds for the devices section, with
+ * what they show; the controller is undefined without the bridge.
+ */
+export interface HeldDeviceActions {
+  readonly controller: DeviceActions | undefined;
+  readonly view: DeviceActionsView;
+}
+
+const NO_HELD_ACTIONS: HeldDeviceActions = Object.freeze({
+  controller: undefined,
+  view: IDLE_DEVICE_ACTIONS,
+});
+
+/**
+ * Holds the device actions while the shell is mounted. An action's answer
+ * can come after the person left the Account screen, for example that a
+ * lost device could not be revoked: the actions then know it, because
+ * `shown` says whether the shell shows the screen, and they say it once the
+ * screen is shown again. A sign-out and another device, which end that,
+ * come from `account`, because the list is followed only while the section
+ * is shown.
+ */
+export function useHeldDeviceActions(
+  bridge: DeviceListBridge | undefined,
+  shown: boolean,
+  account: AccountView,
+): HeldDeviceActions {
+  const [view, setView] = useState(IDLE_DEVICE_ACTIONS);
+  const controller = useMemo(
+    () =>
+      bridge === undefined ? undefined : createDeviceActions(bridge, setView),
+    [bridge],
+  );
+  useEffect(() => {
+    if (!shown) {
+      controller?.screenLeft();
+    }
+  }, [shown, controller]);
+  useEffect(() => controller?.accountChanged(account), [controller, account]);
+  return { controller, view };
+}
+
+/**
  * The account's devices on the Account screen (#95, D4 and D5b): the active
  * devices with this one marked, the revoked ones apart, the devices created
  * in the last 7 days marked as new, the end of a registration lock in
@@ -47,11 +91,18 @@ const ADVICE_TITLE_ID = "lost-device-advice-title";
  */
 export function DevicesSection({
   devices,
+  heldActions = NO_HELD_ACTIONS,
 }: {
   /** The device list functions from the preload script; undefined outside Electron. */
   readonly devices: DeviceListBridge | undefined;
+  /**
+   * The device actions, which the shell holds (`useHeldDeviceActions`);
+   * none without it.
+   */
+  readonly heldActions?: HeldDeviceActions | undefined;
 }) {
-  const { view, actions, controller } = useDeviceSection(devices);
+  const { controller } = heldActions;
+  const view = useDeviceSection(devices, controller);
   const now = useDeviceListClock(view);
   const onDismissAdvice = useCallback(
     (): Promise<boolean> =>
@@ -90,7 +141,7 @@ export function DevicesSection({
     <DevicesSectionContent
       view={view}
       now={now}
-      actions={actions}
+      actions={heldActions.view}
       onDismissNewDevices={
         devices === undefined ? undefined : onDismissNewDevices
       }
@@ -573,26 +624,16 @@ function Time({
 /**
  * Follows the device list while the section is shown, and asks the main
  * process to load it once when the section opens (`followDeviceList`). The
- * device actions of the section (`createDeviceActions`), undefined without
- * the bridge, follow every view of the list in the same call, so that the
- * sentence of the last action goes in the same render as a sign-out or
- * another account or device.
+ * device actions, undefined without the bridge, follow every view of the
+ * list in the same call, so that the sentence of the last action goes in
+ * the same render as a sign-out or another account or device.
  */
-function useDeviceSection(bridge: DeviceListBridge | undefined): {
-  readonly view: DeviceSectionView;
-  readonly actions: DeviceActionsView;
-  readonly controller: DeviceActions | undefined;
-} {
+function useDeviceSection(
+  bridge: DeviceListBridge | undefined,
+  controller: DeviceActions | undefined,
+): DeviceSectionView {
   const [view, setView] = useState(() =>
     initialDeviceSectionView(bridge !== undefined),
-  );
-  const [actions, setActions] = useState(IDLE_DEVICE_ACTIONS);
-  const controller = useMemo(
-    () =>
-      bridge === undefined
-        ? undefined
-        : createDeviceActions(bridge, setActions),
-    [bridge],
   );
   useEffect(
     () =>
@@ -601,7 +642,7 @@ function useDeviceSection(bridge: DeviceListBridge | undefined): {
         : followDeviceList(bridge, setView, controller),
     [bridge, controller],
   );
-  return { view, actions, controller };
+  return view;
 }
 
 /**
