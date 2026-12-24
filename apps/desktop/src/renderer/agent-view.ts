@@ -476,16 +476,31 @@ export function describeRunStopResult(result: RunStopResult): string {
 
 /**
  * The stops of one project's runs: the runs whose stop waits for its
- * answer, and the sentence while one waits or after the last answer.
+ * answer, and the sentence while one waits or after the last answer, with
+ * the run that it is about and the runs in progress that the panel listed
+ * last (`runStopsAfter`).
  */
 export interface RunStopView {
   readonly projectId: string;
   readonly pending: ReadonlySet<string>;
   readonly sentence: string;
+  /** The run that the sentence is about; null without a sentence. */
+  readonly sentenceRunId: string | null;
+  /**
+   * The IDs of the project's runs in progress in the last agent activity
+   * that listed them, in its order; null before the first one.
+   */
+  readonly runsInProgress: readonly string[] | null;
 }
 
 export function idleRunStop(projectId: string): RunStopView {
-  return { projectId, pending: new Set(), sentence: "" };
+  return {
+    projectId,
+    pending: new Set(),
+    sentence: "",
+    sentenceRunId: null,
+    runsInProgress: null,
+  };
 }
 
 /** A change of the stops of one project, applied to the view as it is then. */
@@ -497,8 +512,9 @@ export type RunStopChange = (current: RunStopView) => RunStopView;
  * and never again on its own: `begin` marks the run pending with the
  * sentence that says so, and `answer` settles with the change after the
  * answer, which takes the run off the pending ones and shows the answer's
- * sentence. Each applies to the view as it is then, and changes nothing in
- * a view of another project.
+ * sentence. Both sentences are about `runId` and end with it
+ * (`runStopsAfter`). Each applies to the view as it is then, and changes
+ * nothing in a view of another project.
  */
 export function startRunStop(
   agents: Pick<AgentBridge, "stopRun">,
@@ -524,7 +540,7 @@ export function startRunStop(
       } else {
         pending.delete(runId);
       }
-      return { ...current, pending, sentence };
+      return { ...current, pending, sentence, sentenceRunId: runId };
     };
   const answer = agents.stopRun(runId).then(
     (result) => change(false, describeRunStopResult(result)),
@@ -548,6 +564,49 @@ export function runStopOf(stops: RunStops, projectId: string): RunStopView {
 
 function withRunStop(stops: RunStops, view: RunStopView): RunStops {
   return new Map(stops).set(view.projectId, view);
+}
+
+function sameRuns(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+/**
+ * The stops after the agent activity `view`, through which the panel
+ * passes every new one (#560). Once the runs in progress that the panel
+ * lists for the activity's project change, a sentence whose run is not
+ * among them any more ends: that run was stopped, finished, or left the
+ * list, and the sentence would otherwise stand under the runs that remain
+ * or start later. So an answer that comes after its run had already left
+ * them, such as "It is no longer in progress.", shows until they change
+ * next, or until the next stop replaces it. The pending stops stay as they
+ * are, and an activity that lists no runs, such as one that loads, changes
+ * nothing. Returns `stops` itself while the runs stay the same.
+ */
+export function runStopsAfter(stops: RunStops, view: AgentPanelView): RunStops {
+  if (view.kind !== "known" || view.state.projectId === null) {
+    return stops;
+  }
+  const { projectId } = view.state;
+  const { lists } = describeAgentPanel(view, projectId);
+  if (lists === null) {
+    return stops;
+  }
+  const runs = lists.unfinishedRuns.map((run) => run.id);
+  const current = runStopOf(stops, projectId);
+  if (
+    current.runsInProgress !== null &&
+    sameRuns(current.runsInProgress, runs)
+  ) {
+    return stops;
+  }
+  const ended =
+    current.sentenceRunId !== null && !runs.includes(current.sentenceRunId);
+  return withRunStop(
+    stops,
+    ended
+      ? { ...current, runsInProgress: runs, sentence: "", sentenceRunId: null }
+      : { ...current, runsInProgress: runs },
+  );
 }
 
 /** What the stop of the panel's runs shows, and what it does. */

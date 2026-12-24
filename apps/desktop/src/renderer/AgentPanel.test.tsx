@@ -1,7 +1,10 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
-import type { CreateAgentResult } from "../shared/ipc-contract.ts";
+import type {
+  CreateAgentResult,
+  RunStopResult,
+} from "../shared/ipc-contract.ts";
 import {
   AGENT_ACTIVITY_PROBLEMS,
   AGENT_RUN_STATES,
@@ -28,10 +31,14 @@ import {
   formatAgentTime,
   RUN_STATE_LABELS,
   RUN_STOP_MESSAGES,
+  RUN_STOP_REFUSAL_MESSAGES,
+  idleRunStop,
   NO_RUN_STOPS,
   runStopControls,
   runStopOf,
+  runStopsAfter,
   type AgentPanelView,
+  type RunStops,
 } from "./agent-view.ts";
 import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import {
@@ -786,11 +793,14 @@ function renderCommands(
 // Stopping a run on this device (#35, third part).
 
 /** The activity with the builder's runs hosted here. */
-function hostedHere(): AgentPanelView {
+function hostedHere(
+  overrides: Partial<AgentActivityView> = {},
+): AgentPanelView {
   return known({
     agents: READY.agents.map((agent) =>
       agent.id === BUILDER ? { ...agent, grantableHere: true } : agent,
     ),
+    ...overrides,
   });
 }
 
@@ -800,7 +810,7 @@ function stopControls(
   onStop: (runId: string) => void = () => undefined,
 ): RunStopControls {
   return {
-    view: { projectId: PROJECT, pending: new Set(pending), sentence },
+    view: { ...idleRunStop(PROJECT), pending: new Set(pending), sentence },
     onStop,
   };
 }
@@ -1204,4 +1214,88 @@ test("the panel hands the stop of the shown project's runs to the bridge, once p
   expect(answered).toContain(
     `<p class="agent-note" id="run-stop-status" role="status">${RUN_STOP_MESSAGES.done}</p>`,
   );
+});
+
+/** The text of the stop's status paragraph, found by its id. */
+function stopStatus(html: string): string | undefined {
+  return /<p [^>]*id="run-stop-status"[^>]*>([^<]*)<\/p>/.exec(html)?.[1];
+}
+
+test("the stop's sentence leaves the page with its run, and an answer for a run that had already left shows until the runs in progress change", async () => {
+  const answers: ((result: RunStopResult) => void)[] = [];
+  const agents = {
+    stopRun: () =>
+      new Promise<RunStopResult>((resolve) => {
+        answers.push(resolve);
+      }),
+  };
+  let stops: RunStops = NO_RUN_STOPS;
+  const update = (change: (current: RunStops) => RunStops) => {
+    stops = change(stops);
+  };
+  /** The panel as it shows `view`, which passes through the stops first. */
+  const shown = (view: AgentPanelView) => {
+    stops = runStopsAfter(stops, view);
+    return renderWithStop(
+      view,
+      runStopControls(agents, PROJECT, stops, update),
+    );
+  };
+  const stopped = run("d101", BUILDER, "running");
+  const next = run("d104", BUILDER, "running");
+  const cancelled = run("d101", BUILDER, "cancelled", "stopped_on_host");
+
+  // The run is being stopped, and the server has not confirmed it yet.
+  const running = hostedHere({ unfinishedRuns: [stopped] });
+  shown(running);
+  runStopControls(agents, PROJECT, stops, update).onStop(stopped.id);
+  answers[0]?.({ outcome: "ok" });
+  await settled();
+  expect(stopStatus(shown(running))).toBe(RUN_STOP_MESSAGES.done);
+
+  // It shows as cancelled, and the next run is running: no sentence, and
+  // the next run's button does not wait.
+  const after = shown(
+    hostedHere({ unfinishedRuns: [next], finishedRuns: [cancelled] }),
+  );
+  expect(stopStatus(after)).toBe("");
+  expect(after.match(/>Stop run<\/button>/g)).toHaveLength(1);
+  expect(after).not.toContain("aria-disabled");
+
+  // The next run finishes before its stop's answer: the refusal shows,
+  // until a run starts.
+  runStopControls(agents, PROJECT, stops, update).onStop(next.id);
+  const finished = hostedHere({
+    unfinishedRuns: [],
+    finishedRuns: [run("d104", BUILDER, "completed"), cancelled],
+  });
+  shown(finished);
+  answers[1]?.({ outcome: "refused", reason: "not_found" });
+  await settled();
+  expect(stopStatus(shown(finished))).toBe(
+    `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES.not_found}`,
+  );
+  expect(
+    stopStatus(
+      shown(
+        hostedHere({
+          unfinishedRuns: [run("d105", BUILDER, "queued")],
+          finishedRuns: [run("d104", BUILDER, "completed"), cancelled],
+        }),
+      ),
+    ),
+  ).toBe("");
+});
+
+test("the panel passes every agent activity through the stops as it shows it", () => {
+  // The hook needs a DOM to run; `runStopsAfter` has its own tests in
+  // agent-view.test.ts.
+  const code = sourceOfPanel();
+  for (const part of [
+    "const { view, stop } = useAgentPanel(agents, projectId);",
+    "followAgentActivity(bridge, (next) => { setView(next); setStops((held) => runStopsAfter(held, next)); })",
+    ": runStopControls(bridge, projectId, stops, setStops)",
+  ]) {
+    expect(code).toContain(part);
+  }
 });
