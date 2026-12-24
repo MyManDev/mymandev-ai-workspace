@@ -266,16 +266,14 @@ button[type="submit"]:hover,
   color: var(--color-danger);
 }
 
-button[type="submit"].button-danger:not(:disabled, [aria-disabled="true"]) {
+/* Filled in a dialog, where it confirms, instead of the accent color. */
+dialog .button-danger:not(:disabled, [aria-disabled="true"]) {
   border-color: var(--color-danger);
   background: var(--color-danger);
   color: var(--color-on-danger);
 }
 
-button[type="submit"].button-danger:not(
-    :disabled,
-    [aria-disabled="true"]
-  ):hover {
+dialog .button-danger:not(:disabled, [aria-disabled="true"]):hover {
   border-color: var(--color-danger-hover);
   background: var(--color-danger-hover);
 }
@@ -671,26 +669,41 @@ textarea:disabled {
 }
 
 /*
- * A control that gets the focus scrolls clear of what stays in view over the
- * page: the bar of a project, the commands that run, which take at most a
- * third of the window, and the chat's form at the foot.
+ * A control of a screen that gets the focus scrolls clear of what stays in
+ * view over the page: the bar of a project, the commands that run, which take
+ * at most a third of the window, and the chat's form at the foot. The space
+ * is on these controls and not on the page (`scroll-padding`): a control that
+ * is always in view, such as the chat's text area, could never leave the
+ * space of the page, so the page would scroll at each key.
  */
-:root:has(.project-nav) {
-  scroll-padding-block-start: calc(var(--size-bar) + var(--space-4));
+.shell-main {
+  --covered-start: 0px;
+  --covered-end: 0px;
 }
 
-:root:has(.agent-commands) {
-  scroll-padding-block-start: calc(33vh + var(--space-4));
+.shell-project .shell-main {
+  --covered-start: calc(var(--size-bar) + var(--space-4));
 }
 
-:root:has(.project-nav):has(.agent-commands) {
-  scroll-padding-block-start: calc(var(--size-bar) + 33vh + var(--space-4));
+.shell-main:has(> .agent-commands) {
+  --covered-start: calc(33vh + var(--space-4));
 }
 
-:root:has(.composer) {
-  scroll-padding-block-end: calc(
-    min(var(--size-composer), 25vh) + 3 * var(--space-8)
-  );
+.shell-project .shell-main:has(> .agent-commands) {
+  --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
+}
+
+.shell-main:has(.composer) {
+  --covered-end: calc(min(var(--size-composer), 25vh) + 3 * var(--space-8));
+}
+
+.shell-main
+  :is(a, button, input, select, textarea, [tabindex]):not(
+    .composer,
+    .composer *,
+    .agent-commands *
+  ) {
+  scroll-margin-block: var(--covered-start) var(--covered-end);
 }
 
 /* The bar above a project's screens: its name and the screens. */
@@ -1144,15 +1157,16 @@ textarea:disabled {
 }
 
 /*
- * The chat's title shows while it has the focus, over the page, so that
- * nothing moves when the focus leaves it.
+ * The chat's title shows while it has the focus, in the space above the chat,
+ * so that nothing moves when the focus leaves it, and no text is covered.
  */
 .chat h2:focus {
   position: absolute;
-  z-index: 1;
-  margin: 0;
-  padding: var(--space-1) var(--space-2);
-  background: var(--color-raised);
+  margin: calc(-1 * var(--space-5)) 0 0;
+  padding-inline: var(--space-2);
+  font-size: var(--font-size-base);
+  line-height: var(--space-5);
+  outline-offset: calc(-1 * var(--focus-width));
 }
 
 /* The live regions of the chat stay in place and take no room while empty. */
@@ -1736,6 +1750,11 @@ textarea:disabled {
     border-inline-start: none;
   }
 
+  /* The panel scrolls with the page here, below the project's bar. */
+  .project-panel :is(a, button, input, select, textarea, [tabindex]) {
+    scroll-margin-block-start: calc(var(--size-bar) + var(--space-4));
+  }
+
   /* A row's buttons stand below its text, which keeps the whole width. */
   .person > :not(.avatar) {
     grid-row: auto;
@@ -1790,13 +1809,20 @@ textarea:disabled {
     inset-block-start: 0;
   }
 
-  :root:has(.project-nav) {
-    scroll-padding-block-start: 0;
+  .shell-project .shell-main {
+    --covered-start: 0px;
   }
 
-  :root:has(.agent-commands),
-  :root:has(.project-nav):has(.agent-commands) {
-    scroll-padding-block-start: calc(33vh + var(--space-4));
+  .shell-project .shell-main:has(> .agent-commands) {
+    --covered-start: calc(33vh + var(--space-4));
+  }
+
+  .project-panel :is(a, button, input, select, textarea, [tabindex]) {
+    scroll-margin-block-start: 0;
+  }
+
+  .shell-status {
+    max-height: none;
   }
 }
 

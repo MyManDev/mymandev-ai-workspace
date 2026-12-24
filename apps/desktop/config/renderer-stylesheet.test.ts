@@ -234,16 +234,17 @@ const CLAIM_ROW_ANCESTORS = {
 };
 
 /**
- * A list of selectors without the arguments of `:has()`, `:is()`, `:not()`,
- * and `:where()`, whose commas, spaces, and classes belong to another
- * element or only narrow the match.
+ * A list of selectors with `:x` for each `:has()`, `:is()`, `:not()`, and
+ * `:where()`, whose commas, spaces, and classes belong to another element or
+ * only narrow the match. A compound of such a pseudo-class alone keeps its
+ * place, so that it still counts as one that may match every element.
  */
 function withoutArguments(selectors: string): string {
   let list = selectors;
-  let shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, "");
+  let shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, ":x");
   while (shorter !== list) {
     list = shorter;
-    shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, "");
+    shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, ":x");
   }
   return list;
 }
@@ -420,8 +421,8 @@ test("no element around a recent claim's row scrolls, clips, or is fixed or stic
   for (const selector of [
     ".shell-main:has(> .chat)",
     ".shell-main > section:not(.agent-commands)",
-    ":root:has(.composer)",
-    ":root:has(.project-nav):has(.agent-commands)",
+    ".shell-project .shell-main:has(> .agent-commands)",
+    ".app :where(main)",
     "section:not(:has(> .chat, .composer), .agent-commands)",
   ]) {
     expect(mayMatchClaimRowAncestor(selector), selector).toBe(true);
@@ -451,6 +452,20 @@ test("an invitation's code, a pairing code, and a sign-in address are monospace,
   );
   expect(base.length).toBeGreaterThan(0);
   for (const [, selectors] of base) {
-    expect(withoutArguments(selectors ?? "")).toMatch(/^[\sa-z,]+$/);
+    // Only `:where()` has no weight; `:not()` has the one of its arguments.
+    const weighing = (selectors ?? "").replace(
+      /:where\((?:[^()]|\([^()]*\))*\)/g,
+      "",
+    );
+    expect(weighing).toMatch(/^[\sa-z,]+$/);
   }
+});
+
+test("the space of the parts that cover the page is on the controls that scroll with it, not on the page", () => {
+  // The chat's text area is always in view, inside such a space of the page,
+  // and the page would scroll at each key.
+  expect(CSS).not.toMatch(/scroll-padding/);
+  expect(CSS).toMatch(
+    /:not\(\s*\.composer,\s*\.composer \*,\s*\.agent-commands \*\s*\) \{\s*scroll-margin-block: var\(--covered-start\) var\(--covered-end\);/,
+  );
 });
