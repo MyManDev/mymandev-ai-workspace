@@ -3,11 +3,12 @@
 // finds the files of the run's repository by walking its folder under the
 // rules of the read tools (`read-tools.ts`). The files that Git tracks come
 // from `tracked-files.ts`, which leaves the list to the walk only where
-// there is no Git repository to ask (Project Manager decision of
-// 2026-12-23). Neither needs a capability of its own: the context builder
-// (`../agents/run-context.ts`) checks `repo.read` before it calls a lister,
-// and holds that action until the lister settled or the deadline of
-// `REPOSITORY_FILE_LIST_LIMITS`.
+// there is no Git to ask: no usable `git`, a folder that Git cannot be
+// started in, or one that is not the top level of a Git working tree
+// (Project Manager decisions of 2026-12-23 and 2026-12-24). Neither needs
+// a capability of its own: the context builder (`../agents/run-context.ts`)
+// checks `repo.read` before it calls a lister, and holds that action until
+// the lister settled or the deadline of `REPOSITORY_FILE_LIST_LIMITS`.
 //
 // The walk lists each folder with the `list_directory` tool itself, so every
 // listing passes the same lexical rules (`repository-path.ts`) and the same
