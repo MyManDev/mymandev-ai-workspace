@@ -62,3 +62,7 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 - Every control shows an outline when the keyboard gives it the focus. It scrolls clear of the parts that stay in view over the page, the bar, the running commands, and the chat's form.
 - The only movement is the change of a button's ground under the pointer, and it stays away for a person who asked for less movement (`prefers-reduced-motion`).
 - With forced colors, for example a Windows contrast theme, the selected item is underlined, because its ground goes away.
+
+## Preview
+
+The folder [`preview`](../preview/README.md) shows the screens in a browser with sample data, without Electron, an API, or an account. It is for looking at the design and is not part of the built application.

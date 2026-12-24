@@ -8,7 +8,8 @@
   "scripts": {
     "dev": "install-electron && electron-vite dev",
     "build": "electron-vite build",
-    "typecheck": "tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json",
+    "preview:design": "vite --config preview/vite.config.ts --configLoader native",
+    "typecheck": "tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json && tsc -p preview/tsconfig.json",
     "test": "vitest run"
   },
   "devDependencies": {
