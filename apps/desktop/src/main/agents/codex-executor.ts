@@ -67,8 +67,8 @@
 //    each (`max_output_tokens`, which a reasoning model's reasoning tokens
 //    count against too), and at most `maxRunTokens` input and output tokens
 //    over the run. Before each request, its input is estimated from the size
-//    of its body (`estimateCodexRequestTokens`), scaled up by how far a
-//    previous request's reported `usage.input_tokens` passed its own
+//    of its body (`estimateCodexRequestTokens`), scaled up by the highest
+//    ratio so far in the run of a request's `usage.input_tokens` to its own
 //    estimate, never down. OpenAI's `input_tokens` already holds the cached
 //    tokens (`input_tokens_details.cached_tokens` is a part of it), so they
 //    are not added again. A response without `usage`, or whose
@@ -163,12 +163,13 @@ type FunctionCallOutput = OpenAI.Responses.ResponseInputItem.FunctionCallOutput;
 
 /**
  * Why the credential of a connection is not usable, a closed list: the
- * seven reasons of the key store's loader (`CODEX_CREDENTIAL_FAILURES`),
+ * eight reasons of the key store's loader (`CODEX_CREDENTIAL_FAILURES`),
  * which mean what the Claude executor's mean, `not_codex` in the place of
- * `not_claude`, and the executor's own `credential_unavailable`: the source
- * rejected, or answered something that is not a credential or a reason of
- * this list. An empty key is `credential_missing`, a model outside
- * `CODEX_MODEL_PATTERN` `model_missing`.
+ * `not_claude`. The last, `credential_unavailable`, is the loader's when the
+ * list of this device's connections was not read in time, and the
+ * executor's own as well: the source rejected, or answered something that
+ * is not a credential or a reason of this list. An empty key is
+ * `credential_missing`, a model outside `CODEX_MODEL_PATTERN` `model_missing`.
  */
 export const CODEX_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
   "invalid_connection",
@@ -194,8 +195,8 @@ export type CodexCredential =
 
 /**
  * The credential of a provider connection of this device. The key store's
- * `createCodexCredentialLoader({ keys, deviceId, connectionKind })` fits it
- * as it is. A source that rejects fails the run with
+ * `createCodexCredentialLoader({ keys, deviceId, connectionKind, listKnown })`
+ * fits it as it is. A source that rejects fails the run with
  * `credential_unavailable`.
  */
 export type CodexCredentialSource = (

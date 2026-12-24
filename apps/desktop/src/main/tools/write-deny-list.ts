@@ -94,8 +94,8 @@
  * which refuses more than the decision's own text, since `scripts/**` and
  * `.circleci/**` name the repository's own top-level folders while a
  * `folders` rule also refuses `apps/desktop/scripts`. That is this module's
- * rule for every class (see the note at the top), and the cost is that an
- * agent writes no folder named `scripts` anywhere in the repository. A rule
+ * rule for every class (see the note at the top), and the cost is that the
+ * write tools write no `scripts` folder anywhere in the repository. A rule
  * for the top level alone would be a new class whose answer depends on where
  * a path starts, and `move_path` asks this module about paths that it builds
  * from a destination and from a moved tree, so that class would have to say
@@ -116,9 +116,10 @@
  * later change can invalidate, and on JSON that can hold the same key twice
  * or spell it with escapes. Refusing the file is one comparison of one
  * segment, it is provable by a test, and it cannot be worked around by the
- * shape of the JSON. The cost is that an agent cannot add a dependency or
- * change a version; the person does that, or a later decision of the
- * Project Manager narrows the rule.
+ * shape of the JSON. The cost is that the write tools cannot add a
+ * dependency or change a version; the person does that, or a terminal
+ * command does under `terminal.execute`, or a later decision of the Project
+ * Manager narrows the rule.
  */
 export const WRITE_DENY_RULES = Object.freeze({
   folders: Object.freeze([
