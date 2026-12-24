@@ -79,12 +79,13 @@ import {
   workspaceReadFailed,
   workspaceReadFailureOf,
   workspaceReadHeldBack,
+  workspaceReadOvertaken,
   workspaceReadRequest,
 } from "./api-reads.ts";
 import { isDeviceKeyError } from "./device-key/errors.ts";
 import type { DeviceKeyStore } from "./device-key/store.ts";
 import type { DeviceRecordStore } from "./device-record.ts";
-import { pausedDevice } from "./held-device.ts";
+import { heldDevice, pausedDevice } from "./held-device.ts";
 import type { ScheduleTimer } from "./runtime.ts";
 import type {
   SignedInAccount,
@@ -390,7 +391,9 @@ export interface AccountService {
    * back by such an action, a sign-in, the key's load, or a device whose
    * record cannot be read now (`pausedDevice`), which sends nothing,
    * carries `heldBack: true` (#318), and `onReadsResumed` tells when reads
-   * go on. Never rejects.
+   * go on. It tells the same for data that was dropped while the same
+   * device stays signed in, whose `unavailable` carries `overtaken: true`.
+   * Never rejects.
    */
   readonly readWorkspaceData: <N extends WorkspaceReadName>(
     name: N,
@@ -399,12 +402,12 @@ export interface AccountService {
   ) => Promise<WorkspaceReadResult<WorkspaceReadAnswer[N]>>;
   /**
    * Calls `listener`, without arguments, once reads go on after a read was
-   * held back (`heldBack` of `readWorkspaceData` and `readDeviceList`):
-   * after the action, the sign-in, the key's load, or the pause of the
-   * device that held it back ended, in a later microtask, when nothing else
-   * holds the reads by then
-   * (#318). The grant store reads again then. A listener that throws is
-   * reported and changes nothing. The result removes the listener.
+   * held back (`heldBack` of `readWorkspaceData` and `readDeviceList`) or
+   * its answer was dropped (`overtaken`): after the action, the sign-in, the
+   * key's load, or the pause of the device that did it ended, in a later
+   * microtask, when nothing else holds the reads by then (#318). The grant
+   * store reads again then. A listener that throws is reported and changes
+   * nothing. The result removes the listener.
    */
   readonly onReadsResumed: (listener: () => void) => () => void;
   /**
@@ -813,7 +816,10 @@ export function createAccountService(
   const deviceActionListeners = new Set<() => void>();
   const readsResumedListeners = new Set<() => void>();
   const writesResumedListeners = new Set<() => void>();
-  /** A read was held back since the listeners of `onReadsResumed` were told. */
+  /**
+   * A read was held back, or its answer overtaken, since the listeners of
+   * `onReadsResumed` were told.
+   */
   let readsHeldBack = false;
   /** A write was held back since the listeners of `onWritesResumed` were told. */
   let writesHeldBack = false;
@@ -2277,7 +2283,15 @@ export function createAccountService(
     // since (`accountChanges`). Actions do not wait for a read on its
     // way; this check makes its answer harmless instead.
     if (accountChanges !== changes) {
-      return workspaceReadFailed("unavailable");
+      if (heldDevice(deviceId, current) !== deviceId) {
+        return workspaceReadFailed("unavailable");
+      }
+      // The server did not fail, and the same device goes on, so the read
+      // can go again. When the action has ended already, nothing else would
+      // tell the listeners.
+      readsHeldBack = true;
+      readsMayResume();
+      return workspaceReadOvertaken();
     }
     if (result.value === null) {
       return workspaceReadFailed("failed");

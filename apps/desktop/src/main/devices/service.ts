@@ -494,7 +494,7 @@ export function createDeviceListService(
     inFlight = false;
     if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
-      // Or it was never sent, and reads go on now.
+      // Or it was held back or overtaken, and reads go on now.
       // A sign-in that began meanwhile makes it wait. The server's wait
       // after `rate_limited` still holds for this account and device, so
       // the newer load goes at its end.

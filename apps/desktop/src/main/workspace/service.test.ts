@@ -19,6 +19,7 @@ import type {
 import {
   type WorkspaceReadFailure,
   workspaceReadHeldBack,
+  workspaceReadOvertaken,
   type WorkspaceReadName,
   type WorkspaceReadResult,
 } from "../api-reads.ts";
@@ -2680,6 +2681,26 @@ test("a list load that the account service held back is no failure: the list say
   // Nothing waits any more.
   h.resumeReads();
   expect(h.reads).toEqual([]);
+});
+
+test("a list load or a reload of the workspace whose answer an account action overtook is no failure, and loads as soon as reads go on", async () => {
+  const h = await withLiveWorkspace();
+  const shown = h.state;
+  h.service.reloadList();
+  await h.answer("listWorkspaces", workspaceReadOvertaken());
+  h.receive(subscribed(WS_A));
+  await h.answer("getWorkspace", workspaceReadOvertaken());
+  await h.answer("listProjects", workspaceReadOvertaken());
+  expect(h.state.status).toBe(shown.status);
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.resumeReads();
+  expect(h.readNames()).toEqual([
+    "listWorkspaces",
+    "getWorkspace",
+    "listProjects",
+  ]);
 });
 
 test("a list load that was held back keeps what was loaded, and a failure from before it, until reads go on", async () => {

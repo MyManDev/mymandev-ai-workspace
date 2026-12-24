@@ -496,7 +496,7 @@ export function createOwnJoinRequestService(
     inFlight = false;
     if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
-      // Or it was never sent, and reads go on now.
+      // Or it was held back or overtaken, and reads go on now.
       // The server's wait after `rate_limited` still holds for this account
       // and device, so the newer load goes at its end.
       again = false;

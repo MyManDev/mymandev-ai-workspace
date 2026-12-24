@@ -159,6 +159,12 @@ const HELD_BACK = Object.freeze({
   reason: "unavailable",
   heldBack: true,
 });
+/** A read that was sent, and whose answer an account action overtook. */
+const OVERTAKEN = Object.freeze({
+  ok: false,
+  reason: "unavailable",
+  overtaken: true,
+});
 const WORKSPACE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" as WorkspaceId;
 const PROJECT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1" as ProjectId;
 
@@ -4286,7 +4292,7 @@ test("a device list read is unavailable during a device action, and its answer i
     outcome: "cancelled",
   });
   answer({ ok: true, value: DEVICE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // During the removal's confirmation, no read is sent.
   let confirm: (value: boolean) => void = () => undefined;
@@ -4590,7 +4596,7 @@ test("a device list read takes no lock: the person's actions run while it is on 
     outcome: "signed_out",
   });
   answer();
-  await expect(listing).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(listing).resolves.toEqual(OVERTAKEN);
 });
 
 test("a sign-out that could not be saved is not named as done, says so before its report ends, and the next action waits for that report", async () => {
@@ -5078,10 +5084,7 @@ test("a read is unavailable during a sign-in, also with a pending key replacemen
   expect(h.requests).toHaveLength(1);
 
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(overtaken).resolves.toEqual({
-    ok: false,
-    reason: "unavailable",
-  });
+  await expect(overtaken).resolves.toEqual(OVERTAKEN);
   signIn.settle({ kind: "cancelled" });
 });
 
@@ -5185,7 +5188,7 @@ test("an answer is dropped when an action began and ended while the read was on 
     deviceId: DEVICE_ID,
   });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // A removal that ends as pending.
   finish = heldAnswer(h);
@@ -5198,7 +5201,7 @@ test("an answer is dropped when an action began and ended while the read was on 
     outcome: "pending",
   });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // A sign-in attempt that starts and is cancelled.
   finish = heldAnswer(h);
@@ -5213,13 +5216,86 @@ test("an answer is dropped when an action began and ended while the read was on 
   await tick();
   expect(h.service.status().signIn).toEqual({ kind: "idle" });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // Without a change, the next answer comes back.
   h.request = async () => ({ ok: true, value: WORKSPACE_LIST });
   await expect(
     h.service.readWorkspaceData("listWorkspaces", {}),
   ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+});
+
+test("a read whose answer an account action overtook says so while the same device is signed in, and its caller is told once reads go on, also when the action has ended already", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+
+  // The question of "Remove this device" is still open.
+  let finish = heldAnswer(h);
+  let reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  let keep: () => void = () => undefined;
+  h.confirmRemoval = () =>
+    new Promise((resolve) => {
+      keep = () => resolve(false);
+    });
+  const removing = h.service.removeDevice();
+  await tick();
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(0);
+  keep();
+  await expect(removing).resolves.toEqual({ outcome: "cancelled" });
+  await settle();
+  expect(told).toBe(1);
+
+  // "This is not me", kept before the answer arrives.
+  finish = heldAnswer(h);
+  reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  h.confirm = async () => false;
+  await expect(h.service.forgetAccount()).resolves.toEqual({
+    outcome: "cancelled",
+  });
+  await settle();
+  expect(told).toBe(1);
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(2);
+
+  // The answer of a read that no action overtook tells nobody.
+  answerAll(h);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+  await settle();
+  expect(told).toBe(2);
+});
+
+test("a read on its way when the device record cannot be read any more goes again once the device is back", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  const finish = heldAnswer(h);
+  const reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  h.emit(UNREAD_RECORD);
+  await settle();
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(0);
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toBe(1);
 });
 
 test("an answer is dropped when the device signed out without an action while the read was on its way, and kept when it only became signed in", async () => {
@@ -6308,7 +6384,6 @@ const RENEWED_OUTCOME: SignInOutcome = Object.freeze({
   login: "octocat",
 });
 
-const UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
 const LISTED = Object.freeze({ ok: true, value: WORKSPACE_LIST });
 const LEFT = Object.freeze({ ok: true, value: null });
 
@@ -6521,7 +6596,7 @@ test("a read or a write on its way when the code of a renewal arrives has its an
   h.callback?.();
   finishRead({ ok: true, value: WORKSPACE_LIST });
   finishWrite({ ok: true, value: null });
-  await expect(reading).resolves.toEqual(UNAVAILABLE);
+  await expect(reading).resolves.toEqual(OVERTAKEN);
   await expect(writing).resolves.toEqual(SENT_UNKNOWN);
   expect(h.service.status().account).toMatchObject({ deviceId: DEVICE_ID });
 
@@ -6556,7 +6631,7 @@ test("the answer of a read or a write on its way across the key replacement of a
 
     finishRead({ ok: true, value: WORKSPACE_LIST });
     finishWrite({ ok: true, value: null });
-    await expect(reading, name).resolves.toEqual(UNAVAILABLE);
+    await expect(reading, name).resolves.toEqual(OVERTAKEN);
     await expect(writing, name).resolves.toEqual(SENT_UNKNOWN);
     await expect(readList(h), name).resolves.toEqual(LISTED);
   }
@@ -6574,7 +6649,7 @@ test("an outcome of a renewal that came without its code still drops the answers
   await done;
   finishRead({ ok: true, value: WORKSPACE_LIST });
 
-  await expect(reading).resolves.toEqual(UNAVAILABLE);
+  await expect(reading).resolves.toEqual(OVERTAKEN);
   await expect(readList(h)).resolves.toEqual(LISTED);
 });
 

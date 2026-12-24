@@ -642,8 +642,9 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       return;
     }
     if (isHeldBack(result)) {
-      // Never sent: no failure. The events keep waiting, and reads go on now.
-      // It is still the same reload, so an older page asked for since stays.
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now. It is still the same reload, so an older page asked
+      // for since stays.
       if (gate.generation() === generation) {
         startReload(generation);
       }
@@ -766,7 +767,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       return;
     }
     if (isHeldBack(result)) {
-      // Never sent, and reads go on now.
+      // Held back or overtaken, and reads go on now.
       loadOlder();
       return;
     }

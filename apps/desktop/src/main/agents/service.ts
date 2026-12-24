@@ -526,7 +526,8 @@ export function createAgentActivityService(
     agents: WorkspaceReadResult<AgentListResponse> | null,
   ): void {
     if (isHeldBack(runs) || isHeldBack(agents)) {
-      // Never sent: no failure. The events keep waiting, and reads go on now.
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
       if (gate.reloadFailed(request.generation)) {
         reload("all");
       }

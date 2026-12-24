@@ -1177,7 +1177,8 @@ export function createProjectRepositoryService(
     }>,
   ): void {
     if (isHeldBack(answer)) {
-      // Never sent: no failure. The events keep waiting, and reads go on now.
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
       if (gate.reloadFailed(request.generation)) {
         reload();
       }

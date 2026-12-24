@@ -697,6 +697,16 @@ test("a read that the account service held back waits for the reads to go on, wi
   expect(harness.reads).toHaveLength(0);
 });
 
+test("a read whose answer an account action overtook waits for the reads to go on, without a problem", async () => {
+  const harness = new Harness();
+  await harness.answer({ ok: false, reason: "unavailable", overtaken: true });
+  expect(harness.service.state().status).toBe("loading");
+  expect(harness.openTimers()).toEqual([]);
+  harness.resumeReads();
+  await harness.ready();
+  expect(harness.service.state().status).toBe("ready");
+});
+
 test("a read that was held back goes again at once when reads went on before its answer arrived", async () => {
   const harness = new Harness();
   harness.resumeReads();
