@@ -2,7 +2,12 @@
 // below the screen use no hooks except the dialogs' boxes, so the tests
 // render the markup and also call the components as functions, walk the
 // returned elements, and invoke their event handlers. No DOM is used.
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import {
+  isValidElement,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, expect, test, vi } from "vitest";
 import type {
@@ -29,7 +34,12 @@ import type { JoinRequestActionHandlers } from "./JoinRequests.tsx";
 import { IDLE_JOIN_REQUEST_ACTIONS } from "./join-requests-view.ts";
 import { WorkspaceNav } from "./Navigation.tsx";
 import type { PeopleActionHandlers } from "./PeopleActions.tsx";
-import { PeopleScreen, PeopleScreenContent } from "./PeopleScreen.tsx";
+import {
+  PeopleScreen,
+  PeopleScreenContent,
+  useHeldPeople,
+  useHeldPeopleActions,
+} from "./PeopleScreen.tsx";
 import {
   describePeopleActions,
   IDLE_PEOPLE_ACTIONS,
@@ -607,32 +617,22 @@ test("the people screen has the recent claims with the claims bridge alone, and 
     withdrawOwnershipOffer: call("withdrawOwnershipOffer"),
     acceptOwnershipOffer: call("acceptOwnershipOffer"),
   } satisfies PeopleActionsBridge;
+  /** The screen with the people actions that the shell holds for it. */
+  function Screen(props: Omit<ComponentProps<typeof PeopleScreen>, "people">) {
+    const held = useHeldPeopleActions(useHeldPeople(peopleActions), {}, true, {
+      kind: "unavailable",
+    });
+    return <PeopleScreen people={people} heldActions={held} {...props} />;
+  }
   const paragraph =
     '<p class="people-status" id="claim-action-message" role="status"></p>';
   expect(
-    renderToString(
-      <PeopleScreen
-        people={people}
-        peopleActions={undefined}
-        claims={claims}
-      />,
-    ),
+    renderToString(<PeopleScreen people={people} claims={claims} />),
   ).toContain(paragraph);
-  expect(
-    renderToString(
-      <PeopleScreen
-        people={people}
-        peopleActions={peopleActions}
-        claims={claims}
-        shellDialogOpen
-      />,
-    ),
-  ).toContain(paragraph);
-  expect(
-    renderToString(
-      <PeopleScreen people={people} peopleActions={peopleActions} />,
-    ),
-  ).not.toContain("claim-action-message");
+  expect(renderToString(<Screen claims={claims} shellDialogOpen />)).toContain(
+    paragraph,
+  );
+  expect(renderToString(<Screen />)).not.toContain("claim-action-message");
   // The subscription runs in an effect, which a server render does not run;
   // nothing is loaded or reported while rendering.
   expect(calls).toEqual([]);

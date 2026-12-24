@@ -7,20 +7,18 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { PeopleActionsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import {
   clockDelay,
-  createPeopleActions,
   describePeopleActionQuestion,
   focusesTitleAfterClose,
-  IDLE_PEOPLE_ACTIONS,
   nextPeopleActionsChange,
   PEOPLE_ACTION_LABELS,
   PEOPLE_ACTION_MESSAGES,
   type OwnershipOfferRow,
   type PeopleActionDialog,
   type PeopleActionRequest,
+  type PeopleActions,
   type PeopleActionsView,
   watchClockReads,
 } from "./people-actions-view.ts";
@@ -491,15 +489,17 @@ function focusAfterAction(done: boolean, button: Element | null): void {
 }
 
 /**
- * The people actions of the screen (`createPeopleActions`) while it is
- * shown, which follow every view of the people and every reading of the
- * clock `now`; undefined handlers without the bridge. A question remembers
- * the button that opened it, which the dialog gives the focus back to;
- * when the question ends after that button left the page, the focus moves
- * to the screen's title (`focusesTitleAfterClose`).
+ * The people actions of the screen while it is shown (`controller`, which
+ * the shell holds, with its view `actions`), which follow every view of the
+ * people and every reading of the clock `now`; undefined handlers without
+ * the bridge. A question remembers the button that opened it, which the
+ * dialog gives the focus back to; when the question ends after that button
+ * left the page, the focus moves to the screen's title
+ * (`focusesTitleAfterClose`).
  */
 export function usePeopleActions(
-  bridge: PeopleActionsBridge | undefined,
+  controller: PeopleActions | undefined,
+  actions: PeopleActionsView,
   view: PeopleScreenView,
   now: number,
 ): {
@@ -508,14 +508,6 @@ export function usePeopleActions(
   /** Ends the sentence of the last action (#319); undefined without the bridge. */
   readonly clearMessage: (() => void) | undefined;
 } {
-  const [actions, setActions] = useState(IDLE_PEOPLE_ACTIONS);
-  const controller = useMemo(
-    () =>
-      bridge === undefined
-        ? undefined
-        : createPeopleActions(bridge, setActions),
-    [bridge],
-  );
   useEffect(() => controller?.listChanged(view, now), [controller, view, now]);
   const trigger = useRef<Element | null>(null);
   const wasOpen = useRef(false);

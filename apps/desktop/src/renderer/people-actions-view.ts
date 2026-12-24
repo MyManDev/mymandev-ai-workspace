@@ -8,6 +8,7 @@ import type {
 import { MAX_CLOCK_WAIT_MS } from "./device-view.ts";
 import type { PeopleScreenView } from "./people-view.ts";
 import { describeWait } from "./wait-text.ts";
+import type { WorkspacePanelView } from "./workspace-view.ts";
 
 /**
  * The longest display name in characters (Unicode code points), as the
@@ -578,6 +579,32 @@ export function describePeopleActionResult(
   }
 }
 
+/** The sentence after a confirmed offer that waited for the screen. */
+const OWNERSHIP_OFFERED_BEFORE = "The ownership was offered.";
+
+/**
+ * The sentence after a result that the screen shows only `passed`
+ * milliseconds after its answer, because another screen was shown: it says
+ * what is left of a refusal's wait, and a wait that is over is the
+ * shortest one, as for the kept outcome of a run request. The seven days
+ * of an offer have begun by then, and its line on the screen says its end.
+ */
+function describeLateResult(
+  kind: PeopleActionKind,
+  result: PersonActionResult | DefinePersonResult,
+  passed: number,
+): string {
+  if (result.outcome === "ok" && kind === "offer") {
+    return OWNERSHIP_OFFERED_BEFORE;
+  }
+  return describePeopleActionResult(
+    kind,
+    result.outcome === "refused" && result.retryAfterMs !== null
+      ? { ...result, retryAfterMs: Math.max(1, result.retryAfterMs - passed) }
+      : result,
+  );
+}
+
 function refusalText(
   kind: PeopleActionKind,
   reason: PersonActionRefusal,
@@ -717,17 +744,35 @@ export interface PeopleActions {
    *   that the leave brings.
    */
   readonly listChanged: (view: PeopleScreenView, now: number) => void;
+  /**
+   * The shell no longer shows the screen: the open question, a sentence that
+   * the screen showed, and the field of a definition end. While an action
+   * runs, the field stays, nothing else starts, and the action's sentence
+   * waits for the first people that the screen shows again, with the wait
+   * of a refusal counted from the answer.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * Follows the selected workspace while the screen is not shown, as
+   * `listChanged` does while it is: the people end with the screen.
+   */
+  readonly workspacesChanged: (view: WorkspacePanelView) => void;
+  /** The account's session ended; the shell passes on every such state. */
+  readonly sessionEnded: () => void;
 }
 
 /**
  * The people actions of the screen: one action at a time, each sent once.
  * The result is a fixed sentence; the people change only with the view
  * that the main process sends once the API's event arrives, never from the
- * answer.
+ * answer. The shell holds the actions, so that they outlive the screen
+ * (`screenLeft`). `clock` is the renderer's clock in milliseconds, for the
+ * time of an answer.
  */
 export function createPeopleActions(
   bridge: PeopleActionsBridge,
   onView: (view: PeopleActionsView) => void,
+  clock: () => number = Date.now,
 ): PeopleActions {
   let running = false;
   let message: string | undefined;
@@ -749,10 +794,74 @@ export function createPeopleActions(
   let signedOut = false;
   /** Whether the sentence of a confirmed leave stays through the next switch. */
   let keepThroughSwitch = false;
+  /** Whether the screen is not shown, so that a sentence waits. */
+  let away = false;
+  /**
+   * The result that `message` is about and the time of its answer, when it
+   * came while the screen was not shown; undefined for any other sentence.
+   */
+  let late:
+    | {
+        readonly kind: PeopleActionKind;
+        readonly result: PersonActionResult | DefinePersonResult;
+        readonly at: number;
+      }
+    | undefined;
   const show = () =>
     onView(
-      Object.freeze({ running, message, dialog, defineDraft, defineProblem }),
+      Object.freeze({
+        running,
+        // The status paragraph gets the sentence after it is on the page:
+        // only then does a screen reader announce it.
+        message: away ? undefined : message,
+        dialog,
+        defineDraft,
+        defineProblem,
+      }),
     );
+
+  /**
+   * A sign-out ends everything, also after no workspace was selected.
+   * Returns whether there was something.
+   */
+  function endSession(): boolean {
+    if (!signedOut) {
+      signedOut = true;
+      session += 1;
+      selection += 1;
+    }
+    selected = null;
+    const ended =
+      dialog !== undefined ||
+      message !== undefined ||
+      defineDraft !== "" ||
+      defineProblem !== undefined;
+    dialog = undefined;
+    message = undefined;
+    keepThroughSwitch = false;
+    defineDraft = "";
+    defineProblem = undefined;
+    return ended;
+  }
+
+  /** Follows the selected workspace. Returns whether it is another one. */
+  function select(workspaceId: string | null): boolean {
+    const before = selected;
+    signedOut = false;
+    selected = workspaceId;
+    if (before === undefined || before === workspaceId) {
+      return false;
+    }
+    selection += 1;
+    dialog = undefined;
+    defineDraft = "";
+    defineProblem = undefined;
+    if (!keepThroughSwitch) {
+      message = undefined;
+    }
+    keepThroughSwitch = false;
+    return true;
+  }
 
   /**
    * Runs an action on `workspaceId` and says how it went, but only while
@@ -776,6 +885,7 @@ export function createPeopleActions(
   ): Promise<boolean> {
     running = true;
     message = undefined;
+    late = undefined;
     dialog = undefined;
     keepThroughSwitch = false;
     show();
@@ -789,6 +899,7 @@ export function createPeopleActions(
       const result = await call();
       ok = result.outcome === "ok";
       sentence = describePeopleActionResult(kind, result);
+      late = away ? { kind, result, at: clock() } : undefined;
     } catch {
       sentence = `${PEOPLE_ACTION_NOT_DONE_MESSAGES[kind]} ${PEOPLE_ACTION_NOT_SENT}`;
     }
@@ -920,42 +1031,64 @@ export function createPeopleActions(
       }
       if (view.kind === "known") {
         const { state } = view;
-        const before = selected;
-        if (state.status === "signed_out") {
-          // A sign-out ends everything, also after no workspace was selected.
-          if (!signedOut) {
-            signedOut = true;
-            session += 1;
-            selection += 1;
-          }
-          selected = null;
-          changed ||=
-            dialog !== undefined ||
-            message !== undefined ||
-            defineDraft !== "" ||
-            defineProblem !== undefined;
-          dialog = undefined;
-          message = undefined;
-          keepThroughSwitch = false;
-          defineDraft = "";
-          defineProblem = undefined;
-        } else {
-          signedOut = false;
-          selected = state.workspaceId;
-          if (before !== undefined && before !== selected) {
-            selection += 1;
-            dialog = undefined;
-            defineDraft = "";
-            defineProblem = undefined;
-            if (!keepThroughSwitch) {
-              message = undefined;
+        if (away) {
+          away = false;
+          if (message !== undefined) {
+            if (late !== undefined) {
+              message = describeLateResult(
+                late.kind,
+                late.result,
+                now - late.at,
+              );
             }
-            keepThroughSwitch = false;
             changed = true;
           }
         }
+        const followed =
+          state.status === "signed_out"
+            ? endSession()
+            : select(state.workspaceId);
+        changed ||= followed;
       }
       if (changed) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      if (away) {
+        return;
+      }
+      away = true;
+      let changed = dialog !== undefined || message !== undefined;
+      dialog = undefined;
+      message = undefined;
+      keepThroughSwitch = false;
+      if (!running) {
+        changed ||= defineDraft !== "" || defineProblem !== undefined;
+        defineDraft = "";
+        defineProblem = undefined;
+      }
+      if (changed) {
+        show();
+      }
+    },
+    workspacesChanged: (view: WorkspacePanelView) => {
+      // While the screen is shown, its people say the same, a little later;
+      // a switch counts once.
+      if (!away || view.kind !== "known") {
+        return;
+      }
+      const { state } = view;
+      if (
+        state.status === "signed_out"
+          ? endSession()
+          : select(state.selectedWorkspaceId)
+      ) {
+        show();
+      }
+    },
+    sessionEnded: () => {
+      if (endSession()) {
         show();
       }
     },

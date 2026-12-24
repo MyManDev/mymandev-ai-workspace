@@ -68,11 +68,13 @@ import {
   type PeopleActionHandlers,
 } from "./PeopleActions.tsx";
 import {
+  createPeopleActions,
   describePeopleActions,
   IDLE_PEOPLE_ACTIONS,
   isOffered,
   offerTimeFormat,
   type PeopleActionRequest,
+  type PeopleActions,
   type PeopleActionsView,
 } from "./people-actions-view.ts";
 import {
@@ -106,11 +108,19 @@ import {
 } from "./RecentClaims.tsx";
 
 /**
- * The invitation actions and the join request actions, which the shell holds
- * for the people screen, each with what it shows; a controller is undefined
- * without its bridges.
+ * The people actions, which the shell holds for the people screen, with what
+ * they show; the controller is undefined without the bridge.
  */
-export interface HeldPeopleActions {
+export interface HeldPeople {
+  readonly people: PeopleActions | undefined;
+  readonly peopleView: PeopleActionsView;
+}
+
+/**
+ * Every kind of action that the shell holds for the people screen, each with
+ * what it shows; a controller is undefined without its bridges.
+ */
+export interface HeldPeopleActions extends HeldPeople {
   readonly invitations: InvitationActions | undefined;
   readonly invitationsView: InvitationActionsView;
   readonly joinRequests: JoinRequestActions | undefined;
@@ -118,6 +128,8 @@ export interface HeldPeopleActions {
 }
 
 const NO_HELD_ACTIONS: HeldPeopleActions = Object.freeze({
+  people: undefined,
+  peopleView: IDLE_PEOPLE_ACTIONS,
   invitations: undefined,
   invitationsView: IDLE_INVITATION_ACTIONS,
   joinRequests: undefined,
@@ -125,18 +137,41 @@ const NO_HELD_ACTIONS: HeldPeopleActions = Object.freeze({
 });
 
 /**
+ * Holds the people actions of the people screen while the shell is mounted.
+ * They are apart from the other kinds (`useHeldPeopleActions`), because the
+ * shell ends their session with every state without a signed-in device as it
+ * arrives, so it needs them before it follows the workspaces.
+ */
+export function useHeldPeople(
+  bridge: PeopleActionsBridge | undefined,
+): HeldPeople {
+  const [peopleView, setPeopleView] = useState(IDLE_PEOPLE_ACTIONS);
+  const people = useMemo(
+    () =>
+      bridge === undefined
+        ? undefined
+        : createPeopleActions(bridge, setPeopleView),
+    [bridge],
+  );
+  return { people, peopleView };
+}
+
+/**
  * Holds the invitation actions and the join request actions of the people
- * screen while the shell is mounted. An action's answer can come after the
+ * screen while the shell is mounted, and joins them with its people actions
+ * (`useHeldPeople`). An action's answer can come after the
  * person left the screen: the actions then know it, because `shown` says
  * whether the shell shows the screen, and they still say what is left to say
  * once the screen is shown again. A sign-out, which ends that too, comes
- * from `workspaces`, because the people are followed only while the screen
- * is shown. The invitations need two bridges, and the join requests three
+ * from `workspaces`, and so does another workspace for the people actions,
+ * because the people are followed only while the screen is shown. The
+ * invitations need two bridges, and the join requests three
  * (the Project Manager's decision of 2026-11-13): their list, their actions,
  * and the invitation actions, which create the invitation of "Deny and
  * invite instead".
  */
 export function useHeldPeopleActions(
+  { people, peopleView }: HeldPeople,
   bridges: {
     readonly invitations?: InvitationsBridge | undefined;
     readonly invitationActions?: InvitationActionsBridge | undefined;
@@ -187,10 +222,17 @@ export function useHeldPeopleActions(
   );
   useEffect(() => {
     if (!shown) {
+      people?.screenLeft();
       invitations?.screenLeft();
       joinRequests?.screenLeft();
     }
-  }, [shown, invitations, joinRequests]);
+  }, [shown, people, invitations, joinRequests]);
+  // Also as the person leaves the screen: a switch just before that may not
+  // have reached the people that it showed.
+  useEffect(
+    () => people?.workspacesChanged(workspaces),
+    [shown, people, workspaces],
+  );
   const signedOut =
     workspaces.kind === "known" && workspaces.state.status === "signed_out";
   useEffect(() => {
@@ -199,7 +241,14 @@ export function useHeldPeopleActions(
       joinRequests?.sessionEnded();
     }
   }, [signedOut, invitations, joinRequests]);
-  return { invitations, invitationsView, joinRequests, joinRequestsView };
+  return {
+    people,
+    peopleView,
+    invitations,
+    invitationsView,
+    joinRequests,
+    joinRequestsView,
+  };
 }
 
 /**
@@ -220,7 +269,6 @@ export function useHeldPeopleActions(
 export function PeopleScreen({
   workspaces,
   people,
-  peopleActions,
   invitations,
   joinRequests,
   heldActions = NO_HELD_ACTIONS,
@@ -234,15 +282,13 @@ export function PeopleScreen({
   readonly workspaces?: Pick<WorkspaceBridge, "copyId"> | undefined;
   /** The people functions from the preload script; undefined outside Electron. */
   readonly people: PeopleBridge | undefined;
-  /** The people actions from the preload script; undefined outside Electron. */
-  readonly peopleActions: PeopleActionsBridge | undefined;
   /** The live invitations from the preload script; undefined outside Electron. */
   readonly invitations?: InvitationsBridge | undefined;
   /** The join requests from the preload script; undefined outside Electron. */
   readonly joinRequests?: JoinRequestsBridge | undefined;
   /**
-   * The invitation and the join request actions, which the shell holds
-   * (`useHeldPeopleActions`); none without it.
+   * The people, the invitation, and the join request actions, which the
+   * shell holds (`useHeldPeopleActions`); none without it.
    */
   readonly heldActions?: HeldPeopleActions | undefined;
   /** The recent claims from the preload script; undefined outside Electron. */
@@ -267,7 +313,12 @@ export function PeopleScreen({
   // The later of the two readings, so that both the offer and the
   // invitations end on time.
   const now = Math.max(peopleNow, invitationsNow);
-  const peopleParts = usePeopleActions(peopleActions, view, now);
+  const peopleParts = usePeopleActions(
+    heldActions.people,
+    heldActions.peopleView,
+    view,
+    now,
+  );
   const { actions } = peopleParts;
   const invitationParts = useInvitationActions(
     heldActions.invitations,
