@@ -623,6 +623,7 @@ const FAILURE_CODES: Readonly<
   key_not_loaded: "key_not_loaded",
   replacement_pending: "replacement_pending",
   key_store_failed: "key_store_failed",
+  key_file_held: "key_file_held",
   system_protection_unavailable: "system_protection_unavailable",
   record_unreadable: "record_unreadable",
   listener_unavailable: "listener_unavailable",

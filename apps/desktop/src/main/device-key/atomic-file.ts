@@ -63,12 +63,26 @@ export function isTemporaryFileOf(name: string, target: string): boolean {
   );
 }
 
-export function isMissingFileError(error: unknown): boolean {
+function hasErrorCode(error: unknown, code: string): boolean {
   return (
     error instanceof Error &&
     "code" in error &&
-    (error as NodeJS.ErrnoException).code === "ENOENT"
+    (error as NodeJS.ErrnoException).code === code
   );
+}
+
+export function isMissingFileError(error: unknown): boolean {
+  return hasErrorCode(error, "ENOENT");
+}
+
+/**
+ * Whether a file could not be read, deleted, or renamed because another
+ * program holds it open. Windows answers `EBUSY` then. `EPERM` and
+ * `EACCES` do not count: they also mean that this person may not change the
+ * file, and no wait helps then.
+ */
+export function isHeldFileError(error: unknown): boolean {
+  return hasErrorCode(error, "EBUSY");
 }
 
 /** Deletes `file`; a missing file is not an error. */
