@@ -4,7 +4,7 @@ import type {
   ProjectRepositoriesBridge,
   RepositoryBridge,
 } from "../shared/desktop-bridge.ts";
-import { AgentPanel } from "./AgentPanel.tsx";
+import { AgentPanel, type HeldAgentCreateForms } from "./AgentPanel.tsx";
 import {
   useProjectRepositories,
   type ProjectRepositoriesControls,
@@ -74,6 +74,7 @@ export function ProjectPanel({
   projectId,
   dispatch,
   agents,
+  agentForms,
   repositories,
   projectRepositories,
 }: {
@@ -83,6 +84,8 @@ export function ProjectPanel({
   readonly dispatch: Dispatch<ShellAction>;
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
+  /** The forms that create an agent, which the shell holds. */
+  readonly agentForms?: HeldAgentCreateForms | undefined;
   /** The repository functions from the preload script; undefined outside Electron. */
   readonly repositories?: RepositoryBridge | undefined;
   /** The project repository functions from the preload script; undefined outside Electron. */
@@ -100,6 +103,7 @@ export function ProjectPanel({
       projectId={projectId}
       dispatch={dispatch}
       agents={agents}
+      agentForms={agentForms}
       repositories={repositories}
       mounts={mounts}
       project={project}
@@ -116,6 +120,7 @@ export function ProjectPanelContent({
   projectId,
   dispatch,
   agents,
+  agentForms,
   repositories,
   mounts,
   project,
@@ -126,6 +131,8 @@ export function ProjectPanelContent({
   readonly dispatch: Dispatch<ShellAction>;
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
+  /** The forms that create an agent, which the shell holds. */
+  readonly agentForms?: HeldAgentCreateForms | undefined;
   /** The repository functions from the preload script; undefined outside Electron. */
   readonly repositories?: RepositoryBridge | undefined;
   /** This device's mount list (`useMountList`). */
@@ -182,6 +189,7 @@ export function ProjectPanelContent({
         {panel === "agents" ? (
           <AgentPanel
             agents={agents}
+            agentForms={agentForms}
             projectId={projectId}
             onOpenPermissions={() =>
               dispatch({ type: "show-screen", screen: "permissions" })

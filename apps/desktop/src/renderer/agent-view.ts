@@ -10,7 +10,7 @@ import type {
   RunStopRefusal,
   RunStopResult,
 } from "../shared/ipc-contract.ts";
-import { describeWait } from "./wait-text.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 /** What the agent panel knows about the open project's agent activity. */
 export type AgentPanelView =
@@ -728,6 +728,13 @@ export interface AgentCreateView {
   readonly running: boolean;
   readonly sentence: string;
   readonly created: boolean;
+  /**
+   * The last answer and its time by the renderer's clock, while it is a
+   * refusal that says how long to wait (`agentCreateShown`); undefined
+   * otherwise.
+   */
+  readonly refusedWait:
+    { readonly result: CreateAgentResult; readonly at: number } | undefined;
 }
 
 export function idleAgentCreate(projectId: string): AgentCreateView {
@@ -738,6 +745,7 @@ export function idleAgentCreate(projectId: string): AgentCreateView {
     running: false,
     sentence: "",
     created: false,
+    refusedWait: undefined,
   };
 }
 
@@ -778,7 +786,11 @@ export function startAgentCreate(
   }
   const { projectId } = view;
   const settle =
-    (sentence: string, created: boolean) =>
+    (
+      sentence: string,
+      created: boolean,
+      refusedWait?: AgentCreateView["refusedWait"],
+    ) =>
     (current: AgentCreateView): AgentCreateView =>
       current.projectId !== projectId
         ? current
@@ -787,6 +799,7 @@ export function startAgentCreate(
             running: false,
             sentence,
             created,
+            refusedWait,
             // A created agent's name leaves the field, unless the person
             // typed another one meanwhile; any other answer keeps it, so
             // that the person can correct it or try again.
@@ -797,7 +810,13 @@ export function startAgentCreate(
           };
   const answer = agents.createAgent(projectId, name).then(
     (result) =>
-      settle(describeAgentCreateResult(result), result.outcome === "ok"),
+      settle(
+        describeAgentCreateResult(result),
+        result.outcome === "ok",
+        result.outcome === "refused" && result.retryAfterMs !== null
+          ? { result, at: Date.now() }
+          : undefined,
+      ),
     () => settle(AGENT_CREATE_MESSAGES.notSent, false),
   );
   return {
@@ -807,6 +826,7 @@ export function startAgentCreate(
       running: true,
       sentence: AGENT_CREATE_MESSAGES.creating,
       created: false,
+      refusedWait: undefined,
     },
     answer,
   };
@@ -837,6 +857,27 @@ function withAgentCreate(
   return new Map(forms).set(view.projectId, view);
 }
 
+/**
+ * The forms as the panel begins to show the one of `projectId` at `now`:
+ * the wait that a refusal names counts from its answer. A wait that is over
+ * is the shortest one.
+ */
+export function agentCreateShown(
+  forms: AgentCreateForms,
+  projectId: string,
+  now: number,
+): AgentCreateForms {
+  const view = forms.get(projectId);
+  if (view?.refusedWait === undefined) {
+    return forms;
+  }
+  const { result, at } = view.refusedWait;
+  return withAgentCreate(forms, {
+    ...view,
+    sentence: describeAgentCreateResult(afterWait(result, now - at)),
+  });
+}
+
 /** What the form that creates an agent shows, and what it does. */
 export interface AgentCreateControls {
   readonly view: AgentCreateView;
@@ -851,9 +892,10 @@ export interface AgentCreateControls {
 
 /**
  * The controls of the form of `projectId` over the forms of every project,
- * which `update` changes (React's state setter in `AgentPanel`). Typing
- * changes the shown project's form only, and an answer changes the form of
- * the project that it was sent for, also while another project is shown.
+ * which `update` changes (`useHeldAgentCreateForms`). Typing changes the
+ * shown project's form only, and an answer changes the form of the project
+ * that it was sent for, also while another project or another screen is
+ * shown.
  */
 export function agentCreateControls(
   agents: Pick<AgentBridge, "createAgent">,
