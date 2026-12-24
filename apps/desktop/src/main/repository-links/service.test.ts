@@ -1391,6 +1391,68 @@ test("link asks the person in the main process's dialog, naming the repository a
   expect(harness.state.repositories[0]).toMatchObject({ mountId: MOUNT_1 });
 });
 
+test("the dialog names a repository whose name repeats with its number in the project's list, as the panel does", async () => {
+  const harness = new Harness();
+  await harness.ready(
+    repository(REPO_1, PROJECT_1, "web"),
+    repository(REPO_2, PROJECT_1, "web (1)"),
+    repository(REPO_3, PROJECT_1, "web"),
+  );
+  harness.mount(MOUNT_1, FOLDER_1);
+
+  for (const id of [REPO_1, REPO_2, REPO_3]) {
+    await expect(harness.service.link(id, MOUNT_1)).resolves.toEqual({
+      outcome: "linked",
+    });
+    harness.service.unlink(id);
+  }
+  expect(harness.confirmations.map((request) => request.name)).toEqual([
+    "web (2)",
+    "web (1)",
+    "web (3)",
+  ]);
+  // The number is only shown: the state keeps the names.
+  expect(harness.state.repositories.map((entry) => entry.name)).toEqual([
+    "web",
+    "web (1)",
+    "web",
+  ]);
+
+  // Alone again, it has no number.
+  harness.deliver(removedEvent(REPO_1));
+  await harness.service.link(REPO_3, MOUNT_1);
+  expect(harness.confirmations.at(-1)?.name).toBe("web");
+});
+
+test("a number that moves while the dialog is open links nothing, because it may name another repository now", async () => {
+  const harness = new Harness();
+  await harness.ready(
+    repository(REPO_1, PROJECT_1, "web"),
+    repository(REPO_2, PROJECT_1, "web"),
+    repository(REPO_3, PROJECT_1, "web"),
+  );
+  harness.mount(MOUNT_1, FOLDER_1);
+  harness.holdConfirm = deferred();
+  const hold = harness.holdConfirm;
+  const answer = harness.service.link(REPO_2, MOUNT_1);
+  await settle();
+  expect(harness.confirmations.at(-1)?.name).toBe("web (2)");
+  harness.deliver(removedEvent(REPO_1));
+  harness.holdConfirm = null;
+  hold.resolve(true);
+  await expect(answer).resolves.toEqual({
+    outcome: "refused",
+    reason: "failed",
+  });
+  expect(harness.written).toEqual([]);
+
+  // Asked again, it has its new number.
+  await expect(harness.service.link(REPO_2, MOUNT_1)).resolves.toEqual({
+    outcome: "linked",
+  });
+  expect(harness.confirmations.at(-1)?.name).toBe("web (1)");
+});
+
 test("a link that the person cancels, or whose dialog fails, links and writes nothing", async () => {
   const harness = new Harness();
   await harness.ready(repository(REPO_1));
