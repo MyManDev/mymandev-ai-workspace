@@ -576,6 +576,26 @@ test("triggers while a load is on its way merge into one more load, and the olde
   expect(h.sent).toBe(2);
 });
 
+test("while the device record cannot be read, the requests stay, and a sign-out then drops them", async () => {
+  const h = new Harness();
+  await h.loaded();
+  const before = h.service.state();
+  expect(before.requests).not.toEqual([]);
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setConnection("offline");
+  expect(h.service.state()).toBe(before);
+  h.setAccount(accountStatus());
+  expect(h.service.state()).toBe(before);
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setAccount(SIGNED_OUT);
+  expect(h.service.state()).toMatchObject({
+    status: "signed_out",
+    requests: [],
+  });
+});
+
 test("a sign-out, another account, or another device drops the requests and the answers on their way", async () => {
   for (const next of [
     SIGNED_OUT,

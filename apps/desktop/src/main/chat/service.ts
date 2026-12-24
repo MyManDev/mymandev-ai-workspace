@@ -58,6 +58,7 @@ import type {
   ServerMessage,
 } from "../connection/client.ts";
 import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "../workspace/resync.ts";
 import {
@@ -319,23 +320,6 @@ interface OlderRequest {
   readonly query: OlderChatPageQuery;
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. Compared only; it never reaches the state or
- * a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -391,7 +375,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /**
    * The account and device of the connection's last `auth.ok` for that
@@ -1126,7 +1110,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

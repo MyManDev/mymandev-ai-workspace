@@ -68,6 +68,7 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "./resync.ts";
 
@@ -437,23 +438,6 @@ function samePerson(held: PersonState, next: PersonState): boolean {
   );
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. The device ID is kept only to notice a change
- * of the device; it never reaches the state or a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -486,7 +470,7 @@ export function createWorkspaceService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -1313,7 +1297,7 @@ export function createWorkspaceService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

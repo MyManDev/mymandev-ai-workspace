@@ -360,9 +360,10 @@ export type WorkspaceReadResult<T> =
       readonly reason: WorkspaceReadFailure;
       /**
        * Set only on an `unavailable` that the account service gave without
-       * sending anything, because an action of the person, a sign-in, or the
-       * key's load held the reads back (`workspaceReadHeldBack`). Its
-       * `onReadsResumed` tells when they may go on (#318).
+       * sending anything, because an action of the person, a sign-in, the
+       * key's load, or a pause of the device (`pausedDevice`) held the reads
+       * back (`workspaceReadHeldBack`). Its `onReadsResumed` tells when they
+       * may go on (#318).
        */
       readonly heldBack?: true;
     };

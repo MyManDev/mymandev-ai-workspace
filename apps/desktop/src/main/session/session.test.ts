@@ -2657,10 +2657,10 @@ describe("a device record that cannot be read for a moment", () => {
     expect(failing.timers).toEqual([]);
   });
 
-  test("a record that turns out corrupt or gone ends the reads", async () => {
-    for (const [read, state] of [
-      [{ kind: "corrupt" }, "unavailable"],
-      [{ kind: "none" }, "no_device"],
+  test("a record that turns out corrupt or gone ends the reads, and only one that is gone is another state", async () => {
+    for (const [read, state, published] of [
+      [{ kind: "corrupt" }, "unavailable", []],
+      [{ kind: "none" }, "no_device", ["no_device"]],
     ] as const) {
       nextFolder();
       const h = harness();
@@ -2670,6 +2670,7 @@ describe("a device record that cannot be read for a moment", () => {
       await nextTry(h);
 
       expect(h.session.state().kind).toBe(state);
+      expect(h.states.map(({ kind }) => kind)).toEqual(published);
       expect(h.timers).toEqual([]);
     }
   });
@@ -2716,6 +2717,32 @@ describe("a device record that cannot be read for a moment", () => {
     for (const h of [refusedDevice, removed, signedOut]) {
       expect(h.timers).toEqual([]);
     }
+  });
+
+  test("a sign-out says so also when the record cannot be read right after it", async () => {
+    const h = harness();
+    await existingDevice(h);
+    let reads = 0;
+    h.readRecord = () => {
+      reads += 1;
+      // The sign-out reads the record before it writes its marker.
+      return reads === 1 ? h.records.read() : recordHeld();
+    };
+    h.states.length = 0;
+
+    await h.session.signOut();
+
+    expect(h.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "record_unreadable",
+      signedOut: true,
+    });
+    h.readRecord = () => h.records.read();
+    await nextTry(h);
+    expect(h.states.map((state) => state.kind)).toEqual([
+      "unavailable",
+      "signed_out",
+    ]);
   });
 
   test("a sign-out while the next read waits holds, and that read does not run", async () => {

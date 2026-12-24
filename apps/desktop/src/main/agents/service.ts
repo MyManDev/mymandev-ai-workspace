@@ -51,6 +51,7 @@ import {
   isHeldBack,
   type ReadingAccount,
 } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   createResyncGate,
@@ -198,23 +199,6 @@ function isAgentEvent(event: ReceivedServerEvent): event is AgentEvent {
   );
 }
 
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared; it never reaches the state or a
- * log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -250,7 +234,7 @@ export function createAgentActivityService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -803,7 +787,7 @@ export function createAgentActivityService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

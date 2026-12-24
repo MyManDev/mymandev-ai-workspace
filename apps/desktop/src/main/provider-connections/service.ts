@@ -139,10 +139,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient } from "../connection/client.ts";
-import {
-  type GrantStoreService,
-  signedInDevice,
-} from "../permissions/grant-store.ts";
+import { heldDevice, signedInDevice } from "../held-device.ts";
+import type { GrantStoreService } from "../permissions/grant-store.ts";
 import { isProviderKeyError } from "../provider-keys/errors.ts";
 import { isProviderKeyShape } from "../provider-keys/key-file.ts";
 import {
@@ -1336,7 +1334,7 @@ export function createProviderConnectionService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== null && lastDevice !== null && next !== lastDevice) {
       deviceGeneration += 1;
     }
@@ -1829,7 +1827,8 @@ export function createProviderConnectionService(
     if ("outcome" in target) {
       return target;
     }
-    if (check === undefined) {
+    // While the device is paused, no key is opened and nothing is sent.
+    if (check === undefined || signedInDevice(account.status()) === null) {
       return refused("failed");
     }
     // A check is a key action: one runs at a time, and no key is stored or
