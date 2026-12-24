@@ -68,6 +68,7 @@ import {
   type GrantSectionView,
   type GrantsPanelView,
 } from "./grant-view.ts";
+import type { ProjectRepositoriesPanelView } from "./project-repositories-view.ts";
 import {
   describeCapability,
   HIGHEST_RISK_CONFIRMATIONS,
@@ -77,6 +78,7 @@ import {
   SHELL_STATEMENTS,
   shellGitStatement,
 } from "./permission-view.ts";
+import { runConnections, runRepositories } from "./run-request-view.ts";
 
 afterEach(() => {
   vi.doUnmock("@mymandev/permissions/capabilities");
@@ -488,6 +490,8 @@ test("the shell is granted on its own after a separate confirmation: Grant only 
     kind: "confirm",
     pending: {
       agentId: HERE,
+      agentLabel: "Builder",
+      scopeLabel: "web",
       request: {
         capability: "terminal.execute",
         scopeId: WEB,
@@ -523,7 +527,12 @@ test("the shell is granted on its own after a separate confirmation: Grant only 
     confirmedGrantOf(
       askConfirmation(
         { ...INITIAL_GRANT_FORM, scopeId: WEB },
-        { agentId: HERE, request: grantRequestOf(read)! },
+        {
+          agentId: HERE,
+          agentLabel: "Builder",
+          scopeLabel: "web",
+          request: grantRequestOf(read)!,
+        },
       ),
       read,
     ),
@@ -572,6 +581,8 @@ test("cancelling, or changing the agent, the capability, the scope, or the expir
   // A confirmation of another grant than the view shows sends nothing.
   const other = askConfirmation(SHELL_FORM, {
     agentId: HERE,
+    agentLabel: "Builder",
+    scopeLabel: "api",
     request: {
       capability: "terminal.execute",
       scopeId: API,
@@ -602,6 +613,8 @@ test("a view that is not consistent never sends a confirmation: neither for a ca
   // the form: only its own confirmation, which it has none of, could send.
   const readPending = {
     agentId: HERE,
+    agentLabel: "Builder",
+    scopeLabel: "web",
     request: { capability: "repo.read", scopeId: WEB, lifetimeSeconds: 86_400 },
   } as const;
   const standard: GrantFormView = {
@@ -617,11 +630,13 @@ test("a view that is not consistent never sends a confirmation: neither for a ca
   ).toBeNull();
 
   // A confirmation that matches the state but not the grant that the form
-  // shows: another scope, another expiry, another agent.
+  // shows: another scope, another expiry, another agent, or another label.
   for (const other of [
     { ...pending, request: { ...pending.request, scopeId: API } },
     { ...pending, request: { ...pending.request, lifetimeSeconds: 3_600 } },
     { ...pending, agentId: SECOND },
+    { ...pending, agentLabel: "Builder (1)" },
+    { ...pending, scopeLabel: "web (1)" },
   ]) {
     const inconsistent: GrantFormView = {
       ...asked.form,
@@ -1204,7 +1219,9 @@ test("a repository capability offers the project's repositories, and provider.us
     ),
   );
   expect(provider.scopeKind).toBe("provider_connection");
-  expect(provider.scopes).toEqual([{ id: CONNECTION, label: "Work laptop" }]);
+  expect(provider.scopes).toEqual([
+    { id: CONNECTION, label: "Work laptop (Claude)" },
+  ]);
   expect(provider.scopeId).toBeNull();
   expect(
     grantRequestOf(
@@ -1226,6 +1243,326 @@ test("a repository capability offers the project's repositories, and provider.us
     scopeId: CONNECTION,
     lifetimeSeconds: null,
   });
+});
+
+/** The project's repositories, each `[ID, name]`, in the list's order. */
+function repositoriesNamed(
+  ...named: readonly (readonly [id: string, name: string])[]
+): ProjectRepositoriesPanelView {
+  return {
+    kind: "known",
+    state: {
+      ...REPOSITORIES,
+      repositories: named.map(([repositoryId, name]) => ({
+        repositoryId,
+        name,
+        linked: true,
+        mountId: null,
+        removable: true,
+      })),
+    },
+  };
+}
+
+test("two repositories, agents, or connections with the same name are told apart in the choices, in the confirmation, and in the list of grants", () => {
+  const CODEX = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819302";
+  const OTHER_CODEX = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
+  const overrides: Partial<GrantSectionInput> = {
+    agents: {
+      kind: "known",
+      state: agentsState([
+        // Another member's agent is not offered, and does not count.
+        agent(THEIRS, "Builder"),
+        agent(HERE, "Builder", { ownedByMe: true, grantableHere: true }),
+        agent(ELSEWHERE, "Builder", { ownedByMe: true, hostedElsewhere: true }),
+        agent(SECOND, "Builder", { ownedByMe: true, grantableHere: true }),
+      ]),
+    },
+    repositories: repositoriesNamed([WEB, "web"], [API, "web"]),
+    connections: {
+      kind: "known",
+      result: {
+        outcome: "ok",
+        connections: [
+          { id: CONNECTION, kind: "claude", label: "Work" },
+          { id: CODEX, kind: "codex", label: "Work" },
+          { id: OTHER_CODEX, kind: "codex", label: "Work" },
+        ],
+      },
+    },
+    grants: grantsOf(
+      grant(GRANT_1),
+      grant(GRANT_2, { repositoryId: API }),
+      grant(GRANT_3, {
+        capability: "provider.use",
+        repositoryId: null,
+        providerConnectionId: OTHER_CODEX,
+      }),
+    ),
+  };
+  const view = describeGrantSection(input(overrides));
+  if (view.kind !== "form") {
+    throw new Error("no form");
+  }
+  expect(view.agents.map(({ id, label }) => [id, label])).toEqual([
+    [HERE, "Builder (1)"],
+    [SECOND, "Builder (3)"],
+    [ELSEWHERE, "Builder (2) (on another device)"],
+  ]);
+  expect(formOf(view).scopes).toEqual([
+    { id: WEB, label: "web (1)" },
+    { id: API, label: "web (2)" },
+  ]);
+  expect(view.grants.map((item) => [item.grantId, item.scope])).toEqual([
+    [GRANT_1, "web (1)"],
+    [GRANT_2, "web (2)"],
+    [GRANT_3, "Work (Codex) (2)"],
+  ]);
+  expect(
+    formOf(
+      describeGrantSection(
+        input({
+          ...overrides,
+          form: { ...INITIAL_GRANT_FORM, capability: "provider.use" },
+        }),
+      ),
+    ).scopes,
+  ).toEqual([
+    // The provider tells this one apart.
+    { id: CONNECTION, label: "Work (Claude)" },
+    { id: CODEX, label: "Work (Codex) (1)" },
+    { id: OTHER_CODEX, label: "Work (Codex) (2)" },
+  ]);
+  // The confirmation names the one that was chosen.
+  const asked = confirming(
+    { ...SHELL_FORM, agentId: SECOND, scopeId: API },
+    overrides,
+  );
+  expect(asked.form.confirmation).toMatchObject({
+    agent: "Builder (3)",
+    scope: "web (2)",
+  });
+  expect(confirmedGrantOf(asked.state, asked.form)).toMatchObject({
+    agentId: SECOND,
+    request: { scopeId: API },
+  });
+  // So do the grants of an agent that another device hosts.
+  const elsewhere = describeGrantSection(
+    input({
+      ...overrides,
+      form: { ...INITIAL_GRANT_FORM, agentId: ELSEWHERE },
+      agentGrants: {
+        kind: "known",
+        agentId: ELSEWHERE,
+        refresh: 0,
+        result: {
+          outcome: "ok",
+          agentId: ELSEWHERE,
+          grants: [
+            grant(GRANT_1, { agentId: ELSEWHERE }),
+            grant(GRANT_2, { agentId: ELSEWHERE, repositoryId: API }),
+          ],
+        },
+      },
+    }),
+  );
+  expect(
+    elsewhere.kind === "form" && elsewhere.grants.map((item) => item.scope),
+  ).toEqual(["web (1)", "web (2)"]);
+});
+
+test("a disabled agent of the account's own keeps its number, so the number of another one does not move when it is disabled", () => {
+  const agents = (first: AgentView): Partial<GrantSectionInput> => ({
+    agents: {
+      kind: "known",
+      state: agentsState([
+        first,
+        agent(SECOND, "Builder", { ownedByMe: true, grantableHere: true }),
+      ]),
+    },
+  });
+  const form = { ...SHELL_FORM, agentId: SECOND };
+  const asked = confirming(
+    form,
+    agents(agent(HERE, "Builder", { ownedByMe: true, grantableHere: true })),
+  );
+  expect(asked.form.confirmation?.agent).toBe("Builder (2)");
+  const after = describeGrantSection(
+    input({
+      ...agents({
+        ...agent(HERE, "Builder", { ownedByMe: true }),
+        disabledAt: AT,
+      }),
+      form: asked.state,
+    }),
+  );
+  expect(after.kind === "form" && after.agents).toEqual([
+    { id: SECOND, label: "Builder (2)", grantable: true },
+  ]);
+  expect(formOf(after).confirmation?.agent).toBe("Builder (2)");
+});
+
+test("a repository has the same label in the run form and in the grant form, also when the run form offers only some of them", () => {
+  const LAST = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819203";
+  const state: ProjectRepositoriesView = {
+    ...REPOSITORIES,
+    repositories: (
+      [
+        [WEB, "web", false],
+        [API, "web", true],
+        [LAST, "web (1)", true],
+      ] as const
+    ).map(([repositoryId, name, linked]) => ({
+      repositoryId,
+      name,
+      linked,
+      mountId: null,
+      removable: true,
+    })),
+  };
+  const granted = formOf(
+    describeGrantSection(input({ repositories: { kind: "known", state } })),
+  ).scopes;
+  expect(granted).toEqual([
+    { id: WEB, label: "web (2)" },
+    { id: API, label: "web (3)" },
+    { id: LAST, label: "web (1)" },
+  ]);
+  expect(
+    runRepositories(state, PROJECT)?.map(({ id, label }) => ({ id, label })),
+  ).toEqual(granted.slice(1));
+});
+
+test("two connections with the same label show their providers, as the run form names them", () => {
+  const CODEX = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819302";
+  const connections = [
+    { id: CONNECTION, kind: "claude", label: "Work" },
+    { id: CODEX, kind: "codex", label: "Work" },
+  ] as const;
+  const granted = formOf(
+    describeGrantSection(
+      input({
+        connections: {
+          kind: "known",
+          result: { outcome: "ok", connections: [...connections] },
+        },
+        form: { ...INITIAL_GRANT_FORM, capability: "provider.use" },
+      }),
+    ),
+  ).scopes;
+  expect(granted).toEqual([
+    { id: CONNECTION, label: "Work (Claude)" },
+    { id: CODEX, label: "Work (Codex)" },
+  ]);
+  expect(
+    runConnections({
+      revision: 1,
+      status: "ready",
+      connections: connections.map((connection) => ({
+        ...connection,
+        createdAt: AT,
+        status: "accepted",
+        checkedAt: AT,
+        model: null,
+      })),
+    }),
+  ).toEqual(granted);
+});
+
+test("a confirmation ends when the number of its repository or its agent changes, and the choice shows the same one under its new label", () => {
+  const NEW = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819203";
+  const own = (id: string) =>
+    agent(id, "Builder", { ownedByMe: true, grantableHere: true });
+  const agents = (...list: AgentView[]): Partial<GrantSectionInput> => ({
+    agents: { kind: "known", state: agentsState(list) },
+  });
+  const cases: [
+    label: string,
+    before: Partial<GrantSectionInput>,
+    after: Partial<GrantSectionInput>,
+    names: { agent: [string, string]; scope: [string, string] },
+  ][] = [
+    [
+      "a repository with the same name is registered",
+      { repositories: repositoriesNamed([API, "web"]) },
+      { repositories: repositoriesNamed([API, "web"], [NEW, "web"]) },
+      { agent: ["Builder", "Builder"], scope: ["web", "web (1)"] },
+    ],
+    [
+      "an older repository with the same name is removed",
+      {
+        repositories: repositoriesNamed(
+          [WEB, "web"],
+          [API, "web"],
+          [NEW, "web"],
+        ),
+      },
+      { repositories: repositoriesNamed([API, "web"], [NEW, "web"]) },
+      { agent: ["Builder", "Builder"], scope: ["web (2)", "web (1)"] },
+    ],
+    [
+      "a repository is registered whose name reads like the number",
+      { repositories: repositoriesNamed([API, "web"], [WEB, "web"]) },
+      {
+        repositories: repositoriesNamed(
+          [API, "web"],
+          [WEB, "web"],
+          [NEW, "web (1)"],
+        ),
+      },
+      { agent: ["Builder", "Builder"], scope: ["web (1)", "web (2)"] },
+    ],
+    [
+      "another agent with the same name is created",
+      agents(own(HERE)),
+      agents(own(HERE), own(SECOND)),
+      { agent: ["Builder", "Builder (1)"], scope: ["api", "api"] },
+    ],
+  ];
+  for (const [label, before, after, names] of cases) {
+    const asked = confirming({ ...SHELL_FORM, scopeId: API }, before);
+    expect(asked.form.confirmation, label).toMatchObject({
+      agent: names.agent[0],
+      scope: names.scope[0],
+    });
+    const changed = describeGrantSection(
+      input({ ...after, form: asked.state }),
+    );
+    const form = formOf(changed);
+    expect(form.confirmation, label).toBeUndefined();
+    expect(confirmedGrantOf(asked.state, form), label).toBeNull();
+    // It does not come back on its own when the label is the old one again.
+    expect(endHiddenConfirmation(asked.state, changed), label).toEqual({
+      ...asked.state,
+      confirming: null,
+    });
+    // The choice is still the same repository of the same agent.
+    expect(form.agentId, label).toBe(HERE);
+    expect(form.scopeId, label).toBe(API);
+    expect(form.scopes.find((scope) => scope.id === API)?.label, label).toBe(
+      names.scope[1],
+    );
+    expect(
+      confirming(asked.state, after).form.confirmation,
+      label,
+    ).toMatchObject({ agent: names.agent[1], scope: names.scope[1] });
+  }
+});
+
+test("a grant on a repository that is no longer registered says so, and the one that is left has no number", () => {
+  const both = grantsOf(grant(GRANT_1), grant(GRANT_2, { repositoryId: API }));
+  const scopes = (repositories: ProjectRepositoriesPanelView) => {
+    const view = describeGrantSection(input({ repositories, grants: both }));
+    return view.kind === "form" ? view.grants.map((item) => item.scope) : [];
+  };
+  expect(scopes(repositoriesNamed([WEB, "web"], [API, "web"]))).toEqual([
+    "web (1)",
+    "web (2)",
+  ]);
+  expect(scopes(repositoriesNamed([API, "web"]))).toEqual([
+    GRANT_MESSAGES.unknownRepository,
+    "web",
+  ]);
 });
 
 test("the form says why no scope can be chosen", () => {
@@ -1308,7 +1645,7 @@ test("the list holds the selected agent's grants with their scope and expiry, an
     {
       grantId: GRANT_2,
       capability: "provider.use",
-      scope: "Work laptop",
+      scope: "Work laptop (Claude)",
       expiry: `Expires ${FORMAT.format(new Date("2026-11-25T12:00:00.000Z"))}`,
       expired: false,
       statements: [],
@@ -1378,7 +1715,7 @@ test("the list of grants calls a repository or a connection no longer listed onl
       },
     }),
   ).toBe("An AI provider connection that is no longer listed");
-  expect(scopeOf(onConnection, {})).toBe("Work laptop");
+  expect(scopeOf(onConnection, {})).toBe("Work laptop (Claude)");
 
   // The repositories: without a state, with a state that is not ready, and
   // ready. The names of an earlier state still count.

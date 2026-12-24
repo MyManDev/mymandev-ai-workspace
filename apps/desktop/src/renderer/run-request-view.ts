@@ -23,6 +23,7 @@ import type {
 } from "../shared/ipc-contract.ts";
 import { RUN_REQUEST_LOCAL_REFUSALS } from "../shared/run-request-refusals.ts";
 import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
+import { repositoryLabels } from "./repeated-names.ts";
 import { describeWait } from "./wait-text.ts";
 
 /** The fixed texts of the run request. */
@@ -283,14 +284,16 @@ export function repositoriesUnreadable(
  * The repositories that a run can name (#362; the Project Manager's
  * decisions of 2026-11-26): the project's registered repositories that the
  * account linked to a folder on this device (`linked`), in the list's
- * order, the oldest first, each by its name. Names that repeat in this list
- * get a number in its order, "web (1)" and "web (2)"; a name that does not
- * repeat stays as it is. A run runs on the agent's host device, which is
- * this one, so a repository without a folder here is not offered; one whose
- * linked folder is not mounted now is offered as not `mounted` (the
- * decision of 2026-12-24). No path and no mount ID is shown. None when the
- * repositories could not be read (`repositoriesUnreadable`); null while the
- * repositories or the links are not known for that project.
+ * order, the oldest first, each by its name. A run runs on the agent's host
+ * device, which is this one, so a repository without a folder here is not
+ * offered; one whose linked folder is not mounted now is offered as not
+ * `mounted` (the decision of 2026-12-24). No path and no mount ID is shown.
+ * None when the repositories could not be read (`repositoriesUnreadable`);
+ * null while the repositories or the links are not known for that project.
+ *
+ * Names that repeat are numbered by `repositoryLabels` over all of the
+ * project's registered repositories, as on the permission screen (the
+ * decision of 2026-12-24), so "web (2)" can be offered alone.
  */
 export function runRepositories(
   source: RunRepositoriesSource,
@@ -309,26 +312,14 @@ export function runRepositories(
   ) {
     return null;
   }
-  const linked = source.repositories.filter((repository) => repository.linked);
-  const counts = new Map<string, number>();
-  for (const repository of linked) {
-    counts.set(repository.name, (counts.get(repository.name) ?? 0) + 1);
-  }
-  const numbered = new Map<string, number>();
-  return linked.map((repository) => {
-    const { name } = repository;
-    const mounted = repository.mountId !== null;
-    if ((counts.get(name) ?? 0) < 2) {
-      return { id: repository.repositoryId, label: name, mounted };
-    }
-    const number = (numbered.get(name) ?? 0) + 1;
-    numbered.set(name, number);
-    return {
+  const labels = repositoryLabels(source.repositories);
+  return source.repositories
+    .filter((repository) => repository.linked)
+    .map((repository) => ({
       id: repository.repositoryId,
-      label: `${name} (${String(number)})`,
-      mounted,
-    };
-  });
+      label: labels.get(repository.repositoryId) ?? repository.name,
+      mounted: repository.mountId !== null,
+    }));
 }
 
 /**
