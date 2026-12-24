@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -513,6 +514,7 @@ function ScreenContent({
   /** The creates, for the home screen's form; undefined without the bridge. */
   readonly creation: CreationControls | undefined;
 }) {
+  useScreenStart(view);
   switch (view.screen) {
     case "home":
       return (
@@ -588,6 +590,72 @@ function ScreenContent({
         />
       );
   }
+}
+
+/**
+ * How far the page is scrolled where a screen starts: 0, and in the one
+ * column of a very narrow window, where the sidebar stands above the screen,
+ * the place of the project's bar or of the screen.
+ */
+export function screenStart(
+  page: Pick<Document, "querySelector">,
+  scrolled: number,
+): number {
+  const main = page.querySelector(".shell-main");
+  if (main === null) {
+    return 0;
+  }
+  const bar = page.querySelector(".project-nav");
+  return Math.max(
+    0,
+    scrolled +
+      main.getBoundingClientRect().top -
+      (bar?.getBoundingClientRect().height ?? 0),
+  );
+}
+
+/**
+ * Marks the page with `data-screen-start` until it is scrolled. The browser
+ * would move the page once a new screen gets its lists; styles.css turns this
+ * off for a marked page. The result takes the mark away.
+ */
+export function holdScreenStart(
+  root: Pick<Element, "toggleAttribute">,
+  page: Pick<Window, "scrollY" | "addEventListener" | "removeEventListener">,
+): () => void {
+  const start = page.scrollY;
+  const release = () => {
+    root.toggleAttribute("data-screen-start", false);
+    page.removeEventListener("scroll", scrolled);
+  };
+  const scrolled = () => {
+    // The event of the scroll to the start itself comes later.
+    if (page.scrollY !== start) {
+      release();
+    }
+  };
+  root.toggleAttribute("data-screen-start", true);
+  page.addEventListener("scroll", scrolled, { passive: true });
+  return release;
+}
+
+/**
+ * Shows each screen from its start, not from where the last one was scrolled
+ * to. It never scrolls down. The chat goes to its newest message on its own.
+ */
+function useScreenStart(view: ShellView): void {
+  const { screen } = view;
+  const projectId = isProjectView(view) ? view.projectId : undefined;
+  useLayoutEffect(() => {
+    if (screen === "chat") {
+      return undefined;
+    }
+    const start = screenStart(document, window.scrollY);
+    if (window.scrollY > start) {
+      window.scrollTo({ top: start, behavior: "instant" });
+    }
+    return holdScreenStart(document.documentElement, window);
+  }, [screen, projectId]);
 }
 
 /**

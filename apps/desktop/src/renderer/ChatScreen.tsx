@@ -1,10 +1,12 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type Ref,
+  type RefObject,
 } from "react";
 import type {
   AgentBridge,
@@ -19,6 +21,12 @@ import type {
 } from "../shared/ipc-contract.ts";
 import { stopFocusHandlers } from "./AgentPanel.tsx";
 import { Avatar } from "./Avatar.tsx";
+import {
+  chatEnd,
+  createChatScroll,
+  type ChatPage,
+  type ChatScroll,
+} from "./chat-scroll.ts";
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
@@ -92,21 +100,32 @@ export function ChatScreen({
    */
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
 }) {
-  const screen = useChatScreen(chat, projectId, drafts);
+  const { scroll, end } = useChatScroll();
+  const screen = useChatScreen(chat, projectId, drafts, scroll.beforeChange);
   const keepFocus = {
     pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),
     older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),
+    newest: useFocusAfterLeave(end.newMessages, focusAfterNewMessages),
   };
+  const run = useRunRequest(
+    agents,
+    providerConnections,
+    projectRepositories,
+    projectId,
+  );
+  useScrollWithChat(
+    scroll,
+    screen.view,
+    projectId,
+    screen.composer,
+    run?.state.messageId,
+  );
   return (
     <ChatScreenContent
       {...screen}
+      end={end}
       keepFocus={keepFocus}
-      run={useRunRequest(
-        agents,
-        providerConnections,
-        projectRepositories,
-        projectId,
-      )}
+      run={run}
       projectId={projectId}
     />
   );
@@ -129,6 +148,8 @@ export interface ChatScreenContentProps {
    * the agent bridge, when no message offers it.
    */
   readonly run?: ChatRunProps | undefined;
+  /** The end of the chat (#575); optional, the hook passes it. */
+  readonly end?: ChatEndProps | undefined;
   /**
    * Follow the focus of the buttons that leave the page with the next state
    * of the chat (`useFocusAfterLeave`); optional, the hook passes them.
@@ -136,13 +157,24 @@ export interface ChatScreenContentProps {
   readonly keepFocus?: ChatFocusHandlers | undefined;
 }
 
+/** Where the chat ends on the page, and "New messages", which goes there. */
+export interface ChatEndProps {
+  /** The chat's section, whose foot is the end. */
+  readonly section: Ref<HTMLElement>;
+  /** Whether messages came at the end while the person was further up. */
+  readonly newMessages: boolean;
+  readonly showNewest: () => void;
+}
+
 /**
  * The handlers of "Retry", "Discard", and the waiting messages' heading,
- * and of "Load older messages" and the note that takes its place.
+ * of "Load older messages" and the note that takes its place, and of "New
+ * messages".
  */
 export interface ChatFocusHandlers {
   readonly pending: FocusHandlers;
   readonly older: FocusHandlers;
+  readonly newest: FocusHandlers;
 }
 
 /**
@@ -170,6 +202,16 @@ export function focusAfterOlderMessages(
   return (
     page.getElementById(OLDER_NOTE_ID) ?? page.getElementById(CHAT_TITLE_ID)
   );
+}
+
+/**
+ * What takes the focus once "New messages" has left: the composer's form,
+ * and not the text area in it, as after a waiting message.
+ */
+export function focusAfterNewMessages(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return page.getElementById(COMPOSER_ID);
 }
 
 /** What the screen needs to offer "Run with agent" (#35). */
@@ -205,9 +247,10 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
  * announces a new text. Names and bodies are text that people and agents
  * entered: each one takes its direction from its own content
  * (`dir="auto"`), and a body keeps its line breaks. "Retry", "Discard", and
- * "Load older messages" leave the page with a state of the chat; when one
- * has the focus then, the element after it takes the focus without a tab
- * stop (`tabIndex={-1}`, `keepFocus`).
+ * "Load older messages" leave the page with a state of the chat, and "New
+ * messages" once the end is reached; when one has the focus then, the
+ * element after it takes the focus without a tab stop (`tabIndex={-1}`,
+ * `keepFocus`).
  */
 export function ChatScreenContent({
   view,
@@ -216,6 +259,7 @@ export function ChatScreenContent({
   olderNotice,
   actions,
   run,
+  end,
   keepFocus,
 }: ChatScreenContentProps) {
   const { status, lists, canWrite } = describeChatScreen(view, projectId);
@@ -237,7 +281,11 @@ export function ChatScreenContent({
           ),
         };
   return (
-    <section className="chat" aria-labelledby={CHAT_TITLE_ID}>
+    <section
+      className="chat"
+      aria-labelledby={CHAT_TITLE_ID}
+      ref={end?.section}
+    >
       <h2 id={CHAT_TITLE_ID} tabIndex={-1}>
         Chat
       </h2>
@@ -267,6 +315,8 @@ export function ChatScreenContent({
         composer={composer}
         canWrite={canWrite && actions !== undefined}
         actions={actions}
+        onShowNewest={end?.newMessages === true ? end.showNewest : undefined}
+        newestFocus={keepFocus?.newest}
       />
     </section>
   );
@@ -731,16 +781,22 @@ function PendingItem({
  * (`focusAfterWaitingMessage`). Enter sends, and Shift+Enter adds a line
  * (`composerKeyAction`). It is disabled while the shown project is not open
  * in the main process, which is also the case without a signed-in device,
- * and read-only while a send waits for its answer.
+ * and read-only while a send waits for its answer. "New messages" is in the
+ * form, because it stands above it at every height of the text.
  */
 function Composer({
   composer,
   canWrite,
   actions,
+  onShowNewest,
+  newestFocus,
 }: {
   readonly composer: ChatComposer;
   readonly canWrite: boolean;
   readonly actions: ChatScreenActions | undefined;
+  /** Goes to the new messages; undefined while there are none. */
+  readonly onShowNewest: (() => void) | undefined;
+  readonly newestFocus: FocusHandlers | undefined;
 }) {
   const send = () => {
     if (canWrite) {
@@ -758,6 +814,16 @@ function Composer({
         send();
       }}
     >
+      {onShowNewest === undefined ? null : (
+        <button
+          type="button"
+          className="composer-newest"
+          onClick={onShowNewest}
+          {...newestFocus}
+        >
+          {CHAT_MESSAGES.newMessages}
+        </button>
+      )}
       <label className="composer-label" htmlFor="composer-text">
         Message
       </label>
@@ -884,11 +950,92 @@ function useRunRequest(
       };
 }
 
-/** Follows the chat while the screen is shown, and carries out the person's actions. */
+/** The page as `createChatScroll` reads and scrolls it. */
+function chatPage(section: RefObject<HTMLElement | null>): ChatPage {
+  return {
+    top: () => window.scrollY,
+    end: () =>
+      chatEnd({
+        top: window.scrollY,
+        chatBottom: section.current?.getBoundingClientRect().bottom ?? 0,
+        windowHeight: document.documentElement.clientHeight,
+        pageHeight: document.documentElement.scrollHeight,
+      }),
+    message: (messageId) =>
+      document
+        .getElementById(messageBodyId(messageId))
+        ?.getBoundingClientRect(),
+    scrollTo: (top) => window.scrollTo({ top, behavior: "instant" }),
+  };
+}
+
+/**
+ * Keeps the newest messages, or what the person reads, in view
+ * (`createChatScroll`), and follows the page's scrolling and size while the
+ * screen is shown.
+ */
+function useChatScroll(): {
+  readonly scroll: ChatScroll;
+  readonly end: ChatEndProps;
+} {
+  const section = useRef<HTMLElement>(null);
+  const [newMessages, setNewMessages] = useState(false);
+  const [scroll] = useState(() =>
+    createChatScroll(chatPage(section), setNewMessages),
+  );
+  useEffect(() => {
+    // The page's height changes with the chat, the composer, and the
+    // commands above the chat.
+    const sizes = new ResizeObserver(scroll.resized);
+    sizes.observe(document.body);
+    window.addEventListener("resize", scroll.resized);
+    window.addEventListener("scroll", scroll.scrolled, { passive: true });
+    return () => {
+      sizes.disconnect();
+      window.removeEventListener("resize", scroll.resized);
+      window.removeEventListener("scroll", scroll.scrolled);
+    };
+  }, [scroll]);
+  return {
+    scroll,
+    end: { section, newMessages, showNewest: scroll.showNewest },
+  };
+}
+
+/**
+ * Tells the scroll what the page shows, in layout effects, so that the page
+ * is painted at its right place at once.
+ */
+function useScrollWithChat(
+  scroll: ChatScroll,
+  view: ChatScreenView,
+  projectId: string,
+  composer: ChatComposer,
+  formMessageId: string | null | undefined,
+): void {
+  useLayoutEffect(
+    () => scroll.changed(describeChatScreen(view, projectId).lists),
+    [scroll, view, projectId],
+  );
+  useLayoutEffect(() => scroll.composerChanged(composer), [scroll, composer]);
+  // A form leaves the page with its message (`describeRunForm`).
+  const formShown =
+    formMessageId != null &&
+    describeChatScreen(view, projectId).lists?.messages.some(
+      ({ id }) => id === formMessageId,
+    ) === true;
+  useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);
+}
+
+/**
+ * Follows the chat while the screen is shown, and carries out the person's
+ * actions. `beforeChange` is called before each new state is rendered.
+ */
 function useChatScreen(
   chat: ChatBridge | undefined,
   projectId: string,
   drafts: ChatDrafts,
+  beforeChange: () => void,
 ): Omit<ChatScreenContentProps, "projectId"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
@@ -900,8 +1047,17 @@ function useChatScreen(
     () =>
       chat === undefined
         ? undefined
-        : createChatScreen(chat, projectId, drafts, setView, setOlderNotice),
-    [chat, projectId, drafts],
+        : createChatScreen(
+            chat,
+            projectId,
+            drafts,
+            (next) => {
+              beforeChange();
+              setView(next);
+            },
+            setOlderNotice,
+          ),
+    [chat, projectId, drafts, beforeChange],
   );
   useEffect(() => controller?.start(), [controller]);
   return { view, composer, olderNotice, actions: controller };

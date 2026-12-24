@@ -38,6 +38,7 @@ export const CHAT_MESSAGES = Object.freeze({
   loadingOlder: "Loading older messages…",
   loadOlderFailed: "The older messages could not be loaded.",
   pendingHeading: "Messages waiting to be sent",
+  newMessages: "New messages",
   composerHint: "Enter sends the message, and Shift+Enter adds a line.",
   composerDisabled:
     "Messages can be written once this device is signed in and the project is open.",

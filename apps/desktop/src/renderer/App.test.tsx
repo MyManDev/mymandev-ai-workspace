@@ -36,6 +36,8 @@ import {
   App,
   ConnectionStatusIndicator,
   RuntimeStatusIndicator,
+  holdScreenStart,
+  screenStart,
   type AppProps,
 } from "./App.tsx";
 import { AccountPanelContent } from "./AccountPanel.tsx";
@@ -1118,6 +1120,88 @@ test("the shell keeps the text of each project's chat above the chat screen, whi
   expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
   expect(app).toContain("chatDrafts={chatDrafts}");
   expect(code).toContain("drafts={chatDrafts}");
+});
+
+test("another screen and another project's screen show from their start, and the chat goes to its newest message itself (#575)", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  expect(code).toContain("useScreenStart(view); switch (view.screen) {");
+  expect(code).toContain(
+    'useLayoutEffect(() => { if (screen === "chat") { return undefined; } const start = screenStart(document, window.scrollY); if (window.scrollY > start) { window.scrollTo({ top: start, behavior: "instant" }); } return holdScreenStart(document.documentElement, window); }, [screen, projectId]);',
+  );
+});
+
+test("a screen starts at the top of the page, and below the sidebar in the one column of a narrow window", () => {
+  const page = (parts: Record<string, { top: number; height: number }>) =>
+    ({
+      querySelector: (selector: string) => {
+        const box = parts[selector];
+        return box === undefined ? null : { getBoundingClientRect: () => box };
+      },
+    }) as unknown as Document;
+
+  // The bar of a project stands above the screen, also while the page is
+  // scrolled and the bar stays in view.
+  const wide = (scrolled: number) =>
+    page({
+      ".shell-main": { top: 52 - scrolled, height: 2_000 },
+      ".project-nav": { top: 0, height: 52 },
+    });
+  expect(screenStart(wide(0), 0)).toBe(0);
+  expect(screenStart(wide(900), 900)).toBe(0);
+  const narrow = page({
+    ".shell-main": { top: 666 - 900, height: 2_000 },
+    ".project-nav": { top: 614 - 900, height: 52 },
+  });
+  expect(screenStart(narrow, 900)).toBe(614);
+  // A screen of the workspace has no such bar.
+  expect(
+    screenStart(page({ ".shell-main": { top: -286, height: 900 } }), 900),
+  ).toBe(614);
+  expect(screenStart(page({}), 900)).toBe(0);
+});
+
+test("a screen that shows holds its start until the page is scrolled or the screen leaves", () => {
+  const open = () => {
+    const marks = new Set<string>();
+    const listeners = new Set<() => void>();
+    const page = {
+      scrollY: 614,
+      addEventListener: (_: string, listener: () => void) =>
+        listeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) =>
+        listeners.delete(listener),
+    };
+    const root = {
+      toggleAttribute: (name: string, on: boolean) =>
+        on ? marks.add(name) : marks.delete(name),
+    };
+    const release = holdScreenStart(
+      root as unknown as Element,
+      page as unknown as Window,
+    );
+    return {
+      release,
+      marks: () => [...marks],
+      listeners,
+      scrollEvent: (top: number) => {
+        page.scrollY = top;
+        listeners.forEach((listener) => listener());
+      },
+    };
+  };
+
+  const scrolled = open();
+  // The late event of the scroll to the start itself changes nothing.
+  scrolled.scrollEvent(614);
+  expect(scrolled.marks()).toEqual(["data-screen-start"]);
+  scrolled.scrollEvent(700);
+  expect(scrolled.marks()).toEqual([]);
+  expect(scrolled.listeners.size).toBe(0);
+
+  const left = open();
+  left.release();
+  expect(left.marks()).toEqual([]);
+  expect(left.listeners.size).toBe(0);
 });
 
 // The entry point's source, to check what it passes from `window.desktop`.

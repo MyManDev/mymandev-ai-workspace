@@ -187,6 +187,14 @@
   box-sizing: border-box;
 }
 
+/*
+ * A screen shows from its start until the page is scrolled (`holdScreenStart`
+ * in App.tsx): the browser does not move the page when the lists come.
+ */
+:root[data-screen-start] {
+  overflow-anchor: none;
+}
+
 body {
   margin: 0;
   background: var(--color-background);
@@ -1324,6 +1332,16 @@ textarea:disabled {
   padding: var(--space-4) var(--space-6);
   border-block-start: var(--border-width) solid var(--color-divider);
   background: var(--color-background);
+}
+
+/* "New messages" lies over the messages, so that it moves nothing. */
+.composer-newest {
+  position: absolute;
+  inset-block-end: calc(100% + var(--space-2));
+  inset-inline: 0;
+  width: fit-content;
+  margin-inline: auto;
+  background: var(--color-raised);
 }
 
 .composer-label {
