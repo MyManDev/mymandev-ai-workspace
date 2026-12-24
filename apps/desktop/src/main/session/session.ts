@@ -2582,7 +2582,7 @@ export function createDeviceSession(
     if (refusal !== null) {
       return refused(refusal);
     }
-    if (facts.keys.previous !== null) {
+    if (replacementToResolve(facts)) {
       return failure("replacement_pending");
     }
     try {
