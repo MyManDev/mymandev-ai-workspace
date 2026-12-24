@@ -925,7 +925,7 @@ test("the open form labels the agent and the connection, offers the runnable age
     `<option value="${RUN_CONNECTION}" selected="">Work laptop (Claude)</option>`,
   );
   expect(html).toContain(
-    `<p class="run-note" id="${form}-note">${RUN_REQUEST_MESSAGES.note}</p>`,
+    `<p class="run-note" id="${form}-note">${escaped(RUN_REQUEST_MESSAGES.note)}</p>`,
   );
   expect(html).toContain(
     `<button type="submit">${RUN_REQUEST_MESSAGES.continue}</button>`,
@@ -1222,7 +1222,7 @@ test("Run with agent opens its message's form, and on an open form closes it; th
     }),
   });
   expect(html).toContain(
-    `<p class="run-request-status" role="status" tabindex="-1">${RUN_REQUEST_MESSAGES.requested}</p>`,
+    `<p class="run-request-status" role="status" tabindex="-1">${escaped(RUN_REQUEST_MESSAGES.requested)}</p>`,
   );
 });
 

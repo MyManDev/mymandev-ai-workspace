@@ -44,7 +44,7 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    * folder.
    */
   repositoryHint:
-    "Only this project's repositories that you linked to a folder on this device can be chosen. You link one in the Repositories panel.",
+    'Only this project\'s repositories that you linked to a folder on this device can be chosen. You link one on the "Repositories" tab.',
   /**
    * Under the repository list and in the confirmation while a repository
    * is chosen: what of it the run's context carries. Only the names of its
@@ -61,10 +61,10 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    * folder can still be added before the run starts.
    */
   repositoryNotMounted:
-    'The folder of this repository is not in the list of this device\'s repositories, so the run goes without it unless you first add the folder with "Add a repository" in the Repositories panel.',
+    'The folder of this repository is not in the list of this device\'s repositories, so the run goes without it unless you first add the folder with "Add a repository" on the "Repositories" tab.',
   /** The same for a repository offered, before the person chose one. */
   repositoriesNotMounted:
-    'A run goes without a linked repository whose folder is not in the list of this device\'s repositories, unless you first add the folder with "Add a repository" in the Repositories panel.',
+    'A run goes without a linked repository whose folder is not in the list of this device\'s repositories, unless you first add the folder with "Add a repository" on the "Repositories" tab.',
   /**
    * In place of the hint when this project's repositories could not be
    * read and none was read before, or the main process refused the
@@ -80,7 +80,7 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    * can fail for other reasons too, so it says what a failure looks like
    * instead.
    */
-  note: "Requesting a run does not start it. The run waits in the queue until this device picks it up, and a run that this device cannot carry out fails with a reason in the agent activity, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.",
+  note: 'Requesting a run does not start it. The run waits in the queue until this device picks it up, and it does that only while this project is open here. A run that this device cannot carry out fails with a reason on the "Agents" tab, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.',
   continue: "Continue",
   cancel: "Cancel",
   confirmTitle: "Confirm the run request",
@@ -105,10 +105,10 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    * It stays until the next request, and the kept outcome can show it hours
    * later, so it names no state of the run.
    */
-  requested: "The run was requested. Its state shows in the agent activity.",
+  requested: 'The run was requested. Its state shows on the "Agents" tab.',
   notRequested: "The run was not requested.",
   unknown:
-    "Whether the run was created is not known: it may have been. Check the agent activity before you request it again.",
+    'Whether the run was created is not known: it may have been. Check the "Agents" tab before you request it again.',
 });
 
 /** The refusals whose sentence names a wait. */
