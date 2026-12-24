@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProjectRepositoriesBridge } from "../shared/desktop-bridge.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   decideFocusAfterLeave,
   rememberRunningButton,
@@ -384,6 +385,7 @@ export function ProjectRepositoryDialogContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
