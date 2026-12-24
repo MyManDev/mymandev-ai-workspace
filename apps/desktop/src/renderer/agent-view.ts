@@ -10,6 +10,7 @@ import type {
   RunStopRefusal,
   RunStopResult,
 } from "../shared/ipc-contract.ts";
+import { ownAgentLabels } from "./repeated-names.ts";
 import { afterWait, describeWait } from "./wait-text.ts";
 
 /** What the agent panel knows about the open project's agent activity. */
@@ -252,6 +253,7 @@ export type RunReason =
 /** A run as the panel shows it, with its agent's name. */
 export interface RunRow {
   readonly id: string;
+  /** The agent's label (`AgentRow.label`), or a fixed name. */
   readonly agentName: string;
   readonly state: AgentRunStateView;
   readonly stateLabel: string;
@@ -278,7 +280,13 @@ export interface AgentRunStatus {
 /** An agent as the panel shows it. */
 export interface AgentRow {
   readonly id: string;
+  /** The name itself, for the agent's mark. */
   readonly name: string;
+  /**
+   * What the panel calls it: its name, with a number when another of the
+   * account's own agents has the same one (`ownAgentLabels`).
+   */
+  readonly label: string;
   readonly ownerName: string;
   readonly disabledAt: string | null;
   /** Null for a disabled agent, whose row says since when it is disabled. */
@@ -337,12 +345,14 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
 function runRows(
   runs: readonly AgentRunView[],
   agents: ReadonlyMap<string, AgentView>,
+  labels: ReadonlyMap<string, string>,
 ): RunRow[] {
   return runs.map((run) => {
     const agent = agents.get(run.agentId);
     return {
       id: run.id,
-      agentName: agent?.name ?? AGENT_MESSAGES.unknownAgent,
+      agentName:
+        labels.get(run.agentId) ?? agent?.name ?? AGENT_MESSAGES.unknownAgent,
       state: run.state,
       stateLabel: RUN_STATE_LABELS[run.state],
       reason: describeRunReason(run),
@@ -402,17 +412,19 @@ function listsOf(state: AgentActivityView): AgentPanelLists {
   const agents = new Map(
     state.agents.map((agent) => [agent.id, agent] as const),
   );
+  const labels = ownAgentLabels(state.agents);
   return {
     agents: state.agents.map(({ id, name, ownerName, disabledAt }) => ({
       id,
       name,
+      label: labels.get(id) ?? name,
       ownerName,
       disabledAt,
       runStatus: disabledAt === null ? describeAgentRuns(id, state) : null,
     })),
-    unfinishedRuns: runRows(state.unfinishedRuns, agents),
+    unfinishedRuns: runRows(state.unfinishedRuns, agents, labels),
     moreUnfinishedRuns: state.moreUnfinishedRuns,
-    finishedRuns: runRows(state.finishedRuns, agents),
+    finishedRuns: runRows(state.finishedRuns, agents, labels),
   };
 }
 
