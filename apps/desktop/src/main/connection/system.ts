@@ -68,7 +68,8 @@ export function createSystemConnectionClient(
 
 /**
  * When the system wakes up, reads a device record again that could not be
- * read, and reconnects early. Call it when the application is ready.
+ * read, reports a sign-out that the API has not learned yet, and reconnects
+ * early. Call it when the application is ready.
  */
 export function followSystemResume(
   account: Pick<AccountService, "systemResumed">,
