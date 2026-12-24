@@ -869,8 +869,8 @@ function Composer({
  * screen is shown, and carries out the run request (#35) of the project.
  * The focus goes to the form as the person opens it and goes on in it, back
  * to a message's "Run with agent" after a cancel, and to the sentence after
- * an answer; a form that changes on its own never takes it from another
- * place (`createRunFormFocus`). The controller starts with
+ * an answer; neither an answer nor a form that changes on its own takes it
+ * from another place (`createRunFormFocus`). The controller starts with
  * the effect and stops with its cleanup, so that it applies answers again
  * when React's development mode runs the effect a second time. Undefined
  * without the agent bridge.
@@ -925,7 +925,7 @@ function useRunRequest(
     } else if (state.focus === "trigger") {
       trigger.current?.focus();
     } else if (state.focus === "notice") {
-      notice.current?.focus();
+      formFocus.answered(notice.current, document.activeElement, document.body);
     }
   }, [state, formFocus]);
   // After every render, because the form also changes with the chat, the

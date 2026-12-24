@@ -373,7 +373,8 @@ export interface RunRequestState {
   /**
    * Where the focus goes after this state: the first control of the form
    * once the person opened it, went on, or went back, the message's "Run
-   * with agent" after a cancel, the sentence after an answer, or nowhere.
+   * with agent" after a cancel, the sentence after an answer, unless the
+   * person went on in another place (`RunFormFocus.answered`), or nowhere.
    */
   readonly focus: "form" | "trigger" | "notice" | null;
 }
@@ -766,6 +767,16 @@ export interface RunFormFocus {
    * only if the focus was in the form.
    */
   readonly changed: (active: Element | null, body: Element | null) => void;
+  /**
+   * Moves the focus to the sentence of an answer, which closed the form, only
+   * when the focus is nowhere, as after a form that had it. A focus in
+   * another place stays there, and the sentence is only brought into view.
+   */
+  readonly answered: (
+    sentence: Pick<HTMLElement, "focus" | "scrollIntoView"> | null,
+    active: Element | null,
+    body: Element | null,
+  ) => void;
 }
 
 /**
@@ -776,7 +787,9 @@ export interface RunFormFocus {
  * comes back with its message. The person can be writing a message then, so
  * the new first control takes the focus only when the focus was in the
  * form, also when it fell to the page with a control that left. A focus
- * that went to another place meanwhile stays there.
+ * that went to another place meanwhile stays there, also when the answer
+ * closes the form (`answered`): its sentence then scrolls into view by the
+ * shortest way, as a result on the people screen does (#319).
  */
 export function createRunFormFocus(): RunFormFocus {
   let first: Pick<HTMLElement, "focus"> | null = null;
@@ -808,6 +821,13 @@ export function createRunFormFocus(): RunFormFocus {
         if (box !== undefined) {
           first.focus();
         }
+      }
+    },
+    answered: (sentence, active, body) => {
+      if (active === null || active === body) {
+        sentence?.focus();
+      } else {
+        sentence?.scrollIntoView({ block: "nearest" });
       }
     },
   } satisfies RunFormFocus);
@@ -844,8 +864,8 @@ export interface RunRequestController {
  *   while it waits, every other action changes nothing, and nothing is
  *   ever sent again on its own, also not after `unknown` or a rejected
  *   call, which may have reached the server too.
- * - Every answer closes the form and shows one sentence; the focus goes
- *   back to the message's action. An answer that the screen showed is
+ * - Every answer closes the form and shows one sentence, which takes the
+ *   focus unless the person went on in another place. An answer that the screen showed is
  *   then taken from the main process, so that it does not show again when
  *   the screen opens later; an answer that came while the controller was
  *   stopped stays there for the next screen.
