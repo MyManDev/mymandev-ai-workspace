@@ -107,6 +107,37 @@ function BlockElement({
         </div>
       );
     case "table":
+      return (
+        <div className="markdown-table" dir={dir}>
+          <table>
+            <thead>
+              <tr>
+                {block.head.map((cell, column) => (
+                  <th
+                    key={column}
+                    scope="col"
+                    data-align={block.columns[column]}
+                  >
+                    <Parts parts={cell} />
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, index) => (
+                <tr key={index}>
+                  {row.map((cell, column) => (
+                    <td key={column} data-align={block.columns[column]}>
+                      <Parts parts={cell} />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case "preformatted":
       return <pre dir={dir}>{block.text}</pre>;
     case "quote":
       return (
