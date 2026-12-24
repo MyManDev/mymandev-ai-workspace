@@ -31,7 +31,7 @@ import {
 } from "./run-request-view.ts";
 import {
   CHAT_MESSAGES,
-  chatTimeFormat,
+  chatTimeFormats,
   CHAT_PROBLEM_MESSAGES,
   createChatDrafts,
   EMPTY_COMPOSER,
@@ -282,7 +282,7 @@ test("each message shows its author's name and kind, its time, and its body as t
     '<li class="message" data-author-kind="member"><span class="avatar" data-kind="member" aria-hidden="true">A</span><p class="message-meta">' +
       '<span class="message-author" dir="auto">Ada</span>' +
       '<span class="message-kind">Person</span>' +
-      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT, chatTimeFormat())}</time>` +
+      `<time class="message-time" dateTime="${CREATED_AT}" title="${formatChatTime(CREATED_AT, chatTimeFormats().full)}">${formatChatTime(CREATED_AT, chatTimeFormats().time)}</time>` +
       '</p><p class="message-body" id="message-body-0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" dir="auto">Hello</p></li>',
   );
   expect(html).toContain(
@@ -292,16 +292,52 @@ test("each message shows its author's name and kind, its time, and its body as t
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
 });
 
+test("each day stands once, as an item of the list above its first message", () => {
+  const first = READY.messages[0]!;
+  const html = render({
+    view: known({
+      messages: [
+        first,
+        { ...first, id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1", seq: 11 },
+        {
+          ...first,
+          id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e2",
+          seq: 12,
+          createdAt: new Date(
+            Date.parse(first.createdAt) + 48 * 60 * 60 * 1000,
+          ).toISOString(),
+        },
+      ],
+    }),
+  });
+
+  const items = [...html.matchAll(/<li class="(message(?:-day)?)"/g)];
+  expect(items.map(([, name]) => name)).toEqual([
+    "message-day",
+    "message",
+    "message",
+    "message-day",
+    "message",
+  ]);
+});
+
 test("the times follow the system's time zone, also when it changes while the application is open", () => {
   try {
     for (const timeZone of ["Asia/Tokyo", "America/New_York"]) {
       vi.stubEnv("TZ", timeZone);
-      const system = new Intl.DateTimeFormat(undefined, {
-        dateStyle: "medium",
-        timeStyle: "short",
+      // Another day in Tokyo than in New York.
+      const createdAt = "2026-11-06T20:00:00.000Z";
+      const created = new Date(createdAt);
+      const system = (options: Intl.DateTimeFormatOptions) =>
+        new Intl.DateTimeFormat(undefined, options).format(created);
+      const html = render({
+        view: known({ messages: [{ ...READY.messages[0]!, createdAt }] }),
       });
-      expect(render()).toContain(
-        `dateTime="${CREATED_AT}">${system.format(new Date(CREATED_AT))}</time>`,
+      expect(html).toContain(
+        `dateTime="${createdAt}" title="${system({ dateStyle: "medium", timeStyle: "short" })}">${system({ timeStyle: "short" })}</time>`,
+      );
+      expect(html).toContain(
+        `<li class="message-day" dir="auto">${system({ dateStyle: "full" })}</li>`,
       );
     }
   } finally {
