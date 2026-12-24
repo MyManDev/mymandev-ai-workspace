@@ -29,6 +29,11 @@ export function initialConnectionView(
   return bridgeAvailable ? { kind: "pending" } : { kind: "unavailable" };
 }
 
+/** Whether the device is known to be connected to the cloud API. */
+export function isConnected(view: ConnectionView): boolean {
+  return view.kind === "known" && view.status.state === "connected";
+}
+
 const STATE_LABELS: Readonly<Record<ConnectionState, string>> = {
   offline: "Offline",
   connecting: "Connecting",
