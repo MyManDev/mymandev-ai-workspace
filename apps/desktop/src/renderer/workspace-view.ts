@@ -15,6 +15,7 @@ import {
   startMessage,
   type AccountView,
 } from "./account-view.ts";
+import { SIGN_IN_WAIT_DETAIL } from "./connection-status.ts";
 import type { ShellAction, ShellView } from "./screens.ts";
 
 /** What the sidebar knows about the account's workspaces. */
@@ -54,8 +55,8 @@ export function noDeviceSignedIn(view: WorkspacePanelView): boolean {
 }
 
 /**
- * What the home screen says about the sign-in, with "Go to Account" in both
- * cases that say something (the Project Manager's decision of 2026-11-06),
+ * What the home screen says about the sign-in, with "Go to Account" in every
+ * case that says something (the Project Manager's decision of 2026-11-06),
  * and "Sign in with GitHub" in the first (#219).
  */
 export type HomeSignIn =
@@ -66,6 +67,11 @@ export type HomeSignIn =
    * sign-in that can start now: the home screen offers it too.
    */
   | "sign_in"
+  /**
+   * The same, but the start would be refused until a time that the account
+   * panel shows (`signInMustWait`).
+   */
+  | "must_wait"
   /**
    * No device is signed in and ready, and something else comes first: the
    * first account status, the device key, a sign-in that runs, a removal
@@ -79,6 +85,8 @@ export const HOME_SIGN_IN_MESSAGES: Readonly<
 > = Object.freeze({
   sign_in:
     "Sign in with GitHub to see your workspaces. The sign-in continues on the Account screen.",
+  // As the connection status says it at the same time.
+  must_wait: SIGN_IN_WAIT_DETAIL,
   // True in every case, like the sidebar's text for `signed_out`.
   not_ready: WORKSPACE_MESSAGES.signedOut,
 });
@@ -86,19 +94,23 @@ export const HOME_SIGN_IN_MESSAGES: Readonly<
 /**
  * The home screen's case: nothing unless no device is signed in and ready
  * (`noDeviceSignedIn`); then "sign_in" only while the account panel offers
- * a sign-in that can start now (`canStartSignIn`), and "not_ready" in every
- * other case, also before the first account status and without the bridge.
+ * a sign-in that can start now (`canStartSignIn`), or "must_wait" while that
+ * one cannot start yet (`signInWaits`, from `signInMustWait`), and
+ * "not_ready" in every other case, also before the first account status and
+ * without the bridge.
  */
 export function homeSignIn(
   workspaces: WorkspacePanelView,
   account: AccountView,
+  signInWaits: boolean,
 ): HomeSignIn {
   if (!noDeviceSignedIn(workspaces)) {
     return "none";
   }
-  return account.kind === "known" && canStartSignIn(account.status)
-    ? "sign_in"
-    : "not_ready";
+  if (account.kind !== "known" || !canStartSignIn(account.status)) {
+    return "not_ready";
+  }
+  return signInWaits ? "must_wait" : "sign_in";
 }
 
 /**
@@ -130,8 +142,9 @@ export interface HomeSignInStart {
   /**
    * "Sign in with GitHub" on the home screen: the account panel's
    * `startSignIn()`, once; a click while a start runs changes nothing. The
-   * home screen offers it under the panel's rule (`homeSignIn`), and the
-   * main process applies its own rules to the start as to any other.
+   * home screen offers it under the panel's rule and not while a new
+   * sign-in must wait (`homeSignIn`), and the main process applies its own
+   * rules to the start as to any other.
    */
   readonly start: () => void;
   /**
