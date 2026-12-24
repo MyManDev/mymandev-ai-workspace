@@ -6,6 +6,7 @@ import {
   SAMPLE_DEVICES,
   SAMPLE_NEW_DEVICES,
   SAMPLE_OWN_REQUESTS,
+  SAMPLE_OWNERSHIP_NOTICES,
   signedInStatus,
 } from "./sample-account.ts";
 import { sideProjects, studioNord } from "./sample-people.ts";
@@ -26,6 +27,7 @@ export const SCENES = [
   "empty-project",
   "offline",
   "notes-unreadable",
+  "ownership-notices",
 ] as const;
 export type Scene = (typeof SCENES)[number];
 
@@ -45,6 +47,7 @@ function fullWorld(): World {
     lostDeviceAdvice: false,
     providerConnections: SAMPLE_CONNECTIONS,
     ownJoinRequests: SAMPLE_OWN_REQUESTS,
+    ownershipNotices: [],
   };
 }
 
@@ -146,6 +149,8 @@ export function worldOf(scene: Scene): World {
           deviceNotes: "unreadable",
         },
       };
+    case "ownership-notices":
+      return { ...fullWorld(), ownershipNotices: SAMPLE_OWNERSHIP_NOTICES };
   }
 }
 
@@ -158,6 +163,7 @@ export function firstScreen(scene: Scene): ShellView["screen"] {
       return "chat";
     case "signed-out":
     case "empty":
+    case "ownership-notices":
       return "home";
     case "signing-in":
     case "notes-unreadable":

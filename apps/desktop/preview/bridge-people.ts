@@ -4,6 +4,7 @@ import {
   ClaimsViewSchema,
   InvitationsViewSchema,
   JoinRequestsViewSchema,
+  OwnershipNoticesViewSchema,
   OwnJoinRequestsViewSchema,
   PeopleViewSchema,
   type JoinRequestActionResult,
@@ -13,6 +14,7 @@ import {
   type ClaimsView,
   type InvitationsView,
   type JoinRequestsView,
+  type OwnershipNoticesView,
   type OwnJoinRequestsView,
   type PeopleView,
 } from "../src/shared/ipc-contract.ts";
@@ -46,6 +48,7 @@ type PeopleParts = Pick<
   | "claimMarks"
   | "ownJoinRequests"
   | "ownJoinRequestActions"
+  | "ownershipNotices"
 >;
 
 /** The status of a list that only the owner and the admins see. */
@@ -142,6 +145,13 @@ export function peopleParts(store: Store): PeopleParts {
       status: isSignedIn(world) ? "ready" : "signed_out",
       revision,
       requests: isSignedIn(world) ? world.ownJoinRequests : [],
+    }),
+  );
+  const ownershipNotices = store.topic(
+    OwnershipNoticesViewSchema,
+    (world, revision): OwnershipNoticesView => ({
+      revision,
+      notices: isSignedIn(world) ? world.ownershipNotices : [],
     }),
   );
 
@@ -465,6 +475,16 @@ export function peopleParts(store: Store): PeopleParts {
           ),
         }));
         return answer(OK);
+      },
+    },
+    ownershipNotices: {
+      getState: ownershipNotices.get,
+      subscribeState: ownershipNotices.subscribe,
+      dismiss: (ids) => {
+        const held = store.world().ownershipNotices;
+        const left = held.filter(({ id }) => !ids.includes(id));
+        store.change((world) => ({ ...world, ownershipNotices: left }));
+        return answer(left.length < held.length);
       },
     },
   };
