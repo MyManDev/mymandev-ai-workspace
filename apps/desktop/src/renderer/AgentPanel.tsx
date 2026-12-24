@@ -635,7 +635,7 @@ function useAgentCreate(
  * (`ConnectionStatusIndicator`), a blur of an element that left the page is
  * not the person's, and neither is one while the window has no focus.
  */
-function stopFocusHandlers(onStopFocus: StopFocusReport | undefined): {
+export function stopFocusHandlers(onStopFocus: StopFocusReport | undefined): {
   readonly onFocus: (event: FocusEvent<HTMLElement>) => void;
   readonly onBlur: (event: FocusEvent<HTMLElement>) => void;
 } {

@@ -16,9 +16,11 @@ import {
   canRunWith,
   closeRunForm,
   chooseRunAgent,
+  chooseRunConnection,
   chooseRunRepository,
   confirmedRunRequest,
   continueRunForm,
+  createRunFormFocus,
   createRunRequestController,
   describeRunForm,
   describeRunResult,
@@ -401,6 +403,139 @@ test("Run with agent on an open form closes it from either step, and keeps the l
   expect(closeRunForm(IDLE_RUN_REQUEST)).toBe(IDLE_RUN_REQUEST);
   const sending = { ...confirming, sending: true };
   expect(closeRunForm(sending)).toBe(sending);
+});
+
+test("opening the form, Continue, and Cancel of the confirmation ask for the focus in the form; a choice in it does not", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  expect(opened.focus).toBe("form");
+  for (const chosen of [
+    chooseRunAgent(opened, SECOND),
+    chooseRunConnection(opened, CONNECTION),
+    chooseRunRepository(opened, NO_REPOSITORY),
+  ]) {
+    expect(chosen.focus).toBeNull();
+  }
+  const confirming = continueRunForm(opened, form(opened));
+  expect(confirming.focus).toBe("form");
+  expect(cancelRunForm(confirming, form(confirming)).focus).toBe("form");
+});
+
+/**
+ * A page with a message field and the run form's box, whose controls the
+ * test replaces as the form changes. `shows` renders the form with a first
+ * control, or without the form, and says where the focus is then.
+ */
+function pageWithRunForm() {
+  const focus = createRunFormFocus();
+  const body = { name: "page" };
+  const field = { name: "message field" };
+  let active: object | null = field;
+  let controls: object[] = [];
+  const box = {
+    contains: (node: unknown) => controls.includes(node as object),
+  };
+  const nameOf = (element: object | null) =>
+    (element as { name?: string } | null)?.name;
+  return {
+    focus,
+    /** The person moves the focus to the field, the page, or the form. */
+    goesTo: (place: "field" | "page" | "form") => {
+      if (place === "form") {
+        focus.noted(box as unknown as Element);
+        active = controls.at(-1) ?? null;
+      } else {
+        // Only a form that is on the page reports that the focus left it.
+        if (active !== null && controls.includes(active)) {
+          focus.noted(undefined);
+        }
+        active = place === "field" ? field : body;
+      }
+    },
+    shows: (first: string | null) => {
+      const control = {
+        name: first ?? "",
+        focus: () => {
+          focus.noted(box as unknown as Element);
+          active = control;
+        },
+      };
+      // The focus falls to the page with a control that leaves.
+      if (active !== null && controls.includes(active)) {
+        active = body;
+      }
+      controls = first === null ? [] : [control, { name: "last control" }];
+      focus.first(null);
+      if (first !== null) {
+        focus.first(control as unknown as HTMLElement);
+      }
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    /** Renders the same controls, as a new state of the chat does. */
+    showsAgain: () => {
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    active: () => nameOf(active),
+  };
+}
+
+test("the person's own step moves the focus to the first control of the form", () => {
+  const page = pageWithRunForm();
+  // A form that shows does not take the focus by itself.
+  expect(page.shows("agents")).toBe("message field");
+  page.focus.move();
+  expect(page.active()).toBe("agents");
+  // Without a form, nothing moves.
+  page.goesTo("field");
+  page.shows(null);
+  page.focus.move();
+  expect(page.active()).toBe("message field");
+});
+
+test("a form that changes on its own keeps the focus in it, and never takes it from another place", () => {
+  for (const place of ["field", "page"] as const) {
+    const page = pageWithRunForm();
+    page.shows("cancel");
+    page.focus.move();
+    expect(page.active()).toBe("cancel");
+    // The person goes on with a message, or clicks beside the form.
+    page.goesTo(place);
+    const outside = page.active();
+    // The lists appear, a confirmation falls back to the choice, and the
+    // form's message leaves the shown messages and comes back.
+    expect(page.shows("agents")).toBe(outside);
+    expect(page.shows(null)).toBe(outside);
+    expect(page.shows("agents")).toBe(outside);
+    // Inside the form again, its next change keeps the focus in it.
+    page.goesTo("form");
+    expect(page.shows("cancel")).toBe("cancel");
+    expect(page.shows("agents")).toBe("agents");
+  }
+});
+
+test("a form that renders again with the same first control leaves the focus on the control that has it", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  page.goesTo("form");
+  expect(page.active()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+});
+
+test("a form that leaves with the focus and comes back takes it again, unless the person went elsewhere meanwhile", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  expect(page.shows(null)).toBe("page");
+  expect(page.shows("agents")).toBe("agents");
+
+  expect(page.shows(null)).toBe("page");
+  page.goesTo("field");
+  expect(page.shows(null)).toBe("message field");
+  page.goesTo("page");
+  expect(page.shows("agents")).toBe("page");
 });
 
 test("the controller's close ends the form from the confirmation, where its Cancel steps back", () => {

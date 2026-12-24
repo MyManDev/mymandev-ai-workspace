@@ -337,10 +337,11 @@ export interface RunRequestState {
   /** The message whose "Run with agent" the focus goes back to, or null. */
   readonly returnFocusTo: string | null;
   /**
-   * Where the focus goes after this state: the message's "Run with agent"
-   * after a cancel, the sentence after an answer, or nowhere.
+   * Where the focus goes after this state: the first control of the form
+   * once the person opened it, went on, or went back, the message's "Run
+   * with agent" after a cancel, the sentence after an answer, or nowhere.
    */
-  readonly focus: "trigger" | "notice" | null;
+  readonly focus: "form" | "trigger" | "notice" | null;
 }
 
 export const IDLE_RUN_REQUEST: RunRequestState = Object.freeze({
@@ -528,6 +529,7 @@ export function openRunForm(
     ...IDLE_RUN_REQUEST,
     messageId,
     notice: state.notice,
+    focus: "form",
   };
 }
 
@@ -535,14 +537,18 @@ export function chooseRunAgent(
   state: RunRequestState,
   agentId: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, agentId, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, agentId, step: "choose", focus: null };
 }
 
 export function chooseRunConnection(
   state: RunRequestState,
   connectionId: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, connectionId, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, connectionId, step: "choose", focus: null };
 }
 
 /** A repository ID, or `NO_REPOSITORY` for a run without one. */
@@ -550,7 +556,9 @@ export function chooseRunRepository(
   state: RunRequestState,
   repositoryChoice: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, repositoryChoice, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, repositoryChoice, step: "choose", focus: null };
 }
 
 /** Goes on to the confirmation when the form is ready. */
@@ -570,6 +578,7 @@ export function continueRunForm(
     repositoryChoice: model.repositoryId ?? NO_REPOSITORY,
     confirmedRepositoryLabel: model.repositoryLabel,
     step: "confirm",
+    focus: "form",
   };
 }
 
@@ -586,7 +595,7 @@ export function cancelRunForm(
     return state;
   }
   if (model?.step === "confirm") {
-    return { ...state, step: "choose" };
+    return { ...state, step: "choose", focus: "form" };
   }
   return closeRunForm(state);
 }
@@ -660,6 +669,70 @@ export function finishRunRequest(
     returnFocusTo: state.messageId,
     focus: "notice",
   };
+}
+
+/** The focus of the open run form (`createRunFormFocus`). */
+export interface RunFormFocus {
+  /**
+   * The first control of the shown step, the agent list or "Cancel", or
+   * null once it left the page or is no longer the first one.
+   */
+  readonly first: (control: Pick<HTMLElement, "focus"> | null) => void;
+  /** The form's box once the focus is in it, and undefined once it left it. */
+  readonly noted: (box: Pick<Node, "contains"> | undefined) => void;
+  /** Moves the focus to the first control, after the person's own step. */
+  readonly move: () => void;
+  /**
+   * Follows the form after each render, with the page's focused element and
+   * its body: when another control is the first one now, it takes the focus
+   * only if the focus was in the form.
+   */
+  readonly changed: (active: Element | null, body: Element | null) => void;
+}
+
+/**
+ * Keeps the focus in the open run form, and never takes it from a place
+ * outside of it. The person's own steps move it (`RunRequestState.focus`).
+ * The form also changes on its own: the lists show once the agents are
+ * read, a confirmation falls back to the choice, and the form leaves and
+ * comes back with its message. The person can be writing a message then, so
+ * the new first control takes the focus only when the focus was in the
+ * form, also when it fell to the page with a control that left. A focus
+ * that went to another place meanwhile stays there.
+ */
+export function createRunFormFocus(): RunFormFocus {
+  let first: Pick<HTMLElement, "focus"> | null = null;
+  /** The first control of the last render that showed the form. */
+  let shown: Pick<HTMLElement, "focus"> | null = null;
+  /**
+   * The form's box while the focus is in it, also once it fell to the page
+   * with a control that left.
+   */
+  let box: Pick<Node, "contains"> | undefined;
+  return Object.freeze({
+    first: (control) => {
+      first = control;
+    },
+    noted: (next) => {
+      box = next;
+    },
+    move: () => first?.focus(),
+    changed: (active, body) => {
+      if (
+        active !== null &&
+        active !== body &&
+        box?.contains(active) !== true
+      ) {
+        box = undefined;
+      }
+      if (first !== null && first !== shown) {
+        shown = first;
+        if (box !== undefined) {
+          first.focus();
+        }
+      }
+    },
+  } satisfies RunFormFocus);
 }
 
 /** The run request part of the chat screen, apart from React. */

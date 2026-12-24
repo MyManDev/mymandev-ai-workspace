@@ -896,6 +896,77 @@ test("the confirmation names the agent and the connection, with Cancel first, an
   expect(calls).toEqual(["cancel confirm", `confirm ${RUN_AGENT}`]);
 });
 
+test("the form never takes the focus on its own: its first control gets the hook's reference, and its box reports the focus in it", () => {
+  const box = {
+    isConnected: true,
+    ownerDocument: { hasFocus: () => true },
+  };
+  const noConnection = { ...RUN_CONNECTIONS, connections: [] };
+  const cases: [string, RunRequestState, ProviderConnectionListView, string][] =
+    [
+      ["select", OPEN, RUN_CONNECTIONS, ""],
+      ["button", OPEN, noConnection, RUN_REQUEST_MESSAGES.cancel],
+      ["button", CONFIRMING, RUN_CONNECTIONS, RUN_REQUEST_MESSAGES.cancel],
+    ];
+  for (const [type, state, connections, text] of cases) {
+    const first = () => undefined;
+    const noted: unknown[] = [];
+    const run: ChatRunProps = {
+      ...runProps(state),
+      connections,
+      focus: {
+        trigger: null,
+        notice: null,
+        first,
+        noted: (element) => noted.push(element),
+      },
+    };
+    expect(render({ run })).not.toMatch(/\sautofocus/i);
+    const all = elements({ run });
+    const controls = all.filter(
+      (element) => (element.props as { ref?: unknown }).ref === first,
+    );
+    expect(controls.map((control) => control.type)).toEqual([type]);
+    if (type === "button") {
+      expect(textOf(controls)).toBe(text);
+    } else {
+      expect((controls[0]?.props as { id?: string }).id).toBe(
+        `run-form-${OWN_MESSAGE}-agent`,
+      );
+    }
+    const form = all.find((element) =>
+      element.props.className?.startsWith("run-form"),
+    )?.props as {
+      onFocus?: (event: unknown) => void;
+      onBlur?: (event: unknown) => void;
+    };
+    form.onFocus?.({ currentTarget: box });
+    form.onBlur?.({ currentTarget: box });
+    expect(noted).toEqual([box, undefined]);
+  }
+});
+
+// The hook's wiring, which needs a DOM to run.
+
+const CHAT_SOURCES = import.meta.glob<string>("./ChatScreen.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("the hook moves the focus to the form with the person's own step, and follows the form after every render", () => {
+  const code = (CHAT_SOURCES["./ChatScreen.tsx"] ?? "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+  for (const part of [
+    'useEffect(() => { if (state.focus === "form") { formFocus.move(); } else if',
+    "useEffect(() => { formFocus.changed(document.activeElement, document.body); });",
+    "first: formFocus.first, noted: formFocus.noted,",
+  ]) {
+    expect(code).toContain(part);
+  }
+});
+
 test("while a request waits, its buttons are disabled and say so", () => {
   const html = render({ run: runProps({ ...CONFIRMING, sending: true }) });
   expect(html).toContain(
