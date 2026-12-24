@@ -15,6 +15,7 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
@@ -796,6 +797,25 @@ test("the sidebar's People item carries the marker while the selected workspace'
     );
     expect(html).not.toContain("nav-marker");
   }
+});
+
+test("the notices of ownership transfers have their place in the sidebar, also with a project open", () => {
+  const ownershipNotices: OwnershipNoticesBridge = {
+    getState: () => Promise.reject(new Error("not called")),
+    subscribeState: () => () => undefined,
+    dismiss: () => Promise.reject(new Error("not called")),
+  };
+  const region = 'role="log" aria-label="Ownership transfers"';
+  for (const initialWorkspaceState of [
+    workspaceState(PROJECTS),
+    workspaceState(PROJECTS, { openProjectId: PROJECTS[0]?.id ?? null }),
+  ]) {
+    const html = render({ initialWorkspaceState, ownershipNotices });
+    const sidebar = html.slice(0, html.indexOf('<footer class="shell-status"'));
+    expect(sidebar).toContain(region);
+    expect(html.split(region)).toHaveLength(2);
+  }
+  expect(render()).not.toContain(region);
 });
 
 test("the sidebar's workspace list marks each other workspace that the main process names, with the people item's dot and an accessible name, and the selected one by its own claims once they loaded", () => {

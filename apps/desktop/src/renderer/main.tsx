@@ -26,6 +26,7 @@ createRoot(container).render(
       joinRequestActions={window.desktop?.joinRequestActions}
       claims={window.desktop?.claims}
       claimMarks={window.desktop?.claimMarks}
+      ownershipNotices={window.desktop?.ownershipNotices}
       ownJoinRequests={window.desktop?.ownJoinRequests}
       ownJoinRequestActions={window.desktop?.ownJoinRequestActions}
       agents={window.desktop?.agents}

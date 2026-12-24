@@ -16,6 +16,7 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
@@ -68,6 +69,7 @@ import type {
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
+  OwnershipNoticesView,
   PeopleView,
   PersonActionResult,
   PreviewInvitationResult,
@@ -838,6 +840,36 @@ export function createDesktopBridge(
       ),
   });
 
+  const ownershipNotices: OwnershipNoticesBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(
+        INVOKE_CHANNELS.getOwnershipNotices,
+      ) as Promise<OwnershipNoticesView>,
+    subscribeState: (
+      listener: (state: OwnershipNoticesView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeOwnershipNotices,
+        EVENT_CHANNELS.ownershipNoticesChanged,
+        "An ownership notice callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    // Only a new array of the numbers goes on; the main process checks each
+    // of them. Another value is refused here without naming it.
+    dismiss: (ids: readonly number[]) =>
+      Array.isArray(ids) && ids.every((id) => typeof id === "number")
+        ? (ipc.invoke(INVOKE_CHANNELS.dismissOwnershipNotices, [
+            ...ids,
+          ]) as Promise<boolean>)
+        : Promise.reject(
+            new TypeError("dismiss needs an array of notice ID numbers."),
+          ),
+  });
+
   // Only a new object with the four IDs of a run request goes on, each a
   // string, a project ID string for a kept outcome, a run ID string for a
   // stop, and a project ID and a name string for a new agent; the main
@@ -1191,6 +1223,7 @@ export function createDesktopBridge(
     ownJoinRequestActions,
     claims,
     claimMarks,
+    ownershipNotices,
     agents,
     shell,
     grants,

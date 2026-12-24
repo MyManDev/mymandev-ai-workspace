@@ -112,6 +112,8 @@ import {
   OWN_JOIN_REQUEST_STATUSES,
   OwnJoinRequestLoadResultSchema,
   OwnJoinRequestsViewSchema,
+  OWNERSHIP_NOTICE_LIMITS,
+  OwnershipNoticesViewSchema,
   LINK_REPOSITORY_REFUSALS,
   LinkRepositoryResultSchema,
   PROJECT_REPOSITORY_LIMITS,
@@ -345,7 +347,7 @@ const PROJECT_REPOSITORY_ACTION_CHANNELS: ReadonlySet<string> = new Set([
   INVOKE_CHANNELS.unlinkRepository,
 ]);
 
-test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the run stop, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
+test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the dismissal of ownership notices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the run stop, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
   const channels = Object.entries(INVOKE_CONTRACT).filter(
     ([channel]) =>
       channel !== INVOKE_CHANNELS.unmountRepository &&
@@ -360,6 +362,7 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.retryChatMessage &&
       channel !== INVOKE_CHANNELS.discardChatMessage &&
       channel !== INVOKE_CHANNELS.dismissNewDevices &&
+      channel !== INVOKE_CHANNELS.dismissOwnershipNotices &&
       channel !== INVOKE_CHANNELS.revokeDevice &&
       channel !== INVOKE_CHANNELS.markClaimsSeen &&
       !PEOPLE_ACTION_CHANNELS.has(channel) &&
@@ -380,7 +383,7 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.createAgent &&
       channel !== INVOKE_CHANNELS.stopShellCommand,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 54);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 55);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [
@@ -5136,6 +5139,102 @@ test("the report of seen claims takes a workspace ID and 1 to 1,000 member IDs, 
   expect(
     ClaimMarkSeenResultSchema.parse({ outcome: "ok", seenAt: CLAIMED_AT }),
   ).toEqual({ outcome: "ok" });
+});
+
+// The notices of ownership transfers (#546).
+
+const TRANSFER_NOTICE = {
+  id: 1,
+  side: "former_owner",
+  workspaceName: "Beta",
+  transferredAt: "2026-11-09T09:00:00.000Z",
+  ownerName: "Grace",
+};
+
+test("the ownership notices' get and subscribe take no argument and answer the notices, which the event carries too", () => {
+  for (const channel of [
+    INVOKE_CHANNELS.getOwnershipNotices,
+    INVOKE_CHANNELS.subscribeOwnershipNotices,
+  ]) {
+    expect(INVOKE_CONTRACT[channel].args.parse([])).toEqual([]);
+    expect(INVOKE_CONTRACT[channel].args.safeParse([[1]]).success).toBe(false);
+    expect(INVOKE_CONTRACT[channel].result).toBe(OwnershipNoticesViewSchema);
+  }
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.ownershipNoticesChanged]).toBe(
+    OwnershipNoticesViewSchema,
+  );
+});
+
+test("an ownership notice holds names and never an ID of the protocol, and only the former owner's names the new owner", () => {
+  const gained = {
+    id: 2,
+    side: "new_owner",
+    workspaceName: "Alpha",
+    transferredAt: TRANSFER_NOTICE.transferredAt,
+  };
+  const parsed = OwnershipNoticesViewSchema.parse({
+    revision: 3,
+    notices: [
+      { ...TRANSFER_NOTICE, workspaceId: WORKSPACE_ID, userId: PERSON_USER_ID },
+      { ...gained, ownerName: "Ada", ownerMemberId: PERSON_ID },
+      { ...TRANSFER_NOTICE, ownerName: null },
+    ],
+  });
+  expect(parsed).toEqual({
+    revision: 3,
+    notices: [TRANSFER_NOTICE, gained, { ...TRANSFER_NOTICE, ownerName: null }],
+  });
+  expect(Object.isFrozen(parsed.notices)).toBe(true);
+});
+
+test("ownership notices beyond a limit or with wrong values are refused", () => {
+  const { notices, workspaceName, ownerName } = OWNERSHIP_NOTICE_LIMITS;
+  const accepts = (value: unknown) =>
+    OwnershipNoticesViewSchema.safeParse({ revision: 1, notices: value })
+      .success;
+  const full = Array.from({ length: notices }, () => TRANSFER_NOTICE);
+  expect(accepts(full)).toBe(true);
+  expect(accepts([...full, TRANSFER_NOTICE])).toBe(false);
+  for (const change of [
+    { id: 0 },
+    { id: "1" },
+    { side: "other" },
+    { workspaceName: "" },
+    { workspaceName: "x".repeat(workspaceName + 1) },
+    { ownerName: "" },
+    { ownerName: "x".repeat(ownerName + 1) },
+    { ownerName: undefined },
+    { transferredAt: "yesterday" },
+  ]) {
+    expect(
+      accepts([{ ...TRANSFER_NOTICE, ...change }]),
+      JSON.stringify(change).slice(0, 80),
+    ).toBe(false);
+  }
+});
+
+test("the dismissal of ownership notices takes one list of the shown notices' numbers and answers a boolean", () => {
+  const { args, result } =
+    INVOKE_CONTRACT[INVOKE_CHANNELS.dismissOwnershipNotices];
+  const most = Array.from(
+    { length: OWNERSHIP_NOTICE_LIMITS.notices },
+    (_, index) => index + 1,
+  );
+  expect(args.parse([most])).toEqual([most]);
+  for (const value of [
+    [],
+    [[]],
+    [[...most, 11]],
+    [[0]],
+    [[1.5]],
+    [["1"]],
+    [WORKSPACE_ID],
+    [[1], [2]],
+  ]) {
+    expect(args.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+  expect(result.parse(true)).toBe(true);
+  expect(result.safeParse("true").success).toBe(false);
 });
 
 // The claim marks of the other workspaces (#271).

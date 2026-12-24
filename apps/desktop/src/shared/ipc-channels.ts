@@ -313,6 +313,19 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   subscribeClaimMarks: "claims:subscribe-marks",
   /**
+   * The notices of ownership transfers (#546), each until the person
+   * dismisses it: the workspace's name, who the owner is now, and when.
+   * Never an ID of the protocol.
+   */
+  getOwnershipNotices: "ownership-notices:get-state",
+  /**
+   * The notices of ownership transfers. The calling frame then receives
+   * every later state on `EVENT_CHANNELS.ownershipNoticesChanged`.
+   */
+  subscribeOwnershipNotices: "ownership-notices:subscribe-state",
+  /** Dismisses the notices that the renderer showed, by their IDs. */
+  dismissOwnershipNotices: "ownership-notices:dismiss",
+  /**
    * What the renderer may know of the open project's agent activity: its
    * agents with their owners' names, and its newest runs. Read-only.
    */
@@ -555,6 +568,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * every 50 ms, to the frames that subscribed.
    */
   claimMarksChanged: "claims:marks-changed",
+  /**
+   * The notices of ownership transfers after changes, at most one every
+   * 50 ms, to the frames that subscribed.
+   */
+  ownershipNoticesChanged: "ownership-notices:state-changed",
   /**
    * The agent activity after changes, at most one every 50 ms, to the
    * frames that subscribed.

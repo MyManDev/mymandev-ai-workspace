@@ -2631,6 +2631,79 @@ export const ClaimMarksViewSchema = z.object({
 });
 export type ClaimMarksView = z.infer<typeof ClaimMarksViewSchema>;
 
+// The notices of ownership transfers (#546).
+
+/**
+ * Limits of the ownership notices: how many show at once, the newest ones,
+ * and the lengths of the names in characters (code points), as the
+ * workspace list and the people have them. The main process sends no more
+ * and cuts a longer name.
+ */
+export const OWNERSHIP_NOTICE_LIMITS = Object.freeze({
+  notices: 10,
+  workspaceName: WORKSPACE_LIMITS.name,
+  ownerName: PEOPLE_LIMITS.displayName,
+});
+
+/** Names a notice in a dismissal; the main process counts them. */
+const OwnershipNoticeIdSchema = z.int().positive();
+
+const OwnershipNoticeFields = {
+  id: OwnershipNoticeIdSchema,
+  workspaceName: WorkspaceNameSchema,
+  transferredAt: TimestampSchema,
+};
+
+/**
+ * A transfer of a workspace's ownership, from the live
+ * `account.ownership_transferred` frame, until the person dismisses it: the
+ * account's own person is the owner now (`new_owner`), or was the owner and
+ * is an admin now (`former_owner`). `ownerName` is the new owner's display
+ * name, or null when the main process could not learn it.
+ */
+export const OwnershipNoticeSchema = z.discriminatedUnion("side", [
+  z.object({ side: z.literal("new_owner"), ...OwnershipNoticeFields }),
+  z.object({
+    side: z.literal("former_owner"),
+    ...OwnershipNoticeFields,
+    ownerName: z
+      .string()
+      .min(1)
+      .max(OWNERSHIP_NOTICE_LIMITS.ownerName)
+      .nullable(),
+  }),
+]);
+export type OwnershipNoticeView = z.infer<typeof OwnershipNoticeSchema>;
+
+/**
+ * What the renderer may know of the ownership transfers: the notices, at
+ * most one for each workspace. No ID of the protocol crosses. It is empty
+ * without a signed-in device.
+ */
+export const OwnershipNoticesViewSchema = z.object({
+  /**
+   * Grows with every change. A receiver keeps the state with the highest
+   * revision, like the runtime status.
+   */
+  revision: z.int().nonnegative(),
+  /** The oldest first. */
+  notices: z
+    .array(OwnershipNoticeSchema)
+    .max(OWNERSHIP_NOTICE_LIMITS.notices)
+    .readonly(),
+});
+export type OwnershipNoticesView = z.infer<typeof OwnershipNoticesViewSchema>;
+
+/**
+ * The notices that the renderer showed and the person dismissed. A notice
+ * that arrived after the last state that the renderer showed is not named,
+ * so it stays.
+ */
+export const DismissedOwnershipNoticesSchema = z
+  .array(OwnershipNoticeIdSchema)
+  .min(1)
+  .max(OWNERSHIP_NOTICE_LIMITS.notices);
+
 // The agent activity of the open project (#28).
 
 /**
@@ -4817,6 +4890,18 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: NoArgumentsSchema,
     result: ClaimMarksViewSchema,
   }),
+  [INVOKE_CHANNELS.getOwnershipNotices]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: OwnershipNoticesViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeOwnershipNotices]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: OwnershipNoticesViewSchema,
+  }),
+  [INVOKE_CHANNELS.dismissOwnershipNotices]: Object.freeze({
+    args: z.tuple([DismissedOwnershipNoticesSchema]),
+    result: z.boolean(),
+  }),
   [INVOKE_CHANNELS.getAgentState]: Object.freeze({
     args: NoArgumentsSchema,
     result: AgentActivityViewSchema,
@@ -5008,6 +5093,7 @@ export const EVENT_CONTRACT = Object.freeze({
   [EVENT_CHANNELS.ownJoinRequestStateChanged]: OwnJoinRequestsViewSchema,
   [EVENT_CHANNELS.claimStateChanged]: ClaimsViewSchema,
   [EVENT_CHANNELS.claimMarksChanged]: ClaimMarksViewSchema,
+  [EVENT_CHANNELS.ownershipNoticesChanged]: OwnershipNoticesViewSchema,
   [EVENT_CHANNELS.agentStateChanged]: AgentActivityViewSchema,
   [EVENT_CHANNELS.shellActivityChanged]: ShellActivityViewSchema,
   [EVENT_CHANNELS.grantStateChanged]: GrantsViewSchema,
