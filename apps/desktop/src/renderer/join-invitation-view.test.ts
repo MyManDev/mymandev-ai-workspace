@@ -369,7 +369,7 @@ test("every refusal and result of a preview and an accept has its fixed sentence
     invitation_invalid:
       "The code does not work: it may be mistyped, expired, revoked, or already used, or its person may have been removed. Ask the person who sent it for a new invitation.",
     already_member:
-      "You are already a member of this workspace, so the code was not used. Tell the person who sent it, so that they can revoke it.",
+      "You are already a member of this workspace. If you did not join with this code, tell the person who sent it, so that they can revoke it.",
     failed: "The server refused it.",
   };
   expect(Object.keys(texts).sort()).toEqual(
@@ -385,8 +385,11 @@ test("every refusal and result of a preview and an accept has its fixed sentence
     expect(describePreviewFailure(refused(reason, wait))).toBe(
       `The invitation could not be shown. ${texts[reason]}`,
     );
+    // A member may have joined with this very code before.
     expect(describeAcceptResult(refused(reason, wait))).toBe(
-      `You did not join the workspace. ${texts[reason]}`,
+      reason === "already_member"
+        ? texts[reason]
+        : `You did not join the workspace. ${texts[reason]}`,
     );
   }
   expect(describePreviewFailure({ outcome: "unknown" })).toBe(
