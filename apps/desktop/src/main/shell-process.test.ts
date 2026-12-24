@@ -245,6 +245,28 @@ test("a command on Windows is started with the arguments verbatim and in its own
   await expect(running).resolves.toMatchObject({ ok: true, exitCode: 1 });
 });
 
+test("on Windows, a command whose folder is not on a drive starts nothing, because cmd.exe would run it in the Windows folder", async () => {
+  for (const folder of [
+    // A network share, as `realpath` answers it, also for a folder that is
+    // reached through a drive letter mapped to the share.
+    "\\\\server\\share\\repo",
+    "//server/share/repo",
+    "\\\\?\\UNC\\server\\share\\repo",
+    // The device forms of a folder on a local drive.
+    "\\\\?\\C:\\repo",
+    "\\\\.\\C:\\repo",
+  ]) {
+    const harness = setup([childDouble()], "win32");
+    const answer = harness.runner.run(folder, "cd", LIMITS);
+    expect(harness.calls).toEqual([]);
+    await expect(answer).resolves.toEqual({ ok: false, failure: "spawn" });
+  }
+  // Elsewhere such a path names an ordinary folder.
+  const harness = setup([childDouble()]);
+  void harness.runner.run("//server/share/repo", "pwd", LIMITS);
+  expect(harness.calls).toHaveLength(1);
+});
+
 test("a command that ends by itself answers its exit code, both its streams, and nothing of a bound", async () => {
   const child = childDouble();
   const harness = setup([child]);
