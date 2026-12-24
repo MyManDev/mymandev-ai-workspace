@@ -1,12 +1,14 @@
 // The production wiring of the permission enforcement point, the check of
-// `provider.use` before a start (#55, D13 of 2026-11-25), and the Claude
-// and Codex executors of the host run supervisor (#30, #31), read from the
-// entry point's source: the entry point starts Electron, so no test runs
-// it. The behaviour of the wired parts is tested in
-// `agents/run-supervisor.test.ts` ("wired:"), on a harness wired as here,
-// and in `agents/claude-executor.test.ts` and
+// `provider.use` before a start (#55, D13 of 2026-11-25), the Claude and
+// Codex executors of the host run supervisor (#30, #31), and the questions
+// of its runs (#42), read from the entry point's source: the entry point
+// starts Electron, so no test runs it. The behaviour of the wired parts is
+// tested in `agents/run-supervisor.test.ts` ("wired:"), on a harness wired
+// as here, and in `agents/claude-executor.test.ts` and
 // `agents/codex-executor.test.ts`, with the real dispatcher and the key
-// store's real credential loaders.
+// store's real credential loaders; the questions with a fake decision
+// service in `agents/run-supervisor.test.ts`, and the decision service in
+// `decisions/service.test.ts`.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -156,6 +158,24 @@ test("the entry point gives the host run supervisor the enforcement point and th
   expect(ENTRY.indexOf("const enforcement = ")).toBeLessThan(
     ENTRY.indexOf("const runSupervisor = "),
   );
+});
+
+test("the entry point gives the host run supervisor the questions of its runs from the one decision service, created before it so that it closes after it", () => {
+  const given = lines(callArguments("runSupervisor", "createRunSupervisor"));
+  expect(given).toContain("questions: decisions.runQuestions,");
+  // One decision service, and no other part of the entry point asks with
+  // its questions.
+  callArguments("decisions", "createDecisionService");
+  expect(imports("createDecisionService", "./decisions/service.ts")).toBe(true);
+  expect(ENTRY.match(/\.runQuestions\b/g)).toHaveLength(1);
+  // Created and added to the closables before the supervisor: the
+  // supervisor closes first at quit, and ends its waits while the service
+  // still works.
+  const created = ENTRY.indexOf("const decisions = createDecisionService({");
+  const closed = ENTRY.indexOf("closables.add(decisions);");
+  expect(created).toBeGreaterThan(-1);
+  expect(closed).toBeGreaterThan(created);
+  expect(closed).toBeLessThan(ENTRY.indexOf("const runSupervisor = "));
 });
 
 /**

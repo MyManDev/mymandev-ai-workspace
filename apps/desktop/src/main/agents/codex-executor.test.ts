@@ -420,6 +420,9 @@ function harness(options: HarnessOptions = {}) {
     signal: controller.signal,
     check,
     offer,
+    // No tool asks a question yet (#42, part C).
+    ask: () =>
+      Promise.resolve({ outcome: "refused", reason: "unavailable" } as const),
   });
 
   return {
