@@ -92,7 +92,7 @@ When a new device registers on your account, your other devices that are open an
 
 ## AI providers
 
-An agent that runs on this computer works with an AI provider, Claude or Codex, and with your own API key for it. You can add a connection in the "AI providers" part once this device is signed in.
+An agent that runs on this computer works with an AI provider, Claude or Codex, and with your own API key for it. You can add a connection in the "AI providers" part once this device is signed in. Codex is new here: it has only been tested with a simulated provider, not with OpenAI's real service, so a run with it can still fail.
 
 1. Under "Add an AI provider connection", choose the provider, enter a label, for example "Work account", and choose "Add the connection".
 2. At the new connection, choose "Enter an API key", choose a model, enter the key, and choose "Store the key".
