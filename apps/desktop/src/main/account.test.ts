@@ -4873,6 +4873,17 @@ test("device_revoked stops local execution also when the session still holds tha
   expect(h.stopped).toBe(2);
 });
 
+test("a late device_revoked for an earlier device never stops the local execution of the device that is signed in, also when the session fails", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.refuseDevice = () => Promise.reject(new Error("broken"));
+
+  await h.service.deviceRefused("device_revoked", OTHER_DEVICE_ID);
+
+  expect(h.stopped).toBe(0);
+  expect(h.service.status().device).toBe("signed_in");
+});
+
 // ---- Workspace reads (#27, #28) ----------------------------------------
 
 /** Waits until the pending promise callbacks and I/O callbacks have run. */

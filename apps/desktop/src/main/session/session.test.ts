@@ -5258,27 +5258,251 @@ describe("tokens, clocks, and late refusals", () => {
     expect(h.session.state().kind).toBe("signed_in");
   });
 
-  test("a late device_revoked of the previous key still revokes the device after the key was replaced", async () => {
-    // A revocation names the device, not the key.
+  test.each([
+    ["names the new key", true],
+    ["still names the previous key", false],
+  ])(
+    "a late device_revoked of the previous key still revokes the device after the key was replaced, while the record %s",
+    async (_record, recordWritten) => {
+      // A revocation names the device, not the key.
+      const api = fakeApi();
+      const h = harness(api);
+      await existingDevice(h);
+      h.session.signInStarted();
+      api.deviceState = "revoked";
+      const release = holdTokenAnswer(api);
+      const reading = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+      const keys = await h.keyStore.replace();
+      if (recordWritten) {
+        await h.records.write(deviceRecord(keys.current.publicKey));
+      }
+      release();
+
+      expect(await reading).toEqual({
+        ok: false,
+        reason: "refused",
+        code: "device_revoked",
+      });
+      expect(h.session.state().kind).toBe("revoked");
+      expect(heldKeys(h)).toBeNull();
+    },
+  );
+
+  test("a device_revoked of the current device applies at once, also while a read of the device record does not finish", async () => {
     const api = fakeApi();
     const h = harness(api);
     await existingDevice(h);
-    h.session.signInStarted();
     api.deviceState = "revoked";
     const release = holdTokenAnswer(api);
     const reading = h.session.listDevices();
     await waitForRequest(h, "POST", "/auth/access-token");
-    const keys = await h.keyStore.replace();
-    await h.records.write(deviceRecord(keys.current.publicKey));
+    let readOn: () => void = () => undefined;
+    const slowDisk = new Promise<void>((resolve) => {
+      readOn = resolve;
+    });
+    h.readRecord = () => slowDisk.then(() => h.records.read());
     release();
 
+    await vi.waitFor(
+      () => {
+        expect(h.session.state().kind).toBe("revoked");
+        expect(heldKeys(h)).toBeNull();
+      },
+      { timeout: 4_000, interval: 5 },
+    );
+
+    readOn();
     expect(await reading).toEqual({
       ok: false,
       reason: "refused",
       code: "device_revoked",
     });
-    expect(h.session.state().kind).toBe("revoked");
-    expect(heldKeys(h)).toBeNull();
+  });
+
+  /**
+   * What the sign-in flow does once the API registered a new device: it
+   * writes the record, which names the key that it stored before.
+   */
+  async function otherDeviceRegistered(
+    h: Harness,
+    publicKey: string,
+  ): Promise<void> {
+    await h.records.write({
+      ...deviceRecord(publicKey),
+      deviceId: OTHER_DEVICE_ID,
+    });
+    await h.session.signInFinished({ kind: "signed_in" });
+  }
+
+  /** The session is signed in as the new device, also after a restart. */
+  async function expectOtherDevice(
+    h: Harness,
+    publicKey: string,
+  ): Promise<void> {
+    const signedIn = {
+      kind: "signed_in",
+      account: { deviceId: OTHER_DEVICE_ID },
+    };
+    expect(h.session.state()).toMatchObject(signedIn);
+    expect(heldKeys(h)).toEqual({ current: publicKey, previous: null });
+    expect((await h.session.signWebSocketChallenge(challengeFrame())).ok).toBe(
+      true,
+    );
+    expect((await restart(h)).session.state()).toMatchObject(signedIn);
+  }
+
+  describe.each([
+    ["whose record was deleted", false],
+    ["whose record could not be deleted", true],
+  ])("an earlier device %s", (_record, recordHeld) => {
+    test.each([
+      "while the key of a new device is stored",
+      "while the server registers a new device",
+      "after the sign-in of a new device got no answer",
+      "after a new device was registered",
+    ] as const)("a late device_revoked changes nothing %s", async (moment) => {
+      if (recordHeld) {
+        // Another program, for example a virus scanner, holds the file.
+        fileSystem = {
+          ...memory,
+          unlink: (file) =>
+            path.basename(file) === DEVICE_RECORD_FILE
+              ? Promise.reject(fileError("EBUSY", "unlink", file))
+              : memory.unlink(file),
+        };
+      }
+      const h = harness();
+      await existingDevice(h);
+      const release = holdTokenAnswer(h.api, () =>
+        errorAnswer("device_revoked"),
+      );
+      const reading = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+      const answerLate = async (at: typeof moment): Promise<void> => {
+        if (at === moment) {
+          release();
+          await reading;
+        }
+      };
+      // The close of the connection brings the revocation first, and the
+      // person signs in again at once.
+      await h.session.deviceRefused("device_revoked", DEVICE_ID);
+      expect(h.session.state().kind).toBe("revoked");
+      expect(await keyFiles()).toEqual(recordHeld ? [DEVICE_RECORD_FILE] : []);
+      h.calls.length = 0;
+
+      h.session.signInStarted();
+      const storing = h.keyStore.create({ kind: "system" });
+      await answerLate("while the key of a new device is stored");
+      const { publicKey } = await storing;
+      await answerLate("while the server registers a new device");
+      if (moment === "after the sign-in of a new device got no answer") {
+        // The flow keeps the key, which the API may hold, and sends it again
+        // with the next attempt (#153).
+        await h.session.signInFinished({ kind: "failed" });
+        await answerLate(moment);
+        h.session.signInStarted();
+      }
+      await otherDeviceRegistered(h, publicKey);
+      await answerLate("after a new device was registered");
+
+      await expectOtherDevice(h, publicKey);
+      expect(h.calls).toEqual(["state:signed_in"]);
+      expect(await reading).toEqual({ ok: false, reason: "no_device" });
+    });
+  });
+
+  test.each([
+    [
+      "cannot be read after a renewal replaced its key",
+      true,
+      () => Promise.reject(new Error("EBUSY")),
+    ],
+    [
+      "is corrupt after a renewal replaced its key",
+      true,
+      () => Promise.resolve({ kind: "corrupt" } as const),
+    ],
+    [
+      "is gone while its key is still held",
+      false,
+      () => Promise.resolve({ kind: "none" } as const),
+    ],
+  ])(
+    "a late device_revoked still revokes the device when its record %s",
+    async (_record, renewed, readRecord) => {
+      const h = harness();
+      await existingDevice(h);
+      const release = holdTokenAnswer(h.api, () =>
+        errorAnswer("device_revoked"),
+      );
+      const reading = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+      if (renewed) {
+        h.session.signInStarted();
+        await h.keyStore.replace();
+      }
+      h.readRecord = readRecord;
+      release();
+
+      expect(await reading).toEqual({
+        ok: false,
+        reason: "refused",
+        code: "device_revoked",
+      });
+      expect(h.session.state().kind).toBe("revoked");
+      expect(heldKeys(h)).toBeNull();
+    },
+  );
+
+  test("a late answer to the removal of an earlier device keeps the device that was registered after it", async () => {
+    const h = harness();
+    await existingDevice(h);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const revokePath = `/devices/${DEVICE_ID}/revoke`;
+    h.api.intercept = (request) =>
+      request.path === revokePath ? gate.then(() => noContent()) : undefined;
+    const removing = h.session.removeDevice();
+    await waitForRequest(h, "POST", revokePath);
+    // The revocation closes the connection before its own answer arrives.
+    await h.session.deviceRefused("device_revoked", DEVICE_ID);
+    h.session.signInStarted();
+    const { publicKey } = await h.keyStore.create({ kind: "system" });
+    await otherDeviceRegistered(h, publicKey);
+    h.calls.length = 0;
+    release();
+
+    expect(await removing).toEqual({ ok: true, value: "removed" });
+    await expectOtherDevice(h, publicKey);
+    expect(h.calls).toEqual([]);
+  });
+
+  test("a sign_in_required that meets a new device while the record is read again does not refuse the new device", async () => {
+    const h = harness();
+    await existingDevice(h);
+    const release = holdTokenAnswer(h.api, () =>
+      errorAnswer("sign_in_required"),
+    );
+    const reading = h.session.listDevices();
+    await waitForRequest(h, "POST", "/auth/access-token");
+    let publicKey = "";
+    h.readRecord = async () => {
+      h.readRecord = () => h.records.read();
+      h.session.signInStarted();
+      await h.keyStore.delete();
+      ({ publicKey } = await h.keyStore.create({ kind: "system" }));
+      await otherDeviceRegistered(h, publicKey);
+      return h.records.read();
+    };
+    release();
+    const answer = await reading;
+
+    await expectOtherDevice(h, publicKey);
+    expect(answer).toEqual({ ok: false, reason: "no_device" });
   });
 
   test("a late rate_limited of the previous key's token request after the key was replaced keeps its wait", async () => {
