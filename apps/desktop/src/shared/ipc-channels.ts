@@ -440,6 +440,24 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   loadOlderChatMessages: "chat:load-older",
   /**
+   * What the renderer may know of the open project's decisions (#43): the
+   * open and the last closed ones, with names instead of member IDs, and how
+   * many this device may answer.
+   */
+  getDecisionState: "decisions:get-state",
+  /**
+   * The decisions. The calling frame then receives every later state on
+   * `EVENT_CHANNELS.decisionStateChanged`.
+   */
+  subscribeDecisionState: "decisions:subscribe-state",
+  /**
+   * Answers an open decision of the open project, by the project ID, the
+   * decision ID, and a text (#43): only the agent's owner, on the agent's
+   * host device. The main process checks all of them before it sends the
+   * answer.
+   */
+  answerDecision: "decisions:answer",
+  /**
    * What the renderer may know of the account's devices: the device list,
    * the end of a registration lock in force, and the notices of new devices
    * (#95, D4 and D5b). Never a user ID or a token.
@@ -593,6 +611,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * that subscribed.
    */
   chatStateChanged: "chat:state-changed",
+  /**
+   * The open project's decisions after changes, at most one every 50 ms, to
+   * the frames that subscribed (#43).
+   */
+  decisionStateChanged: "decisions:state-changed",
   /**
    * The device list state after changes, at most one every 50 ms, to the
    * frames that subscribed.
