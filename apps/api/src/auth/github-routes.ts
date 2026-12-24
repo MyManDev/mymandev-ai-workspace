@@ -20,6 +20,7 @@ import {
   listenerPage,
   originOf,
   sendPage,
+  SUBMIT_ONCE_SCRIPT,
 } from "./pages.ts";
 
 export type GitHubSignInOptions = Readonly<{
@@ -335,6 +336,7 @@ export async function registerGitHubSignIn(
             apiState: attempt.apiState,
           }),
           ["'self'"],
+          SUBMIT_ONCE_SCRIPT,
         );
       },
     );
