@@ -406,7 +406,11 @@ export type GitFailure =
   | "aborted"
   /** Git exited with a code other than 0. */
   | "exit"
-  /** The process could not be started. */
+  /**
+   * The process could not be started, for example in a folder that is gone,
+   * its output could not be read to the end, or a signal that the runner did
+   * not send ended it.
+   */
   | "spawn";
 
 export type GitOutcome =
@@ -475,6 +479,7 @@ function classify(error: ExecFileError): GitFailure {
     return "timeout";
   }
   if (error.code === "ENOENT") {
+    // Or the folder is the reason: `exec` of the runner tells them apart.
     return "git-missing";
   }
   return typeof error.code === "number" ? "exit" : "spawn";
@@ -559,7 +564,28 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
     return exec(git.path, cwd, args, limits, signal);
   };
 
-  const exec = (
+  /**
+   * Runs one command. The system gives the same error for a program that is
+   * not there and for a folder that no process can start in: one that is
+   * gone, or whose path is too long for Windows. So Git is only missing when
+   * it is not found in its place any more.
+   */
+  const exec = async (
+    git: string,
+    cwd: string,
+    args: readonly string[],
+    limits: GitLimits,
+    signal: AbortSignal | undefined,
+  ): Promise<GitOutcome> => {
+    const outcome = await start(git, cwd, args, limits, signal);
+    return !outcome.ok &&
+      outcome.failure === "git-missing" &&
+      (await options.locateGit()) === git
+      ? { ...outcome, failure: "spawn" }
+      : outcome;
+  };
+
+  const start = (
     git: string,
     cwd: string,
     args: readonly string[],

@@ -95,6 +95,7 @@ function childDouble(pid: number | null = 4242) {
 function setup(
   children: readonly ReturnType<typeof childDouble>[],
   platform: NodeJS.Platform = "linux",
+  fileExists: (file: string) => boolean = () => true,
 ) {
   const calls: SpawnCall[] = [];
   const killed: number[] = [];
@@ -113,6 +114,7 @@ function setup(
     killTree: (pid) => killed.push(pid),
     environment: ENVIRONMENT,
     platform,
+    fileExists,
     scheduleTimer: (callback, delayMs) => {
       const timer: Timer = { callback, delayMs, cancelled: false };
       timers.push(timer);
@@ -611,7 +613,7 @@ test("stopAll kills the tree of every command that runs and answers each of them
 
 test("a missing interpreter answers shell_unavailable, and another failed start answers spawn", async () => {
   const missing = childDouble(null);
-  const first = setup([missing]);
+  const first = setup([missing], "linux", (file) => file !== "/bin/sh");
   const unavailable = first.runner.run("/repo", "x", LIMITS);
   missing.fail("ENOENT");
   await expect(unavailable).resolves.toEqual({
@@ -620,6 +622,13 @@ test("a missing interpreter answers shell_unavailable, and another failed start 
   });
   // Nothing is killed: there is no process.
   expect(first.killed).toEqual([]);
+
+  // The same error for an interpreter that is there: the folder is gone, or
+  // its path is too long for Windows.
+  const nowhere = childDouble(null);
+  const away = setup([nowhere]).runner.run("/gone", "x", LIMITS);
+  nowhere.fail("ENOENT");
+  await expect(away).resolves.toEqual({ ok: false, failure: "spawn" });
 
   const refused = childDouble();
   const second = setup([refused]);

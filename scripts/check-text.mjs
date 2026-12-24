@@ -2,7 +2,9 @@
 // or reorder text in editors and diffs: bidirectional controls, zero-width and
 // other format characters, control characters other than tab, line feed and
 // carriage return, and the Unicode line and paragraph separators. It also fails
-// when a file that starts with a byte order mark on purpose has lost it.
+// when a text file is not valid UTF-8, and when a file that starts with a byte
+// order mark on purpose has lost it. It skips only the files that .gitattributes
+// marks as binary; every other file is a text file, whatever its bytes are.
 // Prettier, ESLint and tsc do not report any of this.
 // Run with: npm run text:check
 import { spawnSync } from "node:child_process";
@@ -41,11 +43,29 @@ if (listed.status !== 0) {
   process.exit(2);
 }
 
+// Prints path, attribute and value for every path, each followed by a NUL byte.
+const attributes = spawnSync("git", ["check-attr", "-z", "--stdin", "binary"], {
+  encoding: "utf8",
+  input: listed.stdout,
+  maxBuffer: 64 * 1024 * 1024,
+});
+if (attributes.status !== 0) {
+  process.stderr.write(`git check-attr failed: ${attributes.stderr}\n`);
+  process.exit(2);
+}
+const binaryFiles = new Set();
+const fields = attributes.stdout.split("\0");
+for (let index = 0; index + 2 < fields.length; index += 3) {
+  if (fields[index + 2] === "set") binaryFiles.add(fields[index]);
+}
+
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const problems = [];
 let checked = 0;
 
 for (const path of new Set(listed.stdout.split("\0").filter(Boolean))) {
+  if (binaryFiles.has(path)) continue;
+
   let bytes;
   try {
     bytes = readFileSync(path);
@@ -56,8 +76,6 @@ for (const path of new Set(listed.stdout.split("\0").filter(Boolean))) {
     }
     throw error;
   }
-  // Binary files contain a NUL byte; text files in this repository do not.
-  if (bytes.includes(0)) continue;
   checked += 1;
 
   let text;
@@ -72,9 +90,15 @@ for (const path of new Set(listed.stdout.split("\0").filter(Boolean))) {
     problems.push(`${path}: the byte order mark this file starts with is gone`);
   }
 
+  let foundNul = false;
   for (const match of text.matchAll(FORBIDDEN)) {
     const character = match[0];
     const index = match.index;
+    // Every second character of a file in UTF-16 can be one, so the first is enough.
+    if (character === "\0") {
+      if (foundNul) continue;
+      foundNul = true;
+    }
     if (
       index === 0 &&
       character === "\ufeff" &&
@@ -98,7 +122,8 @@ if (problems.length > 0) {
   process.stderr.write(
     `Text problems found:\n${problems.join("\n")}\n` +
       "Remove an invisible, bidirectional or control character, or write it as " +
-      "an escape such as \\u202e. Put back a byte order mark that is gone.\n",
+      "an escape such as \\u202e. Put back a byte order mark that is gone. Save " +
+      "a text file as UTF-8, and mark a new type of binary file in .gitattributes.\n",
   );
   process.exit(1);
 }

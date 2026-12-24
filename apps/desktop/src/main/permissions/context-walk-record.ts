@@ -4,11 +4,12 @@
 // makes and the recorder (`file-recorder.ts`) writes to the series of the
 // tool calls. Since #443 the list usually comes from the files that Git
 // tracks (`tools/tracked-files.ts`). A walk of the folder
-// (`tools/repository-files.ts`) answers only where no usable `git` is found
-// or the folder is not the top level of a Git working tree. Both are "the
-// walk" here, and a record does not say which of them it was. The record
-// lives with the format of the records, as the record of a tool call does
-// (`tool-call-record.ts`); the builder imports it from here.
+// (`tools/repository-files.ts`) answers only where no usable `git` is found,
+// Git cannot be started in the folder, or the folder is not the top level of
+// a Git working tree. Both are "the walk" here, and a record does not say
+// which of them it was. The record lives with the format of the records, as
+// the record of a tool call does (`tool-call-record.ts`); the builder imports
+// it from here.
 import type {
   AgentId,
   ProviderConnectionId,

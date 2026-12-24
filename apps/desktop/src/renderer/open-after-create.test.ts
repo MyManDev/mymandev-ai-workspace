@@ -7,10 +7,11 @@
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves. The last
-// eight tests check when `App` forgets the texts of the chat composers, the
-// people action that waits, a pasted invitation code, and the answers for
-// the join screen, for the devices section, and for the AI providers
-// section, and when its header stops saying that a new sign-in must wait.
+// eleven tests check when `App` forgets the texts of the chat composers, the
+// forms that create an agent, the people action that waits, a pasted
+// invitation code, and the answers for the join screen, for the devices
+// section, and for the AI providers section, and when its header stops
+// saying that a new sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -31,6 +32,7 @@ import type {
 import type {
   AcceptInvitationResult,
   AccountStatus,
+  CreateAgentResult,
   CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
@@ -172,6 +174,8 @@ const {
 } = await import("./Creation.tsx");
 const { describeProviderConnections, PROVIDER_CONNECTION_UNKNOWN_MESSAGES } =
   await import("./provider-connection-view.ts");
+const { AGENT_CREATE_MESSAGES, agentCreateControls, idleAgentCreate } =
+  await import("./agent-view.ts");
 
 const WORKSPACE_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
 const WORKSPACE_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
@@ -209,8 +213,6 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  hooks.store.slots = [];
-  hooks.store.effects = [];
   focused.length = 0;
   missing.clear();
   const body = { id: "body" };
@@ -296,6 +298,9 @@ function shell(
   peopleActions?: PeopleActionsBridge,
   others: Partial<import("./App.tsx").AppProps> = {},
 ) {
+  // A shell of the same test before this one leaves it no state.
+  hooks.store.slots = [];
+  hooks.store.effects = [];
   let tree: ReactElement | undefined;
   const render = () => {
     for (let round = 0; round < 50; round += 1) {
@@ -383,6 +388,18 @@ function shell(
       }>("dispatch").dispatch({ type: "show-screen", screen });
       render();
     },
+    /** Opens a project, or shows a side panel of the open one. */
+    dispatch: (action: import("./screens.ts").ShellAction) => {
+      propsWith<{
+        dispatch: (action: import("./screens.ts").ShellAction) => void;
+      }>("dispatch").dispatch(action);
+      render();
+    },
+    /** The forms that create an agent, as the open project's panel gets them. */
+    agentForms: () =>
+      propsWith<{
+        agentForms: import("./AgentPanel.tsx").HeldAgentCreateForms;
+      }>("agentForms").agentForms,
     /** The people actions and what they show, as the people screen gets them. */
     heldPeople: () => {
       const { people, peopleView } = propsWith<{
@@ -870,6 +887,181 @@ test("App keeps a people action that waits while another screen is shown, with i
       running: false,
       defineDraft: "",
       message: undefined,
+    });
+  }
+});
+
+const AGENT_REFUSED: CreateAgentResult = {
+  outcome: "refused",
+  reason: "failed",
+  retryAfterMs: null,
+};
+
+/**
+ * The shell with a project open and the form of its agent panel, which
+ * creates an agent whose answer waits.
+ */
+function agentCreationWaits() {
+  const sent: string[][] = [];
+  const answers: ((result: CreateAgentResult) => void)[] = [];
+  const agents = {
+    createAgent: (projectId: string, name: string) => {
+      sent.push([projectId, name]);
+      return new Promise<CreateAgentResult>((resolve) => {
+        answers.push(resolve);
+      });
+    },
+  };
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge);
+  fake.publish(workspaceState());
+  app.render();
+  /** The form of `projectId`, as the panel gets it while it shows the project. */
+  const form = (projectId: string) => {
+    const { forms, update } = app.agentForms();
+    return agentCreateControls(agents, projectId, forms, update);
+  };
+  const open = (projectId: string) =>
+    app.dispatch({ type: "open-project", projectId });
+  const showPanel = (panel: "agents" | "repositories") =>
+    app.dispatch({ type: "show-panel", panel });
+  const create = (projectId: string, name: string) => {
+    open(projectId);
+    form(projectId).onDraft(name);
+    app.render();
+    form(projectId).onCreate();
+    app.render();
+  };
+  create(PROJECT, "Work name");
+  return {
+    app,
+    fake,
+    form,
+    open,
+    showPanel,
+    create,
+    /** What was sent: the project and the name of each creation. */
+    sent,
+    answer: async (index: number, result = AGENT_REFUSED) => {
+      answers[index]?.(result);
+      await settle();
+      app.render();
+    },
+  };
+}
+
+test("App keeps the form that creates an agent in each project while another screen is shown and through a switch of the workspace: its name, its waiting creation, and the sentence of its answer", async () => {
+  for (const answered of [false, true]) {
+    const { app, fake, form, open, answer } = agentCreationWaits();
+    app.show("about");
+    if (answered) {
+      await answer(0);
+    }
+    fake.publish(
+      workspaceState({
+        status: "loading",
+        selectedWorkspaceId: WORKSPACE_B,
+        projects: [],
+      }),
+    );
+    app.render();
+    fake.publish(workspaceState());
+    app.render();
+    open(PROJECT);
+    expect(form(PROJECT).view).toMatchObject({
+      draft: "Work name",
+      running: !answered,
+    });
+    await answer(0);
+    expect(form(PROJECT).view).toMatchObject({
+      draft: "Work name",
+      running: false,
+      sentence: "The agent could not be created. The server refused it.",
+    });
+    expect(form(NEW_PROJECT).view).toEqual(idleAgentCreate(NEW_PROJECT));
+  }
+});
+
+test("App keeps the form that creates an agent in each project while the side panel shows the repositories: a typed name, a creation that still runs, and the sentence of a refusal or of an unknown result, and sends the creation once", async () => {
+  for (const [result, sentence] of [
+    [AGENT_REFUSED, "The agent could not be created. The server refused it."],
+    [{ outcome: "unknown" }, AGENT_CREATE_MESSAGES.unknown],
+  ] as const) {
+    for (const answered of [false, true]) {
+      const { app, fake, form, open, showPanel, sent, answer } =
+        agentCreationWaits();
+      fake.publish(
+        workspaceState({
+          projects: [
+            { id: PROJECT, name: "Launch Plan" },
+            { id: NEW_PROJECT, name: "Roadmap" },
+          ],
+        }),
+      );
+      app.render();
+      open(NEW_PROJECT);
+      form(NEW_PROJECT).onDraft("Only typed");
+      app.render();
+      open(PROJECT);
+
+      showPanel("repositories");
+      if (answered) {
+        await answer(0, result);
+      }
+      showPanel("agents");
+      expect(form(PROJECT).view).toMatchObject({
+        draft: "Work name",
+        running: !answered,
+        sentence: answered ? sentence : AGENT_CREATE_MESSAGES.creating,
+      });
+
+      await answer(0, result);
+      const last = { draft: "Work name", running: false, sentence };
+      expect(form(PROJECT).view).toMatchObject(last);
+      showPanel("repositories");
+      showPanel("agents");
+      expect(form(PROJECT).view).toMatchObject(last);
+      expect(form(NEW_PROJECT).view).toEqual({
+        ...idleAgentCreate(NEW_PROJECT),
+        draft: "Only typed",
+      });
+      expect(sent).toEqual([[PROJECT, "Work name"]]);
+    }
+  }
+});
+
+test("App forgets the forms that create an agent with a state without a signed-in device, whichever tab the side panel shows and also when the next state comes before App renders again, and an answer that comes later changes no form", async () => {
+  for (const panel of ["agents", "repositories"] as const) {
+    const { app, fake, form, open, showPanel, create, answer } =
+      agentCreationWaits();
+    const signOut = () => {
+      showPanel(panel);
+      // One render follows both states, so it shows only the second one.
+      fake.publish(
+        workspaceState({
+          status: "signed_out",
+          workspaces: [],
+          selectedWorkspaceId: null,
+          projects: [],
+        }),
+      );
+      fake.publish(workspaceState());
+      app.render();
+      open(PROJECT);
+    };
+    signOut();
+    expect(form(PROJECT).view).toEqual(idleAgentCreate(PROJECT));
+    await answer(0);
+    expect(form(PROJECT).view).toEqual(idleAgentCreate(PROJECT));
+
+    // Nor does it change a form that was started since.
+    create(PROJECT, "Another name");
+    signOut();
+    create(PROJECT, "A third name");
+    await answer(1);
+    expect(form(PROJECT).view).toMatchObject({
+      draft: "A third name",
+      running: true,
     });
   }
 });

@@ -11,6 +11,7 @@ import {
   AGENT_CREATE_MESSAGES,
   AGENT_MESSAGES,
   agentCreateControls,
+  agentCreateShown,
   agentTimeFormat,
   describeAgentPanel,
   describeMoreUnfinishedRuns,
@@ -22,6 +23,7 @@ import {
   RUN_STOP_MESSAGES,
   runStopControls,
   type AgentCreateControls,
+  type AgentCreateForms,
   type AgentPanelView,
   type RunRow,
   type RunStopControls,
@@ -63,17 +65,28 @@ type StopFocusReport = (element: Element | undefined) => void;
  */
 export function AgentPanel({
   agents,
+  agentForms,
   projectId,
   onOpenPermissions,
 }: {
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents: AgentBridge | undefined;
+  /**
+   * The forms that create an agent, which the shell holds
+   * (`useHeldAgentCreateForms`); no form shows without them.
+   */
+  readonly agentForms: HeldAgentCreateForms | undefined;
   readonly projectId: string;
   /** Shows the Permissions screen of the open project. */
   readonly onOpenPermissions?: (() => void) | undefined;
 }) {
   const view = useAgentPanel(agents);
-  const create = useAgentCreate(agents, projectId, onOpenPermissions);
+  const create = useAgentCreate(
+    agents,
+    agentForms,
+    projectId,
+    onOpenPermissions,
+  );
   const stop = useRunStop(agents, projectId);
   const onStopFocus = useFocusAfterStop(view, runsInProgressHeading);
   return (
@@ -608,23 +621,79 @@ function Time({
 }
 
 /**
- * The form that creates an agent in `projectId`, or undefined without the
- * bridge. Each project keeps its own form while the panel is shown
- * (`agentCreateControls`).
+ * The forms that create an agent, which the shell holds for the agent
+ * panel, one for each project (`agentCreateControls`).
+ */
+export interface HeldAgentCreateForms {
+  readonly forms: AgentCreateForms;
+  /**
+   * Changes the forms. Once they ended, it changes nothing, so that an
+   * answer that comes later reaches no form that was started since.
+   */
+  readonly update: (
+    change: (current: AgentCreateForms) => AgentCreateForms,
+  ) => void;
+  /** The account's session ended: forgets the forms of all projects. */
+  readonly sessionEnded: () => void;
+}
+
+/**
+ * Holds the forms that create an agent while the shell is mounted, as the
+ * chat drafts are kept (`createChatDrafts`), so that a name, a creation that
+ * waits, and the sentence of its answer outlive the agent panel, which
+ * leaves the page with every screen outside the project and with a switch of
+ * the side panel to the repositories. The forms end with the account's
+ * session only (Project Manager decision of 2026-12-24).
+ */
+export function useHeldAgentCreateForms(): HeldAgentCreateForms {
+  const [held, setHeld] = useState({
+    forms: NO_AGENT_CREATE_FORMS,
+    session: 0,
+  });
+  const { forms, session } = held;
+  const update = useCallback(
+    (change: (current: AgentCreateForms) => AgentCreateForms) =>
+      setHeld((now) => {
+        const next = now.session === session ? change(now.forms) : now.forms;
+        return next === now.forms ? now : { forms: next, session };
+      }),
+    [session],
+  );
+  const sessionEnded = useCallback(
+    () =>
+      setHeld((now) => ({
+        forms: NO_AGENT_CREATE_FORMS,
+        session: now.session + 1,
+      })),
+    [],
+  );
+  return { forms, update, sessionEnded };
+}
+
+/**
+ * The form that creates an agent in `projectId` over the forms that the
+ * shell holds, or undefined without them or without the bridge. When the
+ * panel begins to show a project, the wait of its last refusal counts from
+ * the answer (`agentCreateShown`).
  */
 function useAgentCreate(
   bridge: AgentBridge | undefined,
+  held: HeldAgentCreateForms | undefined,
   projectId: string,
   onOpenPermissions: (() => void) | undefined,
 ): AgentCreateControls | undefined {
-  const [forms, setForms] = useState(NO_AGENT_CREATE_FORMS);
-  return bridge === undefined
+  const update = held?.update;
+  useEffect(
+    () => update?.((forms) => agentCreateShown(forms, projectId, Date.now())),
+    [update, projectId],
+  );
+  return bridge === undefined || held === undefined
     ? undefined
     : agentCreateControls(
         bridge,
         projectId,
-        forms,
-        setForms,
+        held.forms,
+        held.update,
         onOpenPermissions,
       );
 }

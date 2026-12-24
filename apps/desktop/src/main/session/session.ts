@@ -45,6 +45,8 @@ import { type ApiAnswer, type ApiFetch, callApi } from "./api-call.ts";
 import {
   NO_SESSION_NOTES,
   type SessionNotes,
+  sessionNotesEmpty,
+  type SessionNotesRead,
   type SessionNotesStore,
 } from "./session-notes.ts";
 import type { SignOutMarker, SignOutMarkerStore } from "./sign-out-marker.ts";
@@ -113,8 +115,9 @@ export const DEVICE_LIST_MAX_ANSWER_BYTES = 1024 * 1024;
  * another program held the file for a moment, is read again. It doubles with
  * each failed read in a row up to `RECORD_RETRY_MAX_MS` and then goes on with
  * that wait, because one read of a small file costs little and the device
- * stays offline until one succeeds. Defaults until the Project Manager
- * decides (#450).
+ * stays offline until one succeeds. The session notes, which lie next to the
+ * record, are read again and written again with the same waits. Defaults
+ * until the Project Manager decides (#450).
  */
 export const RECORD_RETRY_BASE_MS = 1_000;
 export const RECORD_RETRY_MAX_MS = 60_000;
@@ -133,8 +136,8 @@ export const RECORD_RETRY_MAX_MS = 60_000;
  *   device, which the API revokes as `replaced`.
  * - `key_not_loaded`: a record and a key file, but the key is not loaded
  *   (for example its passphrase was not entered yet).
- * - `record_unreadable`: the record cannot be read, or it is corrupt while a
- *   key file exists.
+ * - `record_unreadable`: the record or the session notes next to it cannot
+ *   be read, or the record is corrupt while a key file exists.
  * - `key_store_failed`: the key store failed; with `keyError` when it raised
  *   a `DeviceKeyError`.
  * - `signed_out`: the person signed out; the key is not used until the next
@@ -227,8 +230,9 @@ export interface SessionAccount {
  * - `key_lost`: the record's device has no usable key on this installation
  *   (see the failure `key_lost`). The record and its account are kept; the
  *   next GitHub sign-in registers a new device that names this one.
- * - `unavailable`: the record cannot be read or the key store failed. A
- *   record that could not be read is read again after a wait
+ * - `unavailable`: the record or the session notes cannot be read, or the
+ *   key store failed. Without the notes, a removal that waits for the API is
+ *   not known. A file that could not be read is read again after a wait
  *   (`RECORD_RETRY_BASE_MS`); a corrupt one is not.
  * - `key_not_loaded`: the key needs its passphrase.
  * - `signed_in`: a record and a loaded key; the API is asked as needed.
@@ -344,6 +348,22 @@ export interface DeviceSessionDependencies {
   readonly onError?: (message: string) => void;
 }
 
+/** The answer to a refusal that arrived another way; see `deviceRefused`. */
+export interface DeviceRefusalResult {
+  /** The state after it. */
+  readonly state: DeviceSessionState;
+  /**
+   * - `key_replaced`: ignored, because a sign-in replaced the key that it
+   *   was about.
+   * - `ended`: applied, but something ended it before this answer, for
+   *   example the end of a sign-in or a token.
+   * - `stands`: nothing shows that it is over. It applies, or it is ignored
+   *   although the device may be refused: for another device, and when the
+   *   device record could not be read.
+   */
+  readonly refusal: "key_replaced" | "ended" | "stands";
+}
+
 export interface DeviceSession {
   /** The current state. */
   readonly state: () => DeviceSessionState;
@@ -366,14 +386,18 @@ export interface DeviceSession {
   readonly refresh: () => Promise<DeviceSessionState>;
   /**
    * Reads the record, the keys, and the sign-out marker again now, instead
-   * of after the wait, when the last read of the record failed. Unlike
-   * `refresh` it forgets nothing and sends no request. It does nothing while
-   * the record is known, corrupt, or gone, and after `revoked` and `removed`.
+   * of after the wait, when the last read of the record or of the session
+   * notes failed. Unlike `refresh` it forgets nothing and sends no request. It
+   * does nothing while the record and the notes are known, when the record is
+   * corrupt or gone, and after `revoked` and `removed`.
    * It runs after the use of the key that runs, and concurrent callers share
    * it. `signInStarted` calls it too. Never rejects.
    */
   readonly readRecordAgain: () => Promise<void>;
-  /** Ends the waits for another read of the record, for the quit. */
+  /**
+   * Ends the waits for another read of the record or the session notes, for
+   * the quit. Notes that could not be saved are written once more at once.
+   */
   readonly close: () => void;
   /**
    * Call before `start` of the sign-in flow. Until `signInFinished`, a
@@ -524,12 +548,17 @@ export interface DeviceSession {
    * Applies a refusal that arrived another way, for example the close
    * reason of the WebSocket (#26), for the device that the connection
    * authenticated as. A refusal for another device, for example a late close
-   * of a connection of the device that this one replaced, is ignored.
+   * of a connection of the device that this one replaced, is ignored. So is
+   * an `auth_failed` or a `sign_in_required` when the installation no longer
+   * holds the key that signed the last `auth.response`: a sign-in replaced
+   * it, and the next connection asks the API about the new key. The answer
+   * says whether the refusal is over, because the state alone does not: it
+   * may still be `signed_in` when the refusal could not be applied.
    */
   readonly deviceRefused: (
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ) => Promise<DeviceSessionState>;
+  ) => Promise<DeviceRefusalResult>;
 }
 
 /** The marker as it applies to the keys now; `publicKeys` is null for a corrupt marker, which names every key. */
@@ -546,7 +575,10 @@ type Facts =
       readonly keyError?: DeviceKeyErrorCode;
       /** Whether a sign-out marker exists (`signOutMarked`). */
       readonly signedOut?: boolean;
-      /** The read of the record failed, so a later one may find a record. */
+      /**
+       * The read of the record, or of the session notes that belong to it,
+       * failed, so a later one may find a device.
+       */
       readonly recordUnread?: true;
     }
   | {
@@ -673,6 +705,11 @@ function uncertain(answer: ApiAnswer): SessionFailure {
   }
 }
 
+/** The wait before a file is tried again after `failures` earlier failures in a row. */
+function retryWait(failures: number): number {
+  return Math.min(RECORD_RETRY_MAX_MS, RECORD_RETRY_BASE_MS * 2 ** failures);
+}
+
 /** Whether the marker names the key; a corrupt marker names every key. */
 function markerNames(marker: AppliedMarker, key: DeviceKey): boolean {
   return (
@@ -719,7 +756,7 @@ export function createDeviceSession(
   let lastFacts: Facts | null = null;
   let settleSequence = 0;
   let publishedSequence = 0;
-  /** The failed reads of the record in a row that `settle` published. */
+  /** The failed reads of the record or the notes in a row that `settle` published. */
   let failedRecordReads = 0;
   let cancelRecordRetry: (() => void) | null = null;
   /** The read of `readRecordAgain` that concurrent callers share. */
@@ -743,15 +780,28 @@ export function createDeviceSession(
   /** Every use of the key runs after the one before it has settled. */
   let keyQueue: Promise<unknown> = Promise.resolve();
 
+  /**
+   * The public key that signed the last `auth.response`. The connection
+   * client has one connection at a time and reports the refusal of that one
+   * only, so a refusal in `deviceRefused` is about this key.
+   */
+  let connectionKey: string | null = null;
+
   /** The API's last refusal of the key; cleared by a token, a sign-in, or `refresh`. */
   let refusal: "sign_in_required" | "auth_failed" | null = null;
   let accountMismatch = false;
   /**
    * The session notes, read once: this process holds the single-instance
-   * lock, so only it writes them. Null until read.
+   * lock, so only it writes them. Null until a read succeeds or a change
+   * replaces every note. The facts are `ready` only when they are known.
    */
   let notes: SessionNotes | null = null;
   let notesWrite: Promise<void> = Promise.resolve();
+  /** Whether the file may hold other notes than `notes`. */
+  let notesUnsaved = false;
+  /** The failed writes of the notes in a row. */
+  let failedNotesWrites = 0;
+  let cancelNotesRetry: (() => void) | null = null;
   /**
    * For each note time, the monotonic clock and the note's wall-clock age
    * when this process first saw it.
@@ -825,43 +875,83 @@ export function createDeviceSession(
 
   // ---- Notes ---------------------------------------------------------------
 
+  /**
+   * The notes. Rejects when the file cannot be read: that is not "no notes",
+   * because a removal may wait there. The next call reads the file again.
+   */
   async function loadNotes(): Promise<SessionNotes> {
     if (notes !== null) {
       return notes;
     }
-    let loaded: SessionNotes = NO_SESSION_NOTES;
+    let read: SessionNotesRead;
     try {
-      const read = await deps.sessionNotes.read();
-      if (read.kind === "notes") {
-        loaded = read.notes;
-      } else if (read.kind === "corrupt") {
-        report("The session notes are corrupt and are not used.");
-      }
-    } catch {
+      read = await deps.sessionNotes.read();
+    } catch (error) {
       report("The session notes could not be read.");
+      throw error;
     }
-    notes ??= loaded;
+    if (notes === null && read.kind === "corrupt") {
+      report("The session notes are corrupt and are not used.");
+      notesUnsaved = true;
+    }
+    notes ??= read.kind === "notes" ? read.notes : NO_SESSION_NOTES;
     return notes;
   }
 
   /** Changes the notes in memory at once and writes them in order. */
   function setNotes(next: SessionNotes): Promise<void> {
     notes = next;
+    notesUnsaved = true;
     const write = notesWrite.then(async () => {
       if (notes !== next) {
         // A later change writes the newer notes.
         return;
       }
+      stopNotesRetry();
       try {
         await deps.sessionNotes.write(next);
       } catch {
         report(
-          "The session notes could not be saved; they hold until the application quits.",
+          "The session notes could not be saved; they are written again later.",
         );
+        scheduleNotesRetry();
+        return;
+      }
+      failedNotesWrites = 0;
+      if (notes === next) {
+        notesUnsaved = false;
       }
     });
     notesWrite = write;
     return write;
+  }
+
+  function stopNotesRetry(): void {
+    cancelNotesRetry?.();
+    cancelNotesRetry = null;
+  }
+
+  /**
+   * Writes the notes again after a wait, because the file still holds the
+   * earlier ones: a removal that a sign-in ended would come back at the next
+   * start and remove the device.
+   */
+  function scheduleNotesRetry(): void {
+    if (closed) {
+      return;
+    }
+    const wait = retryWait(failedNotesWrites);
+    failedNotesWrites += 1;
+    cancelNotesRetry = scheduleTimer(() => {
+      cancelNotesRetry = null;
+      saveNotesAgain();
+    }, wait);
+  }
+
+  function saveNotesAgain(): void {
+    if (notes !== null && notesUnsaved) {
+      void setNotes(notes);
+    }
   }
 
   async function changeNotes(
@@ -871,6 +961,13 @@ export function createDeviceSession(
     const next = change(held);
     if (JSON.stringify(next) !== JSON.stringify(held)) {
       await setNotes(Object.freeze(next));
+    }
+  }
+
+  /** Ends every note, also in a file that was not read or is corrupt. */
+  async function endNotes(): Promise<void> {
+    if (notes === null || notesUnsaved || !sessionNotesEmpty(notes)) {
+      await setNotes(NO_SESSION_NOTES);
     }
   }
 
@@ -944,15 +1041,18 @@ export function createDeviceSession(
   /**
    * Keeps only the notes about the device and the keys that the
    * installation holds, and notes the grace period of a pending replacement
-   * that has none, for example after a stop before `signInFinished`.
+   * that has none, for example after a stop before `signInFinished`. Rejects
+   * when a note may apply and the notes cannot be read.
    */
   async function tidyNotes(facts: Facts): Promise<void> {
+    if (facts.kind === "missing" || facts.kind === "key_lost") {
+      if (facts.kind === "key_lost" || facts.reason === "no_device") {
+        await endNotes();
+      }
+      return;
+    }
     await changeNotes((held) => {
       switch (facts.kind) {
-        case "missing":
-          return facts.reason === "no_device" ? NO_SESSION_NOTES : held;
-        case "key_lost":
-          return NO_SESSION_NOTES;
         case "key_not_loaded":
           return {
             ...held,
@@ -1106,8 +1206,8 @@ export function createDeviceSession(
   }
 
   /**
-   * Whether the last read of the record failed, so that the device may be as
-   * it was. A device that is gone needs no record.
+   * Whether the last read of the record or the notes failed, so that the
+   * device may be as it was. A device that is gone needs neither.
    */
   function recordUnread(): boolean {
     return (
@@ -1122,7 +1222,7 @@ export function createDeviceSession(
     cancelRecordRetry = null;
   }
 
-  /** Reads the record again after a wait while its last read failed. */
+  /** Reads the files again after a wait while their last read failed. */
   function scheduleRecordRetry(): void {
     stopRecordRetry();
     if (!recordUnread()) {
@@ -1132,10 +1232,7 @@ export function createDeviceSession(
     if (closed) {
       return;
     }
-    const wait = Math.min(
-      RECORD_RETRY_MAX_MS,
-      RECORD_RETRY_BASE_MS * 2 ** failedRecordReads,
-    );
+    const wait = retryWait(failedRecordReads);
     failedRecordReads += 1;
     cancelRecordRetry = scheduleTimer(() => {
       cancelRecordRetry = null;
@@ -1220,7 +1317,22 @@ export function createDeviceSession(
   /** Reads the record, the keys, the marker, and the notes. */
   async function readFacts(): Promise<Facts> {
     const facts = await readFactsOnly();
-    await tidyNotes(facts);
+    try {
+      await tidyNotes(facts);
+    } catch {
+      if (facts.kind === "ready") {
+        // The device may wait for its removal, or its pending keys for the
+        // end of a wait: nothing uses the key before that is known.
+        return {
+          kind: "missing",
+          reason: "record_unreadable",
+          signedOut: facts.marker !== null,
+          recordUnread: true,
+        };
+      }
+      // A key that is not loaded is not used either way, and the notes are
+      // read again with the next facts.
+    }
     return facts;
   }
 
@@ -1944,7 +2056,15 @@ export function createDeviceSession(
     if (lastFacts === null) {
       await settle();
     }
-    const held = await loadNotes();
+    let held: SessionNotes;
+    try {
+      held = await loadNotes();
+    } catch {
+      const facts = lastFacts;
+      return facts === null || facts.kind === "ready"
+        ? failure("record_unreadable")
+        : factsFailure(facts);
+    }
     return held.removal !== null && gone === null
       ? failure("removal_pending")
       : null;
@@ -2586,13 +2706,13 @@ export function createDeviceSession(
       return failure("replacement_pending");
     }
     try {
-      return succeeded(
-        webSocketAuthResponse(facts.keys.current, {
-          audience: origin,
-          deviceId: facts.record.deviceId,
-          challenge,
-        }),
-      );
+      const response = webSocketAuthResponse(facts.keys.current, {
+        audience: origin,
+        deviceId: facts.record.deviceId,
+        challenge,
+      });
+      connectionKey = facts.keys.current.publicKey;
+      return succeeded(response);
     } catch (error) {
       return isDeviceKeyError(error)
         ? keyStoreFailure(error)
@@ -2687,7 +2807,9 @@ export function createDeviceSession(
       gone = null;
       refusal = null;
       accountMismatch = false;
-      await changeNotes((held) => ({ ...held, removal: null }));
+      // The record names the new key, so no note about a pending replacement
+      // applies either.
+      await endNotes();
       try {
         if ((await deps.signOutMarkers.read()).kind === "corrupt") {
           await dropMarker(since);
@@ -2723,23 +2845,40 @@ export function createDeviceSession(
   async function deviceRefused(
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ): Promise<DeviceSessionState> {
+  ): Promise<DeviceRefusalResult> {
+    const signer = connectionKey;
     const facts = await readFacts();
     if (
       (facts.kind !== "ready" && facts.kind !== "key_not_loaded") ||
       facts.record.deviceId !== deviceId
     ) {
       // Not this installation's device: a late close of a connection of a
-      // device that it no longer holds.
-      return current;
+      // device that it no longer holds. Or the record could not be read.
+      return { state: current, refusal: "stands" };
+    }
+    const held = deps.keyStore.keys();
+    if (
+      code !== "device_revoked" &&
+      signer !== null &&
+      held !== null &&
+      held.current.publicKey !== signer &&
+      held.previous?.publicKey !== signer
+    ) {
+      // The refusal is about a key that a sign-in replaced after the
+      // connection signed with it. `tryKeys` ignores a refusal as soon as
+      // the key was replaced; here one of the previous key applies while the
+      // device still holds that key. A revocation names the device, not the
+      // key.
+      return { state: current, refusal: "key_replaced" };
     }
     forgetTokens();
     if (code === "device_revoked") {
       await deviceGone("revoked");
-    } else {
-      refusal = code;
+      return { state: await settle(), refusal: "stands" };
     }
-    return settle();
+    refusal = code;
+    const state = await settle();
+    return { state, refusal: refusal === null ? "ended" : "stands" };
   }
 
   return Object.freeze({
@@ -2755,6 +2894,10 @@ export function createDeviceSession(
     close: () => {
       closed = true;
       stopRecordRetry();
+      if (cancelNotesRetry !== null) {
+        stopNotesRetry();
+        saveNotesAgain();
+      }
     },
     signInStarted,
     signInFinished,

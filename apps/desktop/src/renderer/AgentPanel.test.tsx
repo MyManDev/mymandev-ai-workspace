@@ -729,13 +729,13 @@ function sourceOfPanel(): string {
     .replace(/,? \)/g, ")");
 }
 
-test("the hook keeps every project's form in one state and hands its setter to the controls of the shown project", () => {
+test("the hook hands the forms that the shell holds to the controls of the shown project, and counts the wait of a refusal as it begins to show one", () => {
   const code = sourceOfPanel();
   expect(code).toContain(
-    "const [forms, setForms] = useState(NO_AGENT_CREATE_FORMS); return bridge === undefined ? undefined : agentCreateControls(bridge, projectId, forms, setForms, onOpenPermissions);",
+    "useEffect(() => update?.((forms) => agentCreateShown(forms, projectId, Date.now())), [update, projectId]); return bridge === undefined || held === undefined ? undefined : agentCreateControls(bridge, projectId, held.forms, held.update, onOpenPermissions);",
   );
   expect(code).toContain(
-    "const create = useAgentCreate(agents, projectId, onOpenPermissions);",
+    "const create = useAgentCreate(agents, agentForms, projectId, onOpenPermissions);",
   );
 });
 

@@ -1045,7 +1045,7 @@ test("the project panel follows the mount list and the project's repositories fo
   expect(content).toBeGreaterThan(start);
   const panel = code.slice(start, content);
   expect(panel).toContain(
-    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} agents={agents} repositories={repositories} mounts={mounts} project={project} />); }",
+    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} agents={agents} agentForms={agentForms} repositories={repositories} mounts={mounts} project={project} />); }",
   );
   // The content, which switches the tabs, calls no hook, so a switch keeps
   // what the project panel holds.
@@ -1071,7 +1071,7 @@ test("the shell renders the project panel once, in one place, and without a key,
     .replace(/,? \)/g, ")");
   const elements = code.match(/<ProjectPanel\b[^>]*\/>/g) ?? [];
   expect(elements).toEqual([
-    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} agents={agents} repositories={repositories} projectRepositories={projectRepositories} />",
+    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} agents={agents} agentForms={agentForms} repositories={repositories} projectRepositories={projectRepositories} />",
   ]);
   // A key, also one passed in a spread, would mount a new panel, with a
   // new, idle controller, whenever it changes.

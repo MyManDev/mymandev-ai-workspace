@@ -6,9 +6,11 @@ import path from "node:path";
 import {
   API_ERROR_STATUS,
   type ApiErrorCode,
+  type ConnectionId,
   deviceAuthInput,
   type DeviceId,
   newUuidV7,
+  PROTOCOL_VERSION,
   SignInRequestSchema,
   type UserId,
 } from "@mymandev/protocol";
@@ -2133,6 +2135,88 @@ test("a read on its way when the code of a renewal arrives, with the real flow a
   expect(api.issued.length).toBe(tokensBefore + 1);
   expect(errors).toEqual([]);
 }, 20_000);
+
+test("a refusal of the connection with the real session: still_signed_in after a renewal replaced the refused key, and nothing when the device record cannot be read, although the device still shows as signed in", async () => {
+  const folder = path.join(root, "MyManDev");
+  const keyStore = createDeviceKeyStore({
+    folder,
+    platform: "win32",
+    systemProtection: {
+      isAsyncEncryptionAvailable: () => Promise.resolve(true),
+      getSelectedStorageBackend: () => "unknown",
+      encryptStringAsync: (plainText) =>
+        Promise.resolve(Buffer.from(`fake:${plainText}`, "utf8")),
+      decryptStringAsync: (ciphertext) =>
+        Promise.resolve({
+          shouldReEncrypt: false,
+          result: ciphertext.toString("utf8").slice("fake:".length),
+        }),
+    },
+  });
+  const realRecords = createDeviceRecordStore({ folder, platform: "win32" });
+  let unreadable = false;
+  const records: DeviceRecordStore = {
+    ...realRecords,
+    read: () =>
+      unreadable ? Promise.reject(new Error("EBUSY")) : realRecords.read(),
+  };
+  const writeRecord = (publicKey: string) =>
+    realRecords.write({
+      deviceId: DEVICE_ID,
+      userId: USER_ID,
+      login: "octocat",
+      displayName: "The Octocat",
+      signInExpiresAt: "2026-12-02T10:00:00.000Z",
+      publicKey,
+    });
+  await writeRecord((await keyStore.create({ kind: "system" })).publicKey);
+  const service = createAccountService({
+    apiOrigin: { ok: true, origin: API_ORIGIN },
+    openSystem: () => ({
+      keyStore,
+      deviceRecords: records,
+      registrationMarkers: createRegistrationMarkerStore({
+        folder,
+        platform: "win32",
+      }),
+      createFlow: () => {
+        throw new Error("no sign-in runs");
+      },
+      createSession: () => sessionOver(folder, keyStore, records),
+    }),
+    focusWindow: () => undefined,
+    confirmForget: async () => false,
+    confirmRemoveDevice: async () => false,
+    confirmRevokeDevice: async () => false,
+    confirmLiftRegistrationLock: async () => false,
+  });
+  await service.initialize();
+  const sign = async () =>
+    expect(
+      await service.signWebSocketChallenge({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "auth.challenge",
+        connectionId: newUuidV7() as ConnectionId,
+        nonce: randomBytes(32).toString("base64url"),
+      }),
+    ).toMatchObject({ ok: true });
+
+  // A renewal replaced the key after the connection signed with it.
+  await sign();
+  await writeRecord((await keyStore.replace()).current.publicKey);
+  await keyStore.confirmReplacement();
+  await expect(service.deviceRefused("auth_failed", DEVICE_ID)).resolves.toBe(
+    "still_signed_in",
+  );
+
+  // The key that signed is held, so the refusal may be about it.
+  await sign();
+  unreadable = true;
+  await expect(
+    service.deviceRefused("auth_failed", DEVICE_ID),
+  ).resolves.toBeUndefined();
+  expect(service.status().device).toBe("signed_in");
+});
 
 test("revoke another device as lost and lift the registration lock through IPC with the real session: confirmed in the main process, sent once, and the list loads again after each", async () => {
   const folder = path.join(root, "MyManDev");

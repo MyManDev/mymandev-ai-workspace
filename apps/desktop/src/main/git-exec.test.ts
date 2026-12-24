@@ -339,9 +339,50 @@ test("a process that has exited, or that never started, is not killed by its ID"
   );
   await settle();
   missing.controller.abort();
-  expect(second.answer()).toMatchObject({ failure: "git-missing" });
+  expect(second.answer()).toMatchObject({ failure: "spawn" });
   expect(missing.events).toEqual(["answered"]);
   expect(missing.liveTimers()).toEqual([]);
+});
+
+test("a start that fails before its output streams are connected is one failure of its command, and nothing else fails", async () => {
+  // As Node.js answers a folder whose path is too long for Windows: the
+  // process fails, and each of its streams fails as well, which would end the
+  // application if nothing listened to them.
+  const git = setup("win32", null);
+  const command = await git.run();
+  git.child.emit(
+    "error",
+    Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }),
+  );
+  for (const stream of [git.child.stdout, git.child.stderr]) {
+    stream.emit(
+      "error",
+      Object.assign(new Error("read ENOTCONN"), { code: "ENOTCONN" }),
+    );
+  }
+  await settle();
+  expect(command.answer()).toMatchObject({ ok: false, failure: "spawn" });
+  expect(git.events).toEqual(["answered"]);
+});
+
+test("a command whose output could not be read to its end does not count as one that succeeded", async () => {
+  const git = setup("linux");
+  const command = await git.run();
+  git.child.stdout.write("half");
+  git.child.stdout.emit(
+    "error",
+    Object.assign(new Error("read EIO"), { code: "EIO" }),
+  );
+  await settle();
+  expect(command.answer()).toBeUndefined();
+  git.child.end(0);
+  await settle();
+  expect(command.answer()).toMatchObject({
+    ok: false,
+    failure: "spawn",
+    stdout: "half",
+  });
+  expect(git.events).toEqual(["answered"]);
 });
 
 test("a start without a free file handle, which gives no output streams, is answered once, as a start that failed", async () => {

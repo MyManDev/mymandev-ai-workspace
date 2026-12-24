@@ -5,7 +5,7 @@
 // repository to ask, and a repository whose configuration names programs.
 // The unit test (`tracked-files.test.ts`) covers the arguments, every
 // failure, and every form of the output.
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import {
   chmod,
@@ -14,6 +14,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -36,7 +37,9 @@ import {
   type ExecFileFunction,
   findGitExecutable,
 } from "../git-process.ts";
+import { createGitExecFile } from "../git-exec.ts";
 import { isExecutableFile } from "../repository-system.ts";
+import { createSystemKillProcessTree } from "../shell-process.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
 import {
   createRepositoryWalkLister,
@@ -383,6 +386,32 @@ test("the walk answers for a folder that is no repository, also inside a reposit
   const without = trackedLister(home, { searchPath: home });
   expect(await listIn(without.list, repo)).toMatchObject(walked);
   expect(without.walks()).toBe(1);
+});
+
+test("a repository in a folder that Windows starts no process in has its list too", async () => {
+  const { base, home, repo } = await layout();
+  git(repo, home, "init", "-q");
+  await write(repo, ["README.md", "src/index.ts"]);
+  git(repo, home, "add", "--all");
+  // Its path has more than 259 characters. With its usual settings, Windows
+  // starts no Git there, so the walk answers; elsewhere Git does.
+  const parent = path.join(base, "a".repeat(200), "b".repeat(60));
+  await mkdir(parent, { recursive: true });
+  const long = path.join(parent, "repo");
+  await rename(repo, long);
+  // Git is started as the application starts it.
+  const run = createGitExecFile({
+    spawn,
+    killTree: createSystemKillProcessTree(),
+  });
+  const { list, walks } = trackedLister(home, { run });
+  expect(await listIn(list, long)).toEqual({
+    ok: true,
+    files: ["README.md", "src/index.ts"],
+    folders: 2,
+    truncated: false,
+  });
+  expect(walks()).toBeLessThanOrEqual(process.platform === "win32" ? 1 : 0);
 });
 
 test("a repository of another user fails the list, and a link in place of the folder does too", async () => {
