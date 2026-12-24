@@ -43,7 +43,7 @@ Data access lives in `packages/database`. `apps/api` does not use drizzle-orm di
 
 Update of 2026-10-29 (#50, #65): the roles of item 13 are also verified on a real PostgreSQL 18 server. On every pull request, the Database workflow creates both roles on a PostgreSQL 18 service container, applies the migrations twice as `mymandev_migrator`, checks that every table belongs to that role, checks that `mymandev_app` can insert and update but cannot delete, truncate, create tables, or read the migration schema, and runs the database tests on that server. The text above is unchanged.
 
-Update of 2026-12-24 (#50, #65): the update of 2026-10-29 says that the Database workflow runs on every pull request. That was never so: since its first version the workflow starts only when a pull request changes certain paths, today `apps/api`, `packages/database`, `packages/protocol`, the lockfile, or the workflow itself (`paths` in `.github/workflows/database.yml`). A pull request that changes none of them has no result of this workflow, so the workflow cannot be a required check as it is. The text above is unchanged.
+Update of 2026-12-24 (#50, #65): the update of 2026-10-29 says that the Database workflow runs on every pull request. That was never so: since its first version the workflow starts only when a pull request, or a push to `develop` or `main`, changes certain paths, today `apps/api`, `packages/database`, `packages/protocol`, the lockfile, or the workflow itself (`paths` in `.github/workflows/database.yml`). A pull request that changes none of them has no result of this workflow, so the workflow cannot be a required check as it is. The text above is unchanged.
 
 ## Consequences
 
