@@ -979,6 +979,33 @@ test("older pages load with beforeSeq, and a late answer is dropped by generatio
   expect(f.state.olderProblem).toBeUndefined();
 });
 
+test("the older pages that the person loaded stay after a reconnect, unless more messages than a page were missed", async () => {
+  const h = await withChat({ seqs: range(101, 150) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(ok(page(range(51, 100))));
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  // Messages 151 to 153 were missed.
+  await h.answer(ok(page(range(104, 153))));
+  expect(seqsOf(h.state)).toEqual(range(51, 153));
+  expect(h.state.hasOlder).toBe(true);
+  expect(h.service.loadOlder()).toBe("started");
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 153));
+  expect(h.state.hasOlder).toBe(false);
+
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page(range(251, 300))));
+  expect(seqsOf(h.state)).toEqual(range(251, 300));
+  expect(h.state.hasOlder).toBe(true);
+});
+
 test("a message sent while live goes out at once with the connection's identity, and created with its causationId replaces it", async () => {
   const h = await withChat();
   const result = h.service.send("Hello from the composer\r\nSecond line");

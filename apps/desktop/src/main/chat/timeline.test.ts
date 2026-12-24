@@ -342,7 +342,86 @@ describe("the newest page", () => {
     expect(none.loaded).toBe(true);
   });
 
-  test("a reload replaces the held messages, so no gap remains", () => {
+  test("a reload keeps the older messages that the held ones reach without a gap", () => {
+    let timeline = applied(
+      applyNewestPage(createChatTimeline(KEY), { limit: 3 }, page(8, 9, 10)),
+    );
+    timeline = applied(
+      applyOlderPage(timeline, { beforeSeq: 8, limit: 3 }, page(5, 6, 7)),
+    );
+    // Nothing new, new messages next to held ones, and a page that begins
+    // right after the newest held message.
+    expect(
+      applied(applyNewestPage(timeline, { limit: 3 }, page(8, 9, 10))),
+    ).toBe(timeline);
+    for (const [answer, newest] of [
+      [page(10, 11, 12), 12],
+      [page(11, 12, 13), 13],
+    ] as const) {
+      const reloaded = applied(applyNewestPage(timeline, { limit: 3 }, answer));
+      expect(seqs(reloaded)).toEqual(range(5, newest));
+      expect(reloaded.hasOlder).toBe(true);
+      expect(olderPageQuery(reloaded, 3)).toEqual({ beforeSeq: 5, limit: 3 });
+    }
+
+    // Message 11 was relayed after the server read the page.
+    const relayed = applyCreated(timeline, created(message(11)));
+    const overtaken = applied(
+      applyNewestPage(relayed, { limit: 3 }, page(8, 9, 10)),
+    );
+    expect(seqs(overtaken)).toEqual(range(5, 11));
+
+    // Down to the first message, nothing older exists after a reload either.
+    timeline = applied(
+      applyOlderPage(timeline, { beforeSeq: 5, limit: 4 }, page(1, 2, 3, 4)),
+    );
+    const complete = applied(
+      applyNewestPage(timeline, { limit: 3 }, page(9, 10, 11)),
+    );
+    expect(seqs(complete)).toEqual(range(1, 11));
+    expect(complete.hasOlder).toBe(false);
+  });
+
+  test("a reload drops the older messages when one between them and the page is missing, or the page does not hold what was held", () => {
+    let timeline = applied(
+      applyNewestPage(createChatTimeline(KEY), { limit: 3 }, page(8, 9, 10)),
+    );
+    timeline = applied(
+      applyOlderPage(timeline, { beforeSeq: 8, limit: 3 }, page(5, 6, 7)),
+    );
+    // Message 12 was relayed, and message 11 was missed.
+    const relayed = applyCreated(timeline, created(message(12)));
+    const holding = (...messages: ChatMessage[]) =>
+      ChatHistoryResponseSchema.parse({ messages });
+    const cases: [string, ChatTimeline, ChatHistoryResponse, number[]][] = [
+      ["a missed message", timeline, page(12, 13, 14), [12, 13, 14]],
+      ["one below a relay", relayed, page(12, 13, 14), [12, 13, 14]],
+      [
+        "a changed message",
+        timeline,
+        holding(message(11), message(10, { body: "edited" }), message(9)),
+        [9, 10, 11],
+      ],
+      [
+        "another message with the number",
+        timeline,
+        holding(message(12), message(11), message(10, { id: message(99).id })),
+        [10, 11, 12],
+      ],
+      ["a message that is gone", timeline, page(8, 10, 11), [8, 10, 11]],
+    ];
+    for (const [name, held, answer, left] of cases) {
+      const reloaded = applied(applyNewestPage(held, { limit: 3 }, answer));
+      expect(seqs(reloaded), name).toEqual(left);
+      expect(reloaded.hasOlder, name).toBe(true);
+    }
+    // A page below its limit is the oldest one.
+    const short = applied(applyNewestPage(timeline, { limit: 3 }, page(9, 10)));
+    expect(seqs(short)).toEqual([9, 10]);
+    expect(short.hasOlder).toBe(false);
+  });
+
+  test("a reload after missed messages replaces the held messages, so no gap remains", () => {
     let timeline = applied(
       applyNewestPage(createChatTimeline(KEY), { limit: 3 }, page(8, 9, 10)),
     );
