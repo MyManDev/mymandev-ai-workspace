@@ -12,7 +12,11 @@ import { MAX_RECORDED_COMMAND_BYTES } from "../permissions/tool-action-record.ts
 import { TOOL_CALL_ID_PATTERN } from "../permissions/tool-call-record.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { createShellActivity } from "../shell-activity.ts";
-import type { ShellLimits, ShellOutcome } from "../shell-process.ts";
+import {
+  createShellRunner,
+  type ShellLimits,
+  type ShellOutcome,
+} from "../shell-process.ts";
 import type { ToolFileStat } from "./read-tools.ts";
 import { BEST_FIT_LETTERS } from "./best-fit.ts";
 import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
@@ -239,7 +243,11 @@ test("one tool, of the one capability of highest risk, recorded by the command i
 });
 
 test("the shell refusal codes are a closed list", () => {
-  expect(SHELL_TOOL_REFUSALS).toEqual(["shell_unavailable", "failed"]);
+  expect(SHELL_TOOL_REFUSALS).toEqual([
+    "shell_unavailable",
+    "network_folder",
+    "failed",
+  ]);
   expect(Object.isFrozen(SHELL_TOOL_REFUSALS)).toBe(true);
 });
 
@@ -371,6 +379,18 @@ test("a start that failed refuses with its own reason, and an abort refuses as a
     ok: false,
     code: "shell_failed",
     reason: "shell_unavailable",
+  });
+
+  // A folder that is not on a drive: the runner was given the real path, so
+  // this is a repository on a network share, where every command is refused
+  // the same way (Project Manager decision of 2026-12-24).
+  const share = setup({
+    outcome: { ok: false, failure: "folder_not_on_drive" },
+  });
+  expect(await call(share)).toEqual({
+    ok: false,
+    code: "shell_failed",
+    reason: "network_folder",
   });
 
   const refused = setup({ outcome: { ok: false, failure: "spawn" } });
@@ -815,6 +835,56 @@ test("a permitted start is still refused by the input rules, and the records say
   expect(
     run.records.some((entry) => entry.kind === "tool_action_started"),
   ).toBe(false);
+});
+
+test("on Windows, a command in a repository on a network share is refused through the real runner with a reason of its own, and no process starts", async () => {
+  // Project Manager decision of 2026-12-24: `cmd.exe` cannot start in a
+  // folder whose real path begins with `\\`, so the command stays refused,
+  // and the agent is told why, so that it does not try again. The folder
+  // resolves to a share, as it does for a drive letter mapped to one, and
+  // the runner's spawn notes every start it is asked for.
+  const share = "\\\\server\\share\\repo";
+  const spawned: string[] = [];
+  const runner = createShellRunner({
+    spawn: (_file, _args, options) => {
+      spawned.push(options.cwd);
+      throw new Error("this test starts no process");
+    },
+    killTree: () => undefined,
+    environment: {},
+    platform: "win32",
+  });
+  const files: ShellToolFileSystem = {
+    realpath: (target) => Promise.resolve(target === FOLDER ? share : target),
+    lstat: (target) =>
+      target === FOLDER || target === share
+        ? Promise.resolve(FOLDER_STAT)
+        : Promise.reject(new Error("missing")),
+  };
+  const run = dispatched({
+    ...setup({ platform: "win32" }),
+    tools: createShellTools({ runner, files, platform: "win32" }),
+  });
+  expect(
+    await run.dispatcher.call(run.context, "run_command", { command: "dir" }),
+  ).toEqual({ ok: false, code: "shell_failed", reason: "network_folder" });
+  expect(spawned).toEqual([]);
+  // The check and the record of the action come before the folder resolves,
+  // so the start was permitted and the action recorded, and the call's line
+  // says that it was refused: no record says that a command ran. The reason
+  // stays in the answer and off the device.
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(run.records[2]).toMatchObject({
+    kind: "tool_call_allowed",
+    tool: "run_command",
+    path: null,
+    result: "shell_failed",
+  });
+  expect(run.records[2]).not.toHaveProperty("reason");
 });
 
 test("an answer that holds the repository's folder carries it as a placeholder, and the dispatcher's rule does not refuse it", async () => {

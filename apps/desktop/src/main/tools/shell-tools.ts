@@ -37,9 +37,10 @@
 //   is for every other tool, so a permitted start can still be refused
 //   afterwards: by the input rules (a command of several lines on Windows),
 //   by the record of the action, by the folder rules (a folder that was
-//   swapped), or by a failed spawn. The `tool_call_allowed` line that
-//   follows carries the real result of the call, so the two records are read
-//   together: the start record alone never says that a process existed.
+//   swapped, or on Windows one on a network share), or by a failed spawn.
+//   The `tool_call_allowed` line that follows carries the real result of the
+//   call, so the two records are read together: the start record alone never
+//   says that a process existed.
 // - One `tool_action_started` record before the process starts, flushed to
 //   disk, holding the first `MAX_RECORDED_COMMAND_BYTES` (1 KiB) of the
 //   command's text and whether it was cut there. The tool declares the
@@ -62,8 +63,13 @@
 // and file number) that the link recorded, through its real path, exactly as
 // a read is held (`resolveRepositoryRoot` of `read-tools.ts`): a folder that
 // was swapped for a link or for another folder refuses the call
-// (`path_refused`, `changed`) and nothing starts. The command itself is free
-// to leave that folder; the check is of where it starts.
+// (`path_refused`, `changed`) and nothing starts. On Windows a folder on a
+// network share refuses it as well (`shell_failed`, `network_folder`):
+// `cmd.exe` cannot start in a folder whose real path begins with `\\`, so
+// the runner starts nothing there. That such a folder stays refused, with a
+// reason of its own, is a Project Manager decision of 2026-12-24. The
+// command itself is free to leave that folder; the check is of where it
+// starts.
 //
 // What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`,
 // defaults until the Project Manager decides, #450):
@@ -464,6 +470,12 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
         return ABORTED;
       case "shell_unavailable":
         return shellFailed("shell_unavailable");
+      case "folder_not_on_drive":
+        // The runner was given the folder's real path, and a real path that
+        // is not on a drive is a folder on a network share. Every command
+        // there is refused the same way, so the agent is told why rather
+        // than that a start failed (Project Manager decision of 2026-12-24).
+        return shellFailed("network_folder");
       case "spawn":
         return shellFailed("failed");
     }
