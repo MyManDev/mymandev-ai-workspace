@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { PROJECT_REPOSITORY_LIMITS } from "../../shared/ipc-contract.ts";
 import {
   LINK_CONFIRMATION,
   linkConfirmationMessage,
@@ -42,6 +43,15 @@ test("the message names the registered repository and the folder, with hiding an
   expect(message).toBe(
     'Link the repository "web\uFFFDppa" to the folder /home/ada/\uFFFDweb\uFFFD?',
   );
+});
+
+test("the message keeps the number of the longest repeated name, also when each of its characters takes two units", () => {
+  for (const character of ["a", "\u{1F600}"]) {
+    const name = `${character.repeat(PROJECT_REPOSITORY_LIMITS.name)} (12)`;
+    expect(linkConfirmationMessage({ name, folder: "/home/ada/web" })).toBe(
+      `Link the repository "${name}" to the folder /home/ada/web?`,
+    );
+  }
 });
 
 test("the entry point confirms a link with the main process's own dialog on the main window, closed by the service's signal and by the window's close, and identifies folders with lstat", () => {

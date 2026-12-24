@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { numberedNames } from "./repeated-names.ts";
+import { numberedNames } from "./numbered-names.ts";
 
 /** The labels of items with these names, in the names' order. */
 function labelsOf(...names: string[]): (string | undefined)[] {
