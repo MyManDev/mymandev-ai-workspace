@@ -551,6 +551,11 @@ class Harness {
       copy.status === "not_sent" ? `not_sent:${copy.reason}` : copy.status,
     );
   }
+
+  /** For each waiting message, whether the server may have stored it. */
+  mayBeStored(): boolean[] {
+    return this.state.pending.map((copy) => copy.mayBeStored);
+  }
 }
 
 async function settle(): Promise<void> {
@@ -1031,6 +1036,7 @@ test("a message sent while live goes out at once with the connection's identity,
       eventId,
       body: "Hello from the composer\nSecond line",
       status: "sending",
+      mayBeStored: true,
     },
   ]);
   h.receive(created(4, { causationId: eventId as EventId }));
@@ -1499,11 +1505,12 @@ test("switchProject asks first while messages wait, and discards them only when 
   h.service.send("First");
   h.service.send("Second");
   expect(h.service.switchProject(PROJECT_1, { discardWaiting: false })).toEqual(
-    { kind: "waiting", count: 2 },
+    { kind: "waiting", count: 2, mayBeStoredCount: 0 },
   );
   expect(h.service.switchProject(null, { discardWaiting: false })).toEqual({
     kind: "waiting",
     count: 2,
+    mayBeStoredCount: 0,
   });
   expect(h.workspaces.state().openProjectId).toBe(PROJECT_2);
   expect(h.state.pending).toHaveLength(2);
@@ -1532,6 +1539,7 @@ test("selectWorkspace asks first while messages wait, and discards them only whe
   expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
     kind: "waiting",
     count: 1,
+    mayBeStoredCount: 0,
   });
   expect(h.workspaces.calls).not.toContain(`select ${WS_B}`);
   expect(h.workspaces.state().selectedWorkspaceId).toBe(WS_A);
@@ -1704,6 +1712,147 @@ test("after an overflow and a lost connection, the reconnect sends the message a
   expect(h.state.pending).toEqual([]);
 });
 
+test("a message whose connection ended before the answer came may be stored while it waits, and one that never left is not", async () => {
+  const h = await withChat();
+  const sent = idOf(h.service.send("First"));
+  expect(h.mayBeStored()).toEqual([true]);
+  h.disconnect();
+  h.service.send("Second");
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.mayBeStored()).toEqual([true, false]);
+  expect(h.service.switchProject(PROJECT_2, { discardWaiting: false })).toEqual(
+    { kind: "waiting", count: 2, mayBeStoredCount: 1 },
+  );
+  expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
+    kind: "waiting",
+    count: 2,
+    mayBeStoredCount: 1,
+  });
+
+  // It still goes out again with its event ID, and can be discarded.
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  h.workspaces.setLive(WS_A, true);
+  expect(h.sentIds()).toEqual([sent, sent]);
+  h.disconnect();
+  expect(h.service.discard(sent)).toBe(true);
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+test("a refusal of the first and only send shows that the message was not stored", async () => {
+  for (const code of ["not_found", "conflict", "rate_limited"] as const) {
+    const h = await withChat();
+    const id = idOf(h.service.send("Hello from the composer"));
+    expect(h.mayBeStored()).toEqual([true]);
+    h.receive(refusedFrame(id, code));
+    expect(h.mayBeStored()).toEqual([false]);
+    h.disconnect();
+    expect(h.mayBeStored()).toEqual([false]);
+  }
+
+  // Also when every try was refused, one after another.
+  const h = await withChat();
+  const id = idOf(h.service.send("Hello from the composer"));
+  for (let tries = 0; tries < CHAT_RATE_LIMITED_RETRIES; tries += 1) {
+    h.receive(refusedFrame(id, "rate_limited"));
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([false]);
+    h.advance(CHAT_RATE_LIMITED_RETRY_MS);
+    expect(h.mayBeStored()).toEqual([true]);
+  }
+  h.receive(refusedFrame(id, "rate_limited"));
+  expect(h.pendingStatuses()).toEqual(["not_sent:rate_limited"]);
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+/** A message whose first send lost its answer, sent again after a reconnect. */
+async function withRepeatedSend(): Promise<{ h: Harness; id: EventId }> {
+  const h = await withChat();
+  const id = idOf(h.service.send("Hello from the composer"));
+  h.disconnect();
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  h.workspaces.setLive(WS_A, true);
+  expect(h.sentIds()).toEqual([id, id]);
+  return { h, id };
+}
+
+test("rate_limited for a repeated send does not show that the first send was not stored, also once the message shows as not sent and is tried again", async () => {
+  const { h, id } = await withRepeatedSend();
+  for (let tries = 0; tries < CHAT_RATE_LIMITED_RETRIES; tries += 1) {
+    h.receive(refusedFrame(id, "rate_limited"));
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([true]);
+    h.advance(CHAT_RATE_LIMITED_RETRY_MS);
+  }
+  h.receive(refusedFrame(id, "rate_limited"));
+  expect(h.pendingStatuses()).toEqual(["not_sent:rate_limited"]);
+  expect(h.mayBeStored()).toEqual([true]);
+  expect(h.service.switchProject(PROJECT_2, { discardWaiting: false })).toEqual(
+    { kind: "waiting", count: 1, mayBeStoredCount: 1 },
+  );
+
+  h.workspaces.setLive(WS_A, false);
+  expect(h.service.retry(id)).toBe(true);
+  expect(h.pendingStatuses()).toEqual(["waiting"]);
+  expect(h.mayBeStored()).toEqual([true]);
+});
+
+test("not_found and conflict for a repeated send show that no send was stored, because the server looks for the stored message first", async () => {
+  for (const code of ["not_found", "conflict"] as const) {
+    const { h, id } = await withRepeatedSend();
+    h.receive(refusedFrame(id, code));
+    expect(h.pendingStatuses()).toEqual([`not_sent:${code}`]);
+    expect(h.mayBeStored()).toEqual([false]);
+    // Another try may be stored again.
+    expect(h.service.retry(id)).toBe(true);
+    h.advance(CHAT_RESEND_INTERVAL_MS);
+    expect(h.sentIds()).toEqual([id, id, id]);
+    h.disconnect();
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([true]);
+  }
+});
+
+test("a message whose answer an overflow may have dropped may be stored while it waits, until its only send turns out refused", async () => {
+  const h = await withChat({ seqs: [1] });
+  const x = idOf(h.service.send("First"));
+  overflow(h);
+  const y = idOf(h.service.send("Second"));
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  await h.answer(ok(page([1, 2])));
+  // The connection is held up, so nothing goes out again yet.
+  h.workspaces.setLive(WS_A, false);
+  await h.answer(ok(page([1, 2])));
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.mayBeStored()).toEqual([true, true]);
+
+  const revision = h.state.revision;
+  h.receive(refusedFrame(y, "rate_limited"));
+  expect(h.mayBeStored()).toEqual([true, false]);
+  expect(h.state.revision).toBeGreaterThan(revision);
+  h.receive(created(3, { causationId: x }));
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+test("a message that the connection client did not send was not stored", async () => {
+  for (const outcome of [
+    "not_connected",
+    "backpressure",
+    "too_large",
+    "invalid",
+  ] as const) {
+    const h = await withChat();
+    h.forcedOutcome = outcome;
+    h.service.send("Hello from the composer");
+    expect(h.mayBeStored()).toEqual([false]);
+    h.disconnect();
+    expect(h.mayBeStored()).toEqual([false]);
+  }
+});
+
 test("discarding the first waiting message lets the next one go at once", async () => {
   const h = await withChat();
   const a = idOf(h.service.send("First"));
@@ -1762,13 +1911,18 @@ test("the switch question also counts messages that are being sent or show as no
       h.receive(refusedFrame(eventId, "conflict"));
     }
     expect(h.pendingStatuses()).toEqual(statuses);
-    expect(
-      h.service.switchProject(PROJECT_2, { discardWaiting: false }),
-    ).toEqual({ kind: "waiting", count: 1 });
-    expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
+    // The server may have stored a message that is being sent.
+    const waiting = {
       kind: "waiting",
       count: 1,
-    });
+      mayBeStoredCount: statuses[0] === "sending" ? 1 : 0,
+    };
+    expect(
+      h.service.switchProject(PROJECT_2, { discardWaiting: false }),
+    ).toEqual(waiting);
+    expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual(
+      waiting,
+    );
     expect(h.pendingStatuses()).toEqual(statuses);
     expect(h.workspaces.state()).toMatchObject({
       selectedWorkspaceId: WS_A,

@@ -80,12 +80,19 @@ const READY: ChatView = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 const PENDING: readonly ChatPendingView[] = [
-  { eventId: WAITING, body: "First", status: "waiting" },
-  { eventId: SENDING, body: "Second", status: "sending" },
-  { eventId: NOT_SENT, body: "Third", status: "not_sent", reason: "conflict" },
+  { eventId: WAITING, body: "First", status: "waiting", mayBeStored: false },
+  { eventId: SENDING, body: "Second", status: "sending", mayBeStored: true },
+  {
+    eventId: NOT_SENT,
+    body: "Third",
+    status: "not_sent",
+    reason: "conflict",
+    mayBeStored: false,
+  },
 ];
 
 const EMPTY: Partial<ChatView> = {
@@ -94,6 +101,7 @@ const EMPTY: Partial<ChatView> = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 function known(overrides: Partial<ChatView> = {}): ChatScreenView {
@@ -388,6 +396,27 @@ test("waiting messages show their state, why they were not sent, and Retry and D
   // The waiting messages come after the stored ones, in the order written.
   expect(html.indexOf("Done.")).toBeLessThan(html.indexOf("First"));
   expect(html.indexOf("First")).toBeLessThan(html.indexOf("Third"));
+});
+
+test("a waiting message that may have been sent already says so, and can still be discarded", () => {
+  const html = render({
+    view: known({
+      pending: [
+        {
+          eventId: WAITING,
+          body: "First",
+          status: "waiting",
+          mayBeStored: true,
+        },
+      ],
+      mayBeStoredCount: 1,
+    }),
+  });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting for the connection, may have been sent already</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
 });
 
 test("Retry and Discard act on their own message only", () => {

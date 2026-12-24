@@ -950,13 +950,15 @@ export type WorkspaceSwitchOptions = z.infer<
  * The result of selecting a workspace or opening a project: `ok`, `waiting`
  * when `count` chat messages wait to be sent and nothing changed, so that
  * the renderer can ask the person and repeat the switch with
- * `discardWaiting`, or `refused`.
+ * `discardWaiting`, or `refused`. The server may have stored
+ * `mayBeStoredCount` of the waiting messages already.
  */
 export const WorkspaceActionResultSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("ok") }),
   z.object({
     outcome: z.literal("waiting"),
     count: z.int().min(1).max(MAX_WAITING_CHAT_MESSAGES),
+    mayBeStoredCount: z.int().min(0).max(MAX_WAITING_CHAT_MESSAGES),
   }),
   z.object({
     outcome: z.literal("refused"),
@@ -3677,21 +3679,26 @@ export const ChatMessageViewSchema = z.object({
 export type ChatMessageView = z.infer<typeof ChatMessageViewSchema>;
 
 /**
- * One of the person's messages that the server has not stored yet, by the
- * event ID that `retry` and `discard` take: `waiting` for the connection or
- * for its next try, `sending`, or `not_sent` with a reason.
+ * One of the person's messages that is not known to be stored, by the event
+ * ID that `retry` and `discard` take: `waiting` for the connection or for
+ * its next try, `sending`, or `not_sent` with a reason. `mayBeStored` says
+ * that the server may have stored it, and others may have read it, because
+ * it was sent and the answer has not come or was lost; discarding it does
+ * not take it back.
  */
 export const ChatPendingViewSchema = z.discriminatedUnion("status", [
   z.object({
     eventId: ProtocolIdSchema,
     body: ChatBodySchema,
     status: z.enum(["waiting", "sending"]),
+    mayBeStored: z.boolean(),
   }),
   z.object({
     eventId: ProtocolIdSchema,
     body: ChatBodySchema,
     status: z.literal("not_sent"),
     reason: z.enum(CHAT_NOT_SENT_REASONS),
+    mayBeStored: z.boolean(),
   }),
 ]);
 export type ChatPendingView = z.infer<typeof ChatPendingViewSchema>;
@@ -3732,15 +3739,20 @@ const ChatViewFields = {
   pending: z.array(ChatPendingViewSchema).max(CHAT_LIMITS.pending).readonly(),
   /** How many later waiting messages `pending` leaves out. */
   morePending: z.int().nonnegative(),
+  /**
+   * How many of all the waiting messages, those that `pending` leaves out
+   * included, the server may have stored (`mayBeStored`).
+   */
+  mayBeStoredCount: z.int().nonnegative(),
 };
 
 /**
  * What the renderer may know of the open project's chat: `{ revision,
  * status, problem?, workspaceId, projectId, messages, moreMessages, older,
- * olderProblem?, pending, morePending }`, with a problem only while
- * `unavailable`. It holds IDs, names, bodies, and times only: no member ID,
- * user ID, device ID, or anything secret. `pending.length + morePending` is
- * the number of messages that a switch would discard.
+ * olderProblem?, pending, morePending, mayBeStoredCount }`, with a problem
+ * only while `unavailable`. It holds IDs, names, bodies, and times only: no
+ * member ID, user ID, device ID, or anything secret. `pending.length +
+ * morePending` is the number of messages that a switch would discard.
  */
 export const ChatViewSchema = z.discriminatedUnion("status", [
   z.object({

@@ -68,6 +68,7 @@ const SHARED_VALUE_MODULES = new Set([
   `${SHARED_DIRECTORY}product.ts`,
   `${SHARED_DIRECTORY}run-request-refusals.ts`,
   `${SHARED_DIRECTORY}sign-in-timing.ts`,
+  `${SHARED_DIRECTORY}waiting-messages.ts`,
 ]);
 
 /**

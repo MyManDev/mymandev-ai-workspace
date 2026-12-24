@@ -1004,11 +1004,19 @@ function shellWithWaitingMessages() {
     subscribeState: () => () => undefined,
     select: (...args: unknown[]) => {
       calls.push(`select ${JSON.stringify(args)}`);
-      return Promise.resolve({ outcome: "waiting" as const, count: 2 });
+      return Promise.resolve({
+        outcome: "waiting" as const,
+        count: 2,
+        mayBeStoredCount: 0,
+      });
     },
     openProject: (...args: unknown[]) => {
       calls.push(`openProject ${JSON.stringify(args)}`);
-      return Promise.resolve({ outcome: "waiting" as const, count: 1 });
+      return Promise.resolve({
+        outcome: "waiting" as const,
+        count: 1,
+        mayBeStoredCount: 0,
+      });
     },
   };
   let shell = createShellState(
@@ -1050,7 +1058,11 @@ test("neither button discards waiting chat messages: each asks the switch questi
   expect(c.creation.openCreated(shell.paths)).toBe(true);
   await settle();
   expect(shell.calls).toEqual([`select ["${NEW_WORKSPACE}"]`]);
-  expect(shell.questions.at(-1)).toEqual({ kind: "workspace", count: 2 });
+  expect(shell.questions.at(-1)).toEqual({
+    kind: "workspace",
+    count: 2,
+    mayBeStoredCount: 0,
+  });
   // Keeping the messages sends nothing more.
   shell.sidebar.keepWaiting();
   await settle();
@@ -1063,7 +1075,11 @@ test("neither button discards waiting chat messages: each asks the switch questi
   expect(shell.openProjectId()).toBe(NEW_PROJECT);
   await settle();
   expect(shell.calls.slice(1)).toEqual([`openProject ["${NEW_PROJECT}"]`]);
-  expect(shell.questions.at(-1)).toEqual({ kind: "project", count: 1 });
+  expect(shell.questions.at(-1)).toEqual({
+    kind: "project",
+    count: 1,
+    mayBeStoredCount: 0,
+  });
   // Only the person's answer repeats the switch with the messages dropped.
   shell.sidebar.discardWaiting();
   await settle();

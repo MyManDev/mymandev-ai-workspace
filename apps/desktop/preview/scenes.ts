@@ -106,15 +106,24 @@ function offlineWorld(): World {
         ...project,
         pending: [
           {
+            // It went out just before the connection was lost.
+            eventId: newId(),
+            body: "The new price table is ready for a look.",
+            status: "waiting",
+            mayBeStored: true,
+          },
+          {
             eventId: newId(),
             body: "I am on the train, so I answer when the connection is back.",
             status: "waiting",
+            mayBeStored: false,
           },
           {
             eventId: newId(),
             body: "Mert, can you check the price of the largest plan today?",
             status: "not_sent",
             reason: "rate_limited",
+            mayBeStored: false,
           },
         ],
       }));

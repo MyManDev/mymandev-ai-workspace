@@ -126,6 +126,14 @@ export const PENDING_STATUS_LABELS: Readonly<
   not_sent: "Not sent",
 });
 
+/** The same for a message that the server may have stored already. */
+export const MAY_BE_STORED_STATUS_LABELS: typeof PENDING_STATUS_LABELS =
+  Object.freeze({
+    waiting: "Waiting for the connection, may have been sent already",
+    sending: PENDING_STATUS_LABELS.sending,
+    not_sent: "May have been sent already",
+  });
+
 /** Why a message shows as not sent. */
 export const NOT_SENT_REASON_MESSAGES: Readonly<
   Record<ChatNotSentReasonView, string>
@@ -185,7 +193,9 @@ export function pendingRow(pending: ChatPendingView): PendingRow {
     eventId: pending.eventId,
     body: pending.body,
     status: pending.status,
-    statusLabel: PENDING_STATUS_LABELS[pending.status],
+    statusLabel: (pending.mayBeStored
+      ? MAY_BE_STORED_STATUS_LABELS
+      : PENDING_STATUS_LABELS)[pending.status],
     reason:
       pending.status === "not_sent"
         ? NOT_SENT_REASON_MESSAGES[pending.reason]

@@ -63,6 +63,7 @@ const READY: ChatView = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 const EMPTY: Partial<ChatView> = {
@@ -71,6 +72,7 @@ const EMPTY: Partial<ChatView> = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 function known(overrides: Partial<ChatView> = {}): ChatScreenView {
@@ -149,7 +151,7 @@ test("a ready chat lists its messages with an empty status, also when it holds n
 
 test("a loading or unavailable chat keeps what it holds, with its text", () => {
   const pending = [
-    { eventId: EVENT_A, body: "Hi", status: "waiting" },
+    { eventId: EVENT_A, body: "Hi", status: "waiting", mayBeStored: false },
   ] as const;
   const loading = describeChatScreen(
     known({ status: "loading", ...EMPTY, pending }),
@@ -172,7 +174,12 @@ test("a loading or unavailable chat keeps what it holds, with its text", () => {
 
 test("a waiting message can be discarded, one that is not sent tried again too, and one being sent neither", () => {
   expect(
-    pendingRow({ eventId: EVENT_A, body: "a", status: "waiting" }),
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "waiting",
+      mayBeStored: false,
+    }),
   ).toEqual({
     eventId: EVENT_A,
     body: "a",
@@ -183,7 +190,12 @@ test("a waiting message can be discarded, one that is not sent tried again too, 
     canDiscard: true,
   });
   expect(
-    pendingRow({ eventId: EVENT_A, body: "a", status: "sending" }),
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "sending",
+      mayBeStored: true,
+    }),
   ).toMatchObject({
     statusLabel: "Sending…",
     reason: undefined,
@@ -192,7 +204,13 @@ test("a waiting message can be discarded, one that is not sent tried again too, 
   });
   for (const reason of CHAT_NOT_SENT_REASONS) {
     expect(
-      pendingRow({ eventId: EVENT_B, body: "b", status: "not_sent", reason }),
+      pendingRow({
+        eventId: EVENT_B,
+        body: "b",
+        status: "not_sent",
+        reason,
+        mayBeStored: false,
+      }),
     ).toMatchObject({
       statusLabel: "Not sent",
       reason: NOT_SENT_REASON_MESSAGES[reason],
@@ -200,6 +218,38 @@ test("a waiting message can be discarded, one that is not sent tried again too, 
       canDiscard: true,
     });
   }
+});
+
+test("a message that may have been sent says so while it waits and once its retries ran out, with the same buttons", () => {
+  expect(
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "waiting",
+      mayBeStored: true,
+    }),
+  ).toMatchObject({
+    status: "waiting",
+    statusLabel: "Waiting for the connection, may have been sent already",
+    reason: undefined,
+    canRetry: false,
+    canDiscard: true,
+  });
+  expect(
+    pendingRow({
+      eventId: EVENT_B,
+      body: "b",
+      status: "not_sent",
+      reason: "rate_limited",
+      mayBeStored: true,
+    }),
+  ).toMatchObject({
+    status: "not_sent",
+    statusLabel: "May have been sent already",
+    reason: NOT_SENT_REASON_MESSAGES.rate_limited,
+    canRetry: true,
+    canDiscard: true,
+  });
 });
 
 test("every closed list of the contract has its text", () => {
