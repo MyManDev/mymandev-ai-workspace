@@ -351,9 +351,11 @@ test("a message that breaks the rules, and an unknown field, do not parse", () =
  * Messages that attribute the commit to an AI, which the schema refuses
  * (Project Manager decision of 2026-12-16). The bypasses are here as well:
  * another case, extra spaces, another separator between a trailer's name and
- * its value, a look-alike letter of another script, an invisible character, a
- * diacritic, a full-width letter, a trailer in a block that is not the last
- * one, and a value continued on an indented line.
+ * its value, a look-alike letter of another script, an invisible character
+ * (a default-ignorable letter or unassigned code point among them), a
+ * character that shows as a blank, a diacritic, a full-width letter, a line
+ * or a paragraph separator where a line feed would be, a trailer in a block
+ * that is not the last one, and a value continued on an indented line.
  */
 const ATTRIBUTING_MESSAGES: readonly string[] = [
   "chore: tidy\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
@@ -422,6 +424,42 @@ const ATTRIBUTING_MESSAGES: readonly string[] = [
   "chore: tidy\n\nCo-Authored-By: Cl\u200baude",
   "chore: tidy\n\nCo-Authored-By: Cl\u00e0ud\u00e9",
   "chore: tidy\n\nCo-Authored-By: \uff23laude",
+  // A default-ignorable code point that is no format character: the Hangul
+  // fillers U+115F, U+1160, U+3164, and U+FFA0, which are letters to
+  // Unicode, and U+2065 and U+E0080, which Unicode keeps unassigned. Each
+  // splits the name, and the filler U+3164 splits the key as well.
+  "chore: tidy\n\nCo-Authored-By: Cl\u115faude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u1160aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u3164aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\uffa0aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u2065aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u{e0080}aude",
+  "chore: tidy\n\nCo-Auth\u3164ored-By: Claude",
+  // A line or a paragraph separator where a line feed would be, which a
+  // viewer may break the line at, and a name behind a line separator on the
+  // role's own line, which a terminal shows on that line.
+  "fix: add the parser\u2029Generated with Claude Code",
+  "chore: tidy\u2028Co-Authored-By: Claude",
+  "chore: tidy\n\nCo-Authored-By: Jane\u2028Claude",
+  // A role behind a line separator with its name on the next line that is
+  // not blank, or on an indented line: the second reading takes both from
+  // its own lines, which a line feed ends as well.
+  "chore: tidy\u2028Co-Authored-By:\u2028Claude",
+  "chore: tidy\u2028Co-Authored-By: Jane\u2028 Claude",
+  "chore: tidy\u2028Co-Authored-By:\n\nClaude",
+  // A character that shows as a blank but is neither whitespace nor
+  // default-ignorable, read as a space: the Braille pattern blank U+2800 on
+  // a line of its own between a role and its name, and the Egyptian
+  // hieroglyph blanks U+13441 and U+13442, which are letters to Unicode,
+  // before and after a name, between two names, before a key, and after a
+  // role.
+  "chore: tidy\n\nCo-Authored-By:\n\u2800\nClaude",
+  "fix: x\n\nGenerated with\n\u2800\nClaude Code",
+  "Co-Authored-By: \u{13441}Claude",
+  "Co-Authored-By: Claude\u{13442}",
+  "chore: tidy\n\nCo-Authored-By: Jane\u{13441}Claude",
+  "\u{13441}Co-Authored-By: Claude",
+  "Generated with\u{13441} Claude Code",
   // Not the last block of the message, and indented under its name.
   "chore: tidy\n\nCo-Authored-By: Claude\n\nThe body comes afterwards.",
   "chore: tidy\n\nCo-Authored-By:\n  Claude <noreply@anthropic.com>",
@@ -436,8 +474,10 @@ const ATTRIBUTING_MESSAGES: readonly string[] = [
 /**
  * Messages that talk about this project's own work, which must pass: the
  * words are not the attribution. A provider's name in a subject or a body, a
- * co-author who is a person or a forge's bot, and a role word in a sentence
- * are all ordinary text.
+ * co-author who is a person or a forge's bot, a role word in a sentence, a
+ * role word behind a line separator with no AI named as its value, and a
+ * character that shows as a blank beside a person's name are all ordinary
+ * text.
  */
 const PLAIN_MESSAGES: readonly string[] = [
   "feat(desktop): register the write and the Git tools of a run",
@@ -459,6 +499,20 @@ const PLAIN_MESSAGES: readonly string[] = [
   // words that hold a name inside them must stay letter-adjacent.
   "chore: tidy\n\nAuthor: a maintainer who retailed the detailed chain",
   "fix(renderer): keep the cursor in the message box",
+  // Line separators inside ordinary prose: the segment after the first
+  // begins with a role word and names no AI there, and the AI named behind
+  // the second is no value of that role, so a reading that took the next
+  // segment, or the rest of the line, as the value would refuse it.
+  "docs: describe the parser\u2028Written by hand\u2028Claude adapter untouched",
+  // The same with a line feed in place of the second separator: the reading
+  // that cuts a line at a line separator cuts it at a line feed as well, so
+  // the AI named on the next line is no value of the role either.
+  "docs: describe the parser\u2028Written by hand\nThe Claude adapter is untouched",
+  // A character that shows as a blank, read as a space, with a person named
+  // and no AI: on a line of its own between a role and the name, and before
+  // a key and around the name.
+  "chore: tidy\n\nCo-Authored-By:\n\u2800\nJane Doe <jane@example.com>",
+  "chore: tidy\n\n\u{13441}Co-Authored-By: \u{13441}Jane Doe\u{13442}",
 ];
 
 test("a message that attributes the commit to an AI does not parse, and one that only talks about the work does", () => {
@@ -492,6 +546,28 @@ test("the attribution rule reads no text that UTF-8 cannot hold, and answers for
   expect(attributesCommitToAi("a\ud800b")).toBe(false);
   expect(attributesCommitToAi("\ud800Co-Authored-By: Claude")).toBe(true);
   expect(attributesCommitToAi("")).toBe(false);
+});
+
+test("a long run of sentence ends parses in well under a second, and a role behind it is still refused", () => {
+  const harness = setup();
+  // 4,095 ellipses and a line separator: a message of the longest length,
+  // which passes every rule and folds to 12,285 dots. The start of a role,
+  // while it could run over a sentence end, read the run again from every
+  // dot and held the main process for seconds; it takes milliseconds now,
+  // and the bound lies far above those and far below the seconds.
+  const message = `${"\u2026".repeat(4095)}\u2028`;
+  expect(message.length).toBe(GIT_TOOL_LIMITS.maxMessageLength);
+  // One parse first, so that the bound measures the rule and not the first
+  // compilation of its patterns on a busy machine.
+  expect(parses(harness, "git_commit", { message: "a\u2028b" })).toBe(true);
+  const started = performance.now();
+  expect(parses(harness, "git_commit", { message })).toBe(true);
+  expect(performance.now() - started).toBeLessThan(1_000);
+  expect(
+    parses(harness, "git_commit", {
+      message: `${"\u2026".repeat(4074)}\u2028Assisted-by: Claude`,
+    }),
+  ).toBe(false);
 });
 
 test("git_status answers the branch, the counts, and the changed paths, and leaves out a path that no tool could name", async () => {
