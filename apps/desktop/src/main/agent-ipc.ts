@@ -100,15 +100,16 @@ function runView(run: AgentRunListItem): AgentRunView {
 /**
  * The frozen copy of the service's state that crosses IPC, with `revision`
  * as its revision. Each agent's owner is resolved to a display name with
- * `memberName`, and what the account may do with it to two flags with
- * `viewer` (#342): whether its own person owns it, and whether this device
- * is its host device and may grant. No member ID, device ID, project ID of
- * a run, or repository ID crosses. The lists keep the model's order and are cut to
- * `AGENT_LIMITS`: the model holds the unfinished runs the most recently
- * created first, so the first ones are the newest, and `moreUnfinishedRuns`
- * counts the older ones that are left out; the finished runs are the most
- * recently finished first, and those beyond the limit are dropped without a
- * count. Names and reasons are cut to their limits.
+ * `memberName`, and what the account may do with it to three flags with
+ * `viewer` (#342): whether its own person owns it, whether this device is
+ * its host device and may grant, and whether another device of the account
+ * hosts it. No member ID, device ID, project ID of a run, or repository ID
+ * crosses. The lists keep the model's order and are cut to `AGENT_LIMITS`:
+ * the model holds the unfinished runs the most recently created first, so
+ * the first ones are the newest, and `moreUnfinishedRuns` counts the older
+ * ones that are left out; the finished runs are the most recently finished
+ * first, and those beyond the limit are dropped without a count. Names and
+ * reasons are cut to their limits.
  */
 export function agentActivityView(
   state: AgentActivityState,
@@ -176,7 +177,7 @@ export interface AgentIpc {
  * read-only and take no argument. Every handler checks the sender and the
  * arguments first (`createInvokeHandler`) and answers with a view parsed by
  * the contract (`agentActivityView`), so only IDs, names, states, reasons,
- * times, and two flags reach the renderer, never a member ID or a device
+ * times, and three flags reach the renderer, never a member ID or a device
  * ID.
  *
  * A change of the agent service, of the account, and of the workspace
