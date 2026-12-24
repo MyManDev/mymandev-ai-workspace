@@ -83,7 +83,11 @@
 // assumptions about the file system and its clock.
 //
 // No answer holds an absolute path: an answer names the path that the tool
-// got and the names in a folder, never the folder of the repository.
+// got and the names in a folder, never the folder of the repository. A
+// file's content is the file's own text, which may hold the folder, as a
+// cache or a log does: the dispatcher refuses such an answer
+// (`answer_has_path`, `holdsFolder` of `tool-dispatcher.ts`), the folder in
+// any case and with any run of separators, also as its real path.
 //
 // The checks on the file system that do not read a file are exported for the
 // write tools (`write-tools.ts`, second slice of #36), which make the same

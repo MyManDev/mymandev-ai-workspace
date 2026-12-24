@@ -124,10 +124,10 @@
 // before they are JSON, so the person's directory layout never reaches the
 // provider and the output stays usable (`shell-answer.ts` says which
 // spellings are covered and why the replacement is the tool's and not the
-// dispatcher's). The dispatcher's `answer_has_path` rule is unchanged and
-// still holds for this tool as the backstop it is for every other, and so is
-// its `answer_too_large` ceiling of 1 MiB, which the answer bound above puts
-// out of reach.
+// dispatcher's). The dispatcher's `answer_has_path` rule still holds for
+// this tool, after the replacement, as the backstop it is for every other,
+// and so does its `answer_too_large` ceiling of 1 MiB, which the answer
+// bound above puts out of reach.
 //
 // Cancel. The run's signal aborts: the process tree is killed, not the
 // interpreter alone, and the call answers `aborted`. The device's own
@@ -454,10 +454,11 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
       shown?.end();
     }
     if (outcome.ok) {
-      // Both folders: the one the resolution named, which the dispatcher's
-      // own rule knows, and its real path, which is the command's working
-      // folder and the path that `pwd` prints. They are different strings
-      // and either of them in an answer is the layout of the person's device.
+      // Both folders: the one the resolution named and its real path, which
+      // is the command's working folder and the path that `pwd` prints. They
+      // are different strings and either of them in an answer is the layout
+      // of the person's device; the dispatcher's rule knows both as well, but
+      // can only refuse the whole answer.
       return answerOf(
         outcome,
         [context.folder, checked.root],

@@ -18,21 +18,26 @@
 //    answer larger than the caller's budget is dropped whole, so the agent
 //    would get nothing of a command that ran.
 //
-// Why here and not in the dispatcher's `answer_has_path` rule. The
-// replacement needs three things that the dispatcher does not have: both
-// spellings of the folder (the one the resolution named **and** its real
-// path, which is the command's working folder and the path that `pwd`
-// prints), the raw texts before JSON escaping (a command can escape a path
-// itself, and the escaped text is not what the dispatcher's rule searches),
-// and the tool's own knowledge that these two fields are a command's output
-// and not a path that a tool chose to answer. The dispatcher's rule is
-// unchanged and still holds for this tool as it holds for every other, and
-// no other tool's answer changes. It is a backstop for one spelling only:
-// the folder that the resolution named, whole and in its long form, in any
-// case and with one separator throughout. Any other spelling that the
-// replacement below misses, such as a short (8.3) name, a path whose
-// separators a command doubled, or one whose letters it wrote in another
-// code page, passes it.
+// Why here and not in the dispatcher's `answer_has_path` rule. That rule
+// can only refuse a whole answer, which would refuse the ordinary answer
+// of this capability (rule 1). The replacement needs two things that the
+// dispatcher does not have: the raw texts before JSON escaping, and the
+// tool's own knowledge that these two fields are a command's output and
+// not a path that a tool chose to answer. Both spellings of the folder,
+// the one the resolution named **and** its real path, which is the
+// command's working folder and the path that `pwd` prints, are known to
+// both. The dispatcher's rule still holds for this tool, after the
+// replacement, as it holds for every other: it refuses a whole answer
+// that still holds either spelling, in any case and with any run of
+// either separator, with no boundary on either side, so a sibling whose
+// name begins with the folder's own (`/real/repo-old`, which the
+// replacement below leaves alone) is refused there, and so is a folder
+// that the replacement missed because a letter is glued in front of it
+// (`-I/real/repo`). Only the replacement looks for the folder's short
+// (8.3) names and for a spelling whose letters a command wrote in another
+// code page, though the rule's case fold finds a few of the latter, such
+// as `ı` written as `i`. A spelling that neither knows, such as the MSYS
+// path `/c/work/repo` of `C:\work\repo`, passes both.
 import type { ShellCommandEnd } from "../shell-process.ts";
 import { BEST_FIT_LETTERS } from "./best-fit.ts";
 

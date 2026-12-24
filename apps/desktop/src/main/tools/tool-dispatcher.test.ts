@@ -177,6 +177,12 @@ function setup(
     resolve?: (
       repositoryId: RepositoryId,
     ) => Promise<RepositoryFolderResolution>;
+    /**
+     * The dispatcher's `realpath`, which reads the real path of the folder;
+     * none by default, so that the answer is checked against the folder
+     * that the resolution named only.
+     */
+    realpath?: (folder: string) => Promise<string>;
     /** The recorder's `record`; it takes every record by default. */
     record?: (entry: EnforcementRecord) => unknown;
     now?: () => Date;
@@ -203,6 +209,7 @@ function setup(
         ? { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY }
         : options.resolve(repositoryId);
     },
+    ...(options.realpath === undefined ? {} : { realpath: options.realpath }),
     recorder: {
       record: (entry) => {
         records.push(entry);
@@ -708,6 +715,187 @@ test("an answer that holds the repository's folder is refused, in any case and w
       leaked,
     ).toEqual({ ok: false, code: "answer_has_path" });
   }
+});
+
+/** A folder of Windows, as the resolution names it. */
+const WINDOWS_FOLDER = "C:\\Users\\octocat\\secret-web";
+
+/** The answer that refuses an answer that holds the folder. */
+const HAS_PATH = Object.freeze({ ok: false, code: "answer_has_path" });
+
+/** A resolution of the run's repository to `folder`. */
+function resolvingTo(folder: string) {
+  return async (
+    repositoryId: RepositoryId,
+  ): Promise<RepositoryFolderResolution> => ({
+    ok: true,
+    repositoryId,
+    folder,
+    identity: IDENTITY,
+  });
+}
+
+/** What a call answers whose tool answers `result`, on a harness of its own. */
+async function answerFor(
+  result: unknown,
+  options: Parameters<typeof setup>[1] = {},
+) {
+  const probe = probeTool("probe", "repo.read", async () => ({
+    ok: true,
+    result,
+  }));
+  const harness = setup([probe.tool], options);
+  return harness.dispatcher.call(harness.context, "probe", { value: "x" });
+}
+
+test("an answer that holds the folder with any run of separators between its names is refused: doubled backslashes, escaped ones in a JSON text, and mixed or doubled slashes, wherever the folder stands", async () => {
+  // What a JSON file writes for a Windows path, as ESLint's cache or a
+  // coverage file holds it: every backslash doubled in the file, and four
+  // of them in the answer's own JSON text.
+  const doubled = WINDOWS_FOLDER.replaceAll("\\", "\\\\");
+  const cache = JSON.stringify({
+    [`${WINDOWS_FOLDER}\\src\\a.ts`]: { size: 20 },
+  });
+  expect(cache).toContain(doubled);
+  expect(JSON.stringify({ content: cache })).toContain(
+    WINDOWS_FOLDER.replaceAll("\\", "\\\\\\\\"),
+  );
+  const windows = { resolve: resolvingTo(WINDOWS_FOLDER) };
+  for (const content of [
+    doubled,
+    cache,
+    // A JSON text written into a JSON text: four backslashes in the file.
+    JSON.stringify(JSON.stringify({ root: WINDOWS_FOLDER })),
+    "C:/Users\\octocat/secret-web",
+    "C:\\\\/Users//octocat\\\\\\secret-web",
+    "file:///c:/users/octocat/secret-web/src/a.ts",
+    "\\\\?\\C:\\Users\\octocat\\secret-web",
+    doubled.toUpperCase(),
+    // Where the folder stands: after a name, before a quote, a comma, a
+    // bracket, a line break (also after a separator of its own), or a tab,
+    // and as the value of a JSON text.
+    `root=${doubled}`,
+    `"${doubled}"`,
+    `${doubled},next`,
+    `[${doubled}]`,
+    `${doubled}\nnext`,
+    `${doubled}\\\nnext`,
+    `${doubled}\tnext`,
+    `{"root":"${doubled}\\\\"}`,
+  ]) {
+    expect(
+      await answerFor({ path: "cache.json", content }, windows),
+      content,
+    ).toEqual(HAS_PATH);
+  }
+  // A key of the answer is part of its text as well.
+  expect(await answerFor({ [doubled]: true }, windows)).toEqual(HAS_PATH);
+  // A folder of POSIX form, with doubled, escaped, and mixed separators.
+  for (const content of [
+    "//home//octocat//secret-web",
+    "\\home\\octocat/secret-web",
+    "\\\\home\\\\octocat\\\\secret-web",
+    // `\/`, as some programs escape a slash in the JSON that they write.
+    JSON.stringify({ [`${FOLDER}/src/a.ts`]: 1 }).replaceAll("/", "\\/"),
+    `${FOLDER.toUpperCase()}//SRC`,
+  ]) {
+    expect(await answerFor({ content }), content).toEqual(HAS_PATH);
+  }
+});
+
+test("an answer that only comes near the folder is answered: a part of it, another parent, a separator taken out, or the escape of another character where a separator would stand", async () => {
+  for (const content of [
+    "/home/octocat/secret-we",
+    "/home/octocat/secret",
+    "/home/octocat2/secret-web",
+    "/home/octocat/other/secret-web",
+    "home/octocat/secret-web",
+    "/home/octocat-secret-web",
+    "/home/octocat/secret_web",
+  ]) {
+    expect(await answerFor({ content }), content).toMatchObject({ ok: true });
+  }
+  for (const content of [
+    "C:\\Users\\octocat\\secret-we",
+    "D:\\Users\\octocat\\secret-web",
+    "C:Users\\octocat\\secret-web",
+    "C:\\\\Users\\\\octocat2\\\\secret-web",
+  ]) {
+    expect(
+      await answerFor({ content }, { resolve: resolvingTo(WINDOWS_FOLDER) }),
+      content,
+    ).toMatchObject({ ok: true });
+  }
+  // JSON writes a line break, a tab, a quote, and a control character with
+  // a backslash of its own, which is no separator of the data: the folder
+  // `/srv/name` is not in `/srv`, a line break, and `ame`, although that
+  // text's JSON is `/srv\name`. With a backslash of the data in the same
+  // place, each is the folder and is refused.
+  for (const [folder, nearMiss, hit] of [
+    ["/srv/name", "/srv\name", "/srv\\name"],
+    ["/srv/tabs", "/srv\tabs", "/srv\\tabs"],
+    ["/srv/rows", "/srv\rows", "/srv\\rows"],
+    ["/srv/back", "/srv\back", "/srv\\back"],
+    ["/srv/feed", "/srv\feed", "/srv\\feed"],
+    ['/srv/"quoted', '/srv"quoted', '/srv\\"quoted'],
+    ["/srv/u0001", "/srv\u0001", "/srv\\u0001"],
+  ] as const) {
+    const options = { resolve: resolvingTo(folder) };
+    expect(
+      await answerFor({ content: nearMiss }, options),
+      folder,
+    ).toMatchObject({ ok: true });
+    expect(await answerFor({ content: hit }, options), folder).toEqual(
+      HAS_PATH,
+    );
+  }
+});
+
+test("the check has no boundary after the folder, as before: a sibling whose name begins with the folder's own is refused as well", async () => {
+  // The folder's whole text stands in `secret-web-old` and `secret-web2`,
+  // and the check is a search for that text, as it has always been. Letting
+  // such a sibling pass would take a boundary after the folder, which this
+  // check does not have.
+  for (const content of [
+    `${FOLDER}-old/src/a.ts`,
+    `${FOLDER}2`,
+    `${FOLDER}.bak`,
+  ]) {
+    expect(await answerFor({ content }), content).toEqual(HAS_PATH);
+  }
+  expect(
+    await answerFor(
+      { content: `${WINDOWS_FOLDER}-old\\a.ts`.replaceAll("\\", "\\\\") },
+      { resolve: resolvingTo(WINDOWS_FOLDER) },
+    ),
+  ).toEqual(HAS_PATH);
+});
+
+test("an answer that holds the folder with a Greek capital sigma at the end of a name is refused where the folder has `σ`, and the other way round, which lower case alone keeps apart", async () => {
+  // Lower case writes a capital sigma at the end of a word as `ς` and
+  // anywhere else as `σ`, while NTFS opens `ΟΔΥΣ` and `οδυσ` as one folder.
+  const lower = "C:\\Users\\\u03bf\u03b4\u03c5\u03c3\\repo";
+  const upper = "C:\\Users\\\u039f\u0394\u03a5\u03a3\\repo";
+  for (const [folder, content] of [
+    [lower, upper],
+    [upper, lower],
+  ] as const) {
+    expect(
+      await answerFor({ content }, { resolve: resolvingTo(folder) }),
+      content,
+    ).toEqual(HAS_PATH);
+  }
+});
+
+test("an answer that holds the folder with the Kelvin sign for its `k` is refused, which upper case alone keeps apart", async () => {
+  // Lower case writes the Kelvin sign (U+212A) as `k`, while upper case
+  // keeps it as it is: the lower case before the upper keeps this refused.
+  expect(
+    await answerFor(
+      { content: "/srv/\u212ait/src" },
+      { resolve: resolvingTo("/srv/kit") },
+    ),
+  ).toEqual(HAS_PATH);
 });
 
 test("the answer is a plain JSON copy of the tool's result", async () => {
@@ -3514,13 +3702,33 @@ test("an abort is recorded two microtask turns after it, whichever step of the c
       resolving: false,
     },
     { label: "a push, running", tool: hangingPush("run"), resolving: false },
+    // The real path of the folder, read once the folder resolved.
+    {
+      label: "a read, reading the real path",
+      tool: probeTool("probe").tool,
+      resolving: false,
+      reading: true,
+    },
+    {
+      label: "a write, reading the real path",
+      tool: actionProbe("write_probe", "path").tool,
+      resolving: false,
+      reading: true,
+    },
+    {
+      label: "a push, reading the real path",
+      tool: hangingPush("run"),
+      resolving: false,
+      reading: true,
+    },
   ];
-  for (const { label, tool, resolving } of cases) {
+  for (const { label, tool, resolving, reading } of cases) {
     const harness = setup([tool], {
       decide: allowRepo(tool.capability),
       ...(resolving
         ? { resolve: () => hang<RepositoryFolderResolution>() }
         : {}),
+      ...(reading === true ? { realpath: () => hang<string>() } : {}),
     });
     void harness.dispatcher.call(harness.context, tool.name, {
       value: "src/a.ts",
@@ -3541,4 +3749,322 @@ test("an abort is recorded two microtask turns after it, whichever step of the c
       result: "aborted",
     });
   }
+});
+
+// The real path of the repository's folder (the dispatcher's `realpath`),
+// which differs from the folder that the resolution named for a folder
+// reached through a junction, a symbolic link, or a `subst` drive, and
+// which is where a command runs and what its logs and caches hold.
+
+/** The real path of `FOLDER` in these tests, on the volume that holds it. */
+const REAL_FOLDER = "/mnt/volume2/projects/secret-web";
+
+test("the folder's real path is read once for each call, with the folder that the resolution named and before the tool runs, and an answer that holds it is refused in every spelling", async () => {
+  const events: string[] = [];
+  const probe = probeTool("probe", "repo.read", async (input) => {
+    events.push("run");
+    return { ok: true, result: { echo: input.value } };
+  });
+  const harness = setup([probe.tool], {
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    realpath: async (folder) => {
+      events.push(`realpath ${folder}`);
+      return REAL_FOLDER;
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "probe", {
+      value: "hello",
+    }),
+  ).toEqual({ ok: true, tool: "probe", result: { echo: "hello" } });
+  expect(events).toEqual(["resolve", `realpath ${FOLDER}`, "run"]);
+  // The tool still gets the folder that the resolution named.
+  expect(probe.runs[0]?.context.folder).toBe(FOLDER);
+  expect(harness.records).toEqual([callRecord({ path: "hello" })]);
+
+  const real = { realpath: async () => REAL_FOLDER };
+  for (const content of [
+    REAL_FOLDER,
+    `${REAL_FOLDER}/coverage/coverage-final.json`,
+    REAL_FOLDER.toUpperCase(),
+    REAL_FOLDER.replaceAll("/", "\\"),
+    REAL_FOLDER.replaceAll("/", "\\\\"),
+    JSON.stringify({ [`${REAL_FOLDER}/src/a.ts`.replaceAll("/", "\\")]: 1 }),
+    `cwd: ${REAL_FOLDER.replaceAll("/", "//")}\n`,
+    // The folder that the resolution named, as before.
+    FOLDER,
+  ]) {
+    expect(await answerFor({ content }, real), content).toEqual(HAS_PATH);
+  }
+  for (const content of [
+    "/mnt/volume2/projects",
+    "/mnt/volume2/projects/secret-we",
+    "/mnt/volume3/projects/secret-web",
+  ]) {
+    expect(await answerFor({ content }, real), content).toMatchObject({
+      ok: true,
+    });
+  }
+});
+
+test("a Windows folder whose real path lies on another drive, as a subst drive or a junction gives it, is refused in that spelling as well", async () => {
+  const named = "C:\\Users\\octocat\\work\\secret-web";
+  const real = "D:\\work\\secret-web";
+  const options = { resolve: resolvingTo(named), realpath: async () => real };
+  for (const content of [
+    real,
+    real.replaceAll("\\", "\\\\"),
+    "d:/work/secret-web/src",
+    JSON.stringify({ [`${real}\\src\\a.ts`]: { size: 1 } }),
+    `${named}\\src`,
+  ]) {
+    expect(await answerFor({ content }, options), content).toEqual(HAS_PATH);
+  }
+  for (const content of [
+    "D:\\work\\secret-we",
+    "D:\\work",
+    "E:\\work\\secret-web",
+  ]) {
+    expect(await answerFor({ content }, options), content).toMatchObject({
+      ok: true,
+    });
+  }
+});
+
+test("the real path is checked in the answer of every tool: a write's, after the record of its action, and a push's, whose real path is read once, before its preparation", async () => {
+  const realpaths: string[] = [];
+  const realpath = async (folder: string) => {
+    realpaths.push(folder);
+    return REAL_FOLDER;
+  };
+  const write = actionProbe("write_probe", "path", {
+    answer: async () => ({
+      ok: true,
+      result: { wrote: `${REAL_FOLDER}/src/a.ts` },
+    }),
+  });
+  const writing = setup([write.tool], {
+    decide: allowRepo("repo.write"),
+    realpath,
+  });
+  expect(
+    await writing.dispatcher.call(writing.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual(HAS_PATH);
+  expect(write.runs).toHaveLength(1);
+  expect(writing.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "answer_has_path",
+    }),
+  ]);
+  expect(realpaths).toEqual([FOLDER]);
+
+  realpaths.length = 0;
+  const steps: string[] = [];
+  const push = defineTool({
+    name: "push_probe",
+    capability: "git.push",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: { kind: "path", of: () => "." },
+    prepare: async () => {
+      steps.push("prepare");
+      return { ok: true, destination: DESTINATION } as const;
+    },
+    run: async () => {
+      steps.push("run");
+      return {
+        ok: true,
+        result: { hint: `${REAL_FOLDER.replaceAll("/", "\\\\")}\\\\.git` },
+      };
+    },
+  });
+  const pushing = setup([push], {
+    decide: allowRepo("git.push"),
+    resolve: async (repositoryId) => {
+      steps.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    realpath: async (folder) => {
+      steps.push("realpath");
+      return realpath(folder);
+    },
+  });
+  expect(
+    await pushing.dispatcher.call(pushing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual(HAS_PATH);
+  expect(steps).toEqual(["resolve", "realpath", "prepare", "run"]);
+  expect(realpaths).toEqual([FOLDER]);
+  expect(pushing.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "answer_has_path" }),
+  ]);
+});
+
+test("a real path that cannot be read refuses the call with read_failed before anything runs, for a read, a write, and a push: the call is recorded with that result and the held action ends once", async () => {
+  const failures: readonly {
+    readonly label: string;
+    readonly realpath: (folder: string) => Promise<string>;
+  }[] = [
+    { label: "a rejection", realpath: () => Promise.reject(new Error(FOLDER)) },
+    {
+      label: "a throw",
+      realpath: () => {
+        throw new Error(FOLDER);
+      },
+    },
+    { label: "an empty text", realpath: async () => "" },
+    { label: "a number", realpath: async () => 7 as never },
+    { label: "null", realpath: async () => null as never },
+  ];
+  const kinds = [
+    {
+      name: "probe",
+      value: "x",
+      capability: "repo.read",
+      make: () => {
+        const made = probeTool("probe");
+        return { tool: made.tool, ran: () => made.runs.length };
+      },
+      lines: (result: ToolCallRecordResult) => [callRecord({ result })],
+    },
+    {
+      name: "write_probe",
+      value: "src/a.ts",
+      capability: "repo.write",
+      make: () => {
+        const made = actionProbe("write_probe", "path");
+        return { tool: made.tool, ran: () => made.runs.length };
+      },
+      lines: (result: ToolCallRecordResult) => [
+        actionRecord(),
+        callRecord({
+          tool: "write_probe",
+          capability: "repo.write",
+          path: null,
+          result,
+        }),
+      ],
+    },
+    {
+      name: "push_probe",
+      value: "x",
+      capability: "git.push",
+      make: () => {
+        const made = preparedProbe("push_probe");
+        return {
+          tool: made.tool,
+          ran: () => made.preparations.length + made.runs.length,
+        };
+      },
+      lines: (result: ToolCallRecordResult) => [pushCallRecord({ result })],
+    },
+  ] as const;
+  for (const kind of kinds) {
+    for (const failure of failures) {
+      const label = `${kind.name}, ${failure.label}`;
+      const made = kind.make();
+      const harness = setup([made.tool], {
+        decide: allowRepo(kind.capability),
+        realpath: failure.realpath,
+      });
+      expect(
+        await harness.dispatcher.call(harness.context, kind.name, {
+          value: kind.value,
+        }),
+        label,
+      ).toEqual({ ok: false, code: "read_failed" });
+      expect(harness.records, label).toEqual(kind.lines("read_failed"));
+      expect(made.ran(), label).toBe(0);
+      expect(JSON.stringify(harness.records), label).not.toContain(FOLDER);
+      await settle();
+      expect(harness.checker.ends, label).toBe(1);
+    }
+  }
+});
+
+test("an abort while the real path is read answers at once, runs nothing, and ends the held action, also when the read never settles", async () => {
+  const probe = probeTool("probe");
+  const reading: string[] = [];
+  const harness = setup([probe.tool], {
+    realpath: (folder) => {
+      reading.push(folder);
+      return new Promise<string>(() => undefined);
+    },
+  });
+  const answer = harness.dispatcher.call(harness.context, "probe", {
+    value: "x",
+  });
+  await settle();
+  expect(reading).toEqual([FOLDER]);
+  expect(harness.checker.ends).toBe(0);
+  harness.controller.abort();
+  expect(await answer).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([callRecord({ result: "aborted" })]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("the check of an answer is fast: an answer of almost 1 MiB of near misses, of long runs of separators and of beginnings of the folder, is answered in well under a second", async () => {
+  // Each piece begins like the folder or its real path, with any
+  // separators, and stops before it is either; between them stand long runs
+  // of separators, from every start of which a pattern that backtracks
+  // would try again.
+  const pieces = [
+    "\\\\home\\\\octocat\\\\secret-we ",
+    "//home//octocat//secret-we ",
+    "/home/octocat/secret ",
+    "\\/mnt\\/volume2\\/projects\\/secret-we ",
+    "\\".repeat(4096),
+    "/".repeat(4096),
+    "\\/".repeat(2048),
+  ];
+  const parts: string[] = [];
+  let bytes = JSON.stringify({ content: "" }).length;
+  for (let index = 0; ; index += 1) {
+    const piece = pieces[index % pieces.length] ?? "";
+    // Every piece is ASCII: its JSON text is as many bytes as characters.
+    const cost = JSON.stringify(piece).length - 2;
+    if (bytes + cost > MAX_TOOL_ANSWER_BYTES) {
+      break;
+    }
+    parts.push(piece);
+    bytes += cost;
+  }
+  const content = parts.join("");
+  expect(
+    Buffer.byteLength(JSON.stringify({ content }), "utf8"),
+  ).toBeGreaterThan(MAX_TOOL_ANSWER_BYTES - 16 * 1024);
+  const real = { realpath: async () => REAL_FOLDER };
+  // The fastest of three calls, so that a busy machine's pause in one of
+  // them is not taken for the check's own time. A pattern with a run of
+  // separators before the folder's names (`[\\/]+home[\\/]+...`) backtracks
+  // for over a minute on this answer; this check takes milliseconds.
+  const durations: number[] = [];
+  for (let round = 0; round < 3; round += 1) {
+    const started = performance.now();
+    expect(await answerFor({ content }, real)).toMatchObject({ ok: true });
+    durations.push(performance.now() - started);
+  }
+  expect(Math.min(...durations)).toBeLessThan(1_000);
+  // The same answer with the folder at its very end is refused: the check
+  // reads all of it.
+  expect(
+    await answerFor({ content: `${content.slice(0, -64)}${FOLDER}` }, real),
+  ).toEqual(HAS_PATH);
+  expect(
+    await answerFor(
+      { content: `${content.slice(0, -64)}${REAL_FOLDER}` },
+      real,
+    ),
+  ).toEqual(HAS_PATH);
 });

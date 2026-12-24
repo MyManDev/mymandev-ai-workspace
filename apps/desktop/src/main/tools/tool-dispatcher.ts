@@ -127,7 +127,10 @@
 // Every answer is plain JSON data. A refusal is a code of a closed list,
 // with a reason of a closed list for some codes, never a message, a path,
 // or an error of the file system. An answer never holds the repository's
-// folder.
+// folder (`answer_has_path`, `holdsFolder`): neither as the resolution named
+// it nor as its real path, which the dispatcher reads once for each
+// resolution, in any case and with any run of either separator between its
+// names, a file's content included.
 import { randomUUID } from "node:crypto";
 import type { Capability, RepositoryId } from "@mymandev/protocol";
 import {
@@ -235,9 +238,10 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
  *   ended, so this code never carries the result of a command.
  * - `answer_too_large`: the answer is larger than `MAX_TOOL_ANSWER_BYTES`, or
  *   a tool's own bound on what one answer may hold.
- * - `answer_has_path`: the answer holds the repository's folder (default
- *   until the Project Manager decides, #450: also when the folder is in a
- *   file's content).
+ * - `answer_has_path`: the answer holds the repository's folder, as the
+ *   resolution named it or as its real path, in any spelling that
+ *   `holdsFolder` finds (default until the Project Manager decides, #450:
+ *   also when the folder is in a file's content).
  * - `tool_failed`: the tool failed in another way.
  * - `record_failed`: the record of the allowed call was not taken, so its
  *   answer is withheld.
@@ -796,6 +800,24 @@ export interface ToolDispatcherOptions {
     repositoryId: RepositoryId,
   ) => Promise<RepositoryFolderResolution>;
   /**
+   * The system's `realpath` (`fs.promises.realpath`), the one that the tools
+   * check the repository's folder with (`resolveRepositoryRoot` of
+   * `read-tools.ts`). The dispatcher calls it once for each resolution of
+   * the folder, with the folder that the resolution named, before the tool
+   * runs, so that the check of the answer (`holdsFolder`) knows the folder's
+   * real path as well. The two differ for a folder reached through a
+   * junction, a symbolic link, or a `subst` drive, and the real path is
+   * where a command runs, so the logs, caches, and coverage files that it
+   * leaves hold that one. A real path that cannot be read, or that is not
+   * text, refuses the call with `read_failed` before the tool runs: fail
+   * closed, with no new code. (The tool's own check reads a link first, so
+   * it answers a folder swapped for a link that leads nowhere with
+   * `path_refused`.)
+   * The entry point gives it. Without it, an answer is checked against the
+   * folder that the resolution named only, as a test's fake folder needs.
+   */
+  readonly realpath?: (folder: string) => Promise<string>;
+  /**
    * The enforcement point's recorder, which takes the `ToolCallRecord` of
    * every allowed call: the very instance that the enforcement point got,
    * never a second file recorder on the same folder (a second writer) or a
@@ -888,24 +910,60 @@ function untilAborted<T>(
 }
 
 /**
- * Whether the JSON text holds the folder, in any case, with either
- * separator, as JSON writes it. The run's context (#34) applies it to its
- * file list as well.
+ * A run of separators in a JSON text that `JSON.stringify` wrote: a slash,
+ * or a backslash, which JSON writes as two (`\\`), any number of either,
+ * mixed. Inside a string of such a text a backslash always begins an
+ * escape, and `\\` is the only escape that ends with one, so a run of
+ * backslashes pairs up from its first: each pair is one backslash of the
+ * data, and an odd one left over begins the escape of another character
+ * (`\n`, `\"`, `\u0001`), which is no separator. A global search tries each
+ * start from the left and so pairs them in exactly this way. It takes
+ * linear time: one alternation of two fixed texts, repeated, with nothing
+ * after it to backtrack into.
  */
-export function holdsFolder(json: string, folder: string): boolean {
-  const text = json.toLowerCase();
-  const forms = new Set([
-    folder,
-    folder.replaceAll("\\", "/"),
-    folder.replaceAll("/", "\\"),
-  ]);
-  for (const form of forms) {
-    const written = JSON.stringify(form).slice(1, -1).toLowerCase();
-    if (written !== "" && text.includes(written)) {
-      return true;
+const SEPARATOR_RUN = /(?:\\\\|\/)+/g;
+
+/**
+ * A JSON text as the folder check compares it: in lower case and then in
+ * upper case, the same in every locale, so that letters that lower case
+ * alone writes apart meet (a Greek capital sigma at the end of a word,
+ * which lower case writes as `ς`, and `σ`), with each run of separators
+ * (`SEPARATOR_RUN`) written as one slash. A few letters that NTFS keeps
+ * apart meet as well (`ı` and `i`, `ß` and `ss`), so an answer that names
+ * such another folder is refused: the check errs on the side of refusing.
+ */
+function comparedForm(json: string): string {
+  return json.toLowerCase().toUpperCase().replace(SEPARATOR_RUN, "/");
+}
+
+/**
+ * Whether the JSON text of an answer holds one of the folders: the folder
+ * that the resolution named and, where the dispatcher read it, its real
+ * path, which a command's logs and caches hold. The text is compared as JSON
+ * writes it, in any case, and with any run of either separator between the
+ * folder's names, so a backslash that a JSON file or a program's own quoting
+ * doubles (`C:\\repo`, four in the answer's own text), a JSON text inside a
+ * file's content, and mixed or doubled slashes are found as well as the
+ * plain folder; the escape of another character is never taken for a
+ * separator. It has no boundary: a folder that a longer name begins with
+ * (`/home/me/repo-old` where the folder is `/home/me/repo`) is found too,
+ * beside either folder and in every spelling above (`C:\\work\\repo-old`
+ * in a JSON file), while a path that shares only a part of the folder
+ * (`/home/me/rep`, another parent) is not. Its time is linear in the size
+ * of the answer: one lower-casing and one upper-casing, one replacement,
+ * and one search per folder.
+ * A folder that is not text cannot be compared and throws, so that the
+ * answer is never given unchecked.
+ */
+export function holdsFolder(json: string, folders: readonly string[]): boolean {
+  const text = comparedForm(json);
+  return folders.some((folder) => {
+    if (typeof folder !== "string") {
+      throw new TypeError("A folder to look for is not text");
     }
-  }
-  return false;
+    const written = comparedForm(JSON.stringify(folder).slice(1, -1));
+    return written !== "" && text.includes(written);
+  });
 }
 
 /**
@@ -958,14 +1016,27 @@ interface RefusedCall {
 }
 
 /**
+ * The repository's folder, resolved for an allowed call: the context that
+ * its tool runs with, and the spellings of the folder that its answer may
+ * not hold (`holdsFolder`): the folder that the resolution named and, where
+ * the dispatcher read it and it differs, its real path.
+ */
+interface ResolvedFolder {
+  readonly ok: true;
+  readonly context: ToolRunContext;
+  readonly folders: readonly string[];
+}
+
+/**
  * An action that its tool prepared (`prepare` of `ToolDefinition`): the
- * context of the folder that the preparation ran in, the destination that
- * the action's record holds, and the run that takes exactly what was
- * prepared.
+ * context of the folder that the preparation ran in, with the spellings of
+ * that folder that the answer may not hold, the destination that the
+ * action's record holds, and the run that takes exactly what was prepared.
  */
 interface PreparedAction {
   readonly ok: true;
   readonly context: ToolRunContext;
+  readonly folders: readonly string[];
   readonly destination: ToolActionDestination;
   readonly run: (context: ToolRunContext) => Promise<ToolRunOutcome>;
 }
@@ -981,7 +1052,7 @@ interface PreparedAction {
  */
 function preparedAction(
   outcome: ToolPreparation | typeof FAILED,
-  context: ToolRunContext,
+  resolved: ResolvedFolder,
 ): PreparedAction | RefusedCall {
   const failed = { ok: false, answer: refuse("tool_failed") } as const;
   try {
@@ -1011,7 +1082,8 @@ function preparedAction(
     }
     return {
       ok: true,
-      context,
+      context: resolved.context,
+      folders: resolved.folders,
       destination: Object.freeze({ remote, ref }),
       run: run as PreparedAction["run"],
     };
@@ -1023,7 +1095,7 @@ function preparedAction(
 export function createToolDispatcher(
   options: ToolDispatcherOptions,
 ): ToolDispatcher {
-  const { registry, resolveFolder, recorder, now } = options;
+  const { registry, resolveFolder, realpath, recorder, now } = options;
   const newCallId = options.newCallId ?? (() => randomUUID());
 
   /**
@@ -1099,20 +1171,19 @@ export function createToolDispatcher(
 
   /**
    * The context of an allowed call's run: the repository's folder, resolved
-   * for the call, or the answer that refuses the call, after which the held
-   * action has ended. `call` awaits it and then `prepareIn` or `runIn`
-   * directly, never through a function that awaits them in turn, so that
-   * the record of a call that an abort ended is written two microtask turns
-   * after the abort, whichever step it ended (`QUIT_DRAIN_MICROTASK_TURNS`
-   * of `close-on-quit.ts`).
+   * for the call, with the spellings of it that the answer may not hold (its
+   * real path, read once here, beside it); or the answer that refuses the
+   * call, after which the held action has ended. `call` awaits it and then
+   * `prepareIn` or `runIn` directly, never through a function that awaits
+   * them in turn, so that the record of a call that an abort ended is
+   * written two microtask turns after the abort, whichever step it ended
+   * (`QUIT_DRAIN_MICROTASK_TURNS` of `close-on-quit.ts`).
    */
   async function contextOf(
     repositoryId: RepositoryId,
     signal: AbortSignal,
     end: () => void,
-  ): Promise<
-    { readonly ok: true; readonly context: ToolRunContext } | RefusedCall
-  > {
+  ): Promise<ResolvedFolder | RefusedCall> {
     // An abort while the folder resolves answers at once, also when the
     // resolution hangs. The held action ends at once as well: the resolution
     // only reads the identity of the repository's folders, and no tool runs
@@ -1138,22 +1209,47 @@ export function createToolDispatcher(
     }
     const folder = resolution.folder;
     const folderIdentity = resolution.identity;
-    return { ok: true, context: { folder, folderIdentity, signal } };
+    const context: ToolRunContext = { folder, folderIdentity, signal };
+    if (realpath === undefined) {
+      return { ok: true, context, folders: [folder] };
+    }
+    // The folder's real path, read once for this resolution and before the
+    // tool runs, so that the answer is checked against it as well. An abort
+    // while it is read answers at once, as one during the resolution does. A
+    // real path that cannot be read, or that is not text, refuses the call
+    // with `read_failed`, and nothing runs: an answer is never checked
+    // without it.
+    const reading = (async () => realpath(folder))();
+    const real = await untilAborted(reading, signal);
+    if (real === ABORTED || signal.aborted) {
+      end();
+      return { ok: false, answer: refuse("aborted") };
+    }
+    if (typeof real !== "string" || real === "") {
+      end();
+      return { ok: false, answer: refuse("read_failed") };
+    }
+    return {
+      ok: true,
+      context,
+      folders: real === folder ? [folder] : [folder, real],
+    };
   }
 
   /**
    * Runs an allowed call's preparation (`prepare` of `ToolDefinition`) in
    * its resolved folder, before its action is recorded. It gives the
-   * folder's context, the destination to record, and the run that takes
-   * exactly what was prepared; or the answer that refuses the call, after
-   * which nothing has been recorded and the held action has ended, or ends
-   * once the preparation settled.
+   * folder's context and spellings, the destination to record, and the run
+   * that takes exactly what was prepared; or the answer that refuses the
+   * call, after which nothing has been recorded and the held action has
+   * ended, or ends once the preparation settled.
    */
   async function prepareIn(
     prepare: (context: ToolRunContext) => Promise<ToolPreparation>,
-    context: ToolRunContext,
+    resolved: ResolvedFolder,
     end: () => void,
   ): Promise<PreparedAction | RefusedCall> {
+    const { context } = resolved;
     const { signal } = context;
     // No preparation starts after an abort, as no tool's run does.
     if (signal.aborted) {
@@ -1168,7 +1264,7 @@ export function createToolDispatcher(
       void work.then(end, end);
       return { ok: false, answer: refuse("aborted") };
     }
-    const action = preparedAction(outcome, context);
+    const action = preparedAction(outcome, resolved);
     if (!action.ok) {
       end();
     }
@@ -1176,16 +1272,18 @@ export function createToolDispatcher(
   }
 
   /**
-   * Runs an allowed call in its resolved folder, and checks its answer. The
-   * held action ends once the tool settled.
+   * Runs an allowed call in its resolved folder, and checks its answer
+   * against every spelling of that folder in `folders`. The held action ends
+   * once the tool settled.
    */
   async function runIn(
     tool: Tool,
     run: (context: ToolRunContext) => Promise<ToolRunOutcome>,
     context: ToolRunContext,
+    folders: readonly string[],
     end: () => void,
   ): Promise<ToolCallAnswer> {
-    const { folder, signal } = context;
+    const { signal } = context;
     // No tool starts after an abort, also one that came while a prepared
     // action was recorded.
     if (signal.aborted) {
@@ -1224,7 +1322,7 @@ export function createToolDispatcher(
     if (Buffer.byteLength(json, "utf8") > MAX_TOOL_ANSWER_BYTES) {
       return refuse("answer_too_large");
     }
-    if (holdsFolder(json, folder)) {
+    if (holdsFolder(json, folders)) {
       return refuse("answer_has_path");
     }
     return Object.freeze({
@@ -1424,7 +1522,7 @@ export function createToolDispatcher(
         try {
           const resolved = await contextOf(checked.repositoryId, signal, end);
           preparation = resolved.ok
-            ? await prepareIn(parsed.prepare, resolved.context, end)
+            ? await prepareIn(parsed.prepare, resolved, end)
             : resolved;
         } catch {
           // A resolution that threw while it was read: nothing runs yet, so
@@ -1472,10 +1570,22 @@ export function createToolDispatcher(
       if (prepared === null) {
         const resolved = await contextOf(checked.repositoryId, signal, end);
         answer = resolved.ok
-          ? await runIn(tool, parsed.run, resolved.context, end)
+          ? await runIn(
+              tool,
+              parsed.run,
+              resolved.context,
+              resolved.folders,
+              end,
+            )
           : resolved.answer;
       } else {
-        answer = await runIn(tool, prepared.run, prepared.context, end);
+        answer = await runIn(
+          tool,
+          prepared.run,
+          prepared.context,
+          prepared.folders,
+          end,
+        );
       }
     } catch {
       // A resolution that threw while it was read, before any tool ran, or
