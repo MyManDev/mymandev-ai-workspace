@@ -86,6 +86,7 @@ import { registerJoinRequestIpc } from "./join-request-ipc.ts";
 import { createJoinRequestService } from "./join-requests/service.ts";
 import { registerOwnJoinRequestActionsIpc } from "./own-join-request-actions-ipc.ts";
 import { registerOwnJoinRequestIpc } from "./own-join-request-ipc.ts";
+import { registerOwnershipNoticeIpc } from "./ownership-notice-ipc.ts";
 import { createOwnJoinRequestService } from "./own-join-requests/service.ts";
 import { registerPeopleActionsIpc } from "./people-actions-ipc.ts";
 import { registerPeopleIpc } from "./people-ipc.ts";
@@ -154,6 +155,7 @@ import {
 } from "./tools/write-tools.ts";
 import { createMainWindowOptions } from "./window.ts";
 import { createWorkspaceService } from "./workspace/service.ts";
+import { createOwnershipNoticeService } from "./workspace/ownership-notices.ts";
 import { registerWorkspaceIdIpc } from "./workspace-id-ipc.ts";
 import {
   askBeforeClosingWithWaitingMessages,
@@ -1030,6 +1032,24 @@ function start(): void {
     marks: claimMarks,
   });
   closables.add(claimMarksIpc);
+
+  // The notices of ownership transfers (#546): both people of a transfer
+  // see who owns the workspace now, until they dismiss it. The former
+  // owner's notice names the new owner, whose name is read once when the
+  // workspace is not the selected one. Names reach the renderer, never an
+  // ID, at most once every 50 ms. The logs are fixed text with a failure
+  // code at most.
+  const ownershipNotices = createOwnershipNoticeService({
+    account,
+    connection,
+    workspaces,
+    log: (message) => console.info(message),
+  });
+  closables.add(ownershipNotices);
+  const ownershipNoticeIpc = registerOwnershipNoticeIpc(ipcMain, rendererUrl, {
+    notices: ownershipNotices,
+  });
+  closables.add(ownershipNoticeIpc);
 
   // The chat reaches the renderer with the authors' names resolved in the
   // main process, within the view's limits and text budget, at most one

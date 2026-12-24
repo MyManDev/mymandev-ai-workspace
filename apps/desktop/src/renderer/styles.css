@@ -544,6 +544,36 @@ textarea:disabled {
   background: var(--color-status-failed);
 }
 
+/*
+ * The notices of ownership transfers, above the status. The log region is
+ * always rendered, also empty; with many notices it scrolls.
+ */
+.ownership-notices:has(p) {
+  display: grid;
+  flex: none;
+  gap: var(--space-2);
+  justify-items: start;
+  max-height: 33vh;
+  padding: var(--space-3) var(--space-4);
+  overflow-y: auto;
+  border-block-start: var(--border-width) solid var(--color-divider);
+  font-size: var(--font-size-control);
+}
+
+.ownership-notices p {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.ownership-notices p:last-child {
+  margin: 0;
+}
+
+.ownership-notices time {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
 /* Navigation and tabs */
 
 .shell-nav {
@@ -1817,6 +1847,7 @@ textarea:disabled {
     scroll-margin-block-start: 0;
   }
 
+  .ownership-notices:has(p),
   .shell-status {
     max-height: none;
   }

@@ -8,7 +8,7 @@ Start it from the repository's root, then open <http://127.0.0.1:5199/>:
 npm run preview:design -w @mymandev/desktop
 ```
 
-- `?scene=`: `full` (default), `signed-out`, `signing-in`, `empty`, `empty-project`, `offline`, `notes-unreadable`.
+- `?scene=`: `full` (default), `signed-out`, `signing-in`, `empty`, `empty-project`, `offline`, `notes-unreadable`, `ownership-notices`.
 - `?theme=`: `light` or `dark`. Without it, the system setting counts.
 - `?screen=`: `chat`, `tasks`, `decisions`, `permissions`, `home`, `account`, `people`, `join`, `about`. The project screens need a scene with a project.
 - `?panel=`: `agents` (default) or `repositories`, beside a project screen.

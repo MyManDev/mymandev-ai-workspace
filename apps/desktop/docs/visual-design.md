@@ -37,7 +37,7 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 
 ## Layout
 
-- **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
+- **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, the notices of ownership transfers, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
 - **The screen** is in the middle. The page itself scrolls, not the middle column, because the check that counts a claim as seen (#276) needs it.
 - **A project** has a bar with its name and its screens, and a side panel with its agents and repositories. The chat's form stands at the foot of the window.
 - Below 64rem the side panel moves under the screen, and below 44rem, which is also a zoom of 200% in a common window, everything stands in one column.

@@ -37,6 +37,7 @@ import type {
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
+  OwnershipNoticesView,
   PeopleView,
   PersonActionResult,
   PreviewInvitationResult,
@@ -119,6 +120,8 @@ export interface DesktopBridge {
   readonly claims: ClaimsBridge;
   /** Which other workspaces hold a claim that the account has not seen. */
   readonly claimMarks: ClaimMarksBridge;
+  /** The notices of ownership transfers, and dismissing them. */
+  readonly ownershipNotices: OwnershipNoticesBridge;
   /** The agent activity of the open project, and requesting a run. */
   readonly agents: AgentBridge;
   /** The commands of the shell tool that run now, and stopping one. */
@@ -789,6 +792,33 @@ export interface ClaimMarksBridge {
     listener: (state: ClaimMarksView) => void,
     onError?: () => void,
   ) => () => void;
+}
+
+/**
+ * The notices of ownership transfers (#546): each names the workspace and
+ * says who the owner is now, for both people of the transfer, and stays
+ * until the person dismisses it. No ID of the protocol crosses.
+ */
+export interface OwnershipNoticesBridge {
+  /** The current notices. */
+  readonly getState: () => Promise<OwnershipNoticesView>;
+  /**
+   * Calls `listener` with the current notices and then after changes, at
+   * most once every 50 ms with the latest ones. A state older than the last
+   * one delivered is dropped. `onError` is called when the main process
+   * refuses the subscription. Returns a function that ends the
+   * subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: OwnershipNoticesView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Dismisses the notices that the renderer showed, by their IDs; a notice
+   * that arrived since stays. The bridge passes on only a new array of the
+   * numbers. Resolves to false when none of them was held.
+   */
+  readonly dismiss: (ids: readonly number[]) => Promise<boolean>;
 }
 
 /**

@@ -2,6 +2,7 @@ import type {
   AccountStatus,
   DeviceView,
   NewDeviceNoticeView,
+  OwnershipNoticeView,
   OwnJoinRequestView,
   ProviderConnectionItemView,
 } from "../src/shared/ipc-contract.ts";
@@ -133,5 +134,22 @@ export const SAMPLE_OWN_REQUESTS: readonly OwnJoinRequestView[] = [
     expiresAt: inDays(-2),
     decision: "denied",
     decidedAt: inDays(-15),
+  },
+];
+
+/** Both sides of a transfer, each in a workspace of its own. */
+export const SAMPLE_OWNERSHIP_NOTICES: readonly OwnershipNoticeView[] = [
+  {
+    id: 1,
+    side: "former_owner",
+    workspaceName: "Side projects",
+    transferredAt: inHours(-3),
+    ownerName: "Jonas",
+  },
+  {
+    id: 2,
+    side: "new_owner",
+    workspaceName: "Studio Nord",
+    transferredAt: inMinutes(-12),
   },
 ];

@@ -60,7 +60,7 @@ const status = (state: RuntimeStatus["state"], revision: number) => ({
   revision,
 });
 
-test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the agent, the shell, the grant, the chat, the device list, and the provider connection functions only, frozen", () => {
+test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the ownership notice, the agent, the shell, the grant, the chat, the device list, and the provider connection functions only, frozen", () => {
   const bridge = createDesktopBridge("44.9.1", fakeIpc().ipc);
 
   expect(Object.keys(bridge).sort()).toEqual([
@@ -79,6 +79,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "joinRequests",
     "ownJoinRequestActions",
     "ownJoinRequests",
+    "ownershipNotices",
     "people",
     "peopleActions",
     "projectRepositories",
@@ -189,6 +190,11 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "getState",
     "subscribeState",
   ]);
+  expect(Object.keys(bridge.ownershipNotices).sort()).toEqual([
+    "dismiss",
+    "getState",
+    "subscribeState",
+  ]);
   expect(Object.keys(bridge.agents).sort()).toEqual([
     "createAgent",
     "getState",
@@ -245,6 +251,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
   expect(Object.isFrozen(bridge.ownJoinRequestActions)).toBe(true);
   expect(Object.isFrozen(bridge.claims)).toBe(true);
   expect(Object.isFrozen(bridge.claimMarks)).toBe(true);
+  expect(Object.isFrozen(bridge.ownershipNotices)).toBe(true);
   expect(Object.isFrozen(bridge.agents)).toBe(true);
   expect(Object.isFrozen(bridge.shell)).toBe(true);
   expect(Object.isFrozen(bridge.grants)).toBe(true);
@@ -268,6 +275,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     ...Object.values(bridge.ownJoinRequestActions),
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
+    ...Object.values(bridge.ownershipNotices),
     ...Object.values(bridge.agents),
     ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
@@ -300,6 +308,7 @@ test("no part of the bridge is the ipc object or a generic invoke", () => {
     ...Object.values(bridge.ownJoinRequestActions),
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
+    ...Object.values(bridge.ownershipNotices),
     ...Object.values(bridge.agents),
     ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
@@ -2758,6 +2767,82 @@ test("the claim mark subscription delivers the marks and every newer state, with
     workspaceIds: [],
   });
   expect(reported).toEqual(["A claim mark callback failed."]);
+  fake.answers[1]?.reject(new Error("refused"));
+  await settle();
+  expect(refused).toBe(1);
+});
+
+test("the ownership notice functions call their channels, and a dismissal passes on only a new array of numbers", async () => {
+  const fake = fakeIpc();
+  const { ownershipNotices } = createDesktopBridge("44.9.1", fake.ipc);
+  const loose = ownershipNotices as unknown as Record<
+    string,
+    (...args: unknown[]) => Promise<unknown> | (() => void)
+  >;
+  void loose["getState"]?.(WORKSPACE_ID);
+  loose["subscribeState"]?.(() => undefined, undefined, WORKSPACE_ID);
+  const ids = [1, 2];
+  const ended = loose["dismiss"]?.(ids, WORKSPACE_ID);
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.getOwnershipNotices, args: [] },
+    { channel: INVOKE_CHANNELS.subscribeOwnershipNotices, args: [] },
+    { channel: INVOKE_CHANNELS.dismissOwnershipNotices, args: [[1, 2]] },
+  ]);
+  expect(fake.invoked[2]?.args[0]).not.toBe(ids);
+  fake.answers[2]?.resolve(true);
+  await expect(ended).resolves.toBe(true);
+
+  for (const value of [undefined, null, 1, "1", ["1"], [1, null], { 0: 1 }]) {
+    await expect(loose["dismiss"]?.(value)).rejects.toThrow(
+      "dismiss needs an array of notice ID numbers.",
+    );
+  }
+  expect(fake.invoked).toHaveLength(3);
+});
+
+test("the ownership notice subscription delivers the notices and every newer state, and reports a listener that fails and a refusal", async () => {
+  const fake = fakeIpc();
+  const reported: string[] = [];
+  const { ownershipNotices } = createDesktopBridge(
+    "44.9.1",
+    fake.ipc,
+    (message) => reported.push(message),
+  );
+  const calls: unknown[][] = [];
+  const unsubscribe = ownershipNotices.subscribeState((...args) =>
+    calls.push(args),
+  );
+  fake.answers[0]?.resolve({ revision: 3, notices: [] });
+  await settle();
+  fake.emit(EVENT_CHANNELS.ownershipNoticesChanged, {
+    revision: 5,
+    notices: ["newer"],
+  });
+  fake.emit(EVENT_CHANNELS.ownershipNoticesChanged, {
+    revision: 4,
+    notices: ["older"],
+  });
+  expect(calls).toEqual([
+    [{ revision: 3, notices: [] }],
+    [{ revision: 5, notices: ["newer"] }],
+  ]);
+  unsubscribe();
+  expect(fake.listenerCount(EVENT_CHANNELS.ownershipNoticesChanged)).toBe(0);
+
+  let refused = 0;
+  ownershipNotices.subscribeState(
+    () => {
+      throw new Error("broken");
+    },
+    () => {
+      refused += 1;
+    },
+  );
+  fake.emit(EVENT_CHANNELS.ownershipNoticesChanged, {
+    revision: 6,
+    notices: [],
+  });
+  expect(reported).toEqual(["An ownership notice callback failed."]);
   fake.answers[1]?.reject(new Error("refused"));
   await settle();
   expect(refused).toBe(1);
