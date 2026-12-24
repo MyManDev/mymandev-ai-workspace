@@ -45,8 +45,8 @@ A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
 ## Sign out and remove this device
 
-- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out.
-- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device.
+- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out. A run that is at work on this computer ends. Your agents here can work again after you sign in.
+- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device. Your agents on this computer are disabled for good, and you have to create new ones.
 
 This computer holds one account at a time. To sign in here with another GitHub account, first remove this device, or choose "This is not me".
 
@@ -98,7 +98,7 @@ An agent that runs on this computer works with an AI provider, Claude or Codex, 
 2. At the new connection, choose "Enter an API key", choose a model, enter the key, and choose "Store the key".
 3. Choose "Check the connection". The application then asks the provider whether it accepts the key and the model, and shows the answer as the status of the connection.
 
-An agent can use the connection only with a permission that you grant on the project's "Permissions" screen.
+An agent can use the connection only with a permission that you grant on the project's "Permissions" screen (see [Permissions](permissions.md)).
 
 The key is stored encrypted, on this computer only, and the application sends it only to the provider. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
 
