@@ -39,6 +39,8 @@ const WS_A = "0192f0a0-7b3c-7d4e-8f50-0000000000a1" as WorkspaceId;
 const WS_B = "0192f0a0-7b3c-7d4e-8f50-0000000000a2" as WorkspaceId;
 const OWNER = "0192f0a0-7b3c-7d4e-8f50-0000000000c1";
 const MEMBER = "0192f0a0-7b3c-7d4e-8f50-0000000000c2";
+/** The person of the same account after it joined the workspace again. */
+const MEMBER_AGAIN = "0192f0a0-7b3c-7d4e-8f50-0000000000c3";
 const PROJECT_1 = "0192f0a0-7b3c-7d4e-8f50-0000000000e1" as ProjectId;
 const PROJECT_2 = "0192f0a0-7b3c-7d4e-8f50-0000000000e2" as ProjectId;
 const AGENT_1 = "0192f0a0-7b3c-7d4e-8f50-0000000000f1";
@@ -891,6 +893,50 @@ test("workspace.member.erased reloads the agent list alone, once for several and
   await h.answer("listAgents", ok(listed("Former agent")));
   expect(h.state.agents[1]?.name).toBe("Former agent");
   expect(h.reads).toEqual([]);
+});
+
+test("workspace.member.claimed reloads the agent list alone, once for several, so that the old agents of a person who joined again show the new person", async () => {
+  const claimedIn = (workspaceId: WorkspaceId = WS_A) =>
+    event(
+      "workspace.member.claimed",
+      {
+        member: {
+          id: MEMBER_AGAIN,
+          workspaceId,
+          userId: "0192f0a0-7b3c-7d4e-8f50-0000000000b2",
+          displayName: "Grace Again",
+          role: "member",
+          identity: { provider: "github", login: "grace", verifiedAt: LATER },
+          removedAt: null,
+        },
+      },
+      { kind: "system" },
+      workspaceId,
+    );
+  const h = await liveHarness();
+  h.receive(claimedIn(WS_B));
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(claimedIn());
+  h.receive(claimedIn());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  expect(h.readNames()).toEqual(["listAgents"]);
+  const agents = agentList([AGENT_1, AGENT_2], PROJECT_1, [AGENT_2]).agents;
+  await h.answer(
+    "listAgents",
+    ok(
+      AgentListResponseSchema.parse({
+        agents: agents.map((agent) =>
+          agent.id === AGENT_2
+            ? { ...agent, ownerMemberId: MEMBER_AGAIN }
+            : agent,
+        ),
+      }),
+    ),
+  );
+  expect(h.state.agents[1]?.ownerMemberId).toBe(MEMBER_AGAIN);
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.openTimers()).toEqual([]);
 });
 
 function agentEvent(

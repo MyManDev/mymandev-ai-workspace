@@ -279,7 +279,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: {
             kind: "cancel_code",
             code: "member_removed",
-            text: "Cancelled because a person was removed from the workspace.",
+            text: "Cancelled because a person left the workspace or was removed from it.",
           },
           createdAt: CREATED_AT,
           finishedAt: FINISHED_AT,
@@ -444,7 +444,7 @@ test("every run state has its own label", () => {
 test("each known cancellation code has its own text", () => {
   expect(RUN_CANCEL_MESSAGES).toEqual({
     member_removed:
-      "Cancelled because a person was removed from the workspace.",
+      "Cancelled because a person left the workspace or was removed from it.",
     device_revoked: "Cancelled because the agent's device was removed.",
     agent_disabled: "Cancelled because the agent was disabled.",
   });
@@ -462,7 +462,7 @@ test("a known cancellation code of a cancelled run is its own text, and every ot
   expect(reason("cancelled", "member_removed")).toEqual({
     kind: "cancel_code",
     code: "member_removed",
-    text: "Cancelled because a person was removed from the workspace.",
+    text: "Cancelled because a person left the workspace or was removed from it.",
   });
   expect(reason("cancelled", "agent_disabled")).toEqual({
     kind: "cancel_code",
