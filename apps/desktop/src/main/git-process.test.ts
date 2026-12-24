@@ -534,7 +534,7 @@ test("a git version that fails is never the answer of the command that waited fo
     [execError({ code: 1 }), "git-unsupported"],
     [execError({ code: 69 }), "git-unsupported"],
     [execError({ code: "EACCES" }), "git-unsupported"],
-    [execError({ code: "ENOENT" }), "git-missing"],
+    [execError({ code: "ENOENT" }), "git-unsupported"],
     [execError({ code: null, killed: true }), "timeout"],
   ];
   for (const [error, failure] of cases) {
@@ -595,7 +595,7 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       "aborted",
       null,
     ],
-    [execError({ code: "ENOENT" }), "git-missing", null],
+    [execError({ code: "ENOENT" }), "spawn", null],
     [execError({ code: "EACCES" }), "spawn", null],
   ];
   for (const [error, failure, exitCode] of cases) {
@@ -618,6 +618,27 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       stderr: "fatal: not a git repository",
     });
   }
+});
+
+test("a start that finds no file is a missing Git only when Git is gone, because a folder that Git cannot start in gives the same error", async () => {
+  let git: string | undefined = "/usr/bin/git";
+  const fake = fakeExecFile(() => [execError({ code: "ENOENT" }), "", ""]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => git,
+  });
+
+  expect(await runner.run("/gone", ["status"], LIMITS)).toMatchObject({
+    ok: false,
+    failure: "spawn",
+  });
+  git = undefined;
+  expect(await runner.run("/repo", ["status"], LIMITS)).toMatchObject({
+    ok: false,
+    failure: "git-missing",
+  });
+  expect(fake.commands()).toHaveLength(2);
 });
 
 test("a command that exits non-zero keeps what it wrote on standard output", async () => {

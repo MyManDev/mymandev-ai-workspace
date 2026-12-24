@@ -257,7 +257,7 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
     "account,",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
     // The files that Git tracks, with the runner that allows no protocol,
-    // and the walk only where there is no Git repository to ask.
+    // and the walk only where Git cannot be asked.
     "listFiles: createTrackedFilesLister({",
     "runner: gitRunner,",
     "files: readToolFiles,",
