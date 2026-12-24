@@ -17,6 +17,7 @@ import type {
 import type {
   DeviceActionFailure,
   DeviceListActionFailure,
+  DeviceNotesProblem,
   DeviceState,
   OtherDeviceRevocation,
 } from "../shared/ipc-contract.ts";
@@ -55,6 +56,13 @@ export function signedOutOf(state: DeviceSessionState): boolean {
     state.kind === "signed_out" ||
     ("signedOut" in state && state.signedOut === true)
   );
+}
+
+/** Why the device waits for its notes, or null when they are not the reason. */
+export function deviceNotesOf(
+  state: DeviceSessionState,
+): DeviceNotesProblem | null {
+  return (state.kind === "unavailable" ? state.notes : undefined) ?? null;
 }
 
 /** The API's codes that the screens explain on their own. */

@@ -88,7 +88,8 @@ export interface SessionNotesStore {
   readonly read: () => Promise<SessionNotesRead>;
   /**
    * Writes the notes atomically, or deletes the file when every note is
-   * empty. Throws a `TypeError` that names no value for notes outside the
+   * empty. A file that cannot be deleted is then replaced by one with empty
+   * notes. Throws a `TypeError` that names no value for notes outside the
    * format.
    */
   readonly write: (notes: SessionNotes) => Promise<void>;
@@ -188,9 +189,14 @@ export function createSessionNotesStore(
     },
     write: async (notes: SessionNotes): Promise<void> => {
       if (sessionNotesEmpty(notes)) {
-        await removeFile(fileSystem, file);
-        await syncFolder(fileSystem, folder, platform);
-        return;
+        try {
+          await removeFile(fileSystem, file);
+          await syncFolder(fileSystem, folder, platform);
+          return;
+        } catch {
+          // Windows deletes no file that the person has no right to open, but
+          // the rename below still replaces it.
+        }
       }
       const bytes = encodeSessionNotes(notes);
       await fileSystem.mkdir(folder, {

@@ -1,8 +1,12 @@
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
+import {
+  type KeyFileSystem,
+  nodeKeyFileSystem,
+} from "../device-key/atomic-file.ts";
 import {
   createSessionNotesStore,
   decodeSessionNotes,
@@ -106,4 +110,55 @@ test("notes outside the format are not written, and the error names no value", a
     store.write({ ...NO_SESSION_NOTES, removal: { deviceId: "secret-value" } }),
   ).rejects.toThrow(/^Invalid session notes field removal\.deviceId$/);
   expect(await store.read()).toEqual({ kind: "none" });
+});
+
+/** The file cannot be deleted, as on Windows without any right to it. */
+function undeletable(overrides: Partial<KeyFileSystem> = {}): KeyFileSystem {
+  return {
+    ...nodeKeyFileSystem,
+    unlink: async (file) => {
+      if (path.basename(file) === SESSION_NOTES_FILE) {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      }
+      await nodeKeyFileSystem.unlink(file);
+    },
+    ...overrides,
+  };
+}
+
+test("empty notes replace a file that cannot be deleted", async () => {
+  const removal = { ...NO_SESSION_NOTES, removal: { deviceId: DEVICE_ID } };
+  const platform = process.platform;
+  await createSessionNotesStore({ folder, platform }).write(removal);
+
+  await createSessionNotesStore({
+    folder,
+    platform,
+    fileSystem: undeletable(),
+  }).write(NO_SESSION_NOTES);
+
+  expect(await createSessionNotesStore({ folder, platform }).read()).toEqual({
+    kind: "notes",
+    notes: NO_SESSION_NOTES,
+  });
+  expect(await readdir(folder)).toEqual([SESSION_NOTES_FILE]);
+});
+
+test("empty notes that can neither delete nor replace the file reject, and the file keeps the earlier notes", async () => {
+  const removal = { ...NO_SESSION_NOTES, removal: { deviceId: DEVICE_ID } };
+  const platform = process.platform;
+  await createSessionNotesStore({ folder, platform }).write(removal);
+
+  const store = createSessionNotesStore({
+    folder,
+    platform,
+    fileSystem: undeletable({
+      rename: () =>
+        Promise.reject(Object.assign(new Error("EBUSY"), { code: "EBUSY" })),
+    }),
+  });
+
+  await expect(store.write(NO_SESSION_NOTES)).rejects.toThrow("EBUSY");
+  expect(await store.read()).toEqual({ kind: "notes", notes: removal });
+  expect(await readdir(folder)).toEqual([SESSION_NOTES_FILE]);
 });

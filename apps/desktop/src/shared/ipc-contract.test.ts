@@ -69,6 +69,7 @@ import {
   DEVICE_LIST_LOAD_REFUSALS,
   DEVICE_LIST_PROBLEMS,
   DEVICE_LIST_STATUSES,
+  DEVICE_NOTES_PROBLEMS,
   DEVICE_PLATFORMS,
   DEVICE_STATES,
   AcceptInvitationResultSchema,
@@ -723,6 +724,9 @@ test("an account status with every sign-in state, outcome, and key state is acce
       lostKeyWaitEnd: "2026-11-06T10:10:00.000Z",
     }),
     ...DEVICE_STATES.map((device) => accountStatus({ device })),
+    ...DEVICE_NOTES_PROBLEMS.map((deviceNotes) =>
+      accountStatus({ device: "unavailable", deviceNotes }),
+    ),
   ];
 
   for (const value of values) {
@@ -995,6 +999,15 @@ test("an account status with a wrong value is refused", () => {
       null,
     ].map((lostKeyWaitEnd) =>
       accountStatus({ lostKeyWaitEnd: lostKeyWaitEnd as never }),
+    ),
+    // Why the device waits for its notes is a fixed code, never what they
+    // hold.
+    ...["corrupt", "", null, { removal: { deviceId: DEVICE_ID } }].map(
+      (deviceNotes) =>
+        accountStatus({
+          device: "unavailable",
+          deviceNotes: deviceNotes as never,
+        }),
     ),
   ]) {
     expect(AccountStatusSchema.safeParse(value).success).toBe(false);
