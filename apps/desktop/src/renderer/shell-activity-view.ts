@@ -58,10 +58,12 @@ export function followRunningCommands(
 /** The fixed texts of the indicator. */
 export const RUNNING_COMMAND_MESSAGES = Object.freeze({
   title: "Commands running now",
+  /** What opens and closes the hint. */
+  hintSummary: "What Stop does",
   /**
    * What the indicator is, for the person who reads it: the command runs on
    * this device, under the person's own user, because an agent of a run
-   * asked for it.
+   * asked for it. It also says what a stop does not do.
    */
   hint: "An agent of a run on this device is running these commands here. Stopping one sends a kill to that command and the programs it started, without waiting for them to end, and a program it left running in the background may not be reached. The run goes on and may run another command.",
   /** The command's text could not be shown truthfully. */

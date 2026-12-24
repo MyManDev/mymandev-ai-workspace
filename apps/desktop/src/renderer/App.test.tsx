@@ -424,9 +424,10 @@ test("with the bridge, the agent panel waits for the first agent activity", () =
     initialView: { screen: "chat", projectId: "project-a", panel: "agents" },
   });
 
-  // The agent panel is the content of the agents tab.
+  // The agent panel is the content of the agents tab, with the closed dialog
+  // that creates an agent.
   expect(html).toContain(
-    '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-agents" tabindex="0"><h2 id="panel-title">Agents</h2><p class="agent-status" role="status">Checking the agents.</p></div>',
+    '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-agents" tabindex="0"><h2 id="panel-title">Agents</h2><p class="agent-status" role="status">Checking the agents.</p><dialog class="people-dialog"></dialog></div>',
   );
   expect(html).not.toContain("Agents are not available.");
 });

@@ -62,6 +62,11 @@ interface HostProps {
   readonly "aria-disabled"?: string;
   readonly onClick?: (event: { readonly currentTarget: unknown }) => void;
   readonly onSubmit?: (event: { readonly preventDefault: () => void }) => void;
+  readonly onKeyDown?: (event: {
+    readonly key: string;
+    readonly repeat: boolean;
+    readonly preventDefault: () => void;
+  }) => void;
   readonly onChange?: (event: {
     readonly currentTarget: { readonly value: string };
   }) => void;
@@ -440,6 +445,34 @@ test("the dialog's field, Create, Cancel, and Escape reach their handlers", () =
     "cancel",
     "cancel",
   ]);
+});
+
+test("an Enter that is still held from opening the dialog does not send its form, and a new press does", () => {
+  for (const place of ["workspaces", "projects"] as const) {
+    const form = elementsOf(
+      CreateDialogContent({
+        dialog: dialog({ place, draft: "Team" }),
+        onConfirm: () => undefined,
+        onCancel: () => undefined,
+        onDraft: () => undefined,
+      }),
+    ).find((element) => element.type === "form");
+    const kept = (key: string, repeat: boolean) => {
+      let prevented = false;
+      form?.props.onKeyDown?.({
+        key,
+        repeat,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+    expect(kept("Enter", true), place).toBe(true);
+    expect(kept("Enter", false), place).toBe(false);
+    // Another held key still edits the name.
+    expect(kept("Backspace", true), place).toBe(false);
+  }
 });
 
 // Opening a new workspace or project from its sentence (the Project

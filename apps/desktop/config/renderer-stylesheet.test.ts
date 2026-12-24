@@ -139,6 +139,18 @@ test("the dot of each of the six run states has the status color of its state", 
     expect(rules, state).toHaveLength(1);
     expect(rules[0]?.trim(), state).toBe(`background: var(${tokens[state]});`);
   }
+  // The dot of an agent has the color of the same state of a run, and stays
+  // neutral without one.
+  for (const state of ["queued", "running", "awaiting_input"] as const) {
+    const rules = rulesWith(
+      `.agent-state[data-state="${state}"] .agent-run-dot`,
+    );
+    expect(rules, state).toHaveLength(1);
+    expect(rules[0]?.trim(), state).toBe(`background: var(${tokens[state]});`);
+  }
+  expect(rulesWith('.agent-state[data-state="none"] .agent-run-dot')).toEqual(
+    [],
+  );
 });
 
 test("a person's presence dot has the status colors, neutral and green while online, beside its text (#29)", () => {
@@ -216,6 +228,47 @@ test("the sidebar's dot of unseen claims has the accent color, and in forced col
       /^\s*forced-color-adjust: none;\s*background: ButtonText;\s*$/,
     ),
   ]);
+});
+
+test("a quiet button stays without a box while it does nothing, also under the pointer", () => {
+  for (const state of [":disabled", '[aria-disabled="true"]']) {
+    for (const selector of [
+      `.button-quiet${state}`,
+      `.button-quiet${state}:hover`,
+    ]) {
+      const rules = rulesWith(selector);
+      expect(rules, selector).toHaveLength(1);
+      expect(rules[0], selector).toContain("border-color: transparent;");
+      expect(rules[0], selector).toContain("background: transparent;");
+    }
+  }
+});
+
+test("the first heading of the agent panel moves up only while the live regions above it are empty", () => {
+  const selectors = [...CSS.matchAll(/([^{}]+)\{[^{}]*\}/g)]
+    .flatMap(([, list]) => (list ?? "").split(","))
+    .map((selector) => selector.trim())
+    .filter((selector) => /\+\s*\.agent-runs-heading$/.test(selector));
+  expect(selectors).toEqual([
+    ".agent-status:empty + .agent-runs-heading",
+    ".agent-status:empty + .agent-note:empty + .agent-runs-heading",
+  ]);
+});
+
+test("only the side panel's own title is out of sight, not the title of a dialog inside the panel", () => {
+  expect(rulesWith(".panel-content > h2")[0]).toContain("position: absolute;");
+  expect(rulesWith(".project-panel h2")).toEqual([]);
+  expect(rulesWith(".panel-content h2")).toEqual([]);
+});
+
+test("the band of the running commands stays in view, takes at most a third of the window, and scrolls inside, and a long command wraps", () => {
+  const band = rule("\n.agent-commands");
+  expect(band).toContain("position: sticky;");
+  expect(band).toContain("max-block-size: 33vh;");
+  expect(band).toContain("overflow-y: auto;");
+  const command = rule(".agent-command");
+  expect(command).toContain("white-space: pre-wrap;");
+  expect(command).toContain("overflow-wrap: anywhere;");
 });
 
 /**

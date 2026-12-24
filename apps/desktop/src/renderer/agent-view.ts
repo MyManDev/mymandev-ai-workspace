@@ -49,8 +49,11 @@ export const AGENT_MESSAGES = Object.freeze({
     "Agents appear once this device is signed in and the project is open.",
   loading: "Loading the agents.",
   noAgents: "No agents yet.",
-  noUnfinishedRuns: "No runs in progress.",
   noFinishedRuns: "No finished runs yet.",
+  /** The state of an agent without a run in progress. */
+  noRun: "No run",
+  /** The same while older runs in progress are not listed: one may be its own. */
+  noRunShown: "No run shown",
   /** The name of a run's agent that the agent list does not hold. */
   unknownAgent: "Unknown agent",
 });
@@ -262,9 +265,26 @@ export interface RunRow {
   readonly stoppable: boolean;
 }
 
+/** What an agent's row says of the agent's runs in progress. */
+export interface AgentRunStatus {
+  /** The state that its dot repeats, or null without a listed run. */
+  readonly state: AgentRunStateView | null;
+  readonly label: string;
+}
+
+/** An agent as the panel shows it. */
+export interface AgentRow {
+  readonly id: string;
+  readonly name: string;
+  readonly ownerName: string;
+  readonly disabledAt: string | null;
+  /** Null for a disabled agent, whose row says since when it is disabled. */
+  readonly runStatus: AgentRunStatus | null;
+}
+
 /** What the panel lists, in the order of the main process. */
 export interface AgentPanelLists {
-  readonly agents: readonly AgentView[];
+  readonly agents: readonly AgentRow[];
   readonly unfinishedRuns: readonly RunRow[];
   /** How many older unfinished runs are not listed. */
   readonly moreUnfinishedRuns: number;
@@ -332,12 +352,59 @@ function runRows(
   });
 }
 
+/**
+ * The states of a run in progress, the one that matters most to a person
+ * first: a run that waits for input goes on only once somebody answers, a
+ * running one works and needs nobody, and a queued one did nothing yet.
+ */
+const RUN_STATES_BY_ATTENTION: readonly AgentRunStateView[] = [
+  "awaiting_input",
+  "running",
+  "queued",
+];
+
+/**
+ * What the row of the agent `agentId` says of its runs in progress: of
+ * several runs, the state that matters most. It speaks of the listed runs
+ * only. While older ones are not listed, an agent without a listed run may
+ * still have one, so its text says no more than that none is shown.
+ */
+export function describeAgentRuns(
+  agentId: string,
+  {
+    unfinishedRuns,
+    moreUnfinishedRuns,
+  }: Pick<AgentActivityView, "unfinishedRuns" | "moreUnfinishedRuns">,
+): AgentRunStatus {
+  const state = RUN_STATES_BY_ATTENTION.find((candidate) =>
+    unfinishedRuns.some(
+      (run) => run.agentId === agentId && run.state === candidate,
+    ),
+  );
+  if (state !== undefined) {
+    return { state, label: RUN_STATE_LABELS[state] };
+  }
+  return {
+    state: null,
+    label:
+      moreUnfinishedRuns === 0
+        ? AGENT_MESSAGES.noRun
+        : AGENT_MESSAGES.noRunShown,
+  };
+}
+
 function listsOf(state: AgentActivityView): AgentPanelLists {
   const agents = new Map(
     state.agents.map((agent) => [agent.id, agent] as const),
   );
   return {
-    agents: state.agents,
+    agents: state.agents.map(({ id, name, ownerName, disabledAt }) => ({
+      id,
+      name,
+      ownerName,
+      disabledAt,
+      runStatus: disabledAt === null ? describeAgentRuns(id, state) : null,
+    })),
     unfinishedRuns: runRows(state.unfinishedRuns, agents),
     moreUnfinishedRuns: state.moreUnfinishedRuns,
     finishedRuns: runRows(state.finishedRuns, agents),
@@ -668,8 +735,10 @@ export const MAX_ENABLED_AGENTS_PER_PROJECT = 20;
 export const MAX_AGENTS_PER_PROJECT = 500;
 export const MAX_NEW_AGENTS_PER_DAY = 20;
 
-/** The fixed texts of the form that creates an agent. */
+/** The fixed texts of the dialog that creates an agent. */
 export const AGENT_CREATE_MESSAGES = Object.freeze({
+  /** The button after the agents, which opens the dialog. */
+  newAgent: "New agent",
   title: "Create an agent",
   /**
    * What creating an agent does (#294): this device becomes its host
@@ -680,6 +749,7 @@ export const AGENT_CREATE_MESSAGES = Object.freeze({
   hint: "The agent runs on this device, and you own it. Everyone in the workspace sees it. You choose one of this device's AI provider connections each time you ask it for a run in the chat.",
   nameLabel: "Name",
   create: "Create agent",
+  cancel: "Cancel",
   nameMissing: "Enter a name.",
   nameTooLong: `A name has at most ${String(MAX_AGENT_NAME_LENGTH)} characters.`,
   creating: "Creating the agent.",
@@ -778,13 +848,15 @@ export function agentNamePrompt(name: string): string | undefined {
 }
 
 /**
- * The form that creates an agent, for one project: the field's text, why
- * the last name was not sent, whether a creation waits for its answer, the
- * sentence after the last answer, and whether that answer created an
- * agent, which offers the Permissions screen.
+ * The form that creates an agent, for one project: whether its dialog is
+ * open, the field's text, why the last name was not sent, whether a
+ * creation waits for its answer, the sentence after the last answer, and
+ * whether that answer created an agent, which offers the Permissions
+ * screen.
  */
 export interface AgentCreateView {
   readonly projectId: string;
+  readonly open: boolean;
   readonly draft: string;
   readonly problem: string | undefined;
   readonly running: boolean;
@@ -802,6 +874,7 @@ export interface AgentCreateView {
 export function idleAgentCreate(projectId: string): AgentCreateView {
   return {
     projectId,
+    open: false,
     draft: "",
     problem: undefined,
     running: false,
@@ -809,6 +882,19 @@ export function idleAgentCreate(projectId: string): AgentCreateView {
     created: false,
     refusedWait: undefined,
   };
+}
+
+/** The form with its dialog open, unless a creation waits for its answer. */
+export function openAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.running ? view : { ...view, open: true };
+}
+
+/**
+ * The form with its dialog closed without a creation: the name stays for
+ * the next time, and its problem goes.
+ */
+export function closeAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.open ? { ...view, open: false, problem: undefined } : view;
 }
 
 /** The form after the person typed `text`: the old problem goes. */
@@ -821,13 +907,14 @@ export function editAgentDraft(
 
 /**
  * Starts creating the agent of the form's draft, unless one is running.
- * `next` is the form at once: with the name's problem and nothing sent, or
- * running. `answer`, when something is sent, settles with a function that
- * gives the form after the answer, applied to the form as it is then; for a
- * form of another project it changes nothing. A created agent's name leaves
- * the field only while the field still holds that name, so that a name
- * typed meanwhile stays. The call is made once, and never again on its own;
- * a rejected call says that nothing was sent.
+ * `next` is the form at once: with the name's problem, its dialog as it is,
+ * and nothing sent, or running, with its dialog closed. `answer`, when
+ * something is sent, settles with a function that gives the form after the
+ * answer, applied to the form as it is then; for a form of another project
+ * it changes nothing. A created agent's name leaves the field only while the
+ * field still holds that name. This is only a safeguard, because the dialog
+ * is closed while a creation runs. The call is made once, and never again on
+ * its own; a rejected call says that nothing was sent.
  */
 export function startAgentCreate(
   agents: Pick<AgentBridge, "createAgent">,
@@ -862,9 +949,9 @@ export function startAgentCreate(
             sentence,
             created,
             refusedWait,
-            // A created agent's name leaves the field, unless the person
-            // typed another one meanwhile; any other answer keeps it, so
-            // that the person can correct it or try again.
+            // A created agent's name leaves the field, unless the field
+            // holds another one; any other answer keeps it, so that the
+            // person can correct it or try again.
             draft:
               created && agentNameToSend(current.draft) === name
                 ? ""
@@ -884,6 +971,7 @@ export function startAgentCreate(
   return {
     next: {
       ...view,
+      open: false,
       problem: undefined,
       running: true,
       sentence: AGENT_CREATE_MESSAGES.creating,
@@ -940,9 +1028,26 @@ export function agentCreateShown(
   });
 }
 
+/**
+ * The forms after the panel left `projectId`: its dialog does not open by
+ * itself when the panel shows the project again.
+ */
+export function agentCreateLeft(
+  forms: AgentCreateForms,
+  projectId: string,
+): AgentCreateForms {
+  const view = agentCreateOf(forms, projectId);
+  const left = closeAgentCreate(view);
+  return left === view ? forms : withAgentCreate(forms, left);
+}
+
 /** What the form that creates an agent shows, and what it does. */
 export interface AgentCreateControls {
   readonly view: AgentCreateView;
+  /** Opens the dialog. */
+  readonly onOpen: () => void;
+  /** Closes the dialog without a creation; the name stays. */
+  readonly onCancel: () => void;
   readonly onDraft: (text: string) => void;
   readonly onCreate: () => void;
   /**
@@ -969,6 +1074,14 @@ export function agentCreateControls(
   const view = agentCreateOf(forms, projectId);
   return {
     view,
+    onOpen: () =>
+      update((current) =>
+        withAgentCreate(
+          current,
+          openAgentCreate(agentCreateOf(current, projectId)),
+        ),
+      ),
+    onCancel: () => update((current) => agentCreateLeft(current, projectId)),
     onDraft: (text: string) =>
       update((current) =>
         withAgentCreate(

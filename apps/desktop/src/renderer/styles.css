@@ -84,6 +84,7 @@
   --mark-width: 3px;
   --size-dot: 0.5rem;
   --size-avatar: 2rem;
+  --size-avatar-small: 1.5rem;
   --size-bar: 3.25rem;
   --size-sidebar: 15.5rem;
   --size-panel: 18.75rem;
@@ -239,7 +240,8 @@ input[type="checkbox"] {
  * button that submits a form, and one with the class button-primary, is the
  * main action of its part of the screen and has the accent color; a screen
  * shows few of them. button-danger marks an action that takes something
- * away, and button-quiet one that repeats in every row.
+ * away, and button-quiet one that repeats in every row or that opens a form
+ * after a list.
  */
 button {
   padding: var(--space-1) var(--space-3);
@@ -301,7 +303,9 @@ dialog .button-danger:not(:disabled, [aria-disabled="true"]):hover {
 
 .button-quiet:disabled,
 .button-quiet:disabled:hover,
-.button-quiet[aria-expanded="true"]:disabled {
+.button-quiet[aria-expanded="true"]:disabled,
+.button-quiet[aria-disabled="true"],
+.button-quiet[aria-disabled="true"]:hover {
   border-color: transparent;
   background: transparent;
   color: var(--color-text-muted);
@@ -868,7 +872,6 @@ textarea:disabled {
 
 .account-form,
 .account-url,
-.agent-create,
 .people-form,
 .grant-form,
 .grant-agent,
@@ -882,8 +885,6 @@ textarea:disabled {
 
 .account-form p,
 .account-url p,
-.agent-create h3,
-.agent-create p,
 .people-form h3,
 .people-form p,
 .repository-register h4,
@@ -892,7 +893,6 @@ textarea:disabled {
 }
 
 .account-form > input,
-.agent-create > input,
 .account-form > select,
 .people-form > input,
 .people-form > select,
@@ -1809,8 +1809,9 @@ textarea:disabled {
 
 /* Agents and runs */
 
-/* The live region of the agent panel stays in place and takes no room while empty. */
-.agent-status:empty {
+/* The live regions of the agent panel stay in place and take no room while empty. */
+.agent-status:empty,
+.agent-note:empty {
   margin: 0;
 }
 
@@ -1820,8 +1821,74 @@ textarea:disabled {
   font-weight: var(--font-weight-strong);
 }
 
+/*
+ * An agent has its mark at the start of its row, and its facts below its
+ * name. The mark is small, so that the column of marks is not louder than the
+ * states beside it.
+ */
+.agent {
+  display: grid;
+  grid-template-columns: var(--size-avatar-small) minmax(0, 1fr);
+  column-gap: var(--space-3);
+}
+
+.agent > * {
+  grid-column: 2;
+}
+
+.agent > .avatar {
+  grid-row: 1 / span 2;
+  grid-column: 1;
+  width: var(--size-avatar-small);
+  height: var(--size-avatar-small);
+  border-radius: var(--radius);
+  font-size: var(--font-size-label);
+}
+
+.agent-facts {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-3);
+}
+
 .agent[data-state="disabled"] .agent-name {
   color: var(--color-text-muted);
+}
+
+.agent[data-state="disabled"] .avatar {
+  background: var(--color-avatar);
+  color: var(--color-text);
+}
+
+/* "New agent" is quiet, and its text stands in line with the rows above it. */
+.agent-create > .button-quiet {
+  margin-inline-start: calc(-1 * var(--space-2));
+  font-size: var(--font-size-control);
+}
+
+.agent-create > .agent-note:not(:empty) {
+  margin-block-start: var(--space-2);
+}
+
+/*
+ * A run that can be stopped has its button at the end of its first lines, and
+ * its reason and its times below them.
+ */
+.panel-content .agent-run:has(> .account-actions) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+}
+
+.panel-content .agent-run > :not(.agent-run-agent, .agent-run-state) {
+  grid-column: 1 / -1;
+}
+
+.panel-content .agent-run > .account-actions {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+  margin: 0;
 }
 
 .agent-meta,
@@ -1839,6 +1906,12 @@ textarea:disabled {
 
 .agent-runs-heading {
   margin-block-start: var(--space-6);
+}
+
+/* The first part of the panel, which the empty live regions stand above. */
+.agent-status:empty + .agent-runs-heading,
+.agent-status:empty + .agent-note:empty + .agent-runs-heading {
+  margin-block-start: var(--space-1);
 }
 
 /*
@@ -1867,29 +1940,69 @@ textarea:disabled {
   inset-block-start: var(--size-bar);
 }
 
+/*
+ * The title stands at the start of the first line, and the summary of the
+ * explanation at its end, above the stop buttons. The title floats, so that
+ * the opened explanation has the whole width below both, and without room for
+ * both the summary moves down.
+ */
 .agent-commands .agent-runs-heading {
-  margin-block-start: 0;
+  float: inline-start;
+  margin-block: 0;
+  line-height: calc(var(--line-height) * var(--font-size-small));
 }
 
-.agent-commands > .agent-note {
+.agent-commands-hint > summary {
+  width: fit-content;
+  margin-inline-start: auto;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+  cursor: pointer;
+}
+
+.agent-commands-hint > summary:hover {
+  color: var(--color-text);
+}
+
+.agent-commands-hint > p {
+  clear: both;
+  margin-block: var(--space-1);
+}
+
+.agent-commands .agent-run-list {
+  clear: both;
+}
+
+.agent-commands .agent-note {
   font-size: var(--font-size-small);
 }
 
-/* A command, with its stop button at the end of the row. */
+/* A command in one row with its start and, at the end, its stop button. */
 .agent-commands .agent-run {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   column-gap: var(--space-4);
+  align-items: baseline;
+  padding-block: var(--space-1);
 }
 
-.agent-commands .agent-run > * {
-  grid-column: 1;
+/* A command that needs the whole width has its start on the line below it. */
+.agent-command-facts {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+  align-items: baseline;
 }
 
-.agent-commands .agent-run > .account-actions {
-  grid-row: 1 / span 3;
-  grid-column: 2;
-  align-self: center;
+.agent-command-facts > :first-child {
+  flex: 1 1 auto;
+}
+
+.agent-command-facts > .agent-note {
+  margin: 0;
+}
+
+.agent-commands .account-actions {
   margin: 0;
 }
 
@@ -1900,7 +2013,7 @@ textarea:disabled {
  */
 .agent-commands-announcement,
 .chat h2:not(:focus),
-.project-panel h2 {
+.panel-content > h2 {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1927,9 +2040,9 @@ textarea:disabled {
 }
 
 /*
- * The dot repeats the run's state, which is also text, in its status color:
- * running, waiting (queued or awaiting input), failed, or neutral (finished
- * or cancelled).
+ * The dot repeats the state of a run, or of an agent's runs, which is also
+ * text, in its status color: running, waiting (queued or awaiting input),
+ * failed, or neutral (finished or cancelled, or an agent without a run).
  */
 .agent-run-state {
   display: flex;
@@ -1937,13 +2050,20 @@ textarea:disabled {
   gap: var(--space-2);
 }
 
-.agent-run[data-state="running"] .agent-run-dot {
+.agent-run[data-state="running"] .agent-run-dot,
+.agent-state[data-state="running"] .agent-run-dot {
   background: var(--color-status-running);
 }
 
 .agent-run[data-state="queued"] .agent-run-dot,
-.agent-run[data-state="awaiting_input"] .agent-run-dot {
+.agent-run[data-state="awaiting_input"] .agent-run-dot,
+.agent-state[data-state="queued"] .agent-run-dot,
+.agent-state[data-state="awaiting_input"] .agent-run-dot {
   background: var(--color-status-transition);
+}
+
+.agent-state[data-state="none"] {
+  color: var(--color-text-muted);
 }
 
 .agent-run[data-state="failed"] .agent-run-dot {

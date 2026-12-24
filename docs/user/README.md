@@ -21,7 +21,7 @@ The sidebar on the left lists the screens of the selected workspace: "Home", "Ac
 
 When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". "Tasks" has no content today. "Decisions" shows the questions that agents ask, and the number beside its name says how many wait for an answer from this computer. Only the agent's owner can answer, on the computer that hosts the agent.
 
-A project also has a side panel with two tabs. "Agents" lists the project's agents and their runs: "Create an agent" creates one that runs on this computer, and "Stop run" stops one of its runs. "Repositories" lists Git repositories on this computer: "Add a repository" adds one, and the panel shows its branch and its changes. The panel only reads repositories. An agent changes files in a repository only with a permission that you grant on the "Permissions" screen. The list of repositories on this computer is not kept after the application restarts.
+A project also has a side panel with two tabs. "Agents" lists the runs in progress, the project's agents with what each one does now, and the finished runs: "New agent" creates an agent that runs on this computer, and "Stop run" stops one of its runs. "Repositories" lists Git repositories on this computer: "Add a repository" adds one, and the panel shows its branch and its changes. The panel only reads repositories. An agent changes files in a repository only with a permission that you grant on the "Permissions" screen. The list of repositories on this computer is not kept after the application restarts.
 
 ## Keep your GitHub account safe
 

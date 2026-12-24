@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
 import type { WorkspaceBridge } from "../shared/desktop-bridge.ts";
@@ -307,6 +308,20 @@ export function HomeCreateWorkspace({
   );
 }
 
+/**
+ * Keeps an Enter that is still held from sending a form. A button opens the
+ * dialog with the name that was typed before, and the focus moves to its
+ * field, so the repeated key of the same press would create at once. A new
+ * press sends the form.
+ */
+export function keepHeldEnter(
+  event: Pick<KeyboardEvent, "key" | "repeat" | "preventDefault">,
+): void {
+  if (event.key === "Enter" && event.repeat) {
+    event.preventDefault();
+  }
+}
+
 export interface CreateDialogProps {
   /** The open dialog, or undefined when none is open. */
   readonly dialog: CreateDialog | undefined;
@@ -384,6 +399,7 @@ export function CreateDialogContent({
           event.preventDefault();
           onConfirm();
         }}
+        onKeyDown={keepHeldEnter}
       >
         <h2 id="create-dialog-title">
           {project
