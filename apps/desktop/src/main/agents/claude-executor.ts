@@ -84,7 +84,7 @@
 //
 // Defaults until the Project Manager decides (#450): the limits' values, the
 // estimate of a request's tokens and its scale from the reported input of
-// the run's requests so far, the tool results that count as content,
+// the run's requests so far, the tool results that count as content, the
 // system prompt's text, the shape of the first message, requests that are
 // not streamed, no `thinking`, `effort`, sampling, or caching parameter
 // (the model is the person's choice, and those differ between models), the
