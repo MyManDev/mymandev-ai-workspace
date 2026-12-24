@@ -3182,6 +3182,46 @@ describe("sign-out", () => {
       expect((await restart(h)).session.state().kind).toBe("signed_in");
     });
 
+    test("the WebSocket challenge is signed with the new key as soon as the record names it, also after a restart", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      const expectSignedBy = async (
+        session: DeviceSession,
+        publicKey: string,
+      ): Promise<void> => {
+        const challenge = challengeFrame();
+        const signed = await session.signWebSocketChallenge(challenge);
+        if (!signed.ok) {
+          throw new Error(signed.reason);
+        }
+        expect(
+          verifies(
+            publicKey,
+            {
+              purpose: "ws",
+              audience: API_ORIGIN,
+              nonce: challenge.nonce,
+              deviceId: DEVICE_ID,
+              connectionId: challenge.connectionId,
+            },
+            signed.value.signature,
+          ),
+        ).toBe(true);
+      };
+
+      const current = await signInAgain(h);
+      // The server took the new key, and closed the connection of the
+      // previous one; the outcome of the sign-in is not recorded yet.
+      await expectSignedBy(h.session, current);
+      await h.session.signInFinished({ kind: "signed_in" });
+      await expectSignedBy(h.session, current);
+      const restarted = await restart(h);
+      await expectSignedBy(restarted.session, current);
+
+      expect(heldKeys(restarted)).toEqual({ current, previous });
+      expect(h.api.requests).toEqual([]);
+    });
+
     test("a sign-out made while the sign-in ran holds after it, also across a restart", async () => {
       const h = harness();
       await existingDevice(h);
