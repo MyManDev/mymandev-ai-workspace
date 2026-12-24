@@ -83,8 +83,11 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
     "This device has no AI provider connection. Add one in the AI providers section of the Account screen.",
   repositoriesPending:
     "Reading this project's repositories and the links of this device.",
-  requested:
-    "The run was requested and waits in the queue. Its state shows in the agent activity.",
+  /**
+   * It stays until the next request, and the kept outcome can show it hours
+   * later, so it names no state of the run.
+   */
+  requested: "The run was requested. Its state shows in the agent activity.",
   notRequested: "The run was not requested.",
   unknown:
     "Whether the run was created is not known: it may have been. Check the agent activity before you request it again.",
