@@ -25,8 +25,9 @@ import { HOST_RUN_REASONS } from "./run-supervisor.ts";
  * Every code that ends a run on this device: the host run supervisor's,
  * the run context's, and the Claude and Codex executors', of the
  * credential of their connection, of a request to their provider, of the
- * run itself, and of posting the answer. A refusal that goes back to Claude during a run, such as
- * `tool_call_limit`, is no reason of a run and is not here.
+ * run itself, and of posting the answer. A refusal that goes back to the
+ * model during a run, such as `tool_call_limit`, is no reason of a run and
+ * is not here.
  */
 const RUN_REASON_LISTS: Readonly<Record<string, readonly string[]>> = {
   HOST_RUN_REASONS: Object.values(HOST_RUN_REASONS),
