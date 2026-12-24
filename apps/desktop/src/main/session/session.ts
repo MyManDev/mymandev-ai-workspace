@@ -226,10 +226,10 @@ export interface SessionAccount {
  *
  * - `unreadable`: they cannot be read. A GitHub sign-in ends every note.
  * - `not_replaced`: a sign-in that started then has succeeded, but the file
- *   still holds the earlier notes. A removal in them would remove the device
- *   at the next start, so the device is not used before the file is
- *   replaced, and the person learns why (Project Manager decision of
- *   2026-12-24).
+ *   still holds the earlier notes. A removal of version 1 in them names no
+ *   key and would remove the device at the next start, so the device is not
+ *   used before the file is replaced, and the person learns why (Project
+ *   Manager decision of 2026-12-24).
  */
 export type SessionNotesProblem = "unreadable" | "not_replaced";
 
@@ -432,7 +432,8 @@ export interface DeviceSession {
    * example `failed` with `uncertain_refusal`, `no_answer`, or
    * `record_not_saved`, whether the sign-in committed is unknown: a pending
    * replacement then starts its grace period (`REPLACEMENT_GRACE_MS`), and a
-   * sign-out ends only when the new key authenticates.
+   * sign-out or a removal that waits ends only when the new key
+   * authenticates.
    */
   readonly signInFinished: (
     outcome: FinishedSignIn,
@@ -966,8 +967,8 @@ export function createDeviceSession(
 
   /**
    * Writes the notes again after a wait, because the file still holds the
-   * earlier ones: a removal that a sign-in ended would come back at the next
-   * start and remove the device.
+   * earlier ones: a removal of version 1 that a sign-in ended names no key,
+   * so it would come back at the next start and remove the device.
    */
   function scheduleNotesRetry(): void {
     if (closed) {
@@ -1005,7 +1006,7 @@ export function createDeviceSession(
   }
 
   function removalNoted(record: DeviceRecord): boolean {
-    return notes?.removal?.deviceId === record.deviceId;
+    return notes !== null && removalOf(notes, record) !== null;
   }
 
   /**
@@ -1124,11 +1125,26 @@ export function createDeviceSession(
     });
   }
 
+  /**
+   * The noted removal, unless it has ended: it is about another device, or
+   * it does not name the key that the record names. The record names a new
+   * key only after the API proved that it holds it. A key replacement that
+   * was pending when the person removed the device ends with one of the keys
+   * that the removal names, so it holds; any other key was made by a sign-in
+   * after it. While the outcome of such a sign-in is unknown, the record
+   * names the earlier key, and the removal holds.
+   */
   function removalOf(
     held: SessionNotes,
     record: DeviceRecord,
   ): SessionNotes["removal"] {
-    return held.removal?.deviceId === record.deviceId ? held.removal : null;
+    const { removal } = held;
+    return removal !== null &&
+      removal.deviceId === record.deviceId &&
+      (removal.publicKeys === null ||
+        removal.publicKeys.includes(record.publicKey))
+      ? removal
+      : null;
   }
 
   function originOrFailure(): string | SessionFailure {
@@ -2132,11 +2148,14 @@ export function createDeviceSession(
    * token acts for another one, for example after "This is not me" and a
    * sign-in with another GitHub account while the first request was on its
    * way, it is not sent, and the call is refused as `unauthorized`, as the
-   * `401` answered it.
+   * `401` answered it. `blockedBeforeSend`, when given, is asked with each
+   * token, before the request goes out with it, because a new token can show
+   * that the request no longer applies.
    */
   async function sendAuthorized<T>(
     call: AuthorizedRequest<T>,
     blockedBeforeRetry?: () => Promise<SessionFailure | null>,
+    blockedBeforeSend?: () => SessionFailure | null,
   ): Promise<SessionResult<T | null>> {
     const origin = originOrFailure();
     if (typeof origin !== "string") {
@@ -2165,7 +2184,11 @@ export function createDeviceSession(
           ? {}
           : { maxAnswerBytes: call.maxAnswerBytes }),
       });
-    const first = await sessionToken();
+    const tokenToSend = async (): Promise<TokenResult> => {
+      const token = await sessionToken();
+      return token.ok ? (blockedBeforeSend?.() ?? token) : token;
+    };
+    const first = await tokenToSend();
     if (!first.ok) {
       return first;
     }
@@ -2178,7 +2201,7 @@ export function createDeviceSession(
       if (blocked !== null) {
         return blocked;
       }
-      const second = await sessionToken();
+      const second = await tokenToSend();
       if (!second.ok) {
         return second;
       }
@@ -2242,7 +2265,7 @@ export function createDeviceSession(
     return answer.kind === "error" ? refused(answer.code) : uncertain(answer);
   }
 
-  /** The keys that a sign-out marker names now. */
+  /** Every key that the device holds: a sign-out or a removal now names them. */
   function markedKeys(facts: ReadyFacts): string[] {
     return [
       ...new Set(
@@ -2481,9 +2504,12 @@ export function createDeviceSession(
           // The API takes no request of a signed-out device: sign in first.
           return failure("signed_out");
         }
-        const deviceId = facts.record.deviceId;
+        const removal = {
+          deviceId: facts.record.deviceId,
+          publicKeys: markedKeys(facts),
+        };
         // Noted first, so that the removal holds across a restart.
-        await changeNotes((held) => ({ ...held, removal: { deviceId } }));
+        await changeNotes((held) => ({ ...held, removal }));
         await settle();
         return facts;
       },
@@ -2526,16 +2552,55 @@ export function createDeviceSession(
     "unauthorized",
   ]);
 
+  /**
+   * Whether the noted removal names the current key. A sign-in after the
+   * removal makes its new key the current one before it asks the API.
+   */
+  function removalNamesCurrentKey(): boolean {
+    const removal = notes?.removal ?? null;
+    const keys = deps.keyStore.keys();
+    return (
+      removal !== null &&
+      keys !== null &&
+      (removal.publicKeys === null ||
+        removal.publicKeys.includes(keys.current.publicKey))
+    );
+  }
+
+  /**
+   * Why the revoke of a removal is not sent, or null while the removal
+   * holds. A mint can find out that the API holds the key of a sign-in after
+   * the removal, whose answer was lost: that sign-in has ended it. When the
+   * record cannot be read for a moment, a removal that names the current key
+   * holds, because no sign-in came after it. Any other one waits, because
+   * only the record shows which key the API holds.
+   */
+  function removalEnded(): SessionFailure | null {
+    const facts = lastFacts;
+    if (facts !== null && facts.kind !== "ready") {
+      return recordUnread() && removalNamesCurrentKey()
+        ? null
+        : factsFailure(facts);
+    }
+    return facts !== null && removalNoted(facts.record)
+      ? null
+      : failure("no_device");
+  }
+
   async function attemptRemoval(
     facts: ReadyFacts,
   ): Promise<SessionResult<"removed" | "pending">> {
     const body: RevokeDeviceRequest = { reason: "removed" };
-    const result = await sendAuthorized({
-      route: AUTH_ROUTES.revokeDevice,
-      params: { deviceId: facts.record.deviceId },
-      body,
-      answer: "empty",
-    });
+    const result = await sendAuthorized(
+      {
+        route: AUTH_ROUTES.revokeDevice,
+        params: { deviceId: facts.record.deviceId },
+        body,
+        answer: "empty",
+      },
+      undefined,
+      removalEnded,
+    );
     if (result.ok) {
       // The API confirmed: only now are the key and the record deleted.
       if (!(await deviceReplaced(facts))) {

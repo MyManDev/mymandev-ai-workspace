@@ -2937,34 +2937,35 @@ describe("a device record that cannot be read for a moment", () => {
   });
 });
 
+const REVOKE_PATH = `/devices/${DEVICE_ID}/revoke`;
+
+/** Removes the device while the API cannot be reached for it. */
+async function removeOffline(h: Harness): Promise<void> {
+  h.api.intercept = (request) =>
+    request.path === REVOKE_PATH
+      ? Promise.reject(new TypeError("offline"))
+      : undefined;
+  expect(await h.session.removeDevice()).toEqual({
+    ok: true,
+    value: "pending",
+  });
+  h.api.intercept = null;
+}
+
+/** A signed-in device whose removal waits. */
+async function removalWaits(): Promise<Harness> {
+  const h = harness();
+  await existingDevice(h);
+  await removeOffline(h);
+  return h;
+}
+
 describe("session notes that cannot be read or saved for a moment", () => {
-  const REVOKE_PATH = `/devices/${DEVICE_ID}/revoke`;
   const UNREAD = { ok: false, reason: "record_unreadable" };
 
   /** Another program holds the file. */
   function notesHeld(): Promise<SessionNotesRead> {
     return Promise.reject(fileError("EBUSY", "open", SESSION_NOTES_FILE));
-  }
-
-  /** Removes the device while the API cannot be reached for it. */
-  async function removeOffline(h: Harness): Promise<void> {
-    h.api.intercept = (request) =>
-      request.path === REVOKE_PATH
-        ? Promise.reject(new TypeError("offline"))
-        : undefined;
-    expect(await h.session.removeDevice()).toEqual({
-      ok: true,
-      value: "pending",
-    });
-    h.api.intercept = null;
-  }
-
-  /** A signed-in device whose removal waits. */
-  async function removalWaits(): Promise<Harness> {
-    const h = harness();
-    await existingDevice(h);
-    await removeOffline(h);
-    return h;
   }
 
   /** A restart at which the notes cannot be read. */
@@ -3309,7 +3310,7 @@ describe("session notes that cannot be read or saved for a moment", () => {
     ["corrupt", "{"],
     [
       "from a newer version",
-      JSON.stringify({ version: 2, removal: { deviceId: DEVICE_ID } }),
+      JSON.stringify({ version: 3, removal: { deviceId: DEVICE_ID } }),
     ],
   ])(
     "a notes file that is %s is not used and stays until a sign-in ends its notes",
@@ -6527,6 +6528,432 @@ describe("remove this device", () => {
     });
     expect(h.session.state()).toEqual({ kind: "revoked" });
     expect(await keyFiles()).toEqual([]);
+  });
+});
+
+describe("the keys that a waiting removal names", () => {
+  /**
+   * What a GitHub sign-in on this device leaves when it succeeded: the API
+   * and the record hold a new key, and the device ID stays.
+   */
+  async function signInReplacesKey(h: Harness): Promise<string> {
+    const keys = await h.keyStore.replace();
+    await h.records.write(deviceRecord(keys.current.publicKey));
+    await h.keyStore.confirmReplacement();
+    h.api.publicKey = keys.current.publicKey;
+    h.api.tokens.clear();
+    return keys.current.publicKey;
+  }
+
+  /**
+   * A removal that waits, and a sign-in after it that got no clear answer:
+   * the new key is current, and the record names the key of the removal.
+   */
+  async function uncertainSignInAfterRemoval(): Promise<{
+    h: Harness;
+    previous: string;
+    current: string;
+  }> {
+    const h = await removalWaits();
+    const previous = heldKeys(h)?.current ?? "";
+    h.session.signInStarted();
+    const { current } = await h.keyStore.replace();
+    const state = await h.session.signInFinished({ kind: "failed" });
+    // Whether the API committed the sign-in is unknown: the removal waits.
+    expect(state.kind).toBe("removal_pending");
+    return { h, previous, current: current.publicKey };
+  }
+
+  /** The API takes the new key of a sign-in, and the old tokens end. */
+  function commitSignIn(h: Harness, publicKey: string): void {
+    h.api.publicKey = publicKey;
+    h.api.tokens.clear();
+  }
+
+  /**
+   * Lets read number `failing` of the record fail from now on, or none.
+   * Returns how many reads there were.
+   */
+  function failRecordRead(h: Harness, failing: number | null): () => number {
+    let reads = 0;
+    h.readRecord = () => {
+      reads += 1;
+      return reads === failing
+        ? Promise.reject(fileError("EBUSY", "open", DEVICE_RECORD_FILE))
+        : h.records.read();
+    };
+    return () => reads;
+  }
+
+  async function writeVersion1(deviceId = DEVICE_ID): Promise<void> {
+    await writeText(
+      SESSION_NOTES_FILE,
+      `{"version":1,"removal":{"deviceId":"${deviceId}"},"uncertainSignIn":null,"keysRefused":null}\n`,
+    );
+  }
+
+  test("a removal that waits names the key of the device", async () => {
+    const h = await removalWaits();
+
+    expect(await notesFile()).toEqual({
+      version: 2,
+      removal: {
+        deviceId: DEVICE_ID,
+        publicKeys: [heldKeys(h)?.current],
+      },
+      uncertainSignIn: null,
+      keysRefused: null,
+    });
+  });
+
+  test.each([
+    [
+      "the file could not be written from then on",
+      async (h: Harness) => {
+        h.failNotesWrites = true;
+        h.session.signInStarted();
+        const key = await signInReplacesKey(h);
+        const state = await h.session.signInFinished({ kind: "signed_in" });
+        expect(state.kind).toBe("signed_in");
+        h.session.close();
+        await idle();
+        return key;
+      },
+    ],
+    [
+      "the file could neither be read nor written from its start on",
+      async (h: Harness) => {
+        const next = harness(h.api);
+        next.readNotes = () =>
+          Promise.reject(fileError("EPERM", "open", SESSION_NOTES_FILE));
+        next.failNotesWrites = true;
+        await next.keyStore.load();
+        await next.session.refresh();
+        next.session.signInStarted();
+        const key = await signInReplacesKey(next);
+        const state = await next.session.signInFinished({ kind: "signed_in" });
+        expect(state).toMatchObject({ notes: "not_replaced" });
+        next.session.close();
+        await idle();
+        return key;
+      },
+    ],
+    [
+      "the application stopped before the session learned of it",
+      (h: Harness) => {
+        h.session.signInStarted();
+        return signInReplacesKey(h);
+      },
+    ],
+  ])(
+    "a sign-in ends an old removal by itself: the next start keeps the device when %s",
+    async (_case, signIn) => {
+      const h = await removalWaits();
+      const sent = count(h, "POST", REVOKE_PATH);
+      const key = await signIn(h);
+      // The old removal still lies there.
+      expect(await notesFile()).toMatchObject({
+        removal: { deviceId: DEVICE_ID },
+      });
+
+      const next = await restart(h);
+
+      expect(next.session.state().kind).toBe("signed_in");
+      expect((await next.session.listDevices()).ok).toBe(true);
+      expect(count(h, "POST", REVOKE_PATH)).toBe(sent);
+      expect(heldKeys(next)).toEqual({ current: key, previous: null });
+      expect(await notesFile()).toBeNull();
+    },
+  );
+
+  test("an old removal ends also while the new key is not loaded, and one of the key that the record names waits", async () => {
+    for (const renewed of [true, false]) {
+      nextFolder();
+      const h = await removalWaits();
+      if (renewed) {
+        await signInReplacesKey(h);
+      }
+
+      const locked = harness(h.api);
+      expect((await locked.session.refresh()).kind).toBe("key_not_loaded");
+
+      expect((await notesFile()) === null).toBe(renewed);
+      await locked.keyStore.load();
+      expect((await locked.session.refresh()).kind).toBe(
+        renewed ? "signed_in" : "removed",
+      );
+    }
+  });
+
+  test.each([
+    ["the new key", true],
+    ["the previous key", false],
+  ])(
+    "a removal during a pending key replacement names both keys, and holds when the API turns out to hold %s",
+    async (_key, committed) => {
+      const h = harness();
+      const { previous, current } = await pendingReplacement(h);
+      h.api.publicKey = committed ? current : previous;
+      h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      expect(await h.session.removeDevice()).toEqual({
+        ok: true,
+        value: "pending",
+      });
+      expect(await notesFile()).toMatchObject({
+        removal: { deviceId: DEVICE_ID, publicKeys: [current, previous] },
+      });
+      expect(heldKeys(h)).toEqual({ current, previous });
+
+      // The replacement finishes while the removal still waits.
+      h.api.intercept = (request) =>
+        request.path === REVOKE_PATH
+          ? Promise.reject(new TypeError("offline"))
+          : undefined;
+      const next = await restart(h);
+      expect(heldKeys(next)).toEqual({
+        current: committed ? current : previous,
+        previous: null,
+      });
+      expect(next.session.state().kind).toBe("removal_pending");
+
+      h.api.intercept = null;
+      expect((await restart(next)).session.state().kind).toBe("removed");
+      expect(h.api.revokedReason).toBe("removed");
+      expect(await keyFiles()).toEqual([]);
+    },
+  );
+
+  test("a sign-in after the removal whose answer was lost ends it once the API takes its key, and the device is not removed", async () => {
+    const { h, current } = await uncertainSignInAfterRemoval();
+    const sent = count(h, "POST", REVOKE_PATH);
+    commitSignIn(h, current);
+
+    const state = await h.session.refresh();
+
+    expect(state.kind).toBe("signed_in");
+    expect(count(h, "POST", REVOKE_PATH)).toBe(sent);
+    expect(heldKeys(h)).toEqual({ current, previous: null });
+    expect(await notesFile()).toBeNull();
+    expect((await h.session.listDevices()).ok).toBe(true);
+  });
+
+  test("the same holds when the API commits that sign-in only while the removal is being retried", async () => {
+    const { h, current } = await uncertainSignInAfterRemoval();
+    const sent = count(h, "POST", REVOKE_PATH);
+    h.api.intercept = (request) => {
+      if (request.path === REVOKE_PATH) {
+        commitSignIn(h, current);
+      }
+      return undefined;
+    };
+
+    const state = await h.session.refresh();
+
+    // The token of the previous key had ended, and no other one followed.
+    expect(count(h, "POST", REVOKE_PATH)).toBe(sent + 1);
+    expect(state.kind).toBe("signed_in");
+    expect(h.api.revokedReason).toBeNull();
+    expect(heldKeys(h)).toEqual({ current, previous: null });
+  });
+
+  test("a sign-in after the removal that the API never took leaves the removal, which is carried out", async () => {
+    const { h, previous } = await uncertainSignInAfterRemoval();
+    expect(h.api.publicKey).toBe(previous);
+
+    expect((await h.session.refresh()).kind).toBe("removed");
+    expect(await keyFiles()).toEqual([]);
+  });
+
+  test("removing the device again after such a sign-in names its key too", async () => {
+    const { h, previous, current } = await uncertainSignInAfterRemoval();
+    commitSignIn(h, current);
+    h.api.intercept = () => Promise.reject(new TypeError("offline"));
+    await h.session.removeDevice();
+    expect(await notesFile()).toMatchObject({
+      removal: { publicKeys: [current, previous] },
+    });
+    h.api.intercept = null;
+
+    expect((await h.session.refresh()).kind).toBe("removed");
+    expect(h.api.revokedReason).toBe("removed");
+  });
+
+  test("once the removal is noted, a failed read of the record does not keep it from the API", async () => {
+    async function removal(failing: number | null) {
+      nextFolder();
+      const h = harness();
+      await existingDevice(h);
+      // The device holds a token, so the removal asks for none.
+      await h.session.listDevices();
+      const reads = failRecordRead(h, failing);
+      const result = await h.session.removeDevice();
+      return { h, result, reads: reads() };
+    }
+
+    const { reads } = await removal(null);
+    expect(reads).toBeGreaterThan(1);
+    for (let failing = 1; failing <= reads; failing += 1) {
+      const { h, result } = await removal(failing);
+      const name = `read ${failing}`;
+      if (failing === 1) {
+        // Without the record there is no device to note a removal for.
+        expect(result, name).toEqual({
+          ok: false,
+          reason: "record_unreadable",
+        });
+        expect(await notesFile(), name).toBeNull();
+        expect(count(h, "POST", REVOKE_PATH), name).toBe(0);
+        continue;
+      }
+      expect(result, name).toEqual({ ok: true, value: "removed" });
+      expect(h.api.revokedReason, name).toBe("removed");
+      expect(await keyFiles(), name).toEqual([]);
+    }
+  });
+
+  test.each([
+    ["that names its key", false],
+    ["of version 1", true],
+  ])(
+    "a start at which any one read of the record fails carries out a waiting removal %s or keeps it",
+    async (_removal, version1) => {
+      async function start(failing: number | null) {
+        nextFolder();
+        const next = harness((await removalWaits()).api);
+        if (version1) {
+          await writeVersion1();
+        }
+        await next.keyStore.load();
+        const reads = failRecordRead(next, failing);
+        const state = await next.session.refresh();
+        return { next, state, reads: reads() };
+      }
+
+      const { reads } = await start(null);
+      expect(reads).toBeGreaterThan(1);
+      for (let failing = 1; failing <= reads; failing += 1) {
+        const { next, state } = await start(failing);
+        const name = `read ${failing}`;
+        if (failing === reads) {
+          // The read after the token request: the token is there already.
+          expect(state.kind, name).toBe("removed");
+        }
+        if (state.kind !== "removed") {
+          if (state.kind === "unavailable") {
+            await nextTry(next);
+          }
+          expect(next.session.state().kind, name).toBe("removal_pending");
+          expect(await notesFile(), name).toMatchObject({
+            removal: { deviceId: DEVICE_ID },
+          });
+          expect((await next.session.refresh()).kind, name).toBe("removed");
+        }
+        expect(next.api.revokedReason, name).toBe("removed");
+        expect(await keyFiles(), name).toEqual([]);
+      }
+    },
+  );
+
+  test.each([
+    ["took, which ended the removal", true],
+    ["never took, which left the removal", false],
+  ])(
+    "a failed read of the record changes nothing after a sign-in that the API %s",
+    async (_case, committed) => {
+      async function retry(failing: number | null) {
+        nextFolder();
+        const signIn = await uncertainSignInAfterRemoval();
+        if (committed) {
+          commitSignIn(signIn.h, signIn.current);
+        }
+        const sent = count(signIn.h, "POST", REVOKE_PATH);
+        const reads = failRecordRead(signIn.h, failing);
+        await signIn.h.session.refresh();
+        return { ...signIn, sent, reads: reads() };
+      }
+
+      const { reads } = await retry(null);
+      expect(reads).toBeGreaterThan(1);
+      for (let failing = 1; failing <= reads; failing += 1) {
+        const { h, current, sent } = await retry(failing);
+        const name = `read ${failing}`;
+        // The device holds a key that the removal does not name, so nothing
+        // is sent before the record shows which one the API holds.
+        expect(count(h, "POST", REVOKE_PATH), name).toBe(sent);
+        if (h.session.state().kind === "unavailable") {
+          await nextTry(h);
+        }
+        if (!committed) {
+          expect(h.session.state().kind, name).toBe("removal_pending");
+        }
+
+        const state = await h.session.refresh();
+
+        if (committed) {
+          expect(state.kind, name).toBe("signed_in");
+          expect(count(h, "POST", REVOKE_PATH), name).toBe(sent);
+          expect(heldKeys(h), name).toEqual({ current, previous: null });
+        } else {
+          expect(state.kind, name).toBe("removed");
+          expect(h.api.revokedReason, name).toBe("removed");
+        }
+      }
+    },
+  );
+
+  test("a removal of version 1, which names no key, still waits for the device after an update, whatever its key", async () => {
+    for (const renewed of [false, true]) {
+      nextFolder();
+      const h = harness();
+      await existingDevice(h);
+      if (renewed) {
+        await signInReplacesKey(h);
+      }
+      await writeVersion1();
+
+      h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      const waiting = await restart(h);
+      expect(waiting.session.state().kind).toBe("removal_pending");
+      expect(await waiting.session.listDevices()).toEqual({
+        ok: false,
+        reason: "removal_pending",
+      });
+
+      h.api.intercept = null;
+      expect((await waiting.session.refresh()).kind).toBe("removed");
+      expect(await keyFiles()).toEqual([]);
+      expect(await notesFile()).toBeNull();
+    }
+  });
+
+  test("a removal of version 1 keeps its meaning in the file that the next write leaves", async () => {
+    const h = harness();
+    await existingDevice(h);
+    const { current } = await h.keyStore.replace();
+    await writeVersion1();
+    h.api.intercept = () => Promise.reject(new TypeError("offline"));
+
+    // The replacement gets its grace period, which writes the notes.
+    const next = await restart(h);
+    expect(next.session.state().kind).toBe("removal_pending");
+    expect(await notesFile()).toMatchObject({
+      version: 2,
+      removal: { deviceId: DEVICE_ID, publicKeys: null },
+      uncertainSignIn: { publicKey: current.publicKey },
+    });
+
+    commitSignIn(h, current.publicKey);
+    h.api.intercept = null;
+    expect((await restart(next)).session.state().kind).toBe("removed");
+  });
+
+  test("a removal of version 1 about another device is dropped", async () => {
+    const h = harness();
+    await existingDevice(h);
+    await writeVersion1(OTHER_DEVICE_ID);
+
+    expect((await restart(h)).session.state().kind).toBe("signed_in");
+    expect(await notesFile()).toBeNull();
   });
 });
 
