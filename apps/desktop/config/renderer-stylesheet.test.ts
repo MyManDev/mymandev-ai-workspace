@@ -121,7 +121,7 @@ test("colors are written only in color tokens, so the visual design can replace 
   expect(literals).toEqual([]);
 });
 
-test("the dot of each of the six run states has the existing status color of its state", () => {
+test("the dot of each of the six run states has the status color of its state", () => {
   const tokens: Readonly<Record<AgentRunStateView, string>> = {
     queued: "--color-status-transition",
     running: "--color-status-running",
@@ -141,7 +141,7 @@ test("the dot of each of the six run states has the existing status color of its
   }
 });
 
-test("a person's presence dot has the existing status colors, neutral and running while online, beside its text (#29)", () => {
+test("a person's presence dot has the status colors, neutral and green while online, beside its text (#29)", () => {
   expect(rulesWith(".person-presence-dot")).toEqual([
     expect.stringContaining("background: var(--color-status-neutral);"),
   ]);
@@ -149,7 +149,7 @@ test("a person's presence dot has the existing status colors, neutral and runnin
     '.person-presence[data-presence="online"] .person-presence-dot',
   );
   expect(online).toHaveLength(1);
-  expect(online[0]?.trim()).toBe("background: var(--color-status-running);");
+  expect(online[0]?.trim()).toBe("background: var(--color-status-ok);");
   // No other state has a rule of its own: offline keeps the neutral dot.
   expect(CSS.match(/data-presence=/g)).toHaveLength(1);
   expect(rule(".person-presence")).toContain("align-items: center;");
@@ -234,13 +234,28 @@ const CLAIM_ROW_ANCESTORS = {
 };
 
 /**
+ * A list of selectors without the arguments of `:has()`, `:is()`, `:not()`,
+ * and `:where()`, whose commas, spaces, and classes belong to another
+ * element or only narrow the match.
+ */
+function withoutArguments(selectors: string): string {
+  let list = selectors;
+  let shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, "");
+  while (shorter !== list) {
+    list = shorter;
+    shorter = list.replace(/:(?:has|is|not|where)\([^()]*\)/gi, "");
+  }
+  return list;
+}
+
+/**
  * Whether the last compound of a selector may match one of the row's
  * ancestors: its type, classes, and ID all fit one of them. Attributes and
  * pseudo-classes are ignored, so that the check errs toward a match.
  */
 function mayMatchClaimRowAncestor(selector: string): boolean {
   const compound =
-    selector
+    withoutArguments(selector)
       .trim()
       .split(/\s*[\s>+~]\s*/)
       .at(-1) ?? "";
@@ -376,7 +391,7 @@ test("no element around a recent claim's row scrolls, clips, or is fixed or stic
   // make the visible area smaller than that.
   const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .map(([, selectors, declarations]) => ({
-      selectors: (selectors ?? "")
+      selectors: withoutArguments(selectors ?? "")
         .split(",")
         .map((item) => item.trim())
         .filter((item) => !item.startsWith("@")),
@@ -402,9 +417,40 @@ test("no element around a recent claim's row scrolls, clips, or is fixed or stic
   expect(mayMatchClaimRowAncestor(".shell-main h2")).toBe(false);
   expect(mayMatchClaimRowAncestor(".recent-claims .person-meta")).toBe(false);
   expect(mayMatchClaimRowAncestor("main.shell-main")).toBe(true);
+  for (const selector of [
+    ".shell-main:has(> .chat)",
+    ".shell-main > section:not(.agent-commands)",
+    ":root:has(.composer)",
+    ":root:has(.project-nav):has(.agent-commands)",
+    "section:not(:has(> .chat, .composer), .agent-commands)",
+  ]) {
+    expect(mayMatchClaimRowAncestor(selector), selector).toBe(true);
+  }
+  expect(mayMatchClaimRowAncestor(".person > .avatar:not(.shell)")).toBe(false);
   for (const { selectors, declarations } of rules) {
     for (const pattern of CLIPPING_DECLARATIONS) {
       expect(declarations, selectors.join(", ")).not.toMatch(pattern);
     }
+  }
+});
+
+test("an invitation's code, a pairing code, and a sign-in address are monospace, also in a field", () => {
+  for (const selector of [
+    ".invitation-code",
+    ".pairing-code",
+    ".account-url-text",
+  ]) {
+    expect(rulesWith(selector).join("\n"), selector).toContain(
+      "font-family: var(--font-family-mono);",
+    );
+  }
+  // The base rule of the fields sets the font too. It has the weight of a
+  // type alone, so that each of these classes wins.
+  const base = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, , declarations]) => /(^|[;{\s])font:/.test(declarations ?? ""),
+  );
+  expect(base.length).toBeGreaterThan(0);
+  for (const [, selectors] of base) {
+    expect(withoutArguments(selectors ?? "")).toMatch(/^[\sa-z,]+$/);
   }
 });

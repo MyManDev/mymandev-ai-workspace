@@ -70,7 +70,7 @@ Without these three files, 10 runs with threads on Node.js 24.15.0 had no crash.
 ## Not included yet
 
 - The content of the product screens: tasks and decisions.
-- The visual design (#122).
+- A setting for the theme; it follows the system.
 - Work for the local runtime: its hooks do no work. An agent's shell commands do not start there, but in the shell runner of [tool execution](tool-execution.md#tool-execution). A run does not run there either, but through the [host run supervisor](host-runs.md#host-run-supervisor) and, for a Claude connection, the [Claude adapter](run-context-and-adapters.md#claude-adapter), or, for a Codex connection, the [Codex executor](run-context-and-adapters.md#codex-executor).
 - Nothing of an agent's change is shown in the app yet: a person sees what a run did in the chat answer, in the repository itself, and in the records on the device.
 - The [permission enforcement point](permissions.md#permission-enforcement) beyond its core, its [grant store](permissions.md#grant-store), and its wiring into the [host run supervisor](host-runs.md#host-run-supervisor) and the [Claude](run-context-and-adapters.md#claude-adapter) and [Codex](run-context-and-adapters.md#codex-executor) executors: the IPC, and sending its records to the server (#37, later slice).

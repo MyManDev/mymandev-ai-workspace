@@ -700,7 +700,7 @@ function useAgentCreate(
 
 /**
  * The handlers that report the focus of a stop button or of the title of
- * the running commands. As for the header's buttons
+ * the running commands. As for the connection status's buttons
  * (`ConnectionStatusIndicator`), a blur of an element that left the page is
  * not the person's, and neither is one while the window has no focus.
  */

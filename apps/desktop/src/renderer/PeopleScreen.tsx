@@ -9,6 +9,7 @@ import type {
   PeopleBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
+import { Avatar } from "./Avatar.tsx";
 import {
   claimsReport,
   IDLE_RECENT_CLAIMS,
@@ -881,6 +882,7 @@ function PersonItem({
     );
   return (
     <li className="person">
+      <Avatar name={person.displayName} />
       <p className="person-name">
         <span
           dir="auto"

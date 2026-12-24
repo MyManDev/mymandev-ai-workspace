@@ -270,14 +270,14 @@ test("each message shows its author's name and kind, its time, and its body as t
 
   expect(html).toContain('<ol class="message-list" aria-label="Messages">');
   expect(html).toContain(
-    '<li class="message" data-author-kind="member"><p class="message-meta">' +
+    '<li class="message" data-author-kind="member"><span class="avatar" data-kind="member" aria-hidden="true">A</span><p class="message-meta">' +
       '<span class="message-author" dir="auto">Ada</span>' +
       '<span class="message-kind">Person</span>' +
       `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT, chatTimeFormat())}</time>` +
       '</p><p class="message-body" id="message-body-0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" dir="auto">Hello</p></li>',
   );
   expect(html).toContain(
-    '<li class="message" data-author-kind="agent"><p class="message-meta"><span class="message-author" dir="auto">Unknown agent</span><span class="message-kind">Agent</span>',
+    '<li class="message" data-author-kind="agent"><span class="avatar" data-kind="agent" aria-hidden="true">UA</span><p class="message-meta"><span class="message-author" dir="auto">Unknown agent</span><span class="message-kind">Agent</span>',
   );
   // The oldest first, in the main process's order.
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
@@ -780,7 +780,7 @@ const CONFIRMING: RunRequestState = {
 test("only the person's own messages offer Run with agent, described by their body, and only with the agent bridge and the open project", () => {
   const html = render({ run: runProps() });
   expect(html).toContain(
-    `<button type="button" class="message-action" aria-describedby="message-body-${OWN_MESSAGE}" aria-expanded="false">${RUN_REQUEST_MESSAGES.open}</button>`,
+    `<button type="button" class="button-quiet message-action" aria-describedby="message-body-${OWN_MESSAGE}" aria-expanded="false">${RUN_REQUEST_MESSAGES.open}</button>`,
   );
   // The agent's message offers nothing.
   expect(html.split(RUN_REQUEST_MESSAGES.open)).toHaveLength(2);
@@ -1105,7 +1105,7 @@ test("while a request waits, its buttons are disabled and say so", () => {
     `<p class="run-sending">${RUN_REQUEST_MESSAGES.sending}</p>`,
   );
   expect(html).toContain(
-    `<button type="button" disabled="">${RUN_REQUEST_MESSAGES.confirm}</button>`,
+    `<button type="button" class="button-primary" disabled="">${RUN_REQUEST_MESSAGES.confirm}</button>`,
   );
   expect(html).toContain(
     `aria-expanded="true" aria-controls="run-form-${OWN_MESSAGE}" disabled="">`,
@@ -1116,7 +1116,9 @@ test("Run with agent opens its message's form, and on an open form closes it; th
   const { calls, actions } = runRecorder();
   const open = (state: RunRequestState) =>
     elements({ run: runProps(state, actions) })
-      .find((element) => element.props.className === "message-action")
+      .find(
+        (element) => element.props.className === "button-quiet message-action",
+      )
       ?.props.onClick?.();
   open(IDLE_RUN_REQUEST);
   open(OPEN);
