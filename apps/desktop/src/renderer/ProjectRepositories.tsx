@@ -452,7 +452,14 @@ export function ProjectRepositoryDialogContent({
             {PROJECT_REPOSITORY_MESSAGES.cancel}
           </button>
           {confirmable ? (
-            <button type="submit" className="panel-action">
+            <button
+              type="submit"
+              className={
+                link === undefined
+                  ? "panel-action button-danger"
+                  : "panel-action"
+              }
+            >
               {link === undefined
                 ? messages.removeConfirm
                 : messages.linkConfirm}

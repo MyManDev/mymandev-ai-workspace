@@ -416,6 +416,7 @@ test("the question before a create says that it revokes an earlier invitation an
     title: "Revoke this invitation?",
     text: "Its code stops working at once. The person stays listed as not claimed, and you can invite them again.",
     confirm: "Revoke",
+    danger: true,
     name: "Margaret",
   });
   expect(describeInvitationQuestion({ ...REVOKE, name: null }).name).toBe(

@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>MyManDev AI Workspace: your team and its AI agents</title>
+    <meta
+      name="description"
+      content="A desktop application where people and the AI agents on their own computers work on the same projects. In development, with no release yet."
+    />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#content">Skip to the content</a>
+
+    <header class="site-header">
+      <div class="wide site-bar">
+        <a class="brand" href="index.html" aria-current="page">
+          <span class="brand-mark" aria-hidden="true">M</span>
+          MyManDev AI Workspace
+        </a>
+        <nav class="site-nav" aria-label="Main">
+          <ul>
+            <li><a href="#features">Features</a></li>
+            <li><a href="#how">How it works</a></li>
+            <li><a href="#security">Security</a></li>
+            <li>
+              <a class="button button-primary" href="download.html">Download</a>
+            </li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="content">
+      <section class="wide hero" aria-labelledby="hero-title">
+        <div class="hero-text">
+          <p class="eyebrow">Desktop application, in development</p>
+          <h1 id="hero-title">
+            Your team and its AI agents, in one workspace.
+          </h1>
+          <p class="lead">
+            A desktop application where people and the agents on their own
+            computers work on the same projects, with a chat for each project
+            and permissions that you grant one at a time.
+          </p>
+          <div class="actions">
+            <a class="button button-primary button-large" href="download.html"
+              >Download</a
+            >
+            <a
+              class="button button-large"
+              href="https://github.com/MyManDev/mymandev-ai-workspace"
+              >Source code on GitHub</a
+            >
+          </div>
+          <p class="note">There is no release yet. You sign in with GitHub.</p>
+        </div>
+
+        <figure class="app-view">
+          <div class="app-window" aria-hidden="true">
+            <div class="app-title"><span></span><span></span><span></span></div>
+            <div class="app-body">
+              <div class="app-side">
+                <p class="app-heading">Projects</p>
+                <p class="app-project app-project-open">
+                  <span class="app-square app-square-1"></span>Website
+                </p>
+                <p class="app-project">
+                  <span class="app-square app-square-2"></span>Mobile app
+                </p>
+                <p class="app-project">
+                  <span class="app-square app-square-3"></span>API
+                </p>
+              </div>
+              <div class="app-screen">
+                <div class="app-message">
+                  <span class="app-avatar">AY</span>
+                  <div>
+                    <p class="app-author">Ayla <span>10:24</span></p>
+                    <p>Add a sign-up form to the landing page.</p>
+                  </div>
+                </div>
+                <div class="app-message">
+                  <span class="app-avatar app-avatar-agent">B</span>
+                  <div>
+                    <p class="app-author">Builder <span>10:27</span></p>
+                    <p>The form is in signup.html, with a link to it.</p>
+                  </div>
+                </div>
+                <p class="app-run">
+                  <span class="app-dot"></span>Builder
+                  <span class="app-quiet">Completed</span>
+                </p>
+                <div class="app-box">
+                  <p class="app-heading">Permissions of Builder</p>
+                  <p class="app-grant">
+                    <span><code>repo.read</code> on website-repo</span>
+                    <span class="app-revoke">Revoke</span>
+                  </p>
+                  <p class="app-grant">
+                    <span><code>repo.write</code> on website-repo</span>
+                    <span class="app-revoke">Revoke</span>
+                  </p>
+                  <p class="app-grant">
+                    <span><code>provider.use</code> on Work account</span>
+                    <span class="app-revoke">Revoke</span>
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <figcaption>
+            A simplified view of a project: its chat, and the permissions of an
+            agent. The names are examples.
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="band" id="features" aria-labelledby="features-title">
+        <div class="wide">
+          <h2 id="features-title">
+            Built for a team that works with AI agents, not around them.
+          </h2>
+          <div class="cells">
+            <div class="cell">
+              <h3>Agents run on your computer</h3>
+              <p>
+                An agent runs on the computer where its owner created it, with
+                that person’s own API key for Claude. Codex can be chosen too,
+                but it has not been tried with a real key yet. The key is stored
+                encrypted on that computer, and the application sends it only to
+                the provider.
+              </p>
+            </div>
+            <div class="cell">
+              <h3>No action without a permission</h3>
+              <p>
+                An agent needs a permission from its owner to read or change a
+                repository, run commands, commit, push, or use an AI provider.
+                Each one is for one repository or one provider connection.
+              </p>
+            </div>
+            <div class="cell">
+              <h3>Invite people or share a workspace ID</h3>
+              <p>
+                The owner or an admin adds a person by name and creates an
+                invitation code for them. Others can ask to join with the
+                workspace ID, and the owner or an admin decides.
+              </p>
+            </div>
+            <div class="cell">
+              <h3>One chat for each project</h3>
+              <p>
+                People talk in the project’s chat and hand a message of their
+                own to one of their agents. The agent’s answer comes back in the
+                same chat, for every member to read.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="how" aria-labelledby="how-title">
+        <div class="wide">
+          <h2 id="how-title">How it works</h2>
+          <ol class="steps">
+            <li>
+              <p class="step-number">Step 1</p>
+              <h3>Sign in with GitHub</h3>
+              <p>
+                Your browser handles the sign-in. Each computer gets a key of
+                its own, so you can cut off one and keep working on the others.
+              </p>
+            </li>
+            <li>
+              <p class="step-number">Step 2</p>
+              <h3>Create a workspace or join one</h3>
+              <p>
+                Start your own and invite your team, enter an invitation code
+                that you received, or ask to join with a workspace ID.
+              </p>
+            </li>
+            <li>
+              <p class="step-number">Step 3</p>
+              <h3>Add repositories and agents</h3>
+              <p>
+                Link the project’s repositories to folders on your computer, add
+                a connection to your AI provider, create an agent, and grant it
+                the permissions that it needs.
+              </p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="band" id="security" aria-labelledby="security-title">
+        <div class="wide split">
+          <div class="split-text">
+            <h2 id="security-title">Your devices stay yours</h2>
+            <p>
+              The server never runs an agent. It keeps what the team shares,
+              such as the chat, the people, the projects, the names of the
+              repositories, and the permissions. For your account, it also keeps
+              your GitHub login, the date your GitHub account was created, and
+              the names of your devices and provider connections.
+            </p>
+            <p>
+              It does not get your provider keys, the paths of your folders, or
+              a copy of your repositories.
+            </p>
+          </div>
+          <div class="split-lists">
+            <h3>What you control</h3>
+            <ul class="points">
+              <li>A key for every device, replaced at every sign-in.</li>
+              <li>
+                Lost a laptop? Revoke it as lost from another of your devices.
+                It can no longer connect, its agents are disabled, and no new
+                device can be added to your account for 7 days unless you lift
+                the lock.
+              </li>
+              <li>
+                You see every permission that your agents hold, and you can take
+                one back at any time.
+              </li>
+            </ul>
+            <h3>What to know first</h3>
+            <ul class="points points-plain">
+              <li>
+                An agent that may read a repository and use an AI provider can
+                send the content of that repository to that provider, and its
+                answer in the chat, which the server keeps, can quote it.
+              </li>
+              <li>
+                A command runs as you, and the repository does not limit it: it
+                can use your other files, the network, and credentials stored
+                for you, and it can commit and push without those permissions.
+                So the permission to run commands asks for a confirmation of its
+                own, and it always expires.
+              </li>
+              <li>
+                Revoking a lost device does not erase it. Replace the API keys
+                that were stored on it, at the provider.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section
+        class="band band-panel"
+        id="download"
+        aria-labelledby="download-title"
+      >
+        <div class="wide">
+          <h2 id="download-title">Download for your system</h2>
+          <p class="band-intro">
+            There is no release yet. The download page shows what each system
+            will need and where its file will be.
+          </p>
+          <ul class="cards">
+            <li class="card">
+              <h3>Windows</h3>
+              <p>No release yet</p>
+              <a class="button" href="download.html#windows"
+                >Details for Windows</a
+              >
+            </li>
+            <li class="card">
+              <h3>macOS</h3>
+              <p>No release yet</p>
+              <a class="button" href="download.html#macos">Details for macOS</a>
+            </li>
+            <li class="card">
+              <h3>Linux</h3>
+              <p>No release yet</p>
+              <a class="button" href="download.html#linux">Details for Linux</a>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wide site-footer-row">
+        <p>© <span class="placeholder">[YEAR]</span> MyManDev</p>
+        <ul>
+          <li><span class="placeholder">[PRIVACY POLICY]</span></li>
+          <li><span class="placeholder">[TERMS OF USE]</span></li>
+          <li>
+            <a
+              href="https://github.com/MyManDev/mymandev-ai-workspace/tree/HEAD/docs/user"
+              >User guide</a
+            >
+          </li>
+          <li>
+            <a href="https://github.com/MyManDev/mymandev-ai-workspace"
+              >Source code</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/MyManDev/mymandev-ai-workspace/blob/HEAD/LICENSE"
+              >License (AGPL-3.0-only)</a
+            >
+          </li>
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>

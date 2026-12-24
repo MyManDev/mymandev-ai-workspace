@@ -488,8 +488,12 @@ test("the question before a create is a dialog with the name as text, its senten
   expect(renderToString(question(INVITE).content)).toBe(
     '<dialog class="people-dialog" aria-labelledby="invitation-dialog-title" aria-describedby="invitation-dialog-name invitation-dialog-text"><form><h2 id="invitation-dialog-title">Invite this person?</h2><p class="people-dialog-name" id="invitation-dialog-name"><span dir="auto">Margaret</span></p><p id="invitation-dialog-text">This creates an invitation code with which one person can claim this person, once, within 7 days. The code is shown only once, right after it is created. If this person already has an open invitation, that invitation is revoked and its code stops working.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Create the invitation</button></div></form></dialog>',
   );
-  expect(renderToString(question({ ...REVOKE, name: null }).content)).toContain(
+  const revoke = renderToString(question({ ...REVOKE, name: null }).content);
+  expect(revoke).toContain(
     '<h2 id="invitation-dialog-title">Revoke this invitation?</h2><p class="people-dialog-name" id="invitation-dialog-name"><span dir="auto">A person who is not shown here</span></p>',
+  );
+  expect(revoke).toContain(
+    '<button type="submit" class="panel-action button-danger">Revoke</button>',
   );
   expect(renderToString(question(undefined).content)).toBe(
     '<dialog class="people-dialog"></dialog>',

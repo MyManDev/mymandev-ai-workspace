@@ -98,6 +98,14 @@ function signedIn(deviceId: string = DEVICE): AccountStatus {
   } as unknown as AccountStatus;
 }
 
+/** The signed-in device while its record cannot be read for a moment. */
+function paused(deviceId: string = DEVICE): AccountStatus {
+  return {
+    ...signedIn(deviceId),
+    device: "unavailable",
+  } as unknown as AccountStatus;
+}
+
 function record(
   grantId: string,
   fields: {
@@ -1026,6 +1034,90 @@ test("the grants of an agent are read only for an owner's enabled agent of the o
     outcome: "refused",
     reason: "unavailable",
   });
+  expect(harness.reads).toEqual(["listAgentGrants"]);
+});
+
+test("while the signed-in device is paused, a grant that it could make and a read of an agent that another device hosts answer unavailable without a request, and every other refusal keeps its reason", async () => {
+  const harness = setup();
+  harness.setStatus(paused());
+  const refusedAs = (reason: string) => ({
+    outcome: "refused",
+    reason,
+    retryAfterMs: null,
+  });
+  // The agent that this device hosts waits for the device. A grant that
+  // went out would wait for its answer, so the send is checked before the
+  // answer is awaited.
+  const waiting = harness.service.grant(AGENT, READ_GRANT);
+  await settle();
+  expect(harness.sent).toEqual([]);
+  expect(await waiting).toEqual(refusedAs("unavailable"));
+  // Agents that this device does not host, or that the account may not
+  // grant, are refused as they are with the device.
+  for (const agentId of [ELSEWHERE, THEIRS, DISABLED, OLDER_SERVER]) {
+    expect(await harness.service.grant(agentId, READ_GRANT), agentId).toEqual(
+      refusedAs("not_grantable"),
+    );
+  }
+  expect(await harness.service.listAgentGrants(ELSEWHERE)).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  for (const [agentId, reason] of [
+    [AGENT, "hosted_here"],
+    [DISABLED_ELSEWHERE, "disabled"],
+    [OLDER_SERVER, "host_unknown"],
+    [THEIRS, "not_owner"],
+  ] as const) {
+    expect(await harness.service.listAgentGrants(agentId), agentId).toEqual({
+      outcome: "refused",
+      reason,
+    });
+  }
+  expect(harness.sent).toEqual([]);
+  expect(harness.reads).toEqual([]);
+  expect(harness.answered()).toBe(0);
+
+  // Paused as another device: the agent hosted on DEVICE is not grantable
+  // here, and the one on OTHER_DEVICE is hosted here.
+  harness.setStatus(paused(OTHER_DEVICE));
+  expect(await harness.service.grant(AGENT, READ_GRANT)).toEqual(
+    refusedAs("not_grantable"),
+  );
+  expect(await harness.service.grant(ELSEWHERE, READ_GRANT)).toEqual(
+    refusedAs("unavailable"),
+  );
+  expect(await harness.service.listAgentGrants(AGENT)).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+  expect(await harness.service.listAgentGrants(ELSEWHERE)).toEqual({
+    outcome: "refused",
+    reason: "hosted_here",
+  });
+  // A paused device whose key is not ready is no device.
+  harness.setStatus({
+    ...paused(),
+    deviceKey: "loading",
+  } as unknown as AccountStatus);
+  expect(await harness.service.grant(AGENT, READ_GRANT)).toEqual(
+    refusedAs("not_grantable"),
+  );
+  expect(await harness.service.listAgentGrants(ELSEWHERE)).toEqual({
+    outcome: "refused",
+    reason: "host_unknown",
+  });
+  expect(harness.sent).toEqual([]);
+  expect(harness.reads).toEqual([]);
+
+  // Once the device goes on, the grant is sent and the grants are read.
+  harness.setStatus(signedIn());
+  const pending = harness.service.grant(AGENT, READ_GRANT);
+  await settle();
+  expect(harness.sent).toHaveLength(1);
+  harness.sent[0]?.resolve({ ok: true, value: granted() });
+  expect(await pending).toEqual({ outcome: "ok", grantId: GRANT });
+  expect((await harness.service.listAgentGrants(ELSEWHERE)).outcome).toBe("ok");
   expect(harness.reads).toEqual(["listAgentGrants"]);
 });
 

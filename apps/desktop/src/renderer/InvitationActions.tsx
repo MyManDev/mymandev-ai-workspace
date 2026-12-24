@@ -325,7 +325,12 @@ export function InvitationQuestionContent({
           <button type="button" className="panel-action" onClick={onCancel}>
             {PEOPLE_ACTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button
+            type="submit"
+            className={
+              texts.danger ? "panel-action button-danger" : "panel-action"
+            }
+          >
             {texts.confirm}
           </button>
         </div>

@@ -22,6 +22,7 @@ import {
   NO_RUN_STOPS,
   RUN_STOP_MESSAGES,
   runStopControls,
+  runStopsAfter,
   type AgentCreateControls,
   type AgentCreateForms,
   type AgentPanelView,
@@ -80,14 +81,13 @@ export function AgentPanel({
   /** Shows the Permissions screen of the open project. */
   readonly onOpenPermissions?: (() => void) | undefined;
 }) {
-  const view = useAgentPanel(agents);
+  const { view, stop } = useAgentPanel(agents, projectId);
   const create = useAgentCreate(
     agents,
     agentForms,
     projectId,
     onOpenPermissions,
   );
-  const stop = useRunStop(agents, projectId);
   const onStopFocus = useFocusAfterStop(view, runsInProgressHeading);
   return (
     <AgentPanelContent
@@ -835,29 +835,39 @@ function useRunningCommands(bridge: ShellBridge | undefined): {
 }
 
 /**
- * The stop of the runs of `projectId`, or undefined without the bridge.
- * Each project keeps its own pending stops and sentence while the panel is
- * shown (`runStopControls`).
+ * Follows the agent activity while the panel is shown: the view, and the
+ * stop of the runs of `projectId`, or undefined without the bridge. Each
+ * project keeps its own pending stops and sentence while the panel is
+ * shown (`runStopControls`). Every activity passes through the stops as it
+ * arrives, so that a sentence ends with its run in the same render as the
+ * run leaves the list (`runStopsAfter`).
  */
-function useRunStop(
+function useAgentPanel(
   bridge: AgentBridge | undefined,
   projectId: string,
-): RunStopControls | undefined {
-  const [stops, setStops] = useState(NO_RUN_STOPS);
-  return bridge === undefined
-    ? undefined
-    : runStopControls(bridge, projectId, stops, setStops);
-}
-
-/** Follows the agent activity while the panel is shown. */
-function useAgentPanel(bridge: AgentBridge | undefined): AgentPanelView {
+): {
+  readonly view: AgentPanelView;
+  readonly stop: RunStopControls | undefined;
+} {
   const [view, setView] = useState(() =>
     initialAgentPanelView(bridge !== undefined),
   );
+  const [stops, setStops] = useState(NO_RUN_STOPS);
   useEffect(
     () =>
-      bridge === undefined ? undefined : followAgentActivity(bridge, setView),
+      bridge === undefined
+        ? undefined
+        : followAgentActivity(bridge, (next) => {
+            setView(next);
+            setStops((held) => runStopsAfter(held, next));
+          }),
     [bridge],
   );
-  return view;
+  return {
+    view,
+    stop:
+      bridge === undefined
+        ? undefined
+        : runStopControls(bridge, projectId, stops, setStops),
+  };
 }

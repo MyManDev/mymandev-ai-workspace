@@ -973,10 +973,6 @@ textarea:disabled {
   margin-block-start: var(--space-2);
 }
 
-.switch-question-discard {
-  color: var(--color-danger);
-}
-
 /* Repositories */
 
 .repository-list,

@@ -64,7 +64,7 @@ test("a question is a dialog named by its title and described by its text, with 
       `<p id="switch-question-text">${texts.text}</p>` +
       '<div class="switch-question-actions">' +
       `<button type="button" class="switch-question-keep">${texts.keep}</button>` +
-      `<button type="button" class="switch-question-discard">${texts.discard}</button>` +
+      `<button type="button" class="button-danger">${texts.discard}</button>` +
       "</div></dialog>",
   );
 });
@@ -83,7 +83,7 @@ test("Keep and Discard give their own answer, and Escape keeps the messages", ()
     .find((element) => element.props.className === "switch-question-keep")
     ?.props.onClick?.();
   elements
-    .find((element) => element.props.className === "switch-question-discard")
+    .find((element) => element.props.className === "button-danger")
     ?.props.onClick?.();
   expect(calls).toEqual(["keep", "discard"]);
 

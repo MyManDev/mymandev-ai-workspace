@@ -430,7 +430,7 @@ export function WithdrawQuestionContent({
           <button type="button" className="panel-action" onClick={onCancel}>
             {PEOPLE_ACTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button type="submit" className="panel-action button-danger">
             {WITHDRAW_QUESTION.confirm}
           </button>
         </div>
