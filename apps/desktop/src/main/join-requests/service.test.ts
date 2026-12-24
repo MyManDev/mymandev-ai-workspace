@@ -368,6 +368,11 @@ function removed(
   );
 }
 
+/** An account with a person in `workspaceId` was erased (#545). */
+function erasedIn(workspaceId: WorkspaceId = WORKSPACE): ServerMessage {
+  return workspaceEvent("workspace.member.erased", {}, workspaceId);
+}
+
 function roleChanged(memberId: MemberId, role: "admin" | "member") {
   return workspaceEvent("workspace.member.role_changed", { memberId, role });
 }
@@ -817,6 +822,32 @@ test("after the screen asked, workspace.subscribed, a claim, and the removal of 
   expect(live.service.reload(OTHER_WORKSPACE)).toBe(false);
   expect(live.service.reload(WORKSPACE)).toBe(true);
   expect(live.account.reads).toHaveLength(reads + 1);
+});
+
+test("workspace.member.erased of the selected workspace loads the requests again, so that no block keeps the name or the login of an erased account; nothing loads before the screen asked, or for another workspace (#545)", async () => {
+  const unasked = setup();
+  unasked.connection.receive(erasedIn());
+  expect(unasked.account.reads).toEqual([]);
+
+  const live = await loadedWith(block(FIRST));
+  const held = live.service.state().blocked[0];
+  const names = [held?.requestedDisplayName, held?.requester?.login];
+  live.connection.receive(erasedIn(OTHER_WORKSPACE));
+  expect(live.account.reads).toHaveLength(1);
+
+  live.connection.receive(erasedIn());
+  expect(live.account.reads).toHaveLength(2);
+  live.account.reads[1]?.resolve(
+    list(
+      block(FIRST, { requester: null, requestedDisplayName: "Former user" }),
+    ),
+  );
+  await settle();
+  expect(live.ids().blocked).toEqual([FIRST]);
+  for (const name of names) {
+    expect(name).toBeTruthy();
+    expect(JSON.stringify(live.service.state())).not.toContain(name);
+  }
 });
 
 test("the removal of the account's own person reads nothing", async () => {

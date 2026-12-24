@@ -10,12 +10,13 @@
 //   agent list is never older than the runs. The events that arrived
 //   meanwhile apply after the reload, in order.
 // - A server cancellation that disabled agents (the model's `agentsStale`),
-//   `workspace.member.removed`, `account.device_revoked`, and
-//   `workspace.agent.created` and `workspace.agent.disabled` of the open
-//   project (#294) reload the agent list alone. An event for
-//   a run of a listed agent that the activity does not hold (`unknown_run`)
-//   reloads everything, at most once for each reload, so that data that
-//   stays inconsistent does not reload in a loop. A run created by an event
+//   `workspace.member.removed`, `workspace.member.erased` (#545),
+//   `account.device_revoked`, and `workspace.agent.created` and
+//   `workspace.agent.disabled` of the open project (#294) reload the agent
+//   list alone. An event for a run of a listed agent that the activity does
+//   not hold (`unknown_run`) reloads everything, at most once for each
+//   reload, so that data that stays inconsistent does not reload in a loop.
+//   A run created by an event
 //   (`previousState: null`) for an agent that this device hosts reloads
 //   everything too, because the event carries neither the run's provider
 //   connection nor its input message, which the host run supervisor needs
@@ -185,6 +186,7 @@ export type AgentEvent = Extract<
     type:
       | "agent.run.state_changed"
       | "workspace.member.removed"
+      | "workspace.member.erased"
       | "workspace.agent.created"
       | "workspace.agent.disabled";
   }
@@ -194,6 +196,7 @@ function isAgentEvent(event: ReceivedServerEvent): event is AgentEvent {
   return (
     event.type === "agent.run.state_changed" ||
     event.type === "workspace.member.removed" ||
+    event.type === "workspace.member.erased" ||
     event.type === "workspace.agent.created" ||
     event.type === "workspace.agent.disabled"
   );
@@ -651,6 +654,12 @@ export function createAgentActivityService(
       if (event.type === "workspace.member.removed") {
         // The removal disabled the person's agents. The API also sends
         // workspace.agent.disabled for each of them (#326); the reloads merge.
+        agentsStale = true;
+        continue;
+      }
+      if (event.type === "workspace.member.erased") {
+        // The erasure renamed every agent of the account, also the ones that
+        // were disabled long ago, for which no other event comes.
         agentsStale = true;
         continue;
       }

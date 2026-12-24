@@ -385,8 +385,10 @@ function idsIn<Id extends string>(
  *   at the commit. For them it reads, without locking anything, the
  *   disabled agents and revoked grants of each removal and device
  *   revocation (`disabledAgentsOf`, `revokedGrantsOf`), which the result
- *   carries too, and the owner and admins of each workspace with a
- *   withdrawn request (`joinRequestApprovers`), after every removal.
+ *   carries too, the owner and admins of each workspace with a withdrawn
+ *   request (`joinRequestApprovers`), after every removal, and the
+ *   workspaces that are not archived and have a person of the account,
+ *   active or former, whose desktops then read them again (#545).
  *
  * Every audit record of an erasure has no actor, as an operator's has none
  * (the Project Manager's decision of 2026-11-01). Nothing is deleted:
@@ -898,6 +900,23 @@ export async function eraseAccount(
           approvers: ofWorkspace,
         });
       }
+      // Every workspace whose people or agents bore a name that the erasure
+      // replaced (#545), except the archived ones: those of this erasure,
+      // written above, and those of earlier ones. No lock is needed, as only
+      // an erasure archives a workspace, and erasures run one after another.
+      const personWorkspaces = await tx
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(
+          and(
+            idIn(
+              workspaces.id,
+              people.map((person) => person.workspaceId),
+            ),
+            isNull(workspaces.archivedAt),
+          ),
+        )
+        .orderBy(workspaces.id);
       await sendErasureNotifications(
         tx,
         erasureNotifications({
@@ -907,6 +926,7 @@ export async function eraseAccount(
           revokedDevices,
           withdrawnJoinRequests,
           archivedWorkspaceIds: ownedWorkspaceIds,
+          personWorkspaceIds: personWorkspaces.map((workspace) => workspace.id),
         }),
       );
       return Object.freeze({

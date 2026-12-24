@@ -31,6 +31,13 @@
 //   pause or its end, so the account frames of an offer, and the people and
 //   join request actions after an offer, its withdrawal, a pause, or a
 //   resume, reload the view.
+// - `workspace.member.erased` tells that the account of a person of the
+//   selected workspace, active or former, was erased, and carries nothing
+//   else (#545): the view and the projects reload, so that no name or login
+//   from before the erasure stays here. The reload waits a random time of at
+//   most `ERASED_RELOAD_DELAY_MS`, and any other reload that begins first
+//   takes its place. The subscription stays, and so does everything that a
+//   reload keeps: the selection, the open project, and the status `ready`.
 // - When the membership ends or the subscription is refused, the
 //   subscription is dropped from the connection client, which would
 //   otherwise send it again after every `auth.ok`, the list is reloaded, and
@@ -82,6 +89,16 @@ export const WORKSPACE_RETRY_MAX_MS = 60_000;
  * the wait is fixed (the API reads, decided on 2026-11-05).
  */
 export const RATE_LIMITED_RETRY_MS = 60_000;
+
+/**
+ * How long the reload that `workspace.member.erased` asks for waits: a
+ * random time between half of it and all of it, as the connection client
+ * waits before it connects again. Every open desktop of the workspace gets
+ * the event at the same moment, and an operator can erase several accounts
+ * in a row, so the wait spreads the reads and merges the events into one
+ * reload (#545).
+ */
+export const ERASED_RELOAD_DELAY_MS = 5_000;
 
 /** The name shown for a person that the selected workspace does not hold. */
 export const UNKNOWN_MEMBER_NAME = "Unknown person";
@@ -219,6 +236,8 @@ export interface WorkspaceServiceOptions {
   readonly connection: WorkspaceConnection;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
+  /** A number from 0 to below 1; defaults to `Math.random`. */
+  readonly random?: () => number;
   /**
    * Receives fixed messages with a failure code at most, never a name or an
    * ID. An error that it throws is ignored.
@@ -382,6 +401,7 @@ const WORKSPACE_EVENT_TYPES = Object.freeze([
   "workspace.member.removed",
   "workspace.member.role_changed",
   "workspace.ownership.transferred",
+  "workspace.member.erased",
   "workspace.project.created",
   "workspace.project.renamed",
 ] as const);
@@ -456,6 +476,7 @@ export function createWorkspaceService(
 ): WorkspaceService {
   const { account, connection } = options;
   const schedule = options.scheduleTimer ?? scheduleWithSetTimeout;
+  const random = options.random ?? (() => Math.random());
 
   function log(message: string): void {
     try {
@@ -511,6 +532,11 @@ export function createWorkspaceService(
   let cancelViewRetry: (() => void) | null = null;
   /** The last reload was held back and waits for `onReadsResumed`. */
   let viewHeldBack = false;
+  /**
+   * The wait before the reload that `workspace.member.erased` asked for.
+   * Unlike `cancelViewRetry` it holds back no other reload.
+   */
+  let cancelErasedWait: (() => void) | null = null;
   /**
    * `reload` was asked while a reload was open, whose answer may be older
    * than the change: one more reload follows that answer.
@@ -624,10 +650,16 @@ export function createWorkspaceService(
     listHeldBack = false;
   }
 
+  /**
+   * Ends every wait for a reload of the selected workspace: one begins now
+   * or is scheduled anew, or the subscription ended.
+   */
   function stopViewRetry(): void {
     cancelViewRetry?.();
     cancelViewRetry = null;
     viewHeldBack = false;
+    cancelErasedWait?.();
+    cancelErasedWait = null;
   }
 
   function endSubscription(): void {
@@ -992,6 +1024,27 @@ export function createWorkspaceService(
     }, delayMs);
   }
 
+  /**
+   * Reloads the selected workspace after a random wait (`random`), once for
+   * all the calls until then; see `ERASED_RELOAD_DELAY_MS`.
+   */
+  function scheduleErasedReload(): void {
+    const workspaceId = selected;
+    if (workspaceId === null || cancelErasedWait !== null) {
+      return;
+    }
+    const half = ERASED_RELOAD_DELAY_MS / 2;
+    cancelErasedWait = schedule(
+      () => {
+        run(() => {
+          cancelErasedWait = null;
+          reloadSelected(workspaceId);
+        });
+      },
+      Math.round(half + random() * half),
+    );
+  }
+
   function closeVanishedProject(): void {
     if (
       openProjectId !== null &&
@@ -1042,7 +1095,9 @@ export function createWorkspaceService(
    * Applies one event. Every event sets the state that it reports, so
    * applying one again changes nothing. False, with nothing changed, when it
    * names a person or a project that the workspace does not hold. A removed
-   * person stays as a former member with their name and role.
+   * person stays as a former member with their name and role. An erasure
+   * reports no state: it asks for a reload, also when it waited during one,
+   * whose answer may be older than the erasure.
    *
    * The removal of an offer's target and the transfer to it end the held
    * offer, because an offer names an active person who is not the owner. A
@@ -1105,6 +1160,9 @@ export function createWorkspaceService(
         endOfferTo(ownerMemberId);
         return true;
       }
+      case "workspace.member.erased":
+        scheduleErasedReload();
+        return true;
       case "workspace.project.created": {
         const project = projectSummary(event.payload.project);
         const held = projects.find((entry) => entry.id === project.id);

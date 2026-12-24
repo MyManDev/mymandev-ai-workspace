@@ -30,6 +30,8 @@ import {
   sendJoinRequestResolved,
   sendMemberRemoved,
   sendRevokedGrants,
+  sendWorkspaceEvent,
+  serverEventHeader,
   type WorkspaceEventHandler,
 } from "./events.ts";
 
@@ -40,7 +42,9 @@ import {
 // decision of 2026-11-25), because any role that can connect to the
 // database can send one, and replayed through the senders of the API's own
 // routes, so that every connection gets what a removal, a device
-// revocation, or a withdrawal through the API would have sent it.
+// revocation, or a withdrawal through the API would have sent it. Only
+// `workspace.member.erased` (#545) has no route: nothing else replaces the
+// names of a person, so it exists for an erasure alone.
 //
 // An operator's account disable (#350) sends its own kinds on the same
 // channel (`src/disable-notifications.ts` in `@mymandev/database`), which
@@ -95,6 +99,10 @@ const OperatorNotificationSchema = z.discriminatedUnion("kind", [
     joinRequestId: JoinRequestIdSchema,
     approvers: z.array(MemberIdSchema).min(1).max(APPROVERS_PER_NOTIFICATION),
   }),
+  z.strictObject({
+    ...header("member_erased"),
+    workspaceId: WorkspaceIdSchema,
+  }),
   z.strictObject(header("account_disabled")),
   z.strictObject({
     ...header("disable_grant_revoked"),
@@ -115,6 +123,7 @@ const KINDS: ReadonlySet<unknown> = new Set<OperatorNotification["kind"]>([
   "grant_revoked",
   "run_cancelled",
   "join_request_withdrawn",
+  "member_erased",
   "account_disabled",
   "disable_grant_revoked",
 ]);
@@ -182,6 +191,10 @@ export type ErasureReplayTargets = Readonly<{
  *   the outcome `withdrawn`, as a withdrawal, to the approvers that it names
  *   and that are still an owner or admin (`check.approvers`), if any
  *   (`sendJoinRequestResolved`);
+ * - `member_erased` sends `workspace.member.erased` (#545) to every
+ *   connection subscribed to the workspace: the open desktops read it again,
+ *   so that no name of the account stays on their screens. It carries no
+ *   name and does not say whose names they were;
  * - a disable's `account_disabled` closes the open connections of the
  *   account's devices that the database confirms, those that are not
  *   revoked (`check.disabledAccountDeviceIds`), at once, with
@@ -266,6 +279,13 @@ export function replayErasureNotification(
         ],
         at,
       );
+      break;
+    case "member_erased":
+      sendWorkspaceEvent(logged, targets.onWorkspaceEvent, {
+        ...serverEventHeader(notification.workspaceId, at),
+        type: "workspace.member.erased",
+        payload: {},
+      });
       break;
     case "join_request_withdrawn":
       if (check.approvers.length > 0) {
