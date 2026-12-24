@@ -89,7 +89,10 @@
 //   says which: `output_limit` for a command that this bound killed,
 //   `exited` for a command that ran to its end whose answer was cut to fit
 //   (200 KiB of control characters never reaches this bound and does not fit
-//   the answer bound, so both are true of one answer).
+//   the answer bound, so both are true of one answer). `truncated` is also
+//   true where the tool dropped an unfinished last line, which it does only
+//   in an answer that this bound cut, that a bound ended, or that has no
+//   exit code (`shell-answer.ts`).
 // - 256 KiB of the answer's own JSON text, which is the bound that the
 //   caller is given (security review of 2026-12-18, defect 1). The two
 //   bounds are the same number and are not the same bound: the JSON of 256
@@ -373,8 +376,10 @@ export interface ShellToolOptions {
 /**
  * The answer of a command that ran, whichever way it ended, ready to leave
  * the device: the repository's folder, in both the spellings that the tool
- * holds, replaced by the placeholder, and the answer cut to
- * `maxAnswerBytes` of its own JSON text (`shell-answer.ts`).
+ * holds, replaced by the placeholder, the unfinished last line of each text
+ * dropped where the answer says that the streams may have stopped in the
+ * middle of a write, and the answer cut to `maxAnswerBytes` of its own JSON
+ * text (`shell-answer.ts`).
  */
 function answerOf(
   outcome: Extract<ShellOutcome, { ok: true }>,
