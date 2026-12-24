@@ -5,7 +5,10 @@ import type {
   ProjectRepositoriesBridge,
   ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
-import { PermissionGrants } from "./PermissionGrants.tsx";
+import {
+  PermissionGrants,
+  type HeldGrantActions,
+} from "./PermissionGrants.tsx";
 import {
   describePermissionScreen,
   type CapabilityView,
@@ -74,12 +77,17 @@ export function PermissionsScreen({
   grants,
   providerConnections,
   connection,
+  heldGrantActions,
+  projectId = "",
 }: {
   readonly agents?: AgentBridge | undefined;
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
   readonly grants?: GrantBridge | undefined;
   readonly providerConnections?: ProviderConnectionsBridge | undefined;
   readonly connection?: ConnectionBridge | undefined;
+  /** The grant section's actions, which the shell holds. */
+  readonly heldGrantActions?: HeldGrantActions | undefined;
+  readonly projectId?: string | undefined;
 } = {}) {
   const view = describePermissionScreen();
   return (
@@ -97,6 +105,8 @@ export function PermissionsScreen({
         grants={grants}
         providerConnections={providerConnections}
         connection={connection}
+        heldActions={heldGrantActions}
+        projectId={projectId}
       />
       <ul className="permission-statements">
         {view.statements.map((statement, index) => (
