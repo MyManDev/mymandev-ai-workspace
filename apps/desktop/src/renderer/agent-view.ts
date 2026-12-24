@@ -127,8 +127,10 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Stopped because a permission that the run relied on was revoked or expired. Grant it again on the Permissions screen, then ask again.",
     signed_out:
       "Stopped because the agent's device signed out. Sign in again on that device, then ask again.",
+    // Most often because another workspace was selected on that device: it
+    // can check the grants of the selected workspace only (#606).
     grant_check_unavailable:
-      "Failed because the agent's device could not check the agent's permissions. Restart the app on that device, then ask again.",
+      "Failed because the agent's device could not check the agent's permissions, for example because another workspace was selected there during the run. Ask again, and keep this workspace selected on that device while the run works. If it keeps failing, restart the app there.",
     // The supervisor's check before the start (D13): the agent was never
     // allowed to start this run. `provider_use_refused` below is the
     // check before each request of a run that did start.
@@ -172,9 +174,10 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Failed because the run has no AI provider connection. Ask again and choose a connection.",
     // The executor's check before each request: the run did start, and
     // the permission went away or changed while it was working, unlike
-    // `provider_use_denied` above.
+    // `provider_use_denied` above. A run that had not made its first check
+    // when another workspace was selected on the device ends so too (#606).
     provider_use_refused:
-      "Stopped during the run because the agent's permission to use this AI provider connection was revoked, expired, or changed. Grant it the use of the connection again on the Permissions screen, then ask again.",
+      "Stopped during the run because the agent's permission to use this AI provider connection was revoked, expired, or changed, or because another workspace was selected on the agent's device. Grant it the use of the connection again on the Permissions screen if it is missing or expired there, then ask again.",
     repository_revoked:
       "Stopped because the agent's permission to read the repository was revoked during the run. Grant it again on the Permissions screen if the agent should read it, then ask again.",
     turn_limit:

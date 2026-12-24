@@ -15,6 +15,7 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
@@ -29,6 +30,7 @@ import {
   DEVICE_STATES,
   type AccountStatus,
   type ClaimsView,
+  type DecisionsView,
   type RemoveDeviceResult,
   type WorkspaceView,
 } from "../shared/ipc-contract.ts";
@@ -36,6 +38,8 @@ import {
   App,
   ConnectionStatusIndicator,
   RuntimeStatusIndicator,
+  holdScreenStart,
+  screenStart,
   type AppProps,
 } from "./App.tsx";
 import { AccountPanelContent } from "./AccountPanel.tsx";
@@ -197,7 +201,7 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   {
     view: { screen: "decisions", projectId: "project-a", panel: "agents" },
     title: '<h2 id="decisions-title" tabindex="-1">Decisions</h2>',
-    placeholder: "No decisions yet.",
+    placeholder: "The decisions are not available.",
     current: ["Workspace B (true)", "Project A (true)", "Decisions (page)"],
   },
   {
@@ -292,6 +296,38 @@ test("the project navigation names the open project and reaches tasks and decisi
       `<button type="button" class="nav-item">${label}</button>`,
     );
   }
+});
+
+test("the project navigation says how many questions wait for an answer from this device, on every screen of the open project only", () => {
+  const initialDecisionsState: DecisionsView = {
+    revision: 1,
+    status: "ready",
+    workspaceId: "workspace-b",
+    projectId: "project-a",
+    openDecisions: [],
+    moreOpenDecisions: 2,
+    closedDecisions: [],
+    moreClosedDecisions: 0,
+    waitingForMe: 2,
+  };
+  const counted =
+    '<button type="button" class="nav-item" aria-label="Decisions, 2 questions wait for an answer from this device">Decisions<span class="nav-count" aria-hidden="true">2</span></button>';
+  for (const screen of ["chat", "tasks", "permissions"] as const) {
+    expect(
+      render({
+        initialDecisionsState,
+        initialView: { screen, projectId: "project-a", panel: "agents" },
+      }),
+    ).toContain(counted);
+  }
+  const other = render({
+    initialDecisionsState,
+    initialView: { screen: "chat", projectId: "project-b", panel: "agents" },
+  });
+  expect(other).not.toContain("nav-count");
+  expect(other).toContain(
+    '<button type="button" class="nav-item">Decisions</button>',
+  );
 });
 
 test("without the bridge, the chat is not available and its composer is disabled", () => {
@@ -798,6 +834,25 @@ test("the sidebar's People item carries the marker while the selected workspace'
   }
 });
 
+test("the notices of ownership transfers have their place in the sidebar, also with a project open", () => {
+  const ownershipNotices: OwnershipNoticesBridge = {
+    getState: () => Promise.reject(new Error("not called")),
+    subscribeState: () => () => undefined,
+    dismiss: () => Promise.reject(new Error("not called")),
+  };
+  const region = 'role="log" aria-label="Ownership transfers"';
+  for (const initialWorkspaceState of [
+    workspaceState(PROJECTS),
+    workspaceState(PROJECTS, { openProjectId: PROJECTS[0]?.id ?? null }),
+  ]) {
+    const html = render({ initialWorkspaceState, ownershipNotices });
+    const sidebar = html.slice(0, html.indexOf('<footer class="shell-status"'));
+    expect(sidebar).toContain(region);
+    expect(html.split(region)).toHaveLength(2);
+  }
+  expect(render()).not.toContain(region);
+});
+
 test("the sidebar's workspace list marks each other workspace that the main process names, with the people item's dot and an accessible name, and the selected one by its own claims once they loaded", () => {
   const calls: string[] = [];
   const claimMarks: ClaimMarksBridge = {
@@ -1117,7 +1172,111 @@ test("the shell keeps the text of each project's chat above the chat screen, whi
   );
   expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
   expect(app).toContain("chatDrafts={chatDrafts}");
+  // So are the answers to the questions of agents, which the end of the
+  // session forgets as well.
+  expect(app).toContain(
+    'const heldDecisions = useHeldDecisions( decisions, state.view.screen === "decisions" ? state.view.projectId : null, initialDecisionsState, );',
+  );
+  expect(app).toContain("endDecisions?.();");
+  expect(app).toContain("heldDecisions={heldDecisions}");
+  // The prop is optional, so the type check does not miss it here.
+  expect(ENTRY_SOURCES["./main.tsx"]).toContain(
+    "decisions={window.desktop?.decisions}",
+  );
   expect(code).toContain("drafts={chatDrafts}");
+});
+
+test("the home screen and the connection status follow the same wait for a new sign-in", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "const signInWaits = useSignInWait(accountView);",
+    "homeSignIn(workspaceSidebar.view, accountView, signInWaits)",
+    "signInWaits={signInWaits}",
+  ]) {
+    expect(code.split(part)).toHaveLength(2);
+  }
+});
+
+test("another screen and another project's screen show from their start, and the chat goes to its newest message itself (#575)", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  expect(code).toContain("useScreenStart(view); switch (view.screen) {");
+  expect(code).toContain(
+    'useLayoutEffect(() => { if (screen === "chat") { return undefined; } const start = screenStart(document, window.scrollY); if (window.scrollY > start) { window.scrollTo({ top: start, behavior: "instant" }); } return holdScreenStart(document.documentElement, window); }, [screen, projectId]);',
+  );
+});
+
+test("a screen starts at the top of the page, and below the sidebar in the one column of a narrow window", () => {
+  const page = (parts: Record<string, { top: number; height: number }>) =>
+    ({
+      querySelector: (selector: string) => {
+        const box = parts[selector];
+        return box === undefined ? null : { getBoundingClientRect: () => box };
+      },
+    }) as unknown as Document;
+
+  // The bar of a project stands above the screen, also while the page is
+  // scrolled and the bar stays in view.
+  const wide = (scrolled: number) =>
+    page({
+      ".shell-main": { top: 52 - scrolled, height: 2_000 },
+      ".project-nav": { top: 0, height: 52 },
+    });
+  expect(screenStart(wide(0), 0)).toBe(0);
+  expect(screenStart(wide(900), 900)).toBe(0);
+  const narrow = page({
+    ".shell-main": { top: 666 - 900, height: 2_000 },
+    ".project-nav": { top: 614 - 900, height: 52 },
+  });
+  expect(screenStart(narrow, 900)).toBe(614);
+  // A screen of the workspace has no such bar.
+  expect(
+    screenStart(page({ ".shell-main": { top: -286, height: 900 } }), 900),
+  ).toBe(614);
+  expect(screenStart(page({}), 900)).toBe(0);
+});
+
+test("a screen that shows holds its start until the page is scrolled or the screen leaves", () => {
+  const open = () => {
+    const marks = new Set<string>();
+    const listeners = new Set<() => void>();
+    const page = {
+      scrollY: 614,
+      addEventListener: (_: string, listener: () => void) =>
+        listeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) =>
+        listeners.delete(listener),
+    };
+    const root = {
+      toggleAttribute: (name: string, on: boolean) =>
+        on ? marks.add(name) : marks.delete(name),
+    };
+    const release = holdScreenStart(
+      root as unknown as Element,
+      page as unknown as Window,
+    );
+    return {
+      release,
+      marks: () => [...marks],
+      listeners,
+      scrollEvent: (top: number) => {
+        page.scrollY = top;
+        listeners.forEach((listener) => listener());
+      },
+    };
+  };
+
+  const scrolled = open();
+  // The late event of the scroll to the start itself changes nothing.
+  scrolled.scrollEvent(614);
+  expect(scrolled.marks()).toEqual(["data-screen-start"]);
+  scrolled.scrollEvent(700);
+  expect(scrolled.marks()).toEqual([]);
+  expect(scrolled.listeners.size).toBe(0);
+
+  const left = open();
+  left.release();
+  expect(left.marks()).toEqual([]);
+  expect(left.listeners.size).toBe(0);
 });
 
 // The entry point's source, to check what it passes from `window.desktop`.
@@ -2295,6 +2454,12 @@ test("the home screen says the sentence of its case, with Go to Account whenever
         { signIn: HOME_SIGN_IN_BUTTON },
       ),
   );
+  expect(renderHome("must_wait")).toBe(
+    HOME_HINT +
+      goToAccount(
+        "A new sign-in cannot start yet. The Account screen says when it can.",
+      ),
+  );
   expect(renderHome("not_ready")).toBe(
     HOME_HINT +
       goToAccount("Workspaces appear once this device is signed in and ready."),
@@ -2447,7 +2612,7 @@ test.each(SIGN_IN_RULE_CASES)(
       );
       const panelOffers = panel.includes(true);
       const home = signInButtons(
-        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view)),
+        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
       );
       // The home screen's button is never disabled while it is idle.
       expect(home, name).toEqual(panelOffers ? [true] : []);
@@ -2461,9 +2626,9 @@ test.each(SIGN_IN_RULE_CASES)(
 test.each([{ kind: "pending" }, { kind: "unavailable" }] as const)(
   "the home screen offers no Sign in with GitHub while the account status is $kind",
   (view) => {
-    expect(renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view))).not.toContain(
-      "Sign in with GitHub</button>",
-    );
+    expect(
+      renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
+    ).not.toContain("Sign in with GitHub</button>");
   },
 );
 

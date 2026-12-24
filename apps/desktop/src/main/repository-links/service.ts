@@ -65,6 +65,7 @@ import {
   type RepositoryLinkState,
   type UnlinkRepositoryResult,
 } from "../../shared/ipc-contract.ts";
+import { numberedNames } from "../../shared/numbered-names.ts";
 import type { AccountService } from "../account.ts";
 import type {
   WorkspaceActionFailure,
@@ -528,7 +529,10 @@ interface ProposedLink {
   readonly ownMemberId: MemberId;
   readonly projectId: ProjectId;
   readonly repositoryId: RepositoryId;
-  /** The registered repository's name, for the confirmation only. */
+  /**
+   * The registered repository's name for the confirmation only, with its
+   * number in the project's list when the name repeats.
+   */
   readonly name: string;
   readonly mounted: MountedFolder;
   /** The account's earlier link of the repository, which the new one replaces. */
@@ -1351,8 +1355,21 @@ export function createProjectRepositoryService(
       return;
     }
     connected = now;
-    if (!now) {
+    if (now) {
+      return;
+    }
+    if (projectId === null || (repositories !== null && problem === null)) {
       endSubscription();
+      return;
+    }
+    // The panel still needs the repositories, and a connection that the
+    // server ended for good brings no `workspace.subscribed` that would load
+    // them. So a retry that waits stays, and a load on its way, whose answer
+    // the gate drops, begins again, as for a project opened while offline.
+    gate.end();
+    wanted = null;
+    if (cancelRetry === null) {
+      reload();
     }
   }
 
@@ -1597,7 +1614,7 @@ export function createProjectRepositoryService(
       ownMemberId,
       projectId,
       repositoryId,
-      name: listed.name,
+      name: numberedNames(repositories ?? []).get(repositoryId) ?? listed.name,
       mounted,
       replaces,
       evicts,
@@ -1694,7 +1711,9 @@ export function createProjectRepositoryService(
         if (typeof now === "string") {
           return now;
         }
-        if (!sameProposal(now, first)) {
+        // With a number that moved, the dialog may have named what is now
+        // another repository.
+        if (!sameProposal(now, first) || now.name !== first.name) {
           return "failed";
         }
         const next = Object.freeze([

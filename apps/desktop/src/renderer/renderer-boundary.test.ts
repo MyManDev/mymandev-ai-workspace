@@ -64,6 +64,7 @@ const RISK_LABEL_VALUES = new Set(["CAPABILITY_RISK", "CAPABILITY_RISKS"]);
  * names stay out of the renderer bundle.
  */
 const SHARED_VALUE_MODULES = new Set([
+  `${SHARED_DIRECTORY}numbered-names.ts`,
   `${SHARED_DIRECTORY}product.ts`,
   `${SHARED_DIRECTORY}run-request-refusals.ts`,
   `${SHARED_DIRECTORY}sign-in-timing.ts`,

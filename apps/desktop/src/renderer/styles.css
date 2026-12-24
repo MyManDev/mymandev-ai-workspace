@@ -187,6 +187,14 @@
   box-sizing: border-box;
 }
 
+/*
+ * A screen shows from its start until the page is scrolled (`holdScreenStart`
+ * in App.tsx): the browser does not move the page when the lists come.
+ */
+:root[data-screen-start] {
+  overflow-anchor: none;
+}
+
 body {
   margin: 0;
   background: var(--color-background);
@@ -372,7 +380,8 @@ textarea:disabled {
 .people-heading,
 .account-panel h3,
 .permission-section h3,
-.grant-section h3 {
+.grant-section h3,
+.decision-section h3 {
   margin: 0 0 var(--space-2);
   color: var(--color-text-muted);
   font-size: var(--font-size-label);
@@ -388,7 +397,8 @@ textarea:disabled {
 .runtime-status-dot,
 .connection-status-dot,
 .person-presence-dot,
-.agent-run-dot {
+.agent-run-dot,
+.decision-dot {
   flex: none;
   width: var(--size-dot);
   height: var(--size-dot);
@@ -542,6 +552,36 @@ textarea:disabled {
 .runtime-status[data-state="failed"] .runtime-status-dot,
 .connection-status[data-state="stopped"] .connection-status-dot {
   background: var(--color-status-failed);
+}
+
+/*
+ * The notices of ownership transfers, above the status. The log region is
+ * always rendered, also empty; with many notices it scrolls.
+ */
+.ownership-notices:has(p) {
+  display: grid;
+  flex: none;
+  gap: var(--space-2);
+  justify-items: start;
+  max-height: 33vh;
+  padding: var(--space-3) var(--space-4);
+  overflow-y: auto;
+  border-block-start: var(--border-width) solid var(--color-divider);
+  font-size: var(--font-size-control);
+}
+
+.ownership-notices p {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.ownership-notices p:last-child {
+  margin: 0;
+}
+
+.ownership-notices time {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
 }
 
 /* Navigation and tabs */
@@ -706,6 +746,23 @@ textarea:disabled {
   scroll-margin-block: var(--covered-start) var(--covered-end);
 }
 
+/*
+ * How many questions wait for an answer from this device, after "Decisions";
+ * the item's accessible name says so.
+ */
+.nav-count {
+  display: inline-block;
+  min-width: var(--space-4);
+  margin-inline-start: var(--space-2);
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-large);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-strong);
+  text-align: center;
+}
+
 /* The bar above a project's screens: its name and the screens. */
 .project-nav {
   position: sticky;
@@ -790,7 +847,10 @@ textarea:disabled {
 .people-note,
 .grant-note,
 .agent-status,
-.agent-note {
+.agent-note,
+.decision-note,
+.decisions-status,
+.answer-note {
   color: var(--color-text-muted);
   font-size: var(--font-size-control);
 }
@@ -849,7 +909,9 @@ textarea:disabled {
 .account-form label,
 .grant-form label,
 .grant-agent label,
-.run-form label {
+.run-form label,
+.answer-form > label,
+.answer-choices legend {
   font-size: var(--font-size-control);
   font-weight: var(--font-weight-strong);
 }
@@ -864,7 +926,8 @@ textarea:disabled {
 .account-facts,
 .repository-facts,
 .run-confirmation-summary,
-.grant-confirmation-grant {
+.grant-confirmation-grant,
+.decision-facts {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   gap: var(--space-1) var(--space-3);
@@ -875,14 +938,16 @@ textarea:disabled {
 .account-facts dt,
 .repository-facts dt,
 .run-confirmation-summary dt,
-.grant-confirmation-grant dt {
+.grant-confirmation-grant dt,
+.decision-facts dt {
   color: var(--color-text-muted);
 }
 
 .account-facts dd,
 .repository-facts dd,
 .run-confirmation-summary dd,
-.grant-confirmation-grant dd {
+.grant-confirmation-grant dd,
+.decision-facts dd {
   margin: 0;
   overflow-wrap: anywhere;
 }
@@ -894,7 +959,8 @@ textarea:disabled {
 .recent-claims,
 .invitations,
 .join-requests,
-.people-leave {
+.people-leave,
+.decision-section {
   margin-block-start: var(--space-6);
   padding-block-start: var(--space-5);
   border-block-start: var(--border-width) solid var(--color-divider);
@@ -911,7 +977,8 @@ textarea:disabled {
 .people-offer,
 .run-form,
 .grant-capability,
-.grant-confirmation {
+.grant-confirmation,
+.decision {
   max-width: var(--size-text);
   margin-block: var(--space-3);
   padding: var(--space-3) var(--space-4);
@@ -984,7 +1051,8 @@ textarea:disabled {
 .grant-list,
 .people-list,
 .agent-list,
-.agent-run-list {
+.agent-run-list,
+.decision-list {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -996,7 +1064,8 @@ textarea:disabled {
 .capability,
 .grant-item,
 .agent,
-.agent-run {
+.agent-run,
+.decision-closed {
   padding-block: var(--space-3);
   border-block-end: var(--border-width) solid var(--color-divider);
   overflow-wrap: anywhere;
@@ -1007,7 +1076,8 @@ textarea:disabled {
 .capability:last-child,
 .grant-item:last-child,
 .agent:last-child,
-.agent-run:last-child {
+.agent-run:last-child,
+.decision-closed:last-child {
   border-block-end: none;
 }
 
@@ -1060,7 +1130,8 @@ textarea:disabled {
 
 /* The choices of a form, one per line. */
 .repository-choice,
-.join-request-choice {
+.join-request-choice,
+.answer-choices {
   display: grid;
   gap: var(--space-2);
   margin: 0;
@@ -1069,7 +1140,8 @@ textarea:disabled {
 }
 
 .repository-option,
-.join-request-option {
+.join-request-option,
+.answer-choice {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
@@ -1197,6 +1269,22 @@ textarea:disabled {
   gap: var(--space-5);
 }
 
+/* The day above its first message, between two lines. */
+.message-day {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+.message-day::before,
+.message-day::after {
+  flex: 1;
+  border-block-start: var(--border-width) solid var(--color-divider);
+  content: "";
+}
+
 .message {
   display: grid;
   grid-template-columns: var(--size-avatar) minmax(0, 1fr);
@@ -1230,6 +1318,7 @@ textarea:disabled {
 .message-kind,
 .message-time {
   color: var(--color-text-muted);
+  font-size: var(--font-size-small);
 }
 
 /* A body is text: its line breaks and spaces stay, and a long word wraps. */
@@ -1326,6 +1415,16 @@ textarea:disabled {
   background: var(--color-background);
 }
 
+/* "New messages" lies over the messages, so that it moves nothing. */
+.composer-newest {
+  position: absolute;
+  inset-block-end: calc(100% + var(--space-2));
+  inset-inline: 0;
+  width: fit-content;
+  margin-inline: auto;
+  background: var(--color-raised);
+}
+
 .composer-label {
   grid-row: 1;
   grid-column: 1 / -1;
@@ -1359,6 +1458,141 @@ textarea:disabled {
   grid-row: 2;
   grid-column: 2;
   padding: var(--space-2) var(--space-4);
+}
+
+/* Decisions (#43) */
+
+/* The live regions stay in place and take no room while empty. */
+.decisions-status:empty,
+.answer-status:empty {
+  margin: 0;
+}
+
+.decision-note {
+  max-width: var(--size-text);
+}
+
+.decision-agent {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--font-size-base);
+  overflow-wrap: anywhere;
+}
+
+/* The message that started the run: its author, and then its own lines. */
+.decision-message-author,
+.decision-message,
+.decision-message-cut {
+  display: block;
+}
+
+.decision-message {
+  white-space: pre-wrap;
+}
+
+.decision-message-cut {
+  color: var(--color-text-muted);
+}
+
+/*
+ * What an agent wrote stands apart from the facts of the application, behind
+ * a mark and under a label that says whose text it is.
+ */
+.agent-text-box {
+  margin-block: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-inline-start: var(--mark-width) solid var(--color-border-field);
+  background: var(--color-background);
+}
+
+.agent-text-label,
+.decision-answer-label {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+/* Text of an agent or a person: its lines stay, and a long word wraps. */
+.agent-text,
+.decision-answer-text {
+  max-width: var(--size-text);
+  margin: var(--space-half) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-text-choices {
+  margin: var(--space-half) 0 0;
+  padding-inline-start: var(--space-4);
+  overflow-wrap: anywhere;
+}
+
+.answer-form {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+
+.answer-form p {
+  margin: 0;
+}
+
+.answer-choices {
+  width: 100%;
+}
+
+.answer-choices legend {
+  margin-block-end: var(--space-1);
+  padding: 0;
+}
+
+/* The offers are the agent's words, so they stand in its marked part. */
+.answer-choices .agent-text-box {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: 0;
+}
+
+.answer-choice {
+  overflow-wrap: anywhere;
+}
+
+/* It has room for three lines, and grows with its text up to a height. */
+.answer-text {
+  field-sizing: content;
+  width: 100%;
+  min-height: calc(3lh + 2 * var(--space-2));
+  max-height: 50vh;
+}
+
+.answer-status {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+}
+
+.answer-status[data-status="not_sent"] {
+  color: var(--color-status-failed);
+}
+
+/* The dot repeats how the decision closed, which is also text. */
+.decision-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+}
+
+.decision-closed[data-state="answered"] .decision-dot {
+  background: var(--color-status-ok);
+}
+
+.decision-closed[data-state="expired"] .decision-dot {
+  background: var(--color-status-failed);
 }
 
 /* Permissions */
@@ -1817,6 +2051,7 @@ textarea:disabled {
     scroll-margin-block-start: 0;
   }
 
+  .ownership-notices:has(p),
   .shell-status {
     max-height: none;
   }

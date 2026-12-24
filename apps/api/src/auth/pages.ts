@@ -2,8 +2,9 @@ import type { FastifyReply } from "fastify";
 import { createHash } from "node:crypto";
 
 // The API's own HTML pages in the sign-in flow (ADR 0014, steps 2 to 5). They
-// load nothing from outside, run one fixed script, and may post forms only to
-// the API itself or to the desktop's loopback listener of this attempt.
+// load nothing from outside, run at most one fixed script each, and may post
+// forms only to the API itself or to the desktop's loopback listener of this
+// attempt.
 
 const STYLE = [
   "body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.5;color:#1b2330;background:#fff}",
@@ -17,12 +18,23 @@ const STYLE = [
 /** Submits the form with the ID "f" on load; the page also shows the button. */
 const AUTO_SUBMIT_SCRIPT = 'document.getElementById("f").submit();';
 
+/**
+ * Lets the confirmation page send one form only (#454). The first submit ends
+ * the attempt, and a second one, as from a double click, would replace the
+ * answer that carries the sign-in code with an error page. A page that the
+ * browser brings back as the person left it can send again.
+ */
+export const SUBMIT_ONCE_SCRIPT = [
+  "let sent=false;",
+  'addEventListener("submit",(event)=>{if(sent)event.preventDefault();sent=true;});',
+  'addEventListener("pageshow",(event)=>{if(event.persisted)sent=false;});',
+].join("");
+
 function cspHash(source: string): string {
   return `'sha256-${createHash("sha256").update(source, "utf8").digest("base64")}'`;
 }
 
 const STYLE_HASH = cspHash(STYLE);
-const SCRIPT_HASH = cspHash(AUTO_SUBMIT_SCRIPT);
 
 const ESCAPES: Readonly<Record<string, string>> = {
   "&": "&amp;",
@@ -37,7 +49,7 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/gu, (character) => ESCAPES[character] ?? "");
 }
 
-function document(title: string, body: string, withScript: boolean): string {
+function document(title: string, body: string, script?: string): string {
   return [
     "<!doctype html>",
     '<html lang="en">',
@@ -49,23 +61,27 @@ function document(title: string, body: string, withScript: boolean): string {
     "</head>",
     "<body>",
     body,
-    withScript ? `<script>${AUTO_SUBMIT_SCRIPT}</script>` : "",
+    script === undefined ? "" : `<script>${script}</script>`,
     "</body>",
     "</html>",
   ].join("");
 }
 
-/** Sends a page with the security headers; `formAction` lists where forms may post. */
+/**
+ * Sends a page with the security headers; `formAction` lists where forms may
+ * post, and `script` is the only script that may run.
+ */
 export function sendPage(
   reply: FastifyReply,
   statusCode: number,
   html: string,
   formAction: readonly string[] = [],
+  script: string = AUTO_SUBMIT_SCRIPT,
 ): FastifyReply {
   const csp = [
     "default-src 'none'",
     `style-src ${STYLE_HASH}`,
-    `script-src ${SCRIPT_HASH}`,
+    `script-src ${cspHash(script)}`,
     `form-action ${formAction.length > 0 ? formAction.join(" ") : "'none'"}`,
     "frame-ancestors 'none'",
     "base-uri 'none'",
@@ -87,13 +103,14 @@ export function errorPage(title: string, text: string): string {
   return document(
     title,
     `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(text)}</p><p>You can close this tab and start the sign-in again from the MyManDev application.</p>`,
-    false,
   );
 }
 
 /**
  * The confirmation page of step 4: the GitHub login and the pairing code.
- * Continue and Cancel post to the API with the attempt's state.
+ * Continue and Cancel post to the API with the attempt's state. Send it with
+ * `SUBMIT_ONCE_SCRIPT`; without JavaScript it works, but a double click is
+ * sent twice.
  */
 export function confirmationPage(
   input: Readonly<{ login: string; pairingCode: string; apiState: string }>,
@@ -109,7 +126,7 @@ export function confirmationPage(
       `<form method="post" action="/auth/github/confirm">${state}<input type="hidden" name="decision" value="continue"><button type="submit">Continue</button></form>`,
       `<form method="post" action="/auth/github/confirm">${state}<input type="hidden" name="decision" value="cancel"><button type="submit">Cancel</button></form>`,
     ].join(""),
-    false,
+    SUBMIT_ONCE_SCRIPT,
   );
 }
 
@@ -138,7 +155,7 @@ export function listenerPage(
       `<p>${escapeHtml(input.text)}</p>`,
       `<form id="f" method="post" action="${escapeHtml(input.redirectUri)}">${hidden}<button type="submit">Return to MyManDev</button></form>`,
     ].join(""),
-    true,
+    AUTO_SUBMIT_SCRIPT,
   );
 }
 

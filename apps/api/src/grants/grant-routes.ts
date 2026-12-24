@@ -204,6 +204,7 @@ export async function registerGrantRoutes(
           if (!result.granted) {
             throw refusedGrant(result);
           }
+          request.changedWorkspaces = [result.workspaceId];
           return result;
         });
         const { replaced } = granted;
@@ -256,6 +257,7 @@ export async function registerGrantRoutes(
           if (!result.revoked) {
             throw refusedRevocation(result);
           }
+          request.changedWorkspaces = [result.workspaceId];
           return result;
         });
         const { grant } = revoked;

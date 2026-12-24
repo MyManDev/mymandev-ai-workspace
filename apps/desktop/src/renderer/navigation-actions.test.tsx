@@ -200,6 +200,7 @@ test("each project navigation item shows its project screen", () => {
         ProjectNav({
           project: PROJECTS[1] as ProjectSummary,
           screen,
+          decisionsWaiting: 0,
           dispatch,
         }),
         take,

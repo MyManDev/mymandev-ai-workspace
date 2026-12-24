@@ -14,6 +14,7 @@ import type { FileIdentity } from "../repository-links/identity.ts";
 import { createShellActivity } from "../shell-activity.ts";
 import type { ShellLimits, ShellOutcome } from "../shell-process.ts";
 import type { ToolFileStat } from "./read-tools.ts";
+import { BEST_FIT_LETTERS } from "./best-fit.ts";
 import { SHELL_FOLDER_PLACEHOLDER } from "./shell-answer.ts";
 import { SHELL_TOOL_REFUSALS } from "./shell-refusals.ts";
 import {
@@ -1249,6 +1250,227 @@ test("a name that keeps fewer than three characters has only the short form with
       "C:\\Temp\\ZZ-PRO~1\\ABC~1",
     ),
   ).toBe(SHELL_FOLDER_PLACEHOLDER);
+});
+
+/** The text that a reader of UTF-8 makes of these bytes: ASCII text and single bytes. */
+function readAsUtf8(...parts: readonly (string | number)[]): string {
+  return new TextDecoder("utf-8").decode(
+    Uint8Array.from(
+      parts.flatMap((part) =>
+        typeof part === "number"
+          ? [part]
+          : [...part].map((character) => character.charCodeAt(0)),
+      ),
+    ),
+  );
+}
+
+test("the folder is replaced where a command wrote its letters of U+0080 and above in another code page: as U+FFFD, as `?`, or as the plain letters of their best fit", async () => {
+  // Project Manager decision of 2026-12-24. `cmd.exe` writes a path in the
+  // console's code page, and the output is read as UTF-8, where each of
+  // these letters is a byte that starts no character: U+FFFD.
+  const folder = "C:\\Users\\dev\\Çalışma Klasörü\\my repository";
+  const turkish: Repository = { folder, real: folder, platform: "win32" };
+  // Code page 857, the OEM code page of a Turkish Windows, and code page
+  // 1254, its ANSI code page.
+  const oem = readAsUtf8(
+    "C:\\Users\\dev\\",
+    0x80,
+    "al",
+    0x8d,
+    0x9f,
+    "ma Klas",
+    0x94,
+    "r",
+    0x81,
+    "\\my repository",
+  );
+  expect(oem).toBe(
+    "C:\\Users\\dev\\\ufffdal\ufffd\ufffdma Klas\ufffdr\ufffd\\my repository",
+  );
+  const ansi = readAsUtf8(
+    "C:\\Users\\dev\\",
+    0xc7,
+    "al",
+    0xfd,
+    0xfe,
+    "ma Klas",
+    0xf6,
+    "r",
+    0xfc,
+    "\\my repository",
+  );
+  for (const written of [
+    oem,
+    ansi,
+    // A code page that does not hold a letter writes `?` for it, or the
+    // plain letter of its best fit, in either case on Windows.
+    "C:\\Users\\dev\\?al??ma Klas?r?\\my repository",
+    "C:\\Users\\dev\\Calisma Klasoru\\my repository",
+    "C:\\USERS\\DEV\\CALISMA KLASORU\\MY REPOSITORY",
+    // One that holds some of them and not the others.
+    "C:\\Users\\dev\\\ufffdal?sma Klas\ufffdru\\my repository",
+  ]) {
+    expect(await hidden(turkish, `${written}\\src`), written).toBe(
+      `${SHELL_FOLDER_PLACEHOLDER}\\src`,
+    );
+  }
+});
+
+test("a run of such letters is replaced where UTF-8 read fewer U+FFFD than letters, or more, and a character beyond U+FFFF where a code page wrote two `?` for it", async () => {
+  // `é` and `š` are E9 and 9A in code page 1252: a byte that starts a
+  // character of three bytes and one that continues it, which UTF-8 reads
+  // as one U+FFFD. Code page 1252 does not hold `ć` and writes its best
+  // fit, `c`.
+  const folder = "C:\\Temp\\Méšić";
+  const written = readAsUtf8("C:\\Temp\\M", 0xe9, 0x9a, "ic\\src");
+  expect(written).toBe("C:\\Temp\\M\ufffdic\\src");
+  expect(
+    await hidden({ folder, real: folder, platform: "win32" }, written),
+  ).toBe(`${SHELL_FOLDER_PLACEHOLDER}\\src`);
+  // Code page 949 writes `ı` as A9 A5, two bytes that continue a character
+  // and start none, which UTF-8 reads as two U+FFFD.
+  const korean = "C:\\Temp\\Kılıç";
+  const twice = readAsUtf8("C:\\Temp\\K", 0xa9, 0xa5, "l", 0xa9, 0xa5, "c");
+  expect(twice).toBe("C:\\Temp\\K\ufffd\ufffdl\ufffd\ufffdc");
+  expect(
+    await hidden({ folder: korean, real: korean, platform: "win32" }, twice),
+  ).toBe(SHELL_FOLDER_PLACEHOLDER);
+  const smile = "C:\\Temp\\a\u{1f600}b";
+  expect(
+    await hidden(
+      { folder: smile, real: smile, platform: "win32" },
+      "C:\\Temp\\a??b\\src",
+    ),
+  ).toBe(`${SHELL_FOLDER_PLACEHOLDER}\\src`);
+});
+
+test("such a spelling is still anchored on path boundaries, Linux keeps the case of its letters, and a sibling that differs only in such letters is replaced as well", async () => {
+  const folder = "C:\\Users\\dev\\Çalışma Klasörü\\my repository";
+  const turkish: Repository = { folder, real: folder, platform: "win32" };
+  for (const other of [
+    // A name that continues after the folder.
+    "C:\\Users\\dev\\?al??ma Klas?r?\\my repository-old",
+    // Another letter where the folder has an ASCII one.
+    "C:\\Users\\dev\\Xal??ma Klas?r?\\my repository",
+  ]) {
+    expect(await hidden(turkish, other), other).toBe(other);
+  }
+  // A file whose name continues after the letter.
+  const project = "C:\\Temp\\proje-ğ";
+  const where: Repository = {
+    folder: project,
+    real: project,
+    platform: "win32",
+  };
+  expect(await hidden(where, "C:\\Temp\\proje-g.txt")).toBe(
+    "C:\\Temp\\proje-g.txt",
+  );
+  // A sibling whose name is the best fit of the folder's is replaced, as a
+  // known cost of the rule.
+  expect(await hidden(where, "C:\\Temp\\proje-g")).toBe(
+    SHELL_FOLDER_PLACEHOLDER,
+  );
+  // Linux has two folders where the case differs, also in a best fit.
+  const linux: Repository = {
+    folder: "/home/dev/çalışma",
+    real: "/home/dev/çalışma",
+    platform: "linux",
+  };
+  expect(await hidden(linux, "/home/dev/?al??ma/src")).toBe(
+    `${SHELL_FOLDER_PLACEHOLDER}/src`,
+  );
+  expect(await hidden(linux, "/home/dev/CALISMA")).toBe("/home/dev/CALISMA");
+});
+
+test("best fits that are not the letter without its marks are replaced as well: `a` for `α`, `s` for `ß`, `T` for `Þ`, `A` for `Æ`, `O` for `Ø`", async () => {
+  // What .NET Framework's encoders, whose fallback is the code page's best
+  // fit, write for these names, read as UTF-8.
+  for (const [folder, written] of [
+    // Code page 1252 and 850 hold no Greek letter but write `a` for `α`.
+    ["C:\\Temp\\Αθηνα", "C:\\Temp\\????a"],
+    // Code pages 932 and 950.
+    ["C:\\Temp\\Straße", "C:\\Temp\\Strase"],
+    ["C:\\Temp\\Þór", "C:\\Temp\\Tor"],
+    // Code page 1250.
+    ["C:\\Temp\\Æsir", "C:\\Temp\\Asir"],
+    // Code page 1251.
+    ["C:\\Temp\\Øresund", "C:\\Temp\\Oresund"],
+  ] as const) {
+    expect(
+      await hidden(
+        { folder, real: folder, platform: "win32" },
+        `${written}\\src`,
+      ),
+      written,
+    ).toBe(`${SHELL_FOLDER_PLACEHOLDER}\\src`);
+  }
+});
+
+test("the table of best fits holds characters of U+0080 and above, each with ASCII letters or digits only", () => {
+  // A character of U+0080 and above among the letters would put a run's own
+  // characters back into its pattern, which then replaces another folder
+  // whose name holds them in its own spelling.
+  expect(BEST_FIT_LETTERS.size).toBeGreaterThan(0);
+  for (const [character, letters] of BEST_FIT_LETTERS) {
+    expect([...character], character).toHaveLength(1);
+    expect(character.charCodeAt(0), character).toBeGreaterThanOrEqual(0x80);
+    expect(letters, character).toMatch(/^[A-Za-z0-9]+$/);
+  }
+});
+
+test("a run in its own spelling is replaced, also one beyond U+FFFF, and another folder whose name holds the same characters in its own spelling is not", async () => {
+  for (const folder of [
+    "C:\\Users\\dev\\Çalışma Klasörü\\my repository",
+    "C:\\Temp\\a\u{1f600}b",
+    "C:\\Users\\dev\\中文项目",
+  ]) {
+    expect(
+      await hidden(
+        { folder, real: folder, platform: "win32" },
+        `${folder}\\src`,
+      ),
+      folder,
+    ).toBe(`${SHELL_FOLDER_PLACEHOLDER}\\src`);
+  }
+  for (const [folder, other] of [
+    ["C:\\Users\\dev\\中文项目", "C:\\Users\\dev\\项目\\a.txt"],
+    ["C:\\Users\\Иван\\repo", "C:\\Users\\Анна\\repo"],
+    ["C:\\Temp\\proje-ğ", "C:\\Temp\\proje-ğğ"],
+    // A name that lacks the run.
+    ["C:\\Temp\\proje-ğ", "C:\\Temp\\proje-"],
+  ] as const) {
+    expect(
+      await hidden({ folder, real: folder, platform: "win32" }, other),
+      other,
+    ).toBe(other);
+  }
+  const linux: Repository = {
+    folder: "/home/dev/proje-ğ",
+    real: "/home/dev/proje-ğ",
+    platform: "linux",
+  };
+  expect(await hidden(linux, "/home/dev/proje-ğğ/src")).toBe(
+    "/home/dev/proje-ğğ/src",
+  );
+});
+
+test("about 220 KiB of output full of U+FFFD and `?` after the folder's parents is answered in under two seconds", async () => {
+  // About 220 KiB of JSON, below the answer's bound, of text that a match
+  // tries at every parent: at one place, a run of such letters is tried in
+  // at most four ways for each of its letters. A few milliseconds on a
+  // developer machine.
+  const folder = "C:\\Users\\dev\\Çalışma Klasörü\\my repository";
+  const turkish: Repository = { folder, real: folder, platform: "win32" };
+  const noise = [
+    `C:\\Users\\dev\\${"\ufffd".repeat(64)}x `,
+    `C:\\Users\\dev\\?al??ma Klas?r?${"?".repeat(40)} `,
+  ]
+    .join("")
+    .repeat(800);
+  const started = performance.now();
+  expect(await hidden(turkish, noise)).toBe(noise);
+  expect(performance.now() - started).toBeLessThan(2_000);
 });
 
 test("the folder is replaced in its prefixed forms, the drive's and the network share's", async () => {

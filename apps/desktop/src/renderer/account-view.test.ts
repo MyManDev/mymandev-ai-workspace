@@ -715,6 +715,13 @@ test("the account's limit of active devices says to remove a device on another d
   expect(message.text).not.toMatch(/Try again|wait/iu);
 });
 
+test("a sign-in that a held key file stopped names the reason and says to start it again", () => {
+  expect(describeOutcome({ code: "key_file_held" }, 0)).toEqual({
+    role: "alert",
+    text: "Another program, for example a backup or a virus scanner, holds a file of the application, so the sign-in was stopped. Start it again in a moment.",
+  });
+});
+
 /** When the answer of the limit tests arrived, and the end of its wait. */
 const LIMITED_AT = Date.parse("2026-11-14T10:00:00.000Z");
 const limited = (

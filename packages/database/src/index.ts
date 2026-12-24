@@ -300,10 +300,24 @@ export {
   type PostRunAnswerResult,
 } from "./run-answers.ts";
 export {
+  answerDecision,
+  type AnswerDecisionInput,
+  type AnswerDecisionRefusal,
+  type AnswerDecisionResult,
+  createDecision,
+  type CreateDecisionInput,
+  type CreateDecisionRefusal,
+  type CreateDecisionResult,
+  listProjectDecisions,
+  type ListProjectDecisionsInput,
+  type ListProjectDecisionsResult,
+} from "./decisions.ts";
+export {
   DatabaseError,
   toDatabaseError,
   withDatabaseErrors,
 } from "./errors.ts";
+export { LostCommitError, noticingLostCommits } from "./lost-commit.ts";
 export {
   AUDIT_ACTIONS,
   AUDIT_REASONS,

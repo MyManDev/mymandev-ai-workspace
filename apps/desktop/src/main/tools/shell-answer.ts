@@ -30,9 +30,11 @@
 // no other tool's answer changes. It is a backstop for one spelling only:
 // the folder that the resolution named, whole and in its long form, in any
 // case and with one separator throughout. Any other spelling that the
-// replacement below misses, such as a short (8.3) name or a path whose
-// separators a command doubled, passes it.
+// replacement below misses, such as a short (8.3) name, a path whose
+// separators a command doubled, or one whose letters it wrote in another
+// code page, passes it.
 import type { ShellCommandEnd } from "../shell-process.ts";
+import { BEST_FIT_LETTERS } from "./best-fit.ts";
 
 /**
  * What a shell answer carries in place of the repository's folder. It is not
@@ -193,10 +195,90 @@ function shortNamePatterns(segment: string): readonly string[] {
   return [...patterns];
 }
 
+/**
+ * The plain ASCII letters and digits that a code page's best fit can write
+ * for one character, and the most of them that it writes for it: its own
+ * letters without their marks (`ğ` is `g`, `İ` is `I`, a full-width `Ａ` is
+ * `A`, `ﬁ` is `fi`), and the letters that `BEST_FIT_LETTERS` holds for it
+ * beyond those (`ı` is `i`, `ß` is `s`, `α` is `a`), of which a code page
+ * writes one.
+ */
+function bestFit(character: string): {
+  readonly letters: string;
+  readonly most: number;
+} {
+  const plain = character.normalize("NFKD").replace(/\p{M}/gu, "");
+  const own = /^[A-Za-z0-9]+$/.test(plain) ? plain : "";
+  const more = BEST_FIT_LETTERS.get(character) ?? "";
+  return {
+    letters: own + more,
+    most: Math.max(own.length, more === "" ? 0 : 1),
+  };
+}
+
+/** A run of the characters of U+0080 and above in a name. */
+const ABOVE_ASCII = /[\u0080-\uffff]+/g;
+
+/**
+ * The pattern of a run of characters of U+0080 and above in a name: the run
+ * in its own spelling, or written by a command as U+FFFD, as `?`, or as the
+ * plain ASCII letters of its best fit (Project Manager decision of
+ * 2026-12-24, which accepts that a sibling folder whose name differs from
+ * the folder's only in such letters is replaced as well). A code page that
+ * does not hold a character writes `?` for it (two for a character beyond
+ * U+FFFF) or a letter of its best fit, and a byte that UTF-8 cannot read is
+ * read as U+FFFD: one for each byte that starts no character, and one for up
+ * to three bytes that start one but do not complete it, so a run can be
+ * fewer U+FFFD than characters, or more.
+ *
+ * How a run is matched is this tool's own: as any text of U+FFFD, `?`, and
+ * the letters of the best fit of its characters, of at least one character
+ * and at most four for each UTF-16 unit of the run (or the letters of a
+ * character's own best fit, where they are more). The bound keeps a match
+ * cheap: the class holds no separator, so at one place in a text a run is
+ * tried in at most that many ways. The run's own characters are not in the
+ * class: what a code page writes for them, read as UTF-8, is not one of
+ * them, except by a chance misreading (code page 1251 writes `Рё` in the
+ * bytes of `и`), so a text that holds them is the run in its own spelling
+ * or the name of another folder (`项目` next to `中文项目`), which is not
+ * replaced. A `?` right after such a run can be taken for one of its
+ * letters.
+ */
+function aboveAsciiPattern(run: string): string {
+  const members = new Set<string>(["\ufffd", "?"]);
+  let most = 0;
+  for (const character of run) {
+    const fit = bestFit(character);
+    for (const letter of fit.letters) {
+      members.add(letter);
+    }
+    most += Math.max(4 * character.length, fit.most);
+  }
+  const written = [...members]
+    .map((member) => `\\u${member.charCodeAt(0).toString(16).padStart(4, "0")}`)
+    .join("");
+  return `(?:${escaped(run)}|[${written}]{1,${most}})`;
+}
+
+/**
+ * The pattern of a name in its long form: its ASCII characters as they are,
+ * and each run of characters of U+0080 and above as `aboveAsciiPattern`
+ * matches it.
+ */
+function longNamePattern(name: string): string {
+  let pattern = "";
+  let end = 0;
+  for (const run of name.matchAll(ABOVE_ASCII)) {
+    pattern += escaped(name.slice(end, run.index)) + aboveAsciiPattern(run[0]);
+    end = run.index + run[0].length;
+  }
+  return pattern + escaped(name.slice(end));
+}
+
 /** One path segment: its own name, or a short name of it on Windows. */
 function segmentPattern(segment: string, shortNames: boolean): string {
   const forms = [
-    escaped(segment),
+    longNamePattern(segment),
     ...(shortNames ? shortNamePatterns(segment) : []),
   ];
   return `(?:${forms.join("|")})`;

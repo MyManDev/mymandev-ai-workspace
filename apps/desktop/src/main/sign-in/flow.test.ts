@@ -14,8 +14,14 @@ import {
 } from "@mymandev/protocol";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
+  type KeyFileSystem,
+  nodeKeyFileSystem,
+} from "../device-key/atomic-file.ts";
+import {
   createDeviceKeyStore,
+  CURRENT_KEY_FILE,
   type DeviceKeyStore,
+  PREVIOUS_KEY_FILE,
   type SystemKeyProtection,
 } from "../device-key/store.ts";
 import {
@@ -2030,6 +2036,120 @@ describe("the key store", () => {
     });
     expect(h.requests).toEqual([]);
   }, 20_000);
+
+  /**
+   * A key store whose files another program can hold: while `held` names a
+   * key file, it cannot be deleted or renamed, as on Windows, where the
+   * system answers with `code`.
+   */
+  function holdableKeyStore() {
+    const state: { held: string | null; code: string } = {
+      held: null,
+      code: "EBUSY",
+    };
+    const refuseHeld = (file: string): void => {
+      if (state.held !== null && path.basename(file) === state.held) {
+        throw Object.assign(
+          new Error(`${state.code}: ${file} cannot be changed`),
+          { code: state.code },
+        );
+      }
+    };
+    const fileSystem: KeyFileSystem = {
+      ...nodeKeyFileSystem,
+      rename: async (from, to) => {
+        refuseHeld(from);
+        await nodeKeyFileSystem.rename(from, to);
+      },
+      unlink: async (file) => {
+        refuseHeld(file);
+        await nodeKeyFileSystem.unlink(file);
+      },
+    };
+    const keyStore = createDeviceKeyStore({
+      folder,
+      platform: "win32",
+      systemProtection: fakeSafeStorage,
+      fileSystem,
+    });
+    return { state, keyStore };
+  }
+
+  const HELD: SignInStart = {
+    started: false,
+    outcome: { kind: "failed", reason: "key_file_held" },
+  };
+
+  test("names a held file when the previous key of the last sign-in cannot be deleted, and starts once the file is free", async () => {
+    const { state, keyStore } = holdableKeyStore();
+    const h = harness({ keyStore });
+    await keyStore.create({ kind: "system" });
+    const replaced = await keyStore.replace();
+    await h.records.write({
+      ...RECORD,
+      publicKey: replaced.current.publicKey,
+    });
+    state.held = PREVIOUS_KEY_FILE;
+
+    expect(await h.flow.start()).toEqual(HELD);
+    expect(h.opened).toEqual([]);
+    expect(keyStore.keys()?.current.publicKey).toBe(replaced.current.publicKey);
+
+    state.held = null;
+    const again = started(await h.flow.start());
+    expect(keyStore.keys()?.previous).toBeNull();
+    again.cancel();
+    await again.outcome;
+  });
+
+  test("names a held file when a left key without a record cannot be deleted, and starts once the file is free", async () => {
+    const { state, keyStore } = holdableKeyStore();
+    const h = harness({ keyStore });
+    await keyStore.create({ kind: "system" });
+    state.held = CURRENT_KEY_FILE;
+
+    expect(await h.flow.start()).toEqual(HELD);
+    expect(h.opened).toEqual([]);
+
+    state.held = null;
+    const again = started(await h.flow.start());
+    again.cancel();
+    await again.outcome;
+  });
+
+  test("names a held file when the key cannot be replaced after the code arrived, sends nothing, and keeps the key", async () => {
+    const { state, keyStore } = holdableKeyStore();
+    const h = harness({ keyStore });
+    const { publicKey } = await keyStore.create({ kind: "system" });
+    await h.records.write({ ...RECORD, publicKey });
+    const start = started(await h.flow.start());
+    state.held = CURRENT_KEY_FILE;
+    await deliverCode(h.opened.at(-1) ?? "");
+
+    expect(await start.outcome).toEqual({
+      kind: "failed",
+      reason: "key_file_held",
+    });
+    expect(h.requests).toEqual([]);
+    expect(keyStore.keys()).toMatchObject({
+      current: { publicKey },
+      previous: null,
+    });
+  }, 20_000);
+
+  test("does not blame another program for a key file that cannot be changed for another reason", async () => {
+    const { state, keyStore } = holdableKeyStore();
+    const h = harness({ keyStore });
+    await keyStore.create({ kind: "system" });
+    state.held = CURRENT_KEY_FILE;
+    for (const code of ["EPERM", "EACCES", "EIO"]) {
+      state.code = code;
+      expect(await h.flow.start(), code).toEqual({
+        started: false,
+        outcome: { kind: "failed", reason: "key_store_failed" },
+      });
+    }
+  });
 });
 
 describe("the callback", () => {

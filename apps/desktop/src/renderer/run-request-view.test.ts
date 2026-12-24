@@ -505,6 +505,8 @@ function pageWithRunForm() {
   const field = { name: "message field" };
   let active: object | null = field;
   let controls: object[] = [];
+  /** How the sentence of an answer was scrolled into view, without focus. */
+  const scrolled: ScrollIntoViewOptions[] = [];
   const box = {
     contains: (node: unknown) => controls.includes(node as object),
   };
@@ -551,6 +553,30 @@ function pageWithRunForm() {
       return nameOf(active);
     },
     active: () => nameOf(active),
+    scrolled,
+    /** The answer closes the form, and its sentence shows. */
+    answers: () => {
+      if (active !== null && controls.includes(active)) {
+        active = body;
+      }
+      controls = [];
+      focus.first(null);
+      const sentence = {
+        name: "sentence",
+        focus: () => {
+          active = sentence;
+        },
+        scrollIntoView: (options: ScrollIntoViewOptions) => {
+          scrolled.push(options);
+        },
+      };
+      focus.answered(
+        sentence as unknown as HTMLElement,
+        active as Element,
+        body as unknown as Element,
+      );
+      return nameOf(active);
+    },
   };
 }
 
@@ -610,6 +636,23 @@ test("a form that leaves with the focus and comes back takes it again, unless th
   expect(page.shows(null)).toBe("message field");
   page.goesTo("page");
   expect(page.shows("agents")).toBe("page");
+});
+
+test("the sentence of an answer takes the focus from the form that closed, and only scrolls into view for a person who writes", () => {
+  for (const [place, expected] of [
+    ["form", "sentence"],
+    ["page", "sentence"],
+    ["field", "message field"],
+  ] as const) {
+    const page = pageWithRunForm();
+    page.shows("cancel");
+    page.focus.move();
+    page.goesTo(place);
+    expect(page.answers(), place).toBe(expected);
+    expect(page.scrolled, place).toEqual(
+      place === "field" ? [{ block: "nearest" }] : [],
+    );
+  }
 });
 
 test("the controller's close ends the form from the confirmation, where its Cancel steps back", () => {

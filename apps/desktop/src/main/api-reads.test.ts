@@ -6,6 +6,9 @@ import {
   ChatHistoryResponseSchema,
   ChatMessageResponseSchema,
   ClaimListResponseSchema,
+  DECISION_CHOICES,
+  DECISION_COUNT_LIMITS,
+  DecisionListResponseSchema,
   GRANT_COUNT_LIMITS,
   GrantRecordListResponseSchema,
   InvitationListResponseSchema,
@@ -16,6 +19,7 @@ import {
   ProjectListResponseSchema,
   ProviderConnectionListResponseSchema,
   type ProjectId,
+  RECENT_CLOSED_DECISIONS,
   RepositoryListResponseSchema,
   routePath,
   type WorkspaceId,
@@ -119,6 +123,12 @@ const READS: [WorkspaceReadName, Record<string, string>, string, number][] = [
     `/projects/${PROJECT_ID}/messages/${MESSAGE_ID}`,
     128 * KIB,
   ],
+  [
+    "listDecisions",
+    { projectId: PROJECT_ID },
+    `/projects/${PROJECT_ID}/decisions`,
+    4 * MIB,
+  ],
 ];
 
 /** Sends the request as the session does, with an answer of exactly `size` bytes. */
@@ -148,7 +158,7 @@ async function answerOfSize(
   return answer.kind;
 }
 
-test("the allowlist holds exactly fifteen GET reads, frozen", () => {
+test("the allowlist holds exactly sixteen GET reads, frozen", () => {
   expect(Object.keys(WORKSPACE_READS)).toEqual(READS.map(([name]) => name));
   expect(Object.isFrozen(WORKSPACE_READS)).toBe(true);
   for (const entry of Object.values(WORKSPACE_READS)) {
@@ -157,6 +167,47 @@ test("the allowlist holds exactly fifteen GET reads, frozen", () => {
   }
   // The default for every other route is unchanged.
   expect(MAX_API_ANSWER_BYTES).toBe(512 * KIB);
+});
+
+test("the cap of a project's decisions holds every decision that the server sends, with every text at its limit", () => {
+  const wide = "\u{1f600}";
+  const decision = (index: number, answered: boolean) => ({
+    id: `0192f2a0-7c3e-7a1b-8c4d-${index.toString(16).padStart(12, "0")}`,
+    projectId: PROJECT_ID,
+    runId: MESSAGE_ID,
+    agentId: AGENT_ID,
+    question: wide.repeat(LIMITS.decisionQuestion),
+    choices: Array.from(
+      { length: DECISION_CHOICES.max },
+      (_, choice) => `${choice}${wide.repeat(LIMITS.decisionChoice - 1)}`,
+    ),
+    answererMemberId: MEMBER_ID,
+    createdAt: "2026-12-24T10:00:00.000Z",
+    expiresAt: "2026-12-25T10:00:00.000Z",
+    state: answered ? "answered" : "open",
+    closedAt: answered ? "2026-12-24T11:00:00.000Z" : null,
+    answer: answered
+      ? {
+          body: wide.repeat(LIMITS.decisionAnswer),
+          memberId: MEMBER_ID,
+          answeredAt: "2026-12-24T11:00:00.000Z",
+        }
+      : null,
+  });
+  const list = {
+    openDecisions: Array.from(
+      { length: DECISION_COUNT_LIMITS.openPerProject },
+      (_, index) => decision(index, false),
+    ),
+    closedDecisions: Array.from(
+      { length: RECENT_CLOSED_DECISIONS },
+      (_, index) => decision(1_000 + index, true),
+    ),
+  };
+  expect(DecisionListResponseSchema.safeParse(list).success).toBe(true);
+  expect(new TextEncoder().encode(JSON.stringify(list)).length).toBeLessThan(
+    WORKSPACE_READS.listDecisions.maxAnswerBytes,
+  );
 });
 
 test("the cap of an agent's grants holds every grant that an agent may have, with every field set", () => {
@@ -323,6 +374,7 @@ test("each read's answer is checked with its response schema", () => {
     listProviderConnections: { providerConnections: [] },
     listAgentGrants: { grants: [] },
     getMessage: null,
+    listDecisions: { openDecisions: [], closedDecisions: [] },
   };
   for (const [name, params] of READS) {
     const request = workspaceReadRequest(name, params, undefined)!;
@@ -393,6 +445,7 @@ test("each read's answer schema is the protocol schema of its route", () => {
     listProviderConnections: ProviderConnectionListResponseSchema,
     listAgentGrants: AgentGrantListResponseSchema,
     getMessage: ChatMessageResponseSchema,
+    listDecisions: DecisionListResponseSchema,
   };
   expect(Object.keys(WORKSPACE_READS).sort()).toEqual(
     Object.keys(schemas).sort(),

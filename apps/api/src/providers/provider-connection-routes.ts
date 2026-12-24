@@ -183,7 +183,11 @@ export async function registerProviderConnectionRoutes(
               result.refusal === "forbidden" ? "unauthorized" : result.refusal,
             );
           }
-          return revokedGrantsOf(tx, result.revokedGrantIds);
+          const grants = await revokedGrantsOf(tx, result.revokedGrantIds);
+          request.changedWorkspaces = grants.map(
+            ({ workspaceId }) => workspaceId,
+          );
+          return grants;
         });
         sendRevokedGrants(request.log, options.connections, revokedGrants, now);
         return reply.code(204).send();

@@ -4,14 +4,15 @@
 // and revoking an agent's capabilities (#342), registering and removing
 // a provider connection of this device (#32, #295), requesting a run
 // of an agent from the project chat (#35), creating an agent on this
-// device (#294), and posting a run's answer as its agent's chat message
-// (#30): a frozen
+// device (#294), posting a run's answer as its agent's chat message
+// (#30), and storing a run's question and a person's answer to it (#43):
+// a frozen
 // allowlist of `POST` routes, each with its path parameters, the protocol's
 // request schema or none, and the protocol's answer schema or `empty` for a
 // `204`. The account service sends them with the device session
 // (`sendWorkspaceAction`). The renderer reaches each action through a strict
-// IPC channel of its own, except `postRunAnswer`, which only the run
-// executors send. The device actions are not here: they are fixed functions
+// IPC channel of its own, except `postRunAnswer` and `createDecision`, which
+// only a run sends. The device actions are not here: they are fixed functions
 // of the session, as sign-out and removal are.
 //
 // D2: an invitation code travels only in the body of a preview or an accept,
@@ -23,6 +24,10 @@ import {
   AGENT_ROUTES,
   type AgentId,
   AgentIdSchema,
+  type AnswerDecisionRequest,
+  AnswerDecisionRequestSchema,
+  type AnswerDecisionResponse,
+  AnswerDecisionResponseSchema,
   AcceptInvitationRequestSchema,
   type AcceptInvitationResponse,
   AcceptInvitationResponseSchema,
@@ -36,6 +41,10 @@ import {
   CreateAgentRequestSchema,
   type CreateAgentResponse,
   CreateAgentResponseSchema,
+  type CreateDecisionRequest,
+  CreateDecisionRequestSchema,
+  type CreateDecisionResponse,
+  CreateDecisionResponseSchema,
   type CreateInvitationRequest,
   CreateInvitationRequestSchema,
   type CreateInvitationResponse,
@@ -59,6 +68,9 @@ import {
   CreateWorkspaceRequestSchema,
   type CreateWorkspaceResponse,
   CreateWorkspaceResponseSchema,
+  DECISION_ROUTES,
+  type DecisionId,
+  DecisionIdSchema,
   type DefineMemberRequest,
   DefineMemberRequestSchema,
   type DefineMemberResponse,
@@ -125,6 +137,7 @@ const PATH_PARAMS = Object.freeze({
   grantId: PermissionGrantIdSchema,
   providerConnectionId: ProviderConnectionIdSchema,
   runId: RunIdSchema,
+  decisionId: DecisionIdSchema,
 });
 export type WorkspaceActionParam = keyof typeof PATH_PARAMS;
 
@@ -419,6 +432,32 @@ export const WORKSPACE_ACTIONS = Object.freeze({
     PostRunAnswerRequestSchema,
     PostRunAnswerResponseSchema,
   ),
+  /**
+   * Stores the question of a running run of this device's agent (#43): its
+   * text and its choices. Only the run sends it, through the decision
+   * service (`decisions/service.ts`). The body carries a `clientEventId`,
+   * with which the server answers the stored question again, so the service
+   * may send the same body again after an `unknown`. Its failures add the
+   * count limits of the decisions, `decision_limit`
+   * (`DECISION_CREATION_FAILURES`).
+   */
+  createDecision: action(
+    DECISION_ROUTES.createDecision,
+    ["projectId", "runId"],
+    CreateDecisionRequestSchema,
+    CreateDecisionResponseSchema,
+  ),
+  /**
+   * Stores a person's answer to an open decision (#43). The API takes it
+   * from the agent's owner on the agent's host device only. The body
+   * carries a `clientEventId`, as with `createDecision`.
+   */
+  answerDecision: action(
+    DECISION_ROUTES.answerDecision,
+    ["projectId", "decisionId"],
+    AnswerDecisionRequestSchema,
+    AnswerDecisionResponseSchema,
+  ),
 });
 export type WorkspaceActionName = keyof typeof WORKSPACE_ACTIONS;
 
@@ -476,6 +515,14 @@ export interface WorkspaceActionParams {
     readonly projectId: ProjectId;
     readonly runId: RunId;
   };
+  readonly createDecision: {
+    readonly projectId: ProjectId;
+    readonly runId: RunId;
+  };
+  readonly answerDecision: {
+    readonly projectId: ProjectId;
+    readonly decisionId: DecisionId;
+  };
 }
 
 /** The body of each write, as the caller passes it; `never` for none. */
@@ -519,6 +566,9 @@ export interface WorkspaceActionBody {
   readonly createRun: CreateRunRequest;
   readonly createAgent: CreateAgentRequest;
   readonly postRunAnswer: PostRunAnswerRequest;
+  /** An agent's text: never keep it in a log. */
+  readonly createDecision: CreateDecisionRequest;
+  readonly answerDecision: AnswerDecisionRequest;
 }
 
 /**
@@ -568,6 +618,8 @@ export interface WorkspaceActionAnswer {
   readonly createRun: CreateRunResponse;
   readonly createAgent: CreateAgentResponse;
   readonly postRunAnswer: PostRunAnswerResponse;
+  readonly createDecision: CreateDecisionResponse;
+  readonly answerDecision: AnswerDecisionResponse;
 }
 
 /**
@@ -644,9 +696,10 @@ export const RUN_DAILY_LIMIT_WAIT_MS = 24 * 60 * 60 * 1000;
  *   shows, and the person decides.
  * - `failed`: the API refused it otherwise, for example as `bad_request`.
  *
- * A run creation adds its two limits (`RUN_CREATION_FAILURES`), and an
- * agent creation the project's limits (`AGENT_CREATION_FAILURES`); every
- * other write answers them as `failed`, as before #35.
+ * A run creation adds its two limits (`RUN_CREATION_FAILURES`), an agent
+ * creation the project's limits (`AGENT_CREATION_FAILURES`), and a run's
+ * question the limits of the decisions (`DECISION_CREATION_FAILURES`);
+ * every other write answers them as `failed`, as before #35.
  */
 export const WORKSPACE_ACTION_FAILURES = Object.freeze([
   "invalid",
@@ -711,20 +764,41 @@ export const AGENT_CREATION_FAILURES = Object.freeze([
 ] as const);
 export type AgentCreationFailure = (typeof AGENT_CREATION_FAILURES)[number];
 
+/**
+ * Why a run's question was not stored (#43): every failure of a write, and
+ * the API's count limits of the decisions
+ * (`DECISION_ROUTE_ERRORS.createDecision`).
+ *
+ * - `decision_limit`: the run asked as many questions, or the project has
+ *   as many open decisions, as the server allows (`DECISION_COUNT_LIMITS`).
+ *   No wait: a run's questions stay counted, and only a decision that
+ *   closes frees a place in the project.
+ *
+ * A set of its own, as the run's limits are.
+ */
+export const DECISION_CREATION_FAILURES = Object.freeze([
+  ...WORKSPACE_ACTION_FAILURES,
+  "decision_limit",
+] as const);
+export type DecisionCreationFailure =
+  (typeof DECISION_CREATION_FAILURES)[number];
+
 /** Every failure that any write can have. */
 export type AnyWorkspaceActionFailure =
-  RunCreationFailure | AgentCreationFailure;
+  RunCreationFailure | AgentCreationFailure | DecisionCreationFailure;
 
 /**
- * The failures of the write `N`: a run creation's and an agent creation's
- * include their limits.
+ * The failures of the write `N`: a run creation's, an agent creation's, and
+ * those of a run's question include their limits.
  */
 export type WorkspaceActionFailureOf<N extends WorkspaceActionName> =
   N extends "createRun"
     ? RunCreationFailure
     : N extends "createAgent"
       ? AgentCreationFailure
-      : WorkspaceActionFailure;
+      : N extends "createDecision"
+        ? DecisionCreationFailure
+        : WorkspaceActionFailure;
 
 /** The failures that say when the next write may go. */
 type WaitFailure = "too_soon" | "rate_limited" | "run_daily_limit";
@@ -947,8 +1021,9 @@ const RUN_CREATION_CODES: ReadonlySet<ApiErrorCode> = new Set<ApiErrorCode>([
 /**
  * The closed failure of a write for a failure of the device session. With
  * `name`, the failure of that write: a run creation (`createRun`) keeps
- * `run_limit` and `run_daily_limit`, and an agent creation (`createAgent`)
- * keeps `agent_limit`, which every other write, and a call without a name,
+ * `run_limit` and `run_daily_limit`, an agent creation (`createAgent`)
+ * keeps `agent_limit`, and a run's question (`createDecision`) keeps
+ * `decision_limit`, which every other write, and a call without a name,
  * answers as `failed`.
  */
 export function workspaceActionFailureOf(
@@ -985,6 +1060,9 @@ export function workspaceActionFailureOf(
       }
       if (code === "agent_limit") {
         return name === "createAgent" ? "agent_limit" : "failed";
+      }
+      if (code === "decision_limit") {
+        return name === "createDecision" ? "decision_limit" : "failed";
       }
       if (NOT_SIGNED_IN_CODES.has(code)) {
         return "not_signed_in";

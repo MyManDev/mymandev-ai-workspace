@@ -4,6 +4,7 @@ import {
   checkErasureNotification,
   createDatabase,
   type Database,
+  noticingLostCommits,
   type NotificationSessions,
   pgNotificationSessions,
 } from "@mymandev/database";
@@ -55,6 +56,7 @@ import {
   type WorkspaceEventHandler,
 } from "./workspaces/events.ts";
 import { registerWorkspaceRoutes } from "./workspaces/workspace-routes.ts";
+import { WorkspaceReloads } from "./workspace-reloads.ts";
 
 export type BuildAppOptions = Readonly<{
   config: Config;
@@ -564,6 +566,21 @@ export async function buildApp(
     });
     // Registering the device needs the database too.
     if (database !== null) {
+      // Every transaction of the routes and of the device events below runs
+      // on this database.
+      database = noticingLostCommits(database);
+      const reloads = new WorkspaceReloads({
+        database,
+        connections,
+        log: app.log,
+      });
+      app.decorateRequest("changedWorkspaces", null);
+      app.addHook("onError", async (request, _reply, error) => {
+        reloads.afterError(error, request.changedWorkspaces ?? []);
+      });
+      app.addHook("onClose", async () => {
+        reloads.close();
+      });
       // Account frames go to the account's open connections at once.
       const onAccountFrame: AccountFrameHandler = (userId, frame) => {
         connections.sendToUser(userId, frame);
@@ -641,25 +658,26 @@ export async function buildApp(
         now,
         connections,
         connectionHeartbeat: options.connectionHeartbeat ?? true,
-        onEvent:
+        onEvent: reloads.afterEvents(
           options.onEvent ??
-          dispatchDeviceEvents(
-            {
-              "chat.message.send": chatSendHandler(app, {
-                database,
-                now,
-                connections,
-                log: app.log,
-              }),
-              "agent.run.state_changed": runTransitionHandler(app, {
-                database,
-                now,
-                connections,
-                log: app.log,
-              }),
-            },
-            app.log,
-          ),
+            dispatchDeviceEvents(
+              {
+                "chat.message.send": chatSendHandler(app, {
+                  database,
+                  now,
+                  connections,
+                  log: app.log,
+                }),
+                "agent.run.state_changed": runTransitionHandler(app, {
+                  database,
+                  now,
+                  connections,
+                  log: app.log,
+                }),
+              },
+              app.log,
+            ),
+        ),
       });
       // The operator's erasures and disables, checked against the database
       // and replayed to the open connections (#341, #350). The listener

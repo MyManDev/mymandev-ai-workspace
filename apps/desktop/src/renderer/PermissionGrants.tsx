@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import type {
   AgentBridge,
+  ConnectionBridge,
   GrantBridge,
   ProjectRepositoriesBridge,
+  ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
+import type { GrantRequestView } from "../shared/ipc-contract.ts";
 import {
   agentTimeFormat,
   followAgentActivity,
@@ -21,18 +24,18 @@ import {
   focusAfterConfirmation,
   followAgentGrants,
   followGrants,
+  followGrantConnections,
   GRANT_MESSAGES,
   IDLE_GRANT_ACTIONS,
   INITIAL_GRANT_FORM,
+  initialConnectionsView,
   initialGrantsView,
-  needsProviderConnections,
   nextAgentGrantExpiry,
   NO_AGENT_GRANTS,
   submitGrant,
   type AgentChoice,
   type AgentGrantsPanelView,
   type ConfirmationEnd,
-  type ConnectionsPanelView,
   type GrantActions,
   type GrantActionsView,
   type GrantConfirmationView,
@@ -594,62 +597,26 @@ function useFollow<V>(
 }
 
 /**
- * Reads this device's provider connections while the section is shown, only
- * while an agent is grantable here (`needed`), and again each time that
- * changes from none to some. An answer that comes after the section is
- * gone, or after no agent is grantable any more, is dropped.
- */
-function useConnections(
-  grants: GrantBridge | undefined,
-  needed: boolean,
-): ConnectionsPanelView {
-  const [view, setView] = useState<ConnectionsPanelView>({ kind: "pending" });
-  useEffect(() => {
-    if (grants === undefined || !needed) {
-      return undefined;
-    }
-    let live = true;
-    grants.listProviderConnections().then(
-      (result) => {
-        if (live) {
-          setView({ kind: "known", result });
-        }
-      },
-      () => {
-        if (live) {
-          setView({
-            kind: "known",
-            result: { outcome: "refused", reason: "failed" },
-          });
-        }
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [grants, needed]);
-  return view;
-}
-
-/**
  * Reads the grants of `agentId`, an agent that another device hosts, while
  * the section shows it (`agentGrantsToRead`), and again for each new
- * `refresh`, after a revocation (#345), with `followAgentGrants`. An
- * answer that comes after the section is gone, after another agent was
- * selected, or after a later read began, is dropped.
+ * `refresh`, after a revocation (#345), with `followAgentGrants`, which
+ * also reads again after a failed read (#559). An answer that comes after
+ * the section is gone, after another agent was selected, or after a later
+ * read began, is dropped.
  */
 function useAgentGrants(
   grants: GrantBridge | undefined,
   agentId: string | null,
   refresh: number,
+  connection: ConnectionBridge | undefined,
 ): AgentGrantsPanelView {
   const [view, setView] = useState<AgentGrantsPanelView>(NO_AGENT_GRANTS);
   useEffect(
     () =>
       grants === undefined
         ? undefined
-        : followAgentGrants(grants, agentId, refresh, setView),
-    [grants, agentId, refresh],
+        : followAgentGrants(grants, agentId, refresh, setView, connection),
+    [grants, agentId, refresh, connection],
   );
   return view;
 }
@@ -689,21 +656,198 @@ export function sectionGrantActions(
   );
 }
 
+/** The actions of one project, as its permission screen shows them. */
+export interface HeldGrantActionsView extends GrantActionsView {
+  /**
+   * How many revocations ended: with each one, the grants of an agent that
+   * another device hosts are read again.
+   */
+  readonly revocations: number;
+}
+
+const IDLE_HELD_GRANT_ACTIONS: HeldGrantActionsView = Object.freeze({
+  ...IDLE_GRANT_ACTIONS,
+  revocations: 0,
+});
+
+/** The grant and revoke actions of each project: see `createHeldGrantActions`. */
+export interface HeldGrantActions {
+  /** The project's actions, one at a time also after a return. */
+  readonly actions: (projectId: string) => GrantActions;
+  /**
+   * Calls `onView` with the project's view and after every change while its
+   * screen shows. Returns the function that the screen calls as it leaves.
+   */
+  readonly show: (
+    projectId: string,
+    onView: (view: HeldGrantActionsView) => void,
+  ) => () => void;
+  /**
+   * The project's screen drew the sentence of the last answer, which
+   * therefore ends with the screen. The section draws none while the agents
+   * load, for example.
+   */
+  readonly answerShown: (projectId: string) => void;
+  /** The account's session ended: forgets the actions of all projects. */
+  readonly sessionEnded: () => void;
+}
+
+/**
+ * Holds the grant and revoke actions of each project while the shell is
+ * mounted, so that an action that waits and the sentence of its answer
+ * outlive the permission screen, as the forms that create an agent do
+ * (`useHeldAgentCreateForms`).
+ *
+ * An answer that came while the screen was away shows when the person comes
+ * back to the project; the wait that it names counts from the answer. An
+ * answer that the screen drew (`answerShown`) ends with the screen; one that
+ * it did not draw waits for the next return. All of them end with the
+ * account's session, because another account on this device can see the same
+ * project: an answer that comes later changes nothing.
+ */
+export function createHeldGrantActions(
+  grants: Pick<GrantBridge, "grant" | "revoke">,
+): HeldGrantActions {
+  interface Held {
+    view: HeldGrantActionsView;
+    /** Whether the screen drew the sentence of the last answer. */
+    shown: boolean;
+    readonly actions: GrantActions;
+  }
+  const held = new Map<string, Held>();
+  const screens = new Set<{
+    readonly projectId: string;
+    readonly onView: (view: HeldGrantActionsView) => void;
+  }>();
+
+  function heldOf(projectId: string): Held {
+    const known = held.get(projectId);
+    if (known !== undefined) {
+      return known;
+    }
+    const change = (view: HeldGrantActionsView) => {
+      created.view = view;
+      if (view.running) {
+        // The answer of this action is a new one.
+        created.shown = false;
+      }
+      // Once the session ended, it is no longer the project's.
+      if (held.get(projectId) === created) {
+        for (const screen of screens) {
+          if (screen.projectId === projectId) {
+            screen.onView(view);
+          }
+        }
+      }
+    };
+    const created: Held = {
+      view: IDLE_HELD_GRANT_ACTIONS,
+      shown: false,
+      actions: sectionGrantActions(
+        grants,
+        (view) => change({ ...view, revocations: created.view.revocations }),
+        (count) =>
+          change({
+            ...created.view,
+            revocations: count(created.view.revocations),
+          }),
+      ),
+    };
+    held.set(projectId, created);
+    return created;
+  }
+
+  return Object.freeze({
+    actions: (projectId: string) =>
+      Object.freeze({
+        grant: (agentId: string, request: GrantRequestView) =>
+          heldOf(projectId).actions.grant(agentId, request),
+        revoke: (agentId: string, grantId: string) =>
+          heldOf(projectId).actions.revoke(agentId, grantId),
+      }),
+    show: (projectId: string, onView: (view: HeldGrantActionsView) => void) => {
+      const screen = { projectId, onView };
+      screens.add(screen);
+      const { view } = held.get(projectId) ?? { view: IDLE_HELD_GRANT_ACTIONS };
+      onView({
+        ...view,
+        message: view.messageAt?.(Date.now()) ?? view.message,
+      });
+      return () => {
+        screens.delete(screen);
+        const left = held.get(projectId);
+        const over = ({ view: last, shown }: Held) =>
+          !last.running && (shown || last.message === undefined);
+        if (left === undefined || !over(left)) {
+          return;
+        }
+        // Not at once: React's development mode ends an effect and starts
+        // it again in one step, and the person did not leave then.
+        queueMicrotask(() => {
+          if (
+            held.get(projectId) === left &&
+            over(left) &&
+            ![...screens].some((other) => other.projectId === projectId)
+          ) {
+            held.delete(projectId);
+          }
+        });
+      };
+    },
+    answerShown: (projectId: string) => {
+      const drawn = held.get(projectId);
+      if (drawn !== undefined && !drawn.view.running) {
+        drawn.shown = true;
+      }
+    },
+    sessionEnded: () => {
+      held.clear();
+      for (const screen of screens) {
+        screen.onView(IDLE_HELD_GRANT_ACTIONS);
+      }
+    },
+  });
+}
+
+/**
+ * The actions that the shell holds for the permission screen
+ * (`createHeldGrantActions`), or undefined without the bridge.
+ */
+export function useHeldGrantActions(
+  grants: GrantBridge | undefined,
+): HeldGrantActions | undefined {
+  return useMemo(
+    () => (grants === undefined ? undefined : createHeldGrantActions(grants)),
+    [grants],
+  );
+}
+
 /**
  * The grant section of the permission screen, with the open project's
  * agents, its registered repositories, the grants of its agents, the
  * grants of the account's agents that another device hosts, and this
- * device's provider connections. Without the bridges, outside Electron, it
- * says that granting is not available.
+ * device's provider connections. `connection` tells when a failed read can
+ * be made again. The shell holds the actions of the project `projectId`.
+ * Without the bridges, outside Electron, it says that granting is not
+ * available.
  */
 export function PermissionGrants({
   agents,
   projectRepositories,
   grants,
+  providerConnections,
+  connection,
+  heldActions,
+  projectId,
 }: {
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
   readonly grants: GrantBridge | undefined;
+  readonly providerConnections: ProviderConnectionsBridge | undefined;
+  readonly connection: ConnectionBridge | undefined;
+  /** Nothing can be granted or revoked without them. */
+  readonly heldActions: HeldGrantActions | undefined;
+  readonly projectId: string;
 }) {
   const available = agents !== undefined && grants !== undefined;
   const agentView = useFollow(
@@ -742,27 +886,31 @@ export function PermissionGrants({
       [grants],
     ),
   );
-  const connections = useConnections(
-    grants,
-    needsProviderConnections(agentView),
+  const connections = useFollow(
+    providerConnections !== undefined,
+    initialConnectionsView,
+    useMemo(
+      () =>
+        providerConnections === undefined
+          ? undefined
+          : (onView: Parameters<typeof followGrantConnections>[1]) =>
+              followGrantConnections(providerConnections, onView),
+      [providerConnections],
+    ),
   );
   const [form, setForm] = useState<GrantFormState>(INITIAL_GRANT_FORM);
-  const [actionsView, setActionsView] =
-    useState<GrantActionsView>(IDLE_GRANT_ACTIONS);
-  // Each revocation reads the agent's grants again when another device
-  // hosts it; the grant state follows the main process on its own.
-  const [revocations, setRevocations] = useState(0);
-  const actions = useMemo(
-    () =>
-      grants === undefined
-        ? undefined
-        : sectionGrantActions(grants, setActionsView, setRevocations),
-    [grants],
+  const [actionsView, setActionsView] = useState(IDLE_HELD_GRANT_ACTIONS);
+  useEffect(
+    () => heldActions?.show(projectId, setActionsView),
+    [heldActions, projectId],
   );
   const agentGrants = useAgentGrants(
     grants,
     agentGrantsToRead(agentView, form),
-    revocations,
+    // Each revocation reads the agent's grants again when another device
+    // hosts it; the grant state follows the main process on its own.
+    actionsView.revocations,
+    connection,
   );
   const now = Date.now();
   useRenderAt(nextAgentGrantExpiry(agentGrants, now));
@@ -776,6 +924,12 @@ export function PermissionGrants({
     now,
     timeFormat: agentTimeFormat(),
   });
+  const drawsAnswer = view.kind === "form" && actionsView.message !== undefined;
+  useEffect(() => {
+    if (drawsAnswer) {
+      heldActions?.answerShown(projectId);
+    }
+  }, [drawsAnswer, actionsView, heldActions, projectId]);
   // Once the person ends a confirmation, the focus goes where
   // `focusAfterConfirmation` says, rather than being lost with its buttons.
   const ended = useRef<ConfirmationEnd | null>(null);
@@ -828,7 +982,7 @@ export function PermissionGrants({
       handlers={grantSectionHandlers(
         form,
         setForm,
-        actions,
+        heldActions?.actions(projectId),
         (end) => {
           ended.current = end;
         },

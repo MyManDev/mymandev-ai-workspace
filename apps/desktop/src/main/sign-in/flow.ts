@@ -23,6 +23,7 @@ import {
   type UserId,
 } from "@mymandev/protocol";
 import type { ApiOrigin } from "../api-origin.ts";
+import { isHeldFileError } from "../device-key/atomic-file.ts";
 import {
   type DeviceKeyErrorCode,
   isDeviceKeyError,
@@ -106,6 +107,10 @@ export const REGISTRATION_RESEND_MS = 7 * 24 * 60 * 60_000;
  *   must first learn which key the API holds.
  * - `key_store_failed`: the key store refused or failed to read, create,
  *   replace, or delete a key.
+ * - `key_file_held`: the key store failed because another program holds a
+ *   key file, for example a backup or a virus scanner. The next attempt
+ *   goes on once the file is free, unless a replacement could not move the
+ *   previous key back either: then the next start of the application does.
  * - `system_protection_unavailable`: before the browser opens, the system
  *   cannot protect the key that this attempt would create: a new device's
  *   key with the system's protection, or the replacement of a key that the
@@ -151,6 +156,7 @@ export const SIGN_IN_FAILURE_REASONS = Object.freeze([
   "key_not_loaded",
   "replacement_pending",
   "key_store_failed",
+  "key_file_held",
   "system_protection_unavailable",
   "record_unreadable",
   "listener_unavailable",
@@ -405,6 +411,11 @@ function failed(reason: SignInFailureReason): SignInOutcome {
   return Object.freeze({ kind: "failed", reason });
 }
 
+/** The reason of an attempt that ends because the key store threw `error`. */
+function keyFailureReason(error: unknown): SignInFailureReason {
+  return isHeldFileError(error) ? "key_file_held" : "key_store_failed";
+}
+
 function notStarted(reason: SignInFailureReason): SignInStart {
   return Object.freeze({ started: false, outcome: failed(reason) });
 }
@@ -651,8 +662,8 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
     let hasKey: boolean;
     try {
       hasKey = await deps.keyStore.hasKey();
-    } catch {
-      return "key_store_failed";
+    } catch (error) {
+      return keyFailureReason(error);
     }
     const marker = await readRegistrationMarker();
     const plan = await planFrom(read, hasKey, marker);
@@ -704,8 +715,8 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
           // stopped between the record write and the confirmation.
           try {
             await deps.keyStore.confirmReplacement();
-          } catch {
-            return "key_store_failed";
+          } catch (error) {
+            return keyFailureReason(error);
           }
           return { kind: "existing", record: read.record };
         }
@@ -732,8 +743,8 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
         // a new device names the record's device again, with a new key.
         try {
           await deps.keyStore.delete();
-        } catch {
-          return "key_store_failed";
+        } catch (error) {
+          return keyFailureReason(error);
         }
         return { kind: "new", record: read.record, resend: null };
       }
@@ -765,8 +776,8 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
       // installation knows; a new device needs a new key.
       try {
         await deps.keyStore.delete();
-      } catch {
-        return "key_store_failed";
+      } catch (error) {
+        return keyFailureReason(error);
       }
     }
     return { kind: "new", record: null, resend: null };
@@ -796,8 +807,8 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
       return (await deps.keyStore.systemProtection()).available
         ? null
         : "system_protection_unavailable";
-    } catch {
-      return "key_store_failed";
+    } catch (error) {
+      return keyFailureReason(error);
     }
   }
 
@@ -1118,7 +1129,7 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
       return Object.freeze(
         isDeviceKeyError(error)
           ? { kind: "failed", reason: "key_store_failed", keyError: error.code }
-          : { kind: "failed", reason: "key_store_failed" },
+          : { kind: "failed", reason: keyFailureReason(error) },
       );
     }
 

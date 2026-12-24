@@ -37,7 +37,7 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 
 ## Layout
 
-- **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
+- **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, the notices of ownership transfers, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
 - **The screen** is in the middle. The page itself scrolls, not the middle column, because the check that counts a claim as seen (#276) needs it.
 - **A project** has a bar with its name and its screens, and a side panel with its agents and repositories. The chat's form stands at the foot of the window.
 - Below 64rem the side panel moves under the screen, and below 44rem, which is also a zoom of 200% in a common window, everything stands in one column.
@@ -50,9 +50,11 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 | Field         | `input`, `select`, and `textarea` look the same everywhere, with a label above them.                                                                                                                                                                                                                               |
 | List          | Rows between thin dividers, without boxes.                                                                                                                                                                                                                                                                         |
 | Part          | A heading in small capitals, and a divider above it.                                                                                                                                                                                                                                                               |
-| Box           | One thing that waits for an answer: a run request, a permission's confirmation, an offer.                                                                                                                                                                                                                          |
+| Box           | One thing that waits for an answer: a run request, a permission's confirmation, an offer, an agent's question.                                                                                                                                                                                                     |
 | Dialog        | A native `dialog` with its actions at the end, the main one last.                                                                                                                                                                                                                                                  |
 | Status dot    | A dot and its text. The dot never stands alone.                                                                                                                                                                                                                                                                    |
+| Agent's text  | What an agent wrote stands behind a mark, on the screen's ground, under a label that says whose text it is, apart from the application's own facts.                                                                                                                                                                |
+| Count         | A small number on the accent color after a navigation item: things that wait for this person on this device. The item's accessible name says it in words.                                                                                                                                                          |
 | First letters | [`Avatar`](../src/renderer/Avatar.tsx): a circle for a person and a square in the accent color for an agent, beside the name and hidden from a screen reader.                                                                                                                                                      |
 
 ## Accessibility
@@ -62,3 +64,7 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 - Every control shows an outline when the keyboard gives it the focus. It scrolls clear of the parts that stay in view over the page, the bar, the running commands, and the chat's form.
 - The only movement is the change of a button's ground under the pointer, and it stays away for a person who asked for less movement (`prefers-reduced-motion`).
 - With forced colors, for example a Windows contrast theme, the selected item is underlined, because its ground goes away.
+
+## Preview
+
+The folder [`preview`](../preview/README.md) shows the screens in a browser with sample data, without Electron, an API, or an account. It is for looking at the design and is not part of the built application.

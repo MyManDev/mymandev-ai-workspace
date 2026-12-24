@@ -2,7 +2,11 @@ import {
   CAPABILITY_SCOPE,
   type CapabilityRisk,
 } from "@mymandev/permissions/capabilities";
-import type { GrantBridge } from "../shared/desktop-bridge.ts";
+import type {
+  ConnectionBridge,
+  GrantBridge,
+  ProviderConnectionsBridge,
+} from "../shared/desktop-bridge.ts";
 import type {
   AgentGrantsReadProblem,
   AgentGrantsResult,
@@ -12,6 +16,7 @@ import type {
   GrantRequestView,
   GrantsView,
   GrantView,
+  ProviderConnectionListView,
   ProviderConnectionReadProblem,
   ProviderConnectionsResult,
   RevokeGrantRefusal,
@@ -36,7 +41,7 @@ import {
   ownAgentLabels,
   repositoryLabels,
 } from "./repeated-names.ts";
-import { describeWait } from "./wait-text.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 // The grant form and the grant list of the permission screen (#342): which
 // agents this device may grant for, one capability on one scope with an
@@ -133,6 +138,25 @@ export type AgentGrantsChange = (
 ) => AgentGrantsPanelView;
 
 /**
+ * How long an agent's grants wait after the server asked to wait, before
+ * they are read again. The reads do not say how long the server's wait is,
+ * so it is fixed, as for the main process's own reads
+ * (`RATE_LIMITED_RETRY_MS`).
+ */
+export const AGENT_GRANTS_WAIT_MS = 60_000;
+
+/**
+ * The problems that a read of an agent's grants may not have again once the
+ * connection is back. `rate_limited` has its own wait, and the others say
+ * why the grants are not shown here, which another read does not change.
+ */
+const READ_AGAIN_ON_RETURN: ReadonlySet<AgentGrantsReadProblem> = new Set([
+  "not_signed_in",
+  "unavailable",
+  "failed",
+]);
+
+/**
  * Reads the grants of `agentId`, an agent that another device hosts, and
  * reports the view through `onView` as changes of the current one (#345).
  * For null, nothing is read and the view is reset. Only a read again of the
@@ -140,20 +164,34 @@ export type AgentGrantsChange = (
  * it shows until its answer comes; a new agent, or the same agent selected
  * again, waits for its own answer, so a list is never shown again with its
  * Revoke buttons before it is read again. A rejected read, or a bridge that
- * throws, is `failed`. Returns the function that drops the answer, for a
- * later agent or `refresh` and when the section is gone.
+ * throws, is `failed`.
+ *
+ * A failed read is made again on its own (#559), and its sentence stays
+ * until the answer: once `connection` is back, one read for each return, or
+ * once the server's wait (`AGENT_GRANTS_WAIT_MS`) is over, one read for each
+ * wait. A return during that wait reads nothing. A read that worked is not
+ * repeated.
+ *
+ * Returns the function that drops the answer and ends the wait, for a later
+ * agent or `refresh` and when the section is gone.
  */
 export function followAgentGrants(
   bridge: Pick<GrantBridge, "listAgentGrants">,
   agentId: string | null,
   refresh: number,
   onView: (change: AgentGrantsChange) => void,
+  connection?: Pick<ConnectionBridge, "subscribeStatus">,
 ): () => void {
   if (agentId === null) {
     onView(() => NO_AGENT_GRANTS);
     return () => {};
   }
   let live = true;
+  let connected: boolean | undefined;
+  /** How often the connection came back since the first read. */
+  let returns = 0;
+  let waitsForReturn = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   onView((current) =>
     current.kind === "known" &&
     current.agentId === agentId &&
@@ -161,20 +199,52 @@ export function followAgentGrants(
       ? current
       : { kind: "pending", agentId },
   );
-  const report = (result: AgentGrantsResult) => {
-    if (live) {
+  const read = () => {
+    const returnsBefore = returns;
+    const report = (result: AgentGrantsResult) => {
+      if (!live) {
+        return;
+      }
       onView(() => ({ kind: "known", agentId, refresh, result }));
+      if (result.outcome === "ok") {
+        return;
+      }
+      if (result.reason === "rate_limited") {
+        timer = setTimeout(read, AGENT_GRANTS_WAIT_MS);
+      } else if (READ_AGAIN_ON_RETURN.has(result.reason)) {
+        if (returns === returnsBefore) {
+          waitsForReturn = true;
+        } else {
+          // The connection came back while the read was on its way.
+          read();
+        }
+      }
+    };
+    let answer: Promise<AgentGrantsResult>;
+    try {
+      answer = bridge.listAgentGrants(agentId);
+    } catch (error) {
+      answer = Promise.reject(error);
     }
+    answer.then(report, () => report({ outcome: "refused", reason: "failed" }));
   };
-  let answer: Promise<AgentGrantsResult>;
-  try {
-    answer = bridge.listAgentGrants(agentId);
-  } catch (error) {
-    answer = Promise.reject(error);
-  }
-  answer.then(report, () => report({ outcome: "refused", reason: "failed" }));
+  // Before the read, so that no return after it is missed.
+  const endStatus = connection?.subscribeStatus((status) => {
+    const back = connected === false && status.state === "connected";
+    connected = status.state === "connected";
+    if (back) {
+      returns += 1;
+      if (waitsForReturn) {
+        waitsForReturn = false;
+        read();
+      }
+    }
+  });
+  read();
   return () => {
     live = false;
+    clearTimeout(timer);
+    endStatus?.();
   };
 }
 
@@ -182,6 +252,57 @@ export function followAgentGrants(
 export type ConnectionsPanelView =
   | { readonly kind: "pending" }
   | { readonly kind: "known"; readonly result: ProviderConnectionsResult };
+
+/** The provider connections were not read, and it is not known why. */
+const CONNECTIONS_FAILED: ConnectionsPanelView = Object.freeze({
+  kind: "known",
+  result: Object.freeze({ outcome: "refused", reason: "failed" }),
+});
+
+export function initialConnectionsView(
+  bridgeAvailable: boolean,
+): ConnectionsPanelView {
+  return bridgeAvailable ? { kind: "pending" } : CONNECTIONS_FAILED;
+}
+
+/**
+ * The connections of the main process's list: pending while it was not read
+ * for this device, and the problem of a failed read only while nothing was
+ * read before, as in the run form (`runConnections`).
+ */
+export function grantConnectionsView(
+  list: ProviderConnectionListView,
+): ConnectionsPanelView {
+  if (list.status === "loading" || list.status === "signed_out") {
+    return { kind: "pending" };
+  }
+  if (list.status === "unavailable" && list.connections.length === 0) {
+    return {
+      kind: "known",
+      result: { outcome: "refused", reason: list.problem },
+    };
+  }
+  return {
+    kind: "known",
+    result: { outcome: "ok", connections: list.connections },
+  };
+}
+
+/**
+ * Follows this device's provider connections, which the main process reads
+ * again on its own after a failed read (#559); the section starts no read.
+ * A refused subscription is a read that failed. Returns the function that
+ * ends the subscription.
+ */
+export function followGrantConnections(
+  bridge: Pick<ProviderConnectionsBridge, "subscribeState">,
+  onView: (view: ConnectionsPanelView) => void,
+): () => void {
+  return bridge.subscribeState(
+    (list) => onView(grantConnectionsView(list)),
+    () => onView(CONNECTIONS_FAILED),
+  );
+}
 
 /**
  * The capabilities that the form offers: every capability of the contract,
@@ -477,7 +598,7 @@ export const AGENT_GRANTS_PROBLEM_MESSAGES: Readonly<
   rate_limited:
     "The permissions of this agent cannot be read now: the server asked to wait.",
   unavailable:
-    "The permissions of this agent cannot be read now: the server could not be reached.",
+    "The permissions of this agent cannot be read now: the server could not be reached, or this device is busy with the account.",
   failed: "The permissions of this agent could not be read.",
 });
 
@@ -728,19 +849,6 @@ export interface GrantSectionInput {
 /** The choices with these labels by ID, in the map's order. */
 function choicesOf(labels: ReadonlyMap<string, string>): readonly Choice[] {
   return Array.from(labels, ([id, label]) => ({ id, label }));
-}
-
-/**
- * Whether the section needs this device's provider connections: only while
- * an agent of the open project is grantable here. Without one, no form is
- * shown, so the connections are not read.
- */
-export function needsProviderConnections(agents: AgentPanelView): boolean {
-  return (
-    agents.kind === "known" &&
-    agents.state.projectId !== null &&
-    agents.state.agents.some((agent) => agent.grantableHere)
-  );
 }
 
 /**
@@ -1389,6 +1497,11 @@ export function focusAfterConfirmation(
 export interface GrantActionsView {
   readonly running: boolean;
   readonly message: string | undefined;
+  /**
+   * The last sentence as it reads at `now`, while it names a wait, which
+   * counts from the answer; undefined otherwise.
+   */
+  readonly messageAt?: ((now: number) => string) | undefined;
 }
 
 export const IDLE_GRANT_ACTIONS: GrantActionsView = Object.freeze({
@@ -1417,7 +1530,7 @@ export function createGrantActions(
   onRevoked: (agentId: string) => void = () => {},
 ): GrantActions {
   let running = false;
-  async function run<T>(
+  async function run<T extends { readonly outcome: string }>(
     call: () => Promise<T>,
     describe: (result: T) => string,
     notDone: string,
@@ -1428,14 +1541,20 @@ export function createGrantActions(
     running = true;
     onView({ running, message: undefined });
     let message: string;
+    let messageAt: GrantActionsView["messageAt"];
     try {
       // A bridge that throws at once counts as a call that failed too.
-      message = describe(await call());
+      const result = await call();
+      message = describe(result);
+      if ("retryAfterMs" in result && result.retryAfterMs !== null) {
+        const at = Date.now();
+        messageAt = (now) => describe(afterWait(result, now - at));
+      }
     } catch {
       message = `${notDone} ${GRANT_RESULT_MESSAGES.notSent}`;
     }
     running = false;
-    onView({ running, message });
+    onView({ running, message, messageAt });
   }
   return Object.freeze({
     grant: (agentId: string, request: GrantRequestView) =>

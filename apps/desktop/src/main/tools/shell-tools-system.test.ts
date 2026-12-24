@@ -483,6 +483,27 @@ test("on Windows, a command that prints the short name of a folder whose names h
   }
 });
 
+test("on Windows, a command that prints the long path of a folder whose names hold characters of U+0080 and above answers the placeholder, in whichever code page it wrote the path", async (context) => {
+  if (process.platform !== "win32") {
+    context.skip("the console's code page is a Windows one");
+  }
+  const { base } = await layout();
+  // `cd` writes the path in the console's code page, which holds some of
+  // these letters as bytes that UTF-8 reads as U+FFFD and writes others as
+  // `?` or as the plain letter of their best fit: the answer is the
+  // placeholder in each case, and in UTF-8 as well.
+  const folders = [
+    path.join(base, "Değirmen", "Çalışma Klasörü", "my repository"),
+    path.join(base, "ğışöçü"),
+  ];
+  const tool = toolOf({ timeoutMs: LIMITS.timeoutMs, maxBytes: 4_096 });
+  for (const folder of folders) {
+    await mkdir(folder, { recursive: true });
+    const printed = resultOf(await runCommand(tool, folder, "cd")).stdout;
+    expect(printed.trim(), folder).toBe(SHELL_FOLDER_PLACEHOLDER);
+  }
+});
+
 test("a command that leaves a program behind is answered on its own exit, not held until the wall clock", async () => {
   const { repo } = await layout();
   const pidFile = await processTree(repo);

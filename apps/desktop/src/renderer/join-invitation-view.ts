@@ -116,7 +116,7 @@ export const JOIN_REFUSAL_MESSAGES: Readonly<
   invitation_invalid:
     "The code does not work: it may be mistyped, expired, revoked, or already used, or its person may have been removed. Ask the person who sent it for a new invitation.",
   already_member:
-    "You are already a member of this workspace, so the code was not used. Tell the person who sent it, so that they can revoke it.",
+    "You are already a member of this workspace. If you did not join with this code, tell the person who sent it, so that they can revoke it.",
   failed: "The server refused it.",
 });
 
@@ -256,8 +256,14 @@ export function describeAcceptResult(result: AcceptInvitationResult): string {
       return JOIN_RESULT_MESSAGES.joined;
     case "unknown":
       return JOIN_RESULT_MESSAGES.acceptUnknown;
-    case "refused":
-      return `${JOIN_RESULT_MESSAGES.acceptNotDone} ${refusalText(result.reason, result.retryAfterMs)}`;
+    case "refused": {
+      const text = refusalText(result.reason, result.retryAfterMs);
+      // The server answers a member so whatever happened to the code, also
+      // when it was this account that joined with it before.
+      return result.reason === "already_member"
+        ? text
+        : `${JOIN_RESULT_MESSAGES.acceptNotDone} ${text}`;
+    }
   }
 }
 

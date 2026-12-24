@@ -4,6 +4,7 @@ import type {
   ApproveJoinRequestResult,
   AgentActivityView,
   AgentGrantsResult,
+  AnswerDecisionResult,
   ChatLoadOlderResultView,
   ChatSendResultView,
   ChatView,
@@ -19,6 +20,7 @@ import type {
   CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DecisionsView,
   DefinePersonResult,
   DeviceListLoadResult,
   DeviceListView,
@@ -37,6 +39,7 @@ import type {
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
+  OwnershipNoticesView,
   PeopleView,
   PersonActionResult,
   PreviewInvitationResult,
@@ -119,6 +122,8 @@ export interface DesktopBridge {
   readonly claims: ClaimsBridge;
   /** Which other workspaces hold a claim that the account has not seen. */
   readonly claimMarks: ClaimMarksBridge;
+  /** The notices of ownership transfers, and dismissing them. */
+  readonly ownershipNotices: OwnershipNoticesBridge;
   /** The agent activity of the open project, and requesting a run. */
   readonly agents: AgentBridge;
   /** The commands of the shell tool that run now, and stopping one. */
@@ -127,6 +132,8 @@ export interface DesktopBridge {
   readonly grants: GrantBridge;
   /** The chat of the open project. */
   readonly chat: ChatBridge;
+  /** The decisions of the open project, and answering one. */
+  readonly decisions: DecisionBridge;
   /** The account's devices, the registration lock, and new devices. */
   readonly devices: DeviceListBridge;
   /** This device's AI provider connections, never a credential. */
@@ -792,6 +799,33 @@ export interface ClaimMarksBridge {
 }
 
 /**
+ * The notices of ownership transfers (#546): each names the workspace and
+ * says who the owner is now, for both people of the transfer, and stays
+ * until the person dismisses it. No ID of the protocol crosses.
+ */
+export interface OwnershipNoticesBridge {
+  /** The current notices. */
+  readonly getState: () => Promise<OwnershipNoticesView>;
+  /**
+   * Calls `listener` with the current notices and then after changes, at
+   * most once every 50 ms with the latest ones. A state older than the last
+   * one delivered is dropped. `onError` is called when the main process
+   * refuses the subscription. Returns a function that ends the
+   * subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: OwnershipNoticesView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Dismisses the notices that the renderer showed, by their IDs; a notice
+   * that arrived since stays. The bridge passes on only a new array of the
+   * numbers. Resolves to false when none of them was held.
+   */
+  readonly dismiss: (ids: readonly number[]) => Promise<boolean>;
+}
+
+/**
  * The agents and runs of the open project, which the main process holds.
  * The renderer reads them: an agent's owner comes as a display name, never
  * as a member ID, and nothing names a device. The newest runs come, with a
@@ -1004,6 +1038,48 @@ export interface ChatBridge {
    * the server asked to wait.
    */
   readonly loadOlder: () => Promise<ChatLoadOlderResultView>;
+}
+
+/**
+ * The decisions of the open project, which the main process holds (#43): the
+ * questions that agent runs ask, and their answers. The questions and the
+ * choices are an agent's text and the answers a person's: show them as plain
+ * text, never as markup or as links. People and agents come as names, never
+ * as IDs. Only the agent's owner answers, on the agent's host device; an
+ * answer gives no permission.
+ */
+export interface DecisionBridge {
+  /** The current decisions. */
+  readonly getState: () => Promise<DecisionsView>;
+  /**
+   * Calls `listener` with the current decisions and then after changes, at
+   * most once every 50 ms with the latest ones. A state older than the last
+   * one delivered is dropped. `onError` is called when the main process
+   * refuses the subscription. Returns a function that ends the
+   * subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: DecisionsView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Answers an open decision of the open project (`answerableHere`): the
+   * project that the screen shows, the decision's ID, and the text, three
+   * strings. To pick a choice, send its text. The main process applies the
+   * protocol's rules to the text as for a chat message: a carriage return
+   * becomes a line feed, and a blank text, one of more than 4,000 characters
+   * (code points; `too_long`), or a control, format, or invisible character
+   * is refused. A text of more than 16,000 characters is refused by the
+   * contract before that, and the call rejects. The first stored answer is
+   * final. The call can take a while, because the main process sends the
+   * same answer again when the server's reply is lost; `unknown` says that
+   * it may have been stored.
+   */
+  readonly answer: (
+    projectId: string,
+    decisionId: string,
+    text: string,
+  ) => Promise<AnswerDecisionResult>;
 }
 
 /**

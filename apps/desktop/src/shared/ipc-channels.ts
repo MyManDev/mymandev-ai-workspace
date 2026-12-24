@@ -313,6 +313,19 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   subscribeClaimMarks: "claims:subscribe-marks",
   /**
+   * The notices of ownership transfers (#546), each until the person
+   * dismisses it: the workspace's name, who the owner is now, and when.
+   * Never an ID of the protocol.
+   */
+  getOwnershipNotices: "ownership-notices:get-state",
+  /**
+   * The notices of ownership transfers. The calling frame then receives
+   * every later state on `EVENT_CHANNELS.ownershipNoticesChanged`.
+   */
+  subscribeOwnershipNotices: "ownership-notices:subscribe-state",
+  /** Dismisses the notices that the renderer showed, by their IDs. */
+  dismissOwnershipNotices: "ownership-notices:dismiss",
+  /**
    * What the renderer may know of the open project's agent activity: its
    * agents with their owners' names, and its newest runs. Read-only.
    */
@@ -426,6 +439,24 @@ export const INVOKE_CHANNELS = Object.freeze({
    * within the backoff after a page did not load.
    */
   loadOlderChatMessages: "chat:load-older",
+  /**
+   * What the renderer may know of the open project's decisions (#43): the
+   * open and the last closed ones, with names instead of member IDs, and how
+   * many this device may answer.
+   */
+  getDecisionState: "decisions:get-state",
+  /**
+   * The decisions. The calling frame then receives every later state on
+   * `EVENT_CHANNELS.decisionStateChanged`.
+   */
+  subscribeDecisionState: "decisions:subscribe-state",
+  /**
+   * Answers an open decision of the open project, by the project ID, the
+   * decision ID, and a text (#43): only the agent's owner, on the agent's
+   * host device. The main process checks all of them before it sends the
+   * answer.
+   */
+  answerDecision: "decisions:answer",
   /**
    * What the renderer may know of the account's devices: the device list,
    * the end of a registration lock in force, and the notices of new devices
@@ -556,6 +587,11 @@ export const EVENT_CHANNELS = Object.freeze({
    */
   claimMarksChanged: "claims:marks-changed",
   /**
+   * The notices of ownership transfers after changes, at most one every
+   * 50 ms, to the frames that subscribed.
+   */
+  ownershipNoticesChanged: "ownership-notices:state-changed",
+  /**
    * The agent activity after changes, at most one every 50 ms, to the
    * frames that subscribed.
    */
@@ -575,6 +611,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * that subscribed.
    */
   chatStateChanged: "chat:state-changed",
+  /**
+   * The open project's decisions after changes, at most one every 50 ms, to
+   * the frames that subscribed (#43).
+   */
+  decisionStateChanged: "decisions:state-changed",
   /**
    * The device list state after changes, at most one every 50 ms, to the
    * frames that subscribed.
