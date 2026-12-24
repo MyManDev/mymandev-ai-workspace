@@ -479,7 +479,13 @@ function runRequest(
   return parsed.success ? parsed.data : null;
 }
 
-/** Whether the parsed request names the same agent and scope as `checked`. */
+/**
+ * Whether the parsed request names the same agent and scope as `checked`.
+ * Only own properties count, as in `sameScope` of `@mymandev/permissions`:
+ * both are parsed copies with an ordinary prototype, so a scope key that
+ * both inherit from a polluted `Object.prototype` is missing here, and it
+ * never makes a request for another scope equal to the run's.
+ */
 function sameRequest(
   parsed: PermissionRequest,
   checked: PermissionRequest,
@@ -487,13 +493,18 @@ function sameRequest(
   if (parsed.agentId !== checked.agentId) {
     return false;
   }
-  if ("repositoryId" in checked) {
+  if ("repositoryId" in checked && Object.hasOwn(checked, "repositoryId")) {
     return (
-      "repositoryId" in parsed && parsed.repositoryId === checked.repositoryId
+      "repositoryId" in parsed &&
+      Object.hasOwn(parsed, "repositoryId") &&
+      parsed.repositoryId === checked.repositoryId
     );
   }
   return (
+    "providerConnectionId" in checked &&
+    Object.hasOwn(checked, "providerConnectionId") &&
     "providerConnectionId" in parsed &&
+    Object.hasOwn(parsed, "providerConnectionId") &&
     parsed.providerConnectionId === checked.providerConnectionId
   );
 }
