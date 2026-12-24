@@ -38,7 +38,10 @@ import type {
 } from "../shared/ipc-contract.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
-import { RunningCommandsIndicator } from "./AgentPanel.tsx";
+import {
+  RunningCommandsIndicator,
+  useHeldAgentCreateForms,
+} from "./AgentPanel.tsx";
 import {
   initialAccountView,
   signInMustWait,
@@ -244,6 +247,9 @@ export function App({
   );
   // The composer of each project's chat, which outlives the chat screen.
   const [chatDrafts] = useState(createChatDrafts);
+  // The forms that create an agent, which outlive the agent panel.
+  const agentForms = useHeldAgentCreateForms();
+  const endAgentForms = agentForms.sessionEnded;
   // The people actions, which outlive the people screen.
   const heldPeople = useHeldPeople(peopleActions);
   const endPeopleSession = heldPeople.people?.sessionEnded;
@@ -252,9 +258,10 @@ export function App({
   const endJoinSession = heldJoinInvitation.invitation?.sessionEnded;
   const onSignedOut = useCallback(() => {
     chatDrafts.sessionEnded();
+    endAgentForms();
     endPeopleSession?.();
     endJoinSession?.();
-  }, [chatDrafts, endPeopleSession, endJoinSession]);
+  }, [chatDrafts, endAgentForms, endPeopleSession, endJoinSession]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
     chat,
@@ -415,6 +422,7 @@ export function App({
           projectId={open.project.id}
           dispatch={dispatch}
           agents={agents}
+          agentForms={agentForms}
           repositories={repositories}
           projectRepositories={projectRepositories}
         />

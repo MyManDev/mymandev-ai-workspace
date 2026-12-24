@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { AgentBridge } from "../shared/desktop-bridge.ts";
 import {
   AGENT_ACTIVITY_PROBLEMS,
@@ -17,6 +17,7 @@ import {
   AGENT_CREATE_REFUSAL_MESSAGES,
   AGENT_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  agentCreateShown,
   agentNamePrompt,
   agentNameToSend,
   describeAgentCreateResult,
@@ -47,6 +48,10 @@ import {
   type RunStops,
   type RunStopView,
 } from "./agent-view.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
 const PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b1";
@@ -769,6 +774,44 @@ test("a created agent's name leaves the field only while the field still holds t
       sentence: AGENT_CREATE_MESSAGES.done,
       created: true,
     });
+  }
+});
+
+test("the wait of a refused creation counts from its answer when the panel begins to show the project again, and every other sentence stays as it is", async () => {
+  vi.useFakeTimers({ now: 1_000_000, toFake: ["Date"] });
+  for (const [reason, retryAfterMs, later] of [
+    ["too_soon", 60_000, "Try again in 40 seconds."],
+    ["rate_limited", 10_000, "Try again in 1 second."],
+    ["failed", null, "The server refused it."],
+  ] as const) {
+    vi.setSystemTime(1_000_000);
+    const fake = fakeCreate(() =>
+      Promise.resolve({
+        outcome: "refused",
+        reason,
+        retryAfterMs,
+      } as CreateAgentResult),
+    );
+    const { next, answer } = startAgentCreate(fake.agents, draftOf("Reviewer"));
+    const refused = (await answer)?.(next) ?? next;
+    const other = draftOf("Builder", OTHER_PROJECT);
+    const forms = new Map([
+      [PROJECT, refused],
+      [OTHER_PROJECT, other],
+    ]);
+    const shown = (projectId: string) =>
+      agentCreateShown(forms, projectId, 1_020_000);
+    expect(shown(PROJECT).get(PROJECT)).toEqual({
+      ...refused,
+      sentence: expect.stringContaining(later) as string,
+    });
+    expect(shown(PROJECT).get(OTHER_PROJECT)).toBe(other);
+    // A form without a wait is not changed at all.
+    expect(shown(OTHER_PROJECT)).toBe(forms);
+    // A new creation ends the wait of the one before it.
+    const again = startAgentCreate(fake.agents, refused).next;
+    const running = new Map([[PROJECT, again]]);
+    expect(agentCreateShown(running, PROJECT, 1_020_000)).toBe(running);
   }
 });
 
