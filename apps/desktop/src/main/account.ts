@@ -2350,8 +2350,13 @@ export function createAccountService(
       }
     } catch {
       report("The device session could not apply the connection's refusal.");
-      // The same holds when the session could not apply the refusal.
-      if (code === "device_revoked" && device !== "revoked") {
+      // The same holds when the session could not apply the refusal, unless
+      // the installation holds another device now.
+      if (
+        code === "device_revoked" &&
+        device !== "revoked" &&
+        !(account.kind === "signed_in" && account.deviceId !== deviceId)
+      ) {
         stopLocalExecution();
       }
     }
