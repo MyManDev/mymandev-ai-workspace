@@ -67,8 +67,8 @@
 //    each (`max_output_tokens`, which a reasoning model's reasoning tokens
 //    count against too), and at most `maxRunTokens` input and output tokens
 //    over the run. Before each request, its input is estimated from the size
-//    of its body (`estimateCodexRequestTokens`), scaled up by how far a
-//    previous request's reported `usage.input_tokens` passed its own
+//    of its body (`estimateCodexRequestTokens`), scaled up by the highest
+//    ratio so far in the run of a request's `usage.input_tokens` to its own
 //    estimate, never down. OpenAI's `input_tokens` already holds the cached
 //    tokens (`input_tokens_details.cached_tokens` is a part of it), so they
 //    are not added again. A response without `usage`, or whose
