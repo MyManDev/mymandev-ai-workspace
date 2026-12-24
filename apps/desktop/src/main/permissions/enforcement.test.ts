@@ -1421,6 +1421,44 @@ test("reads the run as plain own data, also with a polluted Object.prototype", (
   expect(harness.calls.store).toBe(0);
 });
 
+test("denies a request for another scope than the run's, also with a polluted Object.prototype", () => {
+  // Only the requests' own scope keys are compared, as `sameScope` of the
+  // permissions package compares a grant's: a `repositoryId` that both the
+  // request and the run's request only inherit counts as missing, so it
+  // cannot make a request for another provider connection the run's own.
+  // Both provider connections hold an active grant, as in the test of a
+  // mismatch above, so only the comparison can deny.
+  const harness = setup({
+    records: [
+      grant("provider.use"),
+      grant("provider.use", {
+        scopeId: OTHER_PROVIDER_CONNECTION_ID,
+        id: OTHER_GRANT_ID,
+      }),
+    ],
+  });
+  let allowed: unknown;
+  withPollution({ repositoryId: REPOSITORY_ID }, () => {
+    expectDenied(
+      harness,
+      RUN,
+      request("provider.use", {
+        providerConnectionId: OTHER_PROVIDER_CONNECTION_ID,
+      }),
+      "request_mismatch",
+    );
+    // The run's own provider connection is still allowed.
+    allowed = harness.enforcement.check(
+      RUN,
+      request("provider.use"),
+      undefined,
+    );
+  });
+  expect(harness.records).toEqual([denial("request_mismatch", "provider.use")]);
+  expect(allowed).toEqual({ allowed: true, request: request("provider.use") });
+  expect(harness.calls.store).toBe(1);
+});
+
 test("uses only the parsed copy of the run", () => {
   const harness = setup({ records: [grant("repo.read")] });
   // Its own data names the run's repository; a plain read names another.
