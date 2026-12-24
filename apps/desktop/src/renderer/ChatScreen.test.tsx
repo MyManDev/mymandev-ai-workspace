@@ -709,7 +709,7 @@ const RUN_REPOSITORIES: ProjectRepositoriesView = {
       repositoryId: RUN_REPOSITORY,
       name: "web",
       linked: true,
-      mountId: null,
+      mountId: "5f0c7b1e-7d0a-4b5e-9a34-0f2d6c1b8a11",
       removable: true,
     },
     {
@@ -722,9 +722,9 @@ const RUN_REPOSITORIES: ProjectRepositoriesView = {
   ],
 };
 
-/** A text as react-dom/server writes it, with its apostrophes escaped. */
+/** A text as react-dom/server writes it, with its quotation marks escaped. */
 function escaped(text: string): string {
-  return text.replaceAll("'", "&#x27;");
+  return text.replaceAll("'", "&#x27;").replaceAll('"', "&quot;");
 }
 
 /** A run request controller that records every call as "name argument". */
@@ -912,6 +912,45 @@ test("repositories that cannot be read say so in place of the hint, and Continue
       `<button type="submit">${RUN_REQUEST_MESSAGES.continue}</button>`,
     );
   }
+});
+
+test("a linked repository whose folder is not in this device's list stays in the form, and the form and the confirmation are described by the sentence that says how to use it", () => {
+  const form = `run-form-${OWN_MESSAGE}`;
+  const repositories: ProjectRepositoriesView = {
+    ...RUN_REPOSITORIES,
+    repositories: RUN_REPOSITORIES.repositories.map((repository) => ({
+      ...repository,
+      mountId: null,
+    })),
+  };
+  const open = render({ run: { ...runProps(OPEN), repositories } });
+  expect(open).toContain(
+    `<select id="${form}-repository" aria-describedby="${form}-repository-hint ${form}-repository-not-mounted"><option value="${NO_REPOSITORY}" selected="">${RUN_REQUEST_MESSAGES.noRepository}</option><option value="${RUN_REPOSITORY}">web</option></select>`,
+  );
+  expect(open).toContain(
+    `<p class="run-hint" id="${form}-repository-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoriesNotMounted)}</p>`,
+  );
+  const chosen = render({
+    run: {
+      ...runProps({ ...OPEN, repositoryChoice: RUN_REPOSITORY }),
+      repositories,
+    },
+  });
+  expect(chosen).toContain(
+    `aria-describedby="${form}-repository-hint ${form}-repository-not-mounted ${form}-repository-files"`,
+  );
+  expect(chosen).toContain(
+    `<p class="run-hint" id="${form}-repository-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoryNotMounted)}</p>`,
+  );
+  const confirmation = render({
+    run: { ...runProps(CONFIRMING), repositories },
+  });
+  expect(confirmation).toContain(
+    `aria-describedby="${form}-confirm-text ${form}-confirm-summary ${form}-confirm-not-mounted ${form}-confirm-files ${form}-note message-body-${OWN_MESSAGE}"`,
+  );
+  expect(confirmation).toContain(
+    `<dd dir="auto">web</dd></dl><p class="run-hint" id="${form}-confirm-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoryNotMounted)}</p>`,
+  );
 });
 
 test("choosing a repository passes its value to the controller (#362)", () => {

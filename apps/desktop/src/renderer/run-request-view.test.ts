@@ -59,6 +59,8 @@ const RUN = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819401";
 const WEB = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819501";
 const API = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819502";
 const DOCS = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819503";
+/** The mount of a linked folder that is in this device's list. */
+const MOUNT = "5f0c7b1e-7d0a-4b5e-9a34-0f2d6c1b8a11";
 const AT = "2026-11-25T08:00:00.000Z";
 
 function agent(overrides: Partial<AgentView>): AgentView {
@@ -129,7 +131,7 @@ function repository(
     repositoryId: WEB,
     name: "web",
     linked: true,
-    mountId: null,
+    mountId: overrides.linked === false ? null : MOUNT,
     removable: false,
     ...overrides,
   };
@@ -276,7 +278,7 @@ test("a form opens on an own message only, with the first agent and connection c
       { id: CONNECTION, label: "Work laptop (Claude)" },
       { id: OTHER_CONNECTION, label: "Home (Codex)" },
     ],
-    repositories: [{ id: WEB, label: "web" }],
+    repositories: [{ id: WEB, label: "web", mounted: true }],
     agentId: RUNNABLE,
     connectionId: CONNECTION,
     repositoryId: WEB,
@@ -286,6 +288,7 @@ test("a form opens on an own message only, with the first agent and connection c
     connectionLabel: "Work laptop (Claude)",
     repositoryLabel: "web",
     repositoryHint: RUN_REQUEST_MESSAGES.repositoryHint,
+    repositoryNotMounted: undefined,
     repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
   });
   const chosen = chooseRunAgent(opened, SECOND);
@@ -325,6 +328,18 @@ test("each reason why nothing can be requested shows in the form, and Continue d
     [
       { connections: connections({ connections: [] }) },
       RUN_REQUEST_MESSAGES.noConnections,
+    ],
+    // A list that could not be read is not a device without a connection.
+    [
+      {
+        connections: {
+          revision: 2,
+          status: "unavailable",
+          problem: "rate_limited",
+          connections: [],
+        },
+      },
+      RUN_REQUEST_MESSAGES.connectionsUnavailable,
     ],
     // The repositories or this device's links are not known yet (#362).
     [{ repositories: undefined }, RUN_REQUEST_MESSAGES.repositoriesPending],
@@ -593,8 +608,8 @@ test("only a shown confirmation yields the request, with the four IDs and the co
 
 test("the repositories offered are the project's that the account linked on this device, by name, in the list's order", () => {
   expect(runRepositories(twoLinked(), PROJECT)).toEqual([
-    { id: WEB, label: "web" },
-    { id: DOCS, label: "docs" },
+    { id: WEB, label: "web", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
   ]);
   // Not known: no view, another project's, none open, loading, or the
   // links not read yet.
@@ -631,7 +646,7 @@ test("the repositories offered are the project's that the account linked on this
       } as ProjectRepositoriesView,
       PROJECT,
     ),
-  ).toEqual([{ id: WEB, label: "web" }]);
+  ).toEqual([{ id: WEB, label: "web", mounted: true }]);
   // A failed first load, or a refused subscription: none, and no wait.
   const failed = {
     ...repositories({ repositories: [] }),
@@ -669,10 +684,10 @@ test("names that repeat among the repositories offered get a number in the list'
     ],
   });
   expect(runRepositories(view, PROJECT)).toEqual([
-    { id: WEB, label: "web (1)" },
-    { id: API, label: "api" },
-    { id: WEB_2, label: "web (2)" },
-    { id: WEB_3, label: "Web" },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API, label: "api", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
+    { id: WEB_3, label: "Web", mounted: true },
   ]);
   // The confirmation shows the same label.
   const opened = chooseRunRepository(
@@ -706,11 +721,11 @@ test("each repeated name is numbered on its own", () => {
       PROJECT,
     ),
   ).toEqual([
-    { id: API, label: "api (1)" },
-    { id: WEB, label: "web (1)" },
-    { id: API_2, label: "api (2)" },
-    { id: DOCS, label: "docs" },
-    { id: WEB_2, label: "web (2)" },
+    { id: API, label: "api (1)", mounted: true },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API_2, label: "api (2)", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
   ]);
 });
 
@@ -1022,6 +1037,90 @@ test("while a repository is chosen, the form and the confirmation say that the n
   expect(
     form(opened, { repositories: twoLinked() })?.repositoryFiles,
   ).toBeUndefined();
+});
+
+test("the one linked repository is not preselected while its folder is not in this device's list, as after every start, and the form says how to use it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [repository({ mountId: null })],
+  });
+  const model = form(opened, { repositories: source });
+  // It stays in the form, and the person can go on without it.
+  expect(model?.repositories.map((choice) => choice.label)).toEqual(["web"]);
+  expect(model?.repositoryId).toBeNull();
+  expect(model?.repositoryLabel).toBe(RUN_REQUEST_MESSAGES.noRepository);
+  expect(model?.canContinue).toBe(true);
+  expect(model?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  );
+  for (const text of [
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  ]) {
+    // The words of the Repositories panel for the same state.
+    expect(text).toContain("not in the list of this device's repositories");
+    expect(text).toContain('"Add a repository"');
+  }
+  // Once the folder is added, the repository is preselected as before.
+  const added = form(opened);
+  expect(added?.repositoryId).toBe(WEB);
+  expect(added?.repositoryNotMounted).toBeUndefined();
+  // A person who chose "No repository" is told nothing about it.
+  expect(
+    form(chooseRunRepository(opened, NO_REPOSITORY), { repositories: source })
+      ?.repositoryNotMounted,
+  ).toBeUndefined();
+});
+
+test("a chosen repository whose folder is not in this device's list can be requested, and the form and the confirmation say that the run goes without it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [
+      repository({}),
+      repository({ repositoryId: DOCS, name: "docs", mountId: null }),
+    ],
+  });
+  // Before a choice, the form says that such a repository is offered.
+  expect(form(opened, { repositories: source })).toMatchObject({
+    repositoryId: null,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  });
+  const web = chooseRunRepository(opened, WEB);
+  expect(form(web, { repositories: source })).toMatchObject({
+    repositoryId: WEB,
+    repositoryNotMounted: undefined,
+  });
+  const docs = chooseRunRepository(opened, DOCS);
+  const model = form(docs, { repositories: source });
+  expect(model).toMatchObject({
+    repositoryId: DOCS,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+    // The folder may be added before the run starts.
+    repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
+    canContinue: true,
+  });
+  const confirming = continueRunForm(docs, model);
+  const confirmation = form(confirming, { repositories: source });
+  expect(confirmation?.step).toBe("confirm");
+  expect(confirmation?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  );
+  expect(
+    confirmedRunRequest(confirming, confirmation, PROJECT)?.repositoryId,
+  ).toBe(DOCS);
+  // A folder that leaves the list after Continue shows there too.
+  const confirmingWeb = continueRunForm(web, form(web));
+  expect(form(confirmingWeb)?.repositoryNotMounted).toBeUndefined();
+  expect(
+    form(confirmingWeb, {
+      repositories: repositories({
+        repositories: [repository({ mountId: null })],
+      }),
+    }),
+  ).toMatchObject({
+    step: "confirm",
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  });
 });
 
 test("every answer has one sentence; the waits say how long, and an uncertain answer says that the run may have been created", () => {
