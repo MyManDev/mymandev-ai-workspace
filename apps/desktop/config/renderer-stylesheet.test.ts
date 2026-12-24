@@ -207,6 +207,23 @@ test("a chat message body keeps its line breaks and spaces, and a long word wrap
   expect(others).toEqual(["pre-wrap"]);
 });
 
+test("code and a table in an agent's message wrap and keep their spaces, no part of the message is cut or scrolls, and nothing is added to its text", () => {
+  const code = rule(".message-markdown pre");
+  expect(code).toContain("white-space: pre-wrap;");
+  expect(code).toContain("overflow-wrap: anywhere;");
+  expect(code).toContain("font-family: var(--font-family-mono);");
+  const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selectors]) => /\.(?:message-)?markdown/.test(selectors ?? ""),
+  );
+  expect(rules.length).toBeGreaterThan(0);
+  for (const [, selectors, declarations] of rules) {
+    expect(selectors).not.toMatch(/::?(?:before|after|marker)/);
+    expect(declarations).not.toMatch(
+      /overflow(?:-[xy]|-block|-inline)?:|text-overflow|line-clamp|(?:^|\s)(?:max-)?(?:height|block-size):|display: none|visibility|color: transparent/,
+    );
+  }
+});
+
 test("a GitHub login on the people screen and a workspace ID on the join screen are shown in the monospace font, and a long name, workspace name, or workspace ID wraps", () => {
   // ADR 0014: the login is shown in a monospace font, so that a display
   // name cannot pass for it.

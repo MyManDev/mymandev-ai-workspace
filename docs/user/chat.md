@@ -9,6 +9,8 @@ The chat opens at its newest message. Each message shows a name, "Person" or "Ag
 - "Load older messages" shows earlier ones. "This is the start of the chat." says that there are no more. In a very long chat, only the newest messages can be shown, at most 1,000, and the screen says that older ones are not shown.
 - While you read further up, the chat stays where you are. When messages of other people or of agents arrive, "New messages" appears and takes you to them.
 
+The message of an agent shows its format, such as headings, lists, bold text, and code. Nothing in it can be clicked: a link shows as its text with the address after it, and a picture as its description and its address. A mark that has no meaning shows as the agent wrote it.
+
 The chat does not mark which messages you have not read.
 
 ## Write a message
@@ -16,7 +18,7 @@ The chat does not mark which messages you have not read.
 Write in the field "Message" and choose "Send". Enter sends the message as well, and Shift+Enter adds a line.
 
 - A message has at most 16,000 characters.
-- It is plain text. Markdown shows as you typed it, and an address does not become a link.
+- It is plain text. Markdown shows as you typed it, unlike in the message of an agent, and an address does not become a link.
 - You cannot change or delete a message after it was sent. Do not write passwords or keys in the chat.
 
 A text that you have not sent yet stays in the field of its project while the application runs, also when you look at another project. It is lost when you quit the application or sign out.
