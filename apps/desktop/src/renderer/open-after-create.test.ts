@@ -7,8 +7,9 @@
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves. The last
-// two tests check when `App` forgets the texts of the chat composers, and
-// when its header stops saying that a new sign-in must wait.
+// three tests check when `App` forgets the texts of the chat composers and
+// the people action that waits, and when its header stops saying that a new
+// sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -18,12 +19,14 @@ import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type {
   AccountBridge,
+  PeopleActionsBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
   AccountStatus,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DefinePersonResult,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
 
@@ -275,13 +278,21 @@ function fakeWorkspaces(createResult: CreateWorkspaceResult) {
 }
 
 /** The shell over the bridges, rendered again after every change. */
-function shell(bridge: WorkspaceBridge, account?: AccountBridge) {
+function shell(
+  bridge: WorkspaceBridge,
+  account?: AccountBridge,
+  peopleActions?: PeopleActionsBridge,
+) {
   let tree: ReactElement | undefined;
   const render = () => {
     for (let round = 0; round < 50; round += 1) {
       hooks.store.dirty = false;
       hooks.store.index = 0;
-      tree = App({ workspaces: bridge, account }) as ReactElement;
+      tree = App({
+        workspaces: bridge,
+        account,
+        peopleActions,
+      }) as ReactElement;
       const effects = hooks.store.effects;
       hooks.store.effects = [];
       for (const effect of effects) {
@@ -351,6 +362,23 @@ function shell(bridge: WorkspaceBridge, account?: AccountBridge) {
       propsWith<{ chatDrafts: import("./chat-view.ts").ChatDrafts }>(
         "chatDrafts",
       ).chatDrafts,
+    /** Shows another screen, as the sidebar does. */
+    show: (screen: "people" | "about") => {
+      propsWith<{
+        dispatch: (action: import("./screens.ts").ShellAction) => void;
+      }>("dispatch").dispatch({ type: "show-screen", screen });
+      render();
+    },
+    /** The people actions and what they show, as the people screen gets them. */
+    heldPeople: () => {
+      const { people, peopleView } = propsWith<{
+        heldPeopleActions: import("./PeopleScreen.tsx").HeldPeopleActions;
+      }>("heldPeopleActions").heldPeopleActions;
+      if (people === undefined) {
+        throw new Error("The shell holds no people actions.");
+      }
+      return { people, view: peopleView };
+    },
     /** Whether the header gets that a new sign-in cannot start yet. */
     signInWaits: () =>
       propsWith<{ signInWaits: boolean }>("signInWaits").signInWaits,
@@ -697,6 +725,119 @@ test("App keeps the text of each project's chat through a switch of the workspac
   fake.publish(workspaceState());
   app.render();
   expect(texts()).toEqual(["", ""]);
+});
+
+/** The shell, on the About screen, after a definition of Grace that waits. */
+function definitionWaits() {
+  const answers: ((result: DefinePersonResult) => void)[] = [];
+  const calls: string[] = [];
+  const peopleActions = {
+    define: (workspaceId: string, name: string) => {
+      calls.push(`${workspaceId} ${name}`);
+      return new Promise<DefinePersonResult>((resolve) => {
+        answers.push(resolve);
+      });
+    },
+  } as unknown as PeopleActionsBridge;
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge, undefined, peopleActions);
+  fake.publish(workspaceState());
+  app.render();
+  app.show("people");
+  /** The people screen shows its first people, which the main process sends. */
+  const peopleShown = () => {
+    app.heldPeople().people.listChanged(peopleOf(WORKSPACE_A), Date.now());
+    app.render();
+  };
+  peopleShown();
+  app.heldPeople().people.editDefineDraft("Grace");
+  void app.heldPeople().people.define(WORKSPACE_A);
+  app.render();
+  app.show("about");
+  return {
+    app,
+    fake,
+    calls,
+    answer: async () => {
+      answers[0]?.({
+        outcome: "refused",
+        reason: "rate_limited",
+        retryAfterMs: 60_000,
+      });
+      await settle();
+      app.render();
+    },
+    /** What the people screen shows of its actions once it is shown again. */
+    returned: () => {
+      app.show("people");
+      peopleShown();
+      return app.heldPeople().view;
+    },
+  };
+}
+
+function peopleOf(
+  workspaceId: string,
+): import("./people-view.ts").PeopleScreenView {
+  return {
+    kind: "known",
+    state: {
+      revision: 1,
+      status: "ready",
+      workspaceId,
+      workspaceName: "Team Alpha",
+      ownMemberId: null,
+      people: [],
+      morePeople: 0,
+      ownershipOffer: null,
+      maxUnclaimedMembers: null,
+    },
+  };
+}
+
+test("App keeps a people action that waits while another screen is shown, with its lock, its name, and its answer, and forgets them with another workspace and with a state without a signed-in device, also when the next state comes before App renders again", async () => {
+  const start = Date.parse("2026-11-09T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date"] });
+  const back = definitionWaits();
+  expect(back.returned()).toMatchObject({
+    running: true,
+    defineDraft: "Grace",
+  });
+  await back.app.heldPeople().people.define(WORKSPACE_A);
+  expect(back.calls).toEqual([`${WORKSPACE_A} Grace`]);
+
+  const away = definitionWaits();
+  await away.answer();
+  // The wait of 1 minute counts from the answer.
+  vi.setSystemTime(start + 20_000);
+  expect(away.returned()).toMatchObject({
+    running: false,
+    defineDraft: "Grace",
+    message:
+      "The person could not be added. The server asked to wait. Try again in 40 seconds.",
+  });
+
+  for (const [name, between] of [
+    ["another workspace", { selectedWorkspaceId: WORKSPACE_B }],
+    [
+      "a sign-out",
+      { status: "signed_out", workspaces: [], selectedWorkspaceId: null },
+    ],
+  ] as const) {
+    const ended = definitionWaits();
+    await ended.answer();
+    ended.fake.publish(workspaceState(between as Partial<WorkspaceView>));
+    if (name === "another workspace") {
+      ended.app.render();
+    }
+    ended.fake.publish(workspaceState());
+    ended.app.render();
+    expect(ended.returned(), name).toMatchObject({
+      running: false,
+      defineDraft: "",
+      message: undefined,
+    });
+  }
 });
 
 test("App tells its header that a new sign-in must wait until the time that the account panel names, and stops by itself at that time, or on the window's focus when the timer is late", () => {

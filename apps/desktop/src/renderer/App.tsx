@@ -82,6 +82,7 @@ import {
 } from "./Navigation.tsx";
 import {
   PeopleScreen,
+  useHeldPeople,
   useHeldPeopleActions,
   type HeldPeopleActions,
 } from "./PeopleScreen.tsx";
@@ -230,13 +231,20 @@ export function App({
   );
   // The composer of each project's chat, which outlives the chat screen.
   const [chatDrafts] = useState(createChatDrafts);
+  // The people actions, which outlive the people screen.
+  const heldPeople = useHeldPeople(peopleActions);
+  const endPeopleSession = heldPeople.people?.sessionEnded;
+  const onSignedOut = useCallback(() => {
+    chatDrafts.sessionEnded();
+    endPeopleSession?.();
+  }, [chatDrafts, endPeopleSession]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
     chat,
     initialWorkspaceState,
     dispatch,
     isProjectView(state.view) ? state.view.projectId : null,
-    chatDrafts.sessionEnded,
+    onSignedOut,
   );
   const runtimeView = useRuntimeView(runtime);
   const connectionView = useConnectionView(connection);
@@ -270,6 +278,7 @@ export function App({
     openPaths,
   );
   const heldPeopleActions = useHeldPeopleActions(
+    heldPeople,
     { invitations, invitationActions, joinRequests, joinRequestActions },
     state.view.screen === "people",
     workspaceSidebar.view,
@@ -340,7 +349,6 @@ export function App({
           electronVersion={electronVersion}
           workspaceBridge={workspaces}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
           invitationActions={invitationActions}
           joinRequests={joinRequests}
@@ -395,7 +403,6 @@ function ScreenContent({
   electronVersion,
   workspaceBridge,
   people,
-  peopleActions,
   invitations,
   invitationActions,
   joinRequests,
@@ -426,7 +433,6 @@ function ScreenContent({
   /** The workspace functions, for the copy of the workspace ID. */
   readonly workspaceBridge: WorkspaceBridge | undefined;
   readonly people: PeopleBridge | undefined;
-  readonly peopleActions: PeopleActionsBridge | undefined;
   readonly invitations: InvitationsBridge | undefined;
   readonly invitationActions: InvitationActionsBridge | undefined;
   readonly joinRequests: JoinRequestsBridge | undefined;
@@ -486,7 +492,6 @@ function ScreenContent({
         <PeopleScreen
           workspaces={workspaceBridge}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
           joinRequests={joinRequests}
           heldActions={heldPeopleActions}

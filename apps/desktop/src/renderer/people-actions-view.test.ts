@@ -33,6 +33,7 @@ import {
   type PeopleActionsView,
 } from "./people-actions-view.ts";
 import type { PeopleScreenView } from "./people-view.ts";
+import type { WorkspacePanelView } from "./workspace-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
 const OTHER_WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a4";
@@ -646,7 +647,8 @@ function fakeBridge(
 
 /**
  * A controller over a fake bridge that has seen `first`, the owner's ready
- * people by default, as the screen shows them before any click.
+ * people by default, as the screen shows them before any click. Every answer
+ * comes at `NOW`.
  */
 function controllerWith(
   answer: () => Promise<PersonActionResult | DefinePersonResult>,
@@ -654,7 +656,11 @@ function controllerWith(
 ) {
   const { bridge, calls } = fakeBridge(answer);
   const views: PeopleActionsView[] = [];
-  const actions = createPeopleActions(bridge, (view) => views.push(view));
+  const actions = createPeopleActions(
+    bridge,
+    (view) => views.push(view),
+    () => NOW,
+  );
   actions.listChanged(first, NOW);
   const last = () => views.at(-1) ?? IDLE_PEOPLE_ACTIONS;
   return { actions, calls, views, last };
@@ -1164,6 +1170,212 @@ test("an answer after a switch away and back to its workspace counts as after a 
   promotion.resolve({ outcome: "ok" });
   await expect(promoted).resolves.toBe(false);
   expect(other.last().message).toBeUndefined();
+});
+
+/** What a screen that opens passes on first, before its first people. */
+const OPENING: PeopleScreenView = { kind: "pending" };
+
+const RATE_LIMITED: DefinePersonResult = {
+  outcome: "refused",
+  reason: "rate_limited",
+  retryAfterMs: 60_000,
+};
+
+/** The workspaces as the shell follows them. */
+function workspaces(
+  selectedWorkspaceId: string | null,
+  status: "ready" | "signed_out" = "ready",
+): WorkspacePanelView {
+  return {
+    kind: "known",
+    state: {
+      revision: 1,
+      status,
+      workspaces: [],
+      selectedWorkspaceId,
+      projects: [],
+      openProjectId: null,
+    },
+  };
+}
+
+/** A definition of Grace that still ran as the person left the screen. */
+function definedAndLeft() {
+  const { answer, resolve } = pending();
+  const controller = controllerWith(answer);
+  controller.actions.editDefineDraft("Grace");
+  const defined = controller.actions.define(WORKSPACE);
+  controller.actions.screenLeft();
+  controller.actions.workspacesChanged(workspaces(WORKSPACE));
+  return {
+    ...controller,
+    answer: async (result: DefinePersonResult) => {
+      resolve(result);
+      await defined;
+    },
+  };
+}
+
+test("an action that still runs when the person leaves the screen keeps the name and lets nothing else start until its answer, which the screen says when it is shown again", async () => {
+  const { actions, calls, last, answer } = definedAndLeft();
+  expect(last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    running: true,
+    defineDraft: "Grace",
+  });
+  // The person comes back before the answer.
+  actions.listChanged(OPENING, NOW);
+  actions.listChanged(known(), NOW);
+  expect(last()).toMatchObject({ running: true, defineDraft: "Grace" });
+  await actions.define(WORKSPACE);
+  await actions.start({ kind: "promote", ...TARGET });
+  expect(calls).toHaveLength(1);
+  const sentence = describePeopleActionResult("define", RATE_LIMITED);
+  await answer(RATE_LIMITED);
+  expect(last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    message: sentence,
+    defineDraft: "Grace",
+  });
+
+  // The answer comes first: the sentence waits for the first people that
+  // the screen shows again, so that a screen reader announces it.
+  const away = definedAndLeft();
+  await away.answer(RATE_LIMITED);
+  expect(away.last()).toMatchObject({ running: false, message: undefined });
+  away.actions.listChanged(OPENING, NOW);
+  expect(away.last().message).toBeUndefined();
+  // It also waits when the person leaves again before those people.
+  away.actions.screenLeft();
+  away.actions.listChanged(OPENING, NOW);
+  expect(away.last().message).toBeUndefined();
+  away.actions.listChanged(known(), NOW);
+  expect(away.last()).toMatchObject({
+    message: sentence,
+    defineDraft: "Grace",
+  });
+
+  // A confirmed one empties the field.
+  const confirmed = definedAndLeft();
+  await confirmed.answer({ outcome: "ok", memberId: UNCLAIMED });
+  confirmed.actions.listChanged(known(), NOW);
+  expect(confirmed.last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    message: PEOPLE_ACTION_DONE_MESSAGES.define,
+  });
+});
+
+test("a sentence that waited for the screen says what is left of the server's wait, and that the ownership was offered without a number of days", async () => {
+  const start = PEOPLE_ACTION_NOT_DONE_MESSAGES.define;
+  for (const [passed, wait] of [
+    [0, "1 minute"],
+    [20_000, "40 seconds"],
+    // A wait that is over is the shortest one.
+    [60_000, "1 second"],
+    [3 * 3_600_000, "1 second"],
+  ] as const) {
+    const { actions, last, answer } = definedAndLeft();
+    await answer(RATE_LIMITED);
+    actions.listChanged(OPENING, NOW + passed);
+    actions.listChanged(known(), NOW + passed);
+    expect(last().message).toBe(
+      `${start} The server asked to wait. Try again in ${wait}.`,
+    );
+  }
+
+  const { answer, resolve } = pending();
+  const { actions, last } = controllerWith(answer);
+  await actions.start({ kind: "offer", ...TARGET });
+  const offered = actions.confirm();
+  actions.screenLeft();
+  resolve({ outcome: "ok" });
+  await offered;
+  actions.listChanged(known(), NOW + 3 * 86_400_000);
+  expect(last().message).toBe("The ownership was offered.");
+});
+
+test("without an action that runs, leaving the screen ends the question, the name field, and the sentence, also one that was shown after a return", async () => {
+  const { actions, last } = controllerWith(() =>
+    Promise.resolve({ outcome: "ok" }),
+  );
+  await actions.start({ kind: "promote", ...TARGET });
+  await actions.start({ kind: "remove", ...TARGET, claimed: true });
+  actions.editDefineDraft(" ");
+  await actions.define(WORKSPACE);
+  expect(last()).toMatchObject({
+    message: PEOPLE_ACTION_DONE_MESSAGES.promote,
+    defineProblem: "Enter a name.",
+  });
+  expect(last().dialog).toBeDefined();
+  actions.screenLeft();
+  expect(last()).toEqual(IDLE_PEOPLE_ACTIONS);
+  actions.listChanged(known(), NOW);
+  expect(last()).toEqual(IDLE_PEOPLE_ACTIONS);
+  await expect(actions.confirm()).resolves.toBe(false);
+
+  const returned = definedAndLeft();
+  await returned.answer(RATE_LIMITED);
+  returned.actions.listChanged(known(), NOW);
+  expect(returned.last().message).toBeDefined();
+  returned.actions.screenLeft();
+  returned.actions.listChanged(known(), NOW);
+  expect(returned.last()).toEqual(IDLE_PEOPLE_ACTIONS);
+});
+
+test("while the screen is not shown, a sign-out and another workspace, also one away and back, end the name and the answer, before the answer and after it, and nothing else starts before it", async () => {
+  type Controller = ReturnType<typeof controllerWith>["actions"];
+  const endings: ((actions: Controller) => void)[] = [
+    (actions) => actions.sessionEnded(),
+    (actions) => actions.workspacesChanged(workspaces(null, "signed_out")),
+    (actions) => {
+      actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+      actions.workspacesChanged(workspaces(WORKSPACE));
+    },
+    // The shell passed no switch on; the screen shows another workspace.
+    (actions) =>
+      actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW),
+  ];
+  for (const [index, end] of endings.entries()) {
+    for (const answered of [false, true]) {
+      const { actions, calls, last, answer } = definedAndLeft();
+      if (answered) {
+        await answer(RATE_LIMITED);
+      }
+      end(actions);
+      expect(last().defineDraft, String(index)).toBe("");
+      if (!answered) {
+        // The first one may still happen, so a second one could repeat it.
+        expect(last().running, String(index)).toBe(true);
+        await actions.start({ kind: "promote", ...TARGET });
+        expect(calls, String(index)).toHaveLength(1);
+      }
+      await answer(RATE_LIMITED);
+      actions.workspacesChanged(workspaces(WORKSPACE));
+      actions.listChanged(known(), NOW);
+      expect(last(), String(index)).toEqual(IDLE_PEOPLE_ACTIONS);
+    }
+  }
+});
+
+test("the sentence of a confirmed leave shows when the screen is shown again, whether its switch came before the answer or after it", async () => {
+  for (const switchFirst of [true, false]) {
+    const { answer, resolve } = pending();
+    const { actions, last } = controllerWith(
+      answer,
+      known({ ownMemberId: MEMBER }),
+    );
+    await actions.start({ kind: "leave", ...IN_WORKSPACE });
+    const done = actions.confirm();
+    actions.screenLeft();
+    if (switchFirst) {
+      actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+    }
+    resolve({ outcome: "ok" });
+    await done;
+    actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+    actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
+    expect(last().message).toBe(PEOPLE_ACTION_DONE_MESSAGES.leave);
+  }
 });
 
 test("editing a name ends the problem of the name as it was", async () => {

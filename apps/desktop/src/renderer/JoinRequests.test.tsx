@@ -50,6 +50,7 @@ import type { PeopleActionHandlers } from "./PeopleActions.tsx";
 import {
   PeopleScreen,
   PeopleScreenContent,
+  useHeldPeople,
   useHeldPeopleActions,
 } from "./PeopleScreen.tsx";
 import {
@@ -979,15 +980,18 @@ test("the screen has the join request actions only with the three bridges that t
   };
   /** The screen with the actions that the shell holds for it. */
   function Screen({
+    peopleActions,
     invitationActions,
     joinRequestActions,
     ...screen
   }: Omit<ComponentProps<typeof PeopleScreen>, "heldActions"> & {
+    readonly peopleActions: PeopleActionsBridge | undefined;
     readonly invitationActions?: InvitationActionsBridge | undefined;
     readonly joinRequestActions?: JoinRequestActionsBridge | undefined;
   }) {
     const { invitations, joinRequests } = screen;
     const held = useHeldPeopleActions(
+      useHeldPeople(peopleActions),
       { invitations, invitationActions, joinRequests, joinRequestActions },
       true,
       { kind: "unavailable" },
