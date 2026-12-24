@@ -128,7 +128,7 @@ function props(
     view: known(),
     projectId: PROJECT,
     connected: false,
-    composer: EMPTY_COMPOSER,
+    withComposer: (show) => show(EMPTY_COMPOSER),
     olderNotice: undefined,
     actions: recorder().actions,
     ...overrides,
@@ -641,6 +641,28 @@ test("the screen reads the page before a new state of the chat is rendered, and 
   expect(code).not.toMatch(/behavior:|window\.scroll/);
 });
 
+test("only the composer's form and the scroll follow the composer, so that a key in it, or in a dialog of the shell, renders no message again", () => {
+  const code = SOURCES["./ChatScreen.tsx"] ?? "";
+  // The parts between the declarations at the top level of the module.
+  const parts = code.split(/^(?=(?:export )?(?:function|const|interface) )/m);
+  const names = (pattern: RegExp) =>
+    parts
+      .filter((part) => pattern.test(part))
+      .map((part) => /(?:function|const|interface) (\w+)/.exec(part)?.[1]);
+
+  expect(names(/useSyncExternalStore\(|drafts\.subscribe/)).toEqual([
+    "useKeptComposer",
+  ]);
+  expect(names(/(?<!function )useKeptComposer\(/)).toEqual([
+    "KeptComposer",
+    "ChatScrollFollower",
+  ]);
+  expect(names(/<Timeline\b/)).toEqual(["ChatScreenContent"]);
+  expect(names(/<ChatScreenContent\b/)).toEqual(["ChatScreen"]);
+  // The shell renders again with each key in one of its dialogs.
+  expect(code).toContain("export const ChatScreen = memo(");
+});
+
 test("New messages shows only while there are some, goes to them, and is announced by no live region", () => {
   const button =
     '<button type="button" class="composer-newest">New messages</button>';
@@ -780,17 +802,21 @@ test("a chat screen that opens shows the text and the sentence kept for its proj
 
 test("the composer shows its text, is read-only while a send waits, and shows a refusal as a fixed text", () => {
   expect(
-    render({ composer: { text: "Draft", sending: true, notice: undefined } }),
+    render({
+      withComposer: (show) =>
+        show({ text: "Draft", sending: true, notice: undefined }),
+    }),
   ).toContain(
     '<textarea id="composer-text" class="composer-text" rows="3" dir="auto" readOnly="" aria-describedby="composer-hint composer-status">Draft</textarea>',
   );
   expect(
     render({
-      composer: {
-        text: " ",
-        sending: false,
-        notice: SEND_REFUSAL_MESSAGES.blank,
-      },
+      withComposer: (show) =>
+        show({
+          text: " ",
+          sending: false,
+          notice: SEND_REFUSAL_MESSAGES.blank,
+        }),
     }),
   ).toContain(
     '<p class="composer-status" id="composer-status" role="status">Write a message first.</p>',
@@ -1260,6 +1286,8 @@ test("the hook moves the focus to the form with the person's own step and hands 
     'useEffect(() => { if (state.focus === "form") { formFocus.move(); } else if',
     'else if (state.focus === "notice") { formFocus.answered(notice.current, document.activeElement, document.body); }',
     "useEffect(() => { formFocus.changed(document.activeElement, document.body); });",
+    // A form that left the page forgets the focus once it is in another place.
+    'document.addEventListener("focusin", focusMoved);',
     "first: formFocus.first, noted: formFocus.noted,",
   ]) {
     expect(code).toContain(part);

@@ -1318,11 +1318,19 @@ textarea:disabled {
   margin: 0;
 }
 
-.message-list,
 .pending-list {
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
+}
+
+/*
+ * The space is a margin and not the gap of a flex column: a flex column
+ * measures all its items again with each key in the composer, which takes
+ * longer than a frame in a long chat. Few messages wait at a time.
+ */
+.message-list > li + li {
+  margin-block-start: var(--space-5);
 }
 
 /* The day above its first message, between two lines. */
