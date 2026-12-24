@@ -32,6 +32,7 @@ import {
   offersSignIn,
   removeDeviceMessage,
   RENEW_SIGN_IN_LABEL,
+  RENEWAL_ENDS_RUNS_NOTE,
   signInEndFormat,
   signInRetryAt,
   signInRetryNote,
@@ -51,6 +52,8 @@ import {
 
 /** The ID of the sentence that asks to renew the sign-in, which describes its button. */
 const RENEWAL_PROMPT_ID = "sign-in-renewal";
+/** The ID of the note that says what a renewal ends, which describes its button too. */
+const RENEWAL_NOTE_ID = "renewal-ends-runs";
 
 /**
  * The account of this installation: sign in with GitHub, in the default
@@ -391,7 +394,9 @@ function SignInActions(
             className="panel-action"
             aria-disabled={busy ? "true" : undefined}
             aria-describedby={
-              renewalPrompt === undefined ? undefined : RENEWAL_PROMPT_ID
+              renewalPrompt === undefined
+                ? RENEWAL_NOTE_ID
+                : `${RENEWAL_PROMPT_ID} ${RENEWAL_NOTE_ID}`
             }
             onClick={busy ? undefined : props.onStartSignIn}
           >
@@ -453,6 +458,11 @@ function SignInActions(
           </button>
         ) : null}
       </div>
+      {renewal ? (
+        <p className="placeholder-note" id={RENEWAL_NOTE_ID}>
+          {RENEWAL_ENDS_RUNS_NOTE}
+        </p>
+      ) : null}
       {originProblem === undefined ? null : (
         <p className="placeholder-note" id="sign-in-unavailable">
           {originProblem}
