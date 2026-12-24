@@ -17,17 +17,22 @@ import {
   AGENT_CREATE_REFUSAL_MESSAGES,
   AGENT_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  agentCreateLeft,
   agentCreateShown,
   agentNamePrompt,
   agentNameToSend,
+  closeAgentCreate,
   describeAgentCreateResult,
   editAgentDraft,
   idleAgentCreate,
   MAX_AGENT_NAME_LENGTH,
+  NO_AGENT_CREATE_FORMS,
+  openAgentCreate,
   startAgentCreate,
   type AgentCreateView,
   agentTimeFormat,
   describeAgentPanel,
+  describeAgentRuns,
   describeMoreUnfinishedRuns,
   describeRunReason,
   followAgentActivity,
@@ -216,7 +221,22 @@ test("a ready activity lists the agents and runs in the main process's order, ea
   expect(describeAgentPanel(known(), PROJECT)).toEqual({
     status: "",
     lists: {
-      agents: READY.agents,
+      agents: [
+        {
+          id: BUILDER,
+          name: "Builder",
+          ownerName: "Ada",
+          disabledAt: null,
+          runStatus: { state: "running", label: "Running" },
+        },
+        {
+          id: REVIEWER,
+          name: "Reviewer",
+          ownerName: "Grace",
+          disabledAt: "2026-11-05T12:00:00.000Z",
+          runStatus: null,
+        },
+      ],
       unfinishedRuns: [
         {
           id: READY.unfinishedRuns[0]?.id,
@@ -366,6 +386,48 @@ test("an unavailable activity with nothing loaded shows only the problem, so no 
     moreUnfinishedRuns: 3,
   } as Partial<AgentActivityView>);
   expect(describeAgentPanel(onlyCount, PROJECT).lists).not.toBeNull();
+});
+
+test("an agent's row says the state of its own runs that matters most to a person: waiting for input, then running, then queued", () => {
+  const status = (states: readonly AgentRunStateView[]) =>
+    describeAgentRuns(BUILDER, {
+      unfinishedRuns: [
+        run("d110", REVIEWER, "awaiting_input"),
+        ...states.map((state, index) =>
+          run(`d12${String(index)}`, BUILDER, state),
+        ),
+      ],
+      moreUnfinishedRuns: 0,
+    });
+  expect(status(["queued", "running", "awaiting_input"])).toEqual({
+    state: "awaiting_input",
+    label: "Waiting for input",
+  });
+  expect(status(["queued", "running", "queued"])).toEqual({
+    state: "running",
+    label: "Running",
+  });
+  expect(status(["queued"])).toEqual({ state: "queued", label: "Queued" });
+  // The words are those of the runs themselves.
+  for (const state of ["queued", "running", "awaiting_input"] as const) {
+    expect(status([state]).label).toBe(RUN_STATE_LABELS[state]);
+  }
+  expect(status([])).toEqual({ state: null, label: "No run" });
+});
+
+test("an agent's row claims no more than the listed runs say while older ones are not listed", () => {
+  const activity = {
+    unfinishedRuns: [run("d110", REVIEWER, "running")],
+    moreUnfinishedRuns: 1,
+  };
+  expect(describeAgentRuns(BUILDER, activity)).toEqual({
+    state: null,
+    label: "No run shown",
+  });
+  expect(describeAgentRuns(REVIEWER, activity)).toEqual({
+    state: "running",
+    label: "Running",
+  });
 });
 
 test("every run state has its own label", () => {
@@ -686,11 +748,12 @@ test("a creation sends the open project and the trimmed name once, and its answe
   );
   const { next, answer } = startAgentCreate(
     fake.agents,
-    draftOf("  Reviewer "),
+    openAgentCreate(draftOf("  Reviewer ")),
   );
   expect(fake.calls).toEqual([[PROJECT, "Reviewer"]]);
   expect(next).toEqual({
     projectId: PROJECT,
+    open: false,
     draft: "  Reviewer ",
     problem: undefined,
     running: true,
@@ -706,6 +769,7 @@ test("a creation sends the open project and the trimmed name once, and its answe
   const settle = await answer;
   expect(settle?.(next)).toEqual({
     projectId: PROJECT,
+    open: false,
     draft: "",
     problem: undefined,
     running: false,
@@ -767,7 +831,7 @@ test("a created agent's name leaves the field only while the field still holds t
     draft: "",
     created: true,
   });
-  // A name typed meanwhile stays, and so does an emptied field.
+  // Another text in the field stays, and so does an emptied field.
   for (const typed of ["Reviewer 2", "Review", ""]) {
     expect(settle?.(editAgentDraft(next, typed))).toMatchObject({
       draft: typed,
@@ -829,6 +893,49 @@ test("a name with a problem is not sent, and typing clears the problem", () => {
     expect(editAgentDraft(next, "R").problem).toBeUndefined();
   }
   expect(fake.calls).toEqual([]);
+});
+
+test("the dialog stays open with a problem, keeps the name without it when it closes, and does not open while a creation runs", () => {
+  const fake = fakeCreate(() => Promise.resolve({ outcome: "unknown" }));
+  const long = "x".repeat(65);
+  const opened = openAgentCreate(draftOf(long));
+  const { next } = startAgentCreate(fake.agents, opened);
+  expect(next).toMatchObject({
+    open: true,
+    draft: long,
+    problem: AGENT_CREATE_MESSAGES.nameTooLong,
+  });
+  const closed = closeAgentCreate(next);
+  expect(closed).toMatchObject({
+    open: false,
+    draft: long,
+    problem: undefined,
+  });
+  expect(closeAgentCreate(closed)).toBe(closed);
+
+  const running = startAgentCreate(
+    fake.agents,
+    openAgentCreate(draftOf("Reviewer")),
+  ).next;
+  expect(running.open).toBe(false);
+  expect(openAgentCreate(running)).toBe(running);
+});
+
+test("leaving a project closes its dialog and keeps its name, and changes no other form", () => {
+  const typed = openAgentCreate(draftOf("Reviewer"));
+  const other = openAgentCreate(draftOf("Builder", OTHER_PROJECT));
+  const forms = new Map([
+    [PROJECT, typed],
+    [OTHER_PROJECT, other],
+  ]);
+  const left = agentCreateLeft(forms, PROJECT);
+  expect(left.get(PROJECT)).toEqual({ ...typed, open: false });
+  expect(left.get(OTHER_PROJECT)).toBe(other);
+  // Nothing changes without an open dialog, also for an unknown project.
+  expect(agentCreateLeft(left, PROJECT)).toBe(left);
+  expect(agentCreateLeft(NO_AGENT_CREATE_FORMS, PROJECT)).toBe(
+    NO_AGENT_CREATE_FORMS,
+  );
 });
 
 // Stopping a run on this device (#35, third part).
