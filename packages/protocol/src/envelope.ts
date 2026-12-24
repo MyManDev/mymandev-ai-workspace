@@ -281,15 +281,18 @@ export const WorkspaceOwnershipTransferredEventSchema = z
   });
 
 /**
- * The account of a person of the workspace, active or former, was erased
- * (#545, Project Manager decision of 2026-12-24), and fixed placeholders
- * replaced the names that it had there: its people's display names and its
- * agents' names; its GitHub login is gone too. A device that receives it
+ * An account was erased that has a person in the workspace, active or
+ * former, or a blocked join request there whose block was not lifted (#545,
+ * Project Manager decision of 2026-12-24), and fixed placeholders replaced
+ * the names that it had there: its people's display names, its agents'
+ * names, and its requested display name, which the owner's and admins'
+ * block list shows; its GitHub login is gone too. A device that receives it
  * reads the workspace again and keeps no name from before. The payload is
- * empty: it holds no name, and it does not say whose names they were,
- * because a device needs neither to read the workspace again. The server
- * sends one event for each workspace, also when the account had several
- * people there, and last of the events of the same erasure.
+ * empty: it holds no name, and it does not say whose names they were, or
+ * whether a person or a block bore them, because a device needs none of it
+ * to read the workspace again. The server sends one event for each
+ * workspace, also when the account had several people or a block there, and
+ * last of the events of the same erasure.
  */
 export const WorkspaceMemberErasedEventSchema = z.object({
   ...envelopeHeaderShape,

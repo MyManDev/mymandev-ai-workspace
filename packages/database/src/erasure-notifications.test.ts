@@ -291,6 +291,29 @@ async function pendingRequest(
   return id;
 }
 
+/** A join request of `who` that ended or was blocked, written directly. */
+async function decidedRequest(
+  who: Account,
+  workspaceId: WorkspaceId,
+  decision: "denied" | "blocked" | "withdrawn" | "expired",
+  decidedBy: Account | null,
+  liftedBy: Account | null = null,
+): Promise<JoinRequestId> {
+  const id = await pendingRequest(who, workspaceId);
+  await database()
+    .update(workspaceJoinRequests)
+    .set({
+      decision,
+      decidedAt: NOW,
+      decidedByUserId: decidedBy?.userId ?? null,
+      ...(liftedBy === null
+        ? {}
+        : { unblockedAt: NOW, unblockedByUserId: liftedBy.userId }),
+    })
+    .where(eq(workspaceJoinRequests.id, id));
+  return id;
+}
+
 function inOrder<T extends string>(...ids: T[]): T[] {
   return [...ids].sort();
 }
@@ -547,6 +570,139 @@ test("an erasure names each workspace of a former person once, however long ago 
   ]);
 });
 
+test("an erasure also names each workspace whose block list shows a request of the account, once also when the account had a person there; a request that ended, a lifted block, and an archived workspace name none, and the database confirms exactly the workspaces that it names", async () => {
+  const db = database();
+  const owner = await account("Olga");
+  const erin = await account("Erin");
+  const gus = await account("Gus");
+
+  // Erin never was a person here: only the block list shows her.
+  const blocked = await workspaceOf(owner);
+  const block = await decidedRequest(
+    erin,
+    blocked.workspaceId,
+    "blocked",
+    owner,
+  );
+  // Blocked, then a person who left, and a person until the erasure.
+  const blockedAndLeft = await workspaceOf(owner);
+  await decidedRequest(erin, blockedAndLeft.workspaceId, "blocked", owner);
+  await addPerson(blockedAndLeft.workspaceId, owner, erin, {
+    removedAt: NOW,
+    removedByUserId: owner.userId,
+  });
+  const blockedAndActive = await workspaceOf(owner);
+  await decidedRequest(erin, blockedAndActive.workspaceId, "blocked", owner);
+  const erinsPerson = await addPerson(
+    blockedAndActive.workspaceId,
+    owner,
+    erin,
+  );
+  // One block was lifted, and a later request was blocked again.
+  const blockedAgain = await workspaceOf(owner);
+  await decidedRequest(erin, blockedAgain.workspaceId, "blocked", owner, owner);
+  await decidedRequest(erin, blockedAgain.workspaceId, "blocked", owner);
+
+  // No desktop shows a request that ended or whose block was lifted.
+  const lifted = await workspaceOf(owner);
+  await decidedRequest(erin, lifted.workspaceId, "blocked", owner, owner);
+  const ended = await workspaceOf(owner);
+  await decidedRequest(erin, ended.workspaceId, "denied", owner);
+  await decidedRequest(erin, ended.workspaceId, "withdrawn", erin);
+  await decidedRequest(erin, ended.workspaceId, "expired", null);
+  // A request past its expiry without a decision, which the erasure marks.
+  const lapsed = await workspaceOf(owner);
+  const lapsedRequest = await pendingRequest(erin, lapsed.workspaceId);
+  await db
+    .update(workspaceJoinRequests)
+    .set({ expiresAt: new Date(NOW.getTime() + 1) })
+    .where(eq(workspaceJoinRequests.id, lapsedRequest));
+  // A pending request leaves the desktops with its own event.
+  const asked = await workspaceOf(owner);
+  const pending = await pendingRequest(erin, asked.workspaceId);
+  // The block of another account.
+  const others = await workspaceOf(owner);
+  await decidedRequest(gus, others.workspaceId, "blocked", owner);
+  // Archived before, and archived by this erasure.
+  const archived = await workspaceOf(owner);
+  await decidedRequest(erin, archived.workspaceId, "blocked", owner);
+  await db
+    .update(workspaces)
+    .set({ archivedAt: NOW })
+    .where(eq(workspaces.id, archived.workspaceId));
+  const alone = await workspaceOf(erin);
+  await decidedRequest(erin, alone.workspaceId, "blocked", owner);
+  await drained();
+
+  const result = await eraseAccount(db, {
+    userId: erin.userId,
+    now: ERASED_AT,
+  });
+  assert.ok(result.erased);
+  const named = inOrder(
+    blocked.workspaceId,
+    blockedAndLeft.workspaceId,
+    blockedAndActive.workspaceId,
+    blockedAgain.workspaceId,
+  );
+  const erasedIn = (workspaceId: WorkspaceId, userId = erin.userId) =>
+    ({
+      ...header("member_erased", userId),
+      workspaceId,
+    }) as ErasureNotification;
+  assert.deepEqual(await drained(), [
+    header("account_erased", erin.userId),
+    {
+      ...header("membership_ended", erin.userId),
+      workspaceId: blockedAndActive.workspaceId,
+      memberId: erinsPerson,
+    },
+    {
+      ...header("join_request_withdrawn", erin.userId),
+      workspaceId: asked.workspaceId,
+      joinRequestId: pending,
+      approvers: [asked.ownerPerson],
+    },
+    ...named.map((workspaceId) => erasedIn(workspaceId)),
+  ]);
+
+  // The check confirms the same workspaces and no other one.
+  const confirmed = async (notification: ErasureNotification) =>
+    (await checkErasureNotification(db, notification)).confirmed;
+  for (const workspaceId of named) {
+    assert.equal(await confirmed(erasedIn(workspaceId)), true);
+  }
+  for (const [label, { workspaceId }] of Object.entries({
+    lifted,
+    ended,
+    lapsed,
+    asked,
+    others,
+    archived,
+    alone,
+  })) {
+    assert.equal(await confirmed(erasedIn(workspaceId)), false, label);
+  }
+  // Gus is blocked there, but not erased.
+  assert.equal(
+    await confirmed(erasedIn(others.workspaceId, gus.userId)),
+    false,
+  );
+  // A block that was lifted since shows on no desktop any more.
+  await db
+    .update(workspaceJoinRequests)
+    .set({ unblockedAt: ERASED_AT, unblockedByUserId: owner.userId })
+    .where(eq(workspaceJoinRequests.id, block));
+  assert.equal(await confirmed(erasedIn(blocked.workspaceId)), false);
+  // A workspace that was archived since has nobody left to tell.
+  assert.equal(await confirmed(erasedIn(blockedAgain.workspaceId)), true);
+  await db
+    .update(workspaces)
+    .set({ archivedAt: ERASED_AT })
+    .where(eq(workspaces.id, blockedAgain.workspaceId));
+  assert.equal(await confirmed(erasedIn(blockedAgain.workspaceId)), false);
+});
+
 test("an erasure that rolls back, as a transaction or as a savepoint, and a refused erasure send nothing", async () => {
   const db = database();
   const owner = await account("Olga");
@@ -744,7 +900,7 @@ test("the largest notification of each kind stays within the bound, and one over
       },
     ],
     archivedWorkspaceIds: [newId<WorkspaceId>()],
-    personWorkspaceIds: [workspaceId],
+    erasedNameWorkspaceIds: [workspaceId],
   });
   assert.deepEqual(
     notifications.map((notification) => notification.kind),
@@ -1048,8 +1204,8 @@ test("the database confirms every notification of a real erasure, with the accou
   assert.equal(narrowed.confirmed, true);
   assert.deepEqual(narrowed.approvers, [asked.ownerPerson]);
 
-  // A workspace that was archived since has nobody left to tell, and one
-  // where Erin only asked to join never had a name of a person of hers.
+  // A workspace that was archived since has nobody left to tell, and in one
+  // where Erin only asked to join, her request left with its withdrawal.
   const names = notified.at(-1);
   assert.ok(names?.kind === "member_erased");
   assert.equal(names.workspaceId, team.workspaceId);

@@ -31,13 +31,14 @@
 //   pause or its end, so the account frames of an offer, and the people and
 //   join request actions after an offer, its withdrawal, a pause, or a
 //   resume, reload the view.
-// - `workspace.member.erased` tells that the account of a person of the
-//   selected workspace, active or former, was erased, and carries nothing
-//   else (#545): the view and the projects reload, so that no name or login
-//   from before the erasure stays here. The reload waits a random time of at
-//   most `ERASED_RELOAD_DELAY_MS`, and any other reload that begins first
-//   takes its place. The subscription stays, and so does everything that a
-//   reload keeps: the selection, the open project, and the status `ready`.
+// - `workspace.member.erased` tells that an account was erased that has a
+//   person in the selected workspace, active or former, or a blocked join
+//   request, and carries nothing else (#545): the view and the projects
+//   reload, so that no name or login from before the erasure stays here. The
+//   reload waits a random time of at most `ERASED_RELOAD_DELAY_MS`, and any
+//   other reload that begins first takes its place. The subscription stays,
+//   and so does everything that a reload keeps: the selection, the open
+//   project, and the status `ready`.
 // - When the membership ends or the subscription is refused, the
 //   subscription is dropped from the connection client, which would
 //   otherwise send it again after every `auth.ok`, the list is reloaded, and

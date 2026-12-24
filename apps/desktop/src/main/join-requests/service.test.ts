@@ -368,7 +368,7 @@ function removed(
   );
 }
 
-/** An account with a person in `workspaceId` was erased (#545). */
+/** An account with a person or a block in `workspaceId` was erased (#545). */
 function erasedIn(workspaceId: WorkspaceId = WORKSPACE): ServerMessage {
   return workspaceEvent("workspace.member.erased", {}, workspaceId);
 }
