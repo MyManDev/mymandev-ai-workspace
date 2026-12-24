@@ -19,6 +19,7 @@ import {
   REPLACEMENT_PENDING_ENDED_MESSAGE,
   SIGN_IN_BLOCKED_BY_NOTES_MESSAGE,
   SIGN_IN_OUTCOME_MESSAGES,
+  RENEWAL_ENDS_RUNS_NOTE,
   SIGN_IN_RENEWAL_MESSAGES,
   signInEndFormat,
   signInTimeFormat,
@@ -1087,7 +1088,10 @@ test("before day 25 of the sign-in, the end shows and the renewal is offered wit
 
     expect(html, String(left)).toContain("<dt>Signed in until</dt>");
     expect(html, String(left)).toContain(
-      '<div class="account-actions"><button type="button" class="panel-action">Renew the sign-in</button><button type="button" class="panel-action">Sign out</button>',
+      '<div class="account-actions"><button type="button" class="panel-action" aria-describedby="renewal-ends-runs">Renew the sign-in</button><button type="button" class="panel-action">Sign out</button>',
+    );
+    expect(html, String(left)).toContain(
+      `</div><p class="placeholder-note" id="renewal-ends-runs">${RENEWAL_ENDS_RUNS_NOTE}</p>`,
     );
     expect(html, String(left)).not.toContain("sign-in-renewal");
     expect(html, String(left)).not.toContain("Renew it");
@@ -1110,14 +1114,14 @@ test("from day 25, 6 days before the end, a fixed sentence asks to renew the sig
     const view = { kind: "known", status: endingAt(NOW + left) } as const;
 
     expect(render({ view }), String(left)).toContain(
-      `<p class="account-warning" id="sign-in-renewal">${sentence}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="sign-in-renewal">Renew the sign-in</button>`,
+      `<p class="account-warning" id="sign-in-renewal">${sentence}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="sign-in-renewal renewal-ends-runs">Renew the sign-in</button>`,
     );
     expect(clickEveryButton({ view })[0]).toEqual([
       "Renew the sign-in",
       ["onStartSignIn"],
     ]);
     expect(render({ view, busy: true })).toContain(
-      '<button type="button" class="panel-action" aria-disabled="true" aria-describedby="sign-in-renewal">Renew the sign-in</button>',
+      '<button type="button" class="panel-action" aria-disabled="true" aria-describedby="sign-in-renewal renewal-ends-runs">Renew the sign-in</button>',
     );
   }
   // The date and the time in the person's locale and time zone: an end at
