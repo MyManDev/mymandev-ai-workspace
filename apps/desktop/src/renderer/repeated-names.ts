@@ -4,7 +4,6 @@ import type {
   ProviderConnectionView,
 } from "../shared/ipc-contract.ts";
 import { numberedNames } from "../shared/numbered-names.ts";
-import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
 
 // The names of repositories, agents, and provider connections are not
 // unique. Where the person chooses one of them or confirms the choice,
@@ -37,19 +36,38 @@ export function ownAgentLabels(
   return numberedNames(agents.filter((agent) => agent.ownedByMe));
 }
 
+/** The names of the providers. */
+export const PROVIDER_KIND_NAMES: Readonly<
+  Record<ProviderConnectionView["kind"], string>
+> = Object.freeze({
+  claude: "Claude",
+  codex: "Codex",
+});
+
+/**
+ * A provider connection's name before any number: "label (provider)",
+ * because the provider is where a run may send a repository's content.
+ */
+export function connectionName({
+  kind,
+  label,
+}: ProviderConnectionView): string {
+  return `${label} (${PROVIDER_KIND_NAMES[kind]})`;
+}
+
 /**
  * What to call each of this device's provider connections, by its ID, in
- * the run form and on the permission screen: "label (provider)", because
- * the provider is where a run may send a repository's content. A number
- * follows only when both repeat.
+ * the run form, on the permission screen, and, where a number applies, in
+ * the Account screen's AI providers section: its name (`connectionName`),
+ * with a number only when its label and its provider both repeat.
  */
 export function connectionLabels(
   connections: readonly ProviderConnectionView[],
 ): ReadonlyMap<string, string> {
   return numberedNames(
-    connections.map(({ id, kind, label }) => ({
-      id,
-      name: `${label} (${PROVIDER_KIND_NAMES[kind]})`,
+    connections.map((connection) => ({
+      id: connection.id,
+      name: connectionName(connection),
     })),
   );
 }

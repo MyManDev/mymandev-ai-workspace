@@ -20,6 +20,11 @@ import type {
 } from "../shared/ipc-contract.ts";
 import type { AccountView } from "./account-view.ts";
 import { signedInDevice } from "./device-view.ts";
+import {
+  connectionLabels,
+  connectionName,
+  PROVIDER_KIND_NAMES,
+} from "./repeated-names.ts";
 import { afterWait, describeWait } from "./wait-text.ts";
 
 // This device's AI provider connections on the Account screen (#32): each
@@ -271,13 +276,6 @@ export const PROVIDER_CONNECTION_MESSAGES = Object.freeze({
   chooseModel: "Choose the model",
   saveModel: "Store the model",
 });
-
-/** The names of the providers. */
-export const PROVIDER_KIND_NAMES: Readonly<Record<ProviderKindView, string>> =
-  Object.freeze({
-    claude: "Claude",
-    codex: "Codex",
-  });
 
 /**
  * The name and the sentence of each status (#33, #32). Each sentence says
@@ -735,7 +733,14 @@ export function providerConnectionLabelPrompt(
 export interface ProviderConnectionRow {
   readonly id: string;
   readonly kind: ProviderKindView;
-  readonly kindName: string;
+  /** The provider's name, or null when `label` names the provider. */
+  readonly kindName: string | null;
+  /**
+   * The connection's label, or, when its label and its provider both
+   * repeat, what the run form and the permission screen call it, such as
+   * "Work (Claude) (1)" (`connectionLabels`). A number is only shown, never
+   * sent or stored.
+   */
   readonly label: string;
   readonly createdAt: string;
   readonly status: ProviderConnectionStatusView;
@@ -790,7 +795,14 @@ export interface ProviderConnectionsModel {
   readonly signedIn: boolean;
 }
 
-function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
+/** The row of `item`, which the run form calls `formLabel`. */
+function rowOf(
+  item: ProviderConnectionItemView,
+  formLabel: string | undefined,
+): ProviderConnectionRow {
+  // The two differ only by the number of a repeated name.
+  const numbered =
+    formLabel !== undefined && formLabel !== connectionName(item);
   const texts = PROVIDER_CONNECTION_STATUS_TEXTS[item.status];
   const needsModel = kindNeedsModel(item.kind);
   const model = modelOfKind(item.kind, item.model);
@@ -802,8 +814,8 @@ function rowOf(item: ProviderConnectionItemView): ProviderConnectionRow {
   return {
     id: item.id,
     kind: item.kind,
-    kindName: PROVIDER_KIND_NAMES[item.kind],
-    label: item.label,
+    kindName: numbered ? null : PROVIDER_KIND_NAMES[item.kind],
+    label: numbered ? formLabel : item.label,
     createdAt: item.createdAt,
     status: item.status,
     statusName: texts.name,
@@ -858,8 +870,11 @@ export function describeProviderConnections(
       signedIn: false,
     };
   }
+  const labels = connectionLabels(state.connections);
   const rows =
-    state.connections.length === 0 ? null : state.connections.map(rowOf);
+    state.connections.length === 0
+      ? null
+      : state.connections.map((item) => rowOf(item, labels.get(item.id)));
   let status: string;
   switch (state.status) {
     case "loading":
@@ -878,10 +893,11 @@ export function describeProviderConnections(
 /** A connection as it was shown, for a question, the key form, or the model form. */
 export interface ProviderConnectionTarget {
   readonly id: string;
+  /** The row's label, with its number if it has one. */
   readonly label: string;
   /** The kind, so that the form offers that kind's models and no other. */
   readonly kind: ProviderKindView;
-  readonly kindName: string;
+  readonly kindName: string | null;
   /** Whether the key form asks for a model: its kind has one to choose. */
   readonly needsModel: boolean;
 }
@@ -1037,8 +1053,11 @@ export interface ProviderConnectionActions {
    * render with the `kind` of its view: a sign-out drops the question, the
    * fields, the key form, and the last sentence, which belonged to the
    * device that left, and the question and the key form end once their
-   * connection is no longer listed. The first model that is not `pending`
-   * also shows a sentence that waited for the section (`screenLeft`).
+   * connection is no longer listed. The question also ends once its
+   * connection is called something else: the number of a repeated name can
+   * move to another one, and the person confirms the text that they see. The
+   * first model that is not `pending` also shows a sentence that waited for
+   * the section (`screenLeft`).
    */
   readonly follow: (
     model: ProviderConnectionsModel,
@@ -1131,7 +1150,9 @@ export function createProviderConnectionActions(
   }
 
   const listed = (row: ProviderConnectionRow): boolean =>
-    model?.rows?.some((shown) => shown.id === row.id) === true;
+    model?.rows?.some(
+      (shown) => shown.id === row.id && shown.label === row.label,
+    ) === true;
   const targetOf = (row: ProviderConnectionRow): ProviderConnectionTarget =>
     Object.freeze({
       id: row.id,
@@ -1365,7 +1386,9 @@ export function createProviderConnectionActions(
       const question = view.question;
       if (
         question !== undefined &&
-        next.rows?.some((row) => row.id === question.id) !== true
+        next.rows?.some(
+          (row) => row.id === question.id && row.label === question.label,
+        ) !== true
       ) {
         show({ question: undefined });
       }

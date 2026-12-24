@@ -69,6 +69,7 @@ import {
   type ProviderConnectionSectionView,
   type ProviderKindView,
 } from "./provider-connection-view.ts";
+import { runConnections } from "./run-request-view.ts";
 
 // The pure parts of the AI provider section of the Account screen (#32):
 // what it shows for each state, the label's checks before a registration,
@@ -76,6 +77,7 @@ import {
 
 const ID_1 = "0192f0a0-7b3c-7d4e-8f50-000000000101";
 const ID_2 = "0192f0a0-7b3c-7d4e-8f50-000000000102";
+const ID_3 = "0192f0a0-7b3c-7d4e-8f50-000000000103";
 const AT = "2026-11-24T09:00:00.000Z";
 
 function item(
@@ -288,6 +290,33 @@ test("the section says what it knows, lists the connections with their status, a
   expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).not.toMatch(
     /nothing to do/iu,
   );
+});
+
+test("connections with the same label and provider are called what the run form calls them, with its numbers, and every other one keeps its label beside its provider, whatever the list's state", () => {
+  const connections = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work", { kind: "codex" }),
+    item(ID_3, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  for (const state of [
+    { connections },
+    { connections, status: "unavailable", problem: "failed" },
+  ] as const) {
+    const view = known(state);
+    const { rows } = describeProviderConnections(view);
+    expect(rows?.map(({ label, kindName }) => [label, kindName])).toEqual([
+      ["Work (Claude) (1)", null],
+      ["Work", "Codex"],
+      ["Work (Claude) (2)", null],
+    ]);
+    expect(
+      runConnections(view.kind === "known" ? view.state : undefined),
+    ).toEqual([
+      { id: ID_1, label: "Work (Claude) (1)" },
+      { id: ID_2, label: "Work (Codex)" },
+      { id: ID_3, label: "Work (Claude) (2)" },
+    ]);
+  }
 });
 
 test("a label is trimmed and checked as the protocol checks it, characters counted as code points", () => {
@@ -601,6 +630,55 @@ test("the question ends when its connection leaves the list, and a sign-out drop
   expect(views.at(-1)).toMatchObject({ running: false, message: undefined });
 });
 
+test("a question ends when what its connection is called changes, so that a later confirmation sends nothing, and only the new label asks again", async () => {
+  const twins = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work"),
+    item(ID_3, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  const before = describeProviderConnections(known({ connections: twins }));
+  const after = describeProviderConnections(
+    known({ connections: twins.slice(1) }),
+  );
+  for (const ask of ["askRemove", "askRemoveKey"] as const) {
+    const fake = fakeBridge();
+    const views: ProviderConnectionActionsView[] = [];
+    const actions = createProviderConnectionActions(fake.bridge, (view) =>
+      views.push(view),
+    );
+    actions.follow(before);
+    actions[ask](before.rows![2]!);
+    expect(views.at(-1)?.question, ask).toMatchObject({
+      id: ID_3,
+      label: "Work (Claude) (3)",
+      kindName: null,
+    });
+    // A change that moves no number keeps the question.
+    actions.follow(
+      describeProviderConnections(
+        known({
+          connections: twins.map((twin) => ({ ...twin, status: "unknown" })),
+        }),
+      ),
+    );
+    expect(views.at(-1)?.question?.label, ask).toBe("Work (Claude) (3)");
+    // Without the oldest one, it is "(2)", which another one was before.
+    actions.follow(after);
+    expect(views.at(-1)?.question, ask).toBeUndefined();
+    await expect(actions.confirm()).resolves.toBe(false);
+    // A button of an earlier render asks nothing.
+    actions[ask](before.rows![2]!);
+    expect(views.at(-1)?.question, ask).toBeUndefined();
+    expect(fake.calls, ask).toEqual([]);
+    actions[ask](after.rows![1]!);
+    expect(views.at(-1)?.question?.label, ask).toBe("Work (Claude) (2)");
+    void actions.confirm();
+    expect(fake.calls, ask).toEqual([
+      `${ask === "askRemove" ? "remove" : "removeKey"} ${ID_3}`,
+    ]);
+  }
+});
+
 // ---- API keys (#33) ---------------------------------------------------------
 
 /** An obvious fake key; once sent, no view of the section may hold it. */
@@ -867,6 +945,33 @@ test("a sign-out or a connection that leaves the list closes the key form and dr
   expect(views.at(-1)).toMatchObject({ keyFor: undefined, draftKey: "" });
   expect(JSON.stringify(views.at(-1))).not.toContain(SENTINEL_KEY);
   expect(fake.calls).toEqual([]);
+});
+
+test("the key form and the model form keep what was entered when the number of their connection changes", () => {
+  const twins = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  const before = describeProviderConnections(known({ connections: twins }));
+  const after = describeProviderConnections(
+    known({ connections: twins.slice(1) }),
+  );
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fakeBridge().bridge, (view) =>
+    views.push(view),
+  );
+  actions.follow(before);
+  actions.askKey(before.rows![1]!);
+  actions.editKey(SENTINEL_KEY);
+  actions.follow(after);
+  expect(views.at(-1)?.keyFor?.id).toBe(ID_2);
+  expect(views.at(-1)?.draftKey).toBe(SENTINEL_KEY);
+  actions.follow(before);
+  actions.askModel(before.rows![1]!);
+  actions.editModel("claude-haiku-5-5");
+  actions.follow(after);
+  expect(views.at(-1)?.modelFor?.id).toBe(ID_2);
+  expect(views.at(-1)?.draftModel).toBe("claude-haiku-5-5");
 });
 
 test("opening the key form of another connection never carries over what was typed", () => {

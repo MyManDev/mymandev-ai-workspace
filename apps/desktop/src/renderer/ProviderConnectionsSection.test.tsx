@@ -19,6 +19,7 @@ import {
   ProviderConnectionQuestionContent,
   ProviderConnectionsContent,
   providerConnectionHandlers,
+  providerConnectionLabelId,
   providerFormOpenerId,
   REMOVE_KEY_QUESTION_MESSAGES,
   REMOVE_QUESTION_MESSAGES,
@@ -443,6 +444,84 @@ test("the question names the connection as text, puts Cancel first, and confirms
     ?.props.onClick?.({ currentTarget: null });
   expect(prevented).toBe(true);
   expect(calls).toEqual(["cancel", "cancel", "confirm", "cancel"]);
+});
+
+test("connections with the same label and provider show their number in the list, in what describes their buttons, in both questions, and in the titles of their forms, and their provider only once", () => {
+  const work = {
+    kind: "claude",
+    label: "Work",
+    createdAt: AT,
+    status: "not_checked",
+    model: "claude-opus-5-5",
+    checkedAt: null,
+  } as const;
+  const list = (
+    connections: ProviderConnectionListView["connections"],
+  ): ProviderConnectionSectionView =>
+    known({ revision: 6, status: "ready", connections });
+  const both = list([
+    { ...work, id: ID_1 },
+    { ...work, id: ID_2 },
+  ]);
+  const html = renderToString(content(both));
+  // The label describes the buttons of its row by its ID.
+  for (const [index, label] of [
+    "Work (Claude) (1)",
+    "Work (Claude) (2)",
+  ].entries()) {
+    expect(html).toContain(
+      `<span class="device-label" id="${providerConnectionLabelId(index)}" dir="auto" translate="no">${label}</span></p>`,
+    );
+  }
+  expect(html).not.toContain("device-mark");
+
+  let view = IDLE_PROVIDER_CONNECTION_ACTIONS;
+  const unused = () => Promise.reject(new Error("Nothing is sent."));
+  const actions = createProviderConnectionActions(
+    {
+      register: unused,
+      remove: unused,
+      saveKey: unused,
+      setModel: unused,
+      removeKey: unused,
+      check: unused,
+    },
+    (next) => {
+      view = next;
+    },
+  );
+  const model = describeProviderConnections(both);
+  actions.follow(model);
+  const second = model.rows![1]!;
+  for (const ask of [actions.askRemove, actions.askRemoveKey]) {
+    ask(second);
+    expect(
+      renderToString(
+        <ProviderConnectionQuestionContent
+          question={view.question}
+          onConfirm={() => undefined}
+          onCancel={() => undefined}
+        />,
+      ),
+    ).toContain(
+      '<p class="people-dialog-name" id="provider-connection-dialog-name"><span dir="auto" translate="no">Work (Claude) (2)</span></p>',
+    );
+  }
+
+  // The title of an open form follows the number, which can change under it.
+  const one = list([{ ...work, id: ID_2 }]);
+  for (const [open, id, title] of [
+    [actions.askKey, "provider-key-title", "API key"],
+    [actions.askModel, "provider-model-title", "Model"],
+  ] as const) {
+    open(second);
+    expect(renderToString(content(both, view))).toContain(
+      `<h4 id="${id}">${title}<!-- -->:<!-- --> <span dir="auto" translate="no">Work (Claude) (2)</span></h4>`,
+    );
+    expect(renderToString(content(one, view))).toContain(
+      `<h4 id="${id}">${title}<!-- -->:<!-- --> <span dir="auto" translate="no">Work</span> (<!-- -->Claude<!-- -->)</h4>`,
+    );
+  }
 });
 
 test("a confirmed removal moves the focus to the title only once the connection was removed", async () => {
@@ -1046,7 +1125,7 @@ test("the model form holds the select only, with no key field, and submits, canc
   const html = renderToString(content(view, open, handlers));
   expect(html).not.toContain('type="password"');
   expect(html).toContain(
-    '<h4 id="provider-model-title">Model<!-- -->:<!-- --> <span dir="auto" translate="no">Work</span> <!-- -->(<!-- -->Claude<!-- -->)</h4>',
+    '<h4 id="provider-model-title">Model<!-- -->:<!-- --> <span dir="auto" translate="no">Work</span> (<!-- -->Claude<!-- -->)</h4>',
   );
   expect(html).toContain(
     '<option value="claude-opus-5-5" selected="">Claude Opus 5.5</option>',
