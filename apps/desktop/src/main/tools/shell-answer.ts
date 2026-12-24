@@ -26,9 +26,12 @@
 // itself, and the escaped text is not what the dispatcher's rule searches),
 // and the tool's own knowledge that these two fields are a command's output
 // and not a path that a tool chose to answer. The dispatcher's rule is
-// unchanged and still holds for this tool as it holds for every other: it is
-// the backstop that catches a spelling that the replacement below does not
-// cover, and no other tool's answer changes.
+// unchanged and still holds for this tool as it holds for every other, and
+// no other tool's answer changes. It is a backstop for one spelling only:
+// the folder that the resolution named, whole and in its long form, in any
+// case and with one separator throughout. Any other spelling that the
+// replacement below misses, such as a short (8.3) name or a path whose
+// separators a command doubled, passes it.
 import type { ShellCommandEnd } from "../shell-process.ts";
 
 /**
@@ -48,17 +51,42 @@ export interface ShellAnswer {
 }
 
 /**
+ * The typographic quotes `‘ ’ “ ” « »`, as they are written in a character
+ * class: a boundary on either side of the folder.
+ */
+const TYPOGRAPHIC_QUOTES = "\\u2018\\u2019\\u201c\\u201d\\u00ab\\u00bb";
+
+/**
+ * The characters that close the folder as a space does, as they are written
+ * in a character class, each a boundary on either side of the folder:
+ * whitespace, which is every character that `\s` matches (the no-break
+ * spaces U+00A0 and U+202F that French writes inside `« »` among them), a
+ * control character, and the punctuation that a line commonly puts around a
+ * path or after it: a quote (the backtick and the typographic quotes among
+ * them), a bracket, a colon, a comma, a semicolon, and the `|`, `?` and `*`
+ * that Windows reserves in a name.
+ */
+const CLOSING =
+  "\\s\\u0000-\\u001f\\u007f\"'`<>:;,|?*()\\[\\]{}" + TYPOGRAPHIC_QUOTES;
+
+/**
  * A character that continues a name after the folder, so that a match which
  * ends inside a longer name is not the folder: a placeholder that
  * over-replaces is a defect of its own, which the plain substring test of
  * the dispatcher's rule shows. A boundary is the end of the text, a
- * separator, whitespace, a control character, or the punctuation that a line
- * commonly puts around a path (a quote, a colon, a comma, a semicolon, a
- * bracket). Everything else continues the name, so `/real/repo-old`,
- * `/real/repo.bak`, `/real/repository` and a sibling `app+1` hold no match
- * of the folder.
+ * separator, a character of `CLOSING`, and a run of periods followed by the
+ * end of the text or by a character of `CLOSING`: a period that ends a
+ * sentence (`Working folder is /real/repo.`), an ellipsis
+ * (`Scanning /real/repo...`), and a period before a closing quote, a
+ * bracket, or the escape sequence of a colour (`"/real/repo."`). On Windows
+ * such a run names the folder itself: `C:\repo..` is `C:\repo`. Everything
+ * else continues the name, and so does a period followed by a name
+ * character or by a separator, so `/real/repo-old`, `/real/repo.bak`,
+ * `/real/repo.d`, `/real/repo./x`, `/real/repository` and a sibling `app+1`
+ * hold no match of the folder, while a folder in backticks, as cargo writes
+ * one, is replaced.
  */
-const NAME_CHARACTER = "[^\\u0000-\\u0020\\u007f\"'<>:;,|?*()\\[\\]{}\\\\/]";
+const NAME_CHARACTER = `(?:[^${CLOSING}\\\\/.]|\\.(?!\\.*(?:[${CLOSING}]|$)))`;
 
 /**
  * A character that continues a name **before** the folder. The two classes
@@ -68,30 +96,54 @@ const NAME_CHARACTER = "[^\\u0000-\\u0020\\u007f\"'<>:;,|?*()\\[\\]{}\\\\/]";
  * `/repo`. That needs the characters which genuinely end a segment's name -
  * a letter, a digit, a dot, a hyphen, an underscore - and nothing else.
  *
- * The punctuation below cannot end a path segment but is very often what a
- * line puts in front of one: `PWD=/mnt/projects/app`, `--prefix=C:\...`,
+ * Every character of `CLOSING` is a boundary here as well, because a line
+ * that closes the folder with a quote or a space opens it with one
+ * (`cannot access ‘/real/repo/x’`, and the no-break spaces of a French
+ * `« /real/repo »`): a character that blocked the match in front of the
+ * folder would undo the boundary after it. So is the punctuation below,
+ * which cannot end a path segment but is very often what a line puts in
+ * front of one: `PWD=/mnt/projects/app`, `--prefix=C:\...`,
  * `set TEMP=C:\...`. Counting it as part of a name blocked the match there,
  * which cost an `answer_has_path` refusal for a plain spelling - the very
  * refusal that the placeholder exists to remove - and leaked the folder
  * outright for a short (8.3) spelling, which the dispatcher's rule cannot
- * see either. It is therefore a boundary here and stays part of a name in
- * `NAME_CHARACTER`, where making it a boundary would replace a sibling
- * folder such as `app+1`.
+ * see either. Unlike the characters of `CLOSING`, this punctuation stays
+ * part of a name in `NAME_CHARACTER`, where making it a boundary would
+ * replace a sibling folder such as `app+1`.
  */
-const SEGMENT_END =
-  "[^\\u0000-\\u0020\\u007f\"'<>:;,|?*()\\[\\]{}\\\\/=@#$%&+!^`~]";
+const SEGMENT_END = `[^${CLOSING}\\\\/=@#$%&+!^~]`;
 
 /** Escapes the characters that a regular expression reads as syntax. */
 function escaped(text: string): string {
   return text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
-/** The characters that a short (8.3) name can hold, as it holds them. */
+/** The ASCII characters that a short (8.3) name can hold, as it holds them. */
 const SHORT_NAME_CHARACTERS = /[^A-Za-z0-9$%'\-_@~`!(){}^#&]/g;
 
-/** A name without what a short name drops, with the rest kept. */
-function shortened(name: string): string {
-  return name.replace(/[. ]/g, "").replace(SHORT_NAME_CHARACTERS, "_");
+/** Each UTF-16 unit of U+007F (DEL) and above, as Windows reads a name. */
+const DEL_AND_ABOVE = /[\u007f-\uffff]/g;
+
+/**
+ * What a short (8.3) name writes for a character of U+007F and above. NTFS
+ * drops it: `cmd.exe` prints `Çalışma Klasörü` as `ALMAKL~1`, and a folder
+ * named `a`, DEL, `bcdefghij` as `ABCDEF~1`. The form with `_` in its place,
+ * which this replacement assumed before, is matched as well: which form a
+ * volume writes is its file system's and its settings', which the
+ * replacement does not read.
+ */
+const WRITTEN_FOR_DEL_AND_ABOVE: readonly string[] = Object.freeze(["", "_"]);
+
+/**
+ * A name without what a short name drops, a period and a space, with
+ * `written` for a character of U+007F and above and `_` for any other
+ * character that a short name cannot hold; the rest is kept.
+ */
+function shortened(name: string, written: string): string {
+  return name
+    .replace(/[. ]/g, "")
+    .replace(DEL_AND_ABOVE, written)
+    .replace(SHORT_NAME_CHARACTERS, "_");
 }
 
 /**
@@ -99,39 +151,46 @@ function shortened(name: string): string {
  * where the name needs no short form at all. Windows generates such a name
  * for every long name on a volume where 8.3 names are on (they are on by
  * default, and this machine's are): the first six characters of the name
- * with a tilde and a number, or, after four collisions, the first two
- * characters with four hexadecimal digits. `realpath` answers the long name,
- * so neither folder spelling that the tool holds is the short one, and a
- * command that asks for it (`for %I in (".") do @echo %~sfI`, and whatever a
- * tool of the person's project does) prints a path that nothing else here
- * would recognise.
+ * with a tilde and a number, which it writes only for a name that keeps
+ * three characters or more before its extension, or the first two
+ * characters with four hexadecimal digits, which it writes after four
+ * collisions, and at once and alone for a name that keeps fewer than three:
+ * `ağış` keeps `a` and is `A1D98~1`, never `A~1`, `my.folder` is
+ * `MYA913~1.FOL`, and `ğışöçü` keeps none and is `D95A~1`, as `dir /x` lists
+ * them. `realpath` answers the long name, so neither folder spelling that
+ * the tool holds is the short one, and a command that asks for it
+ * (`for %I in (".") do @echo %~sfI`, and whatever a tool of the person's
+ * project does) prints a path that nothing else here would recognise.
  */
 function shortNamePatterns(segment: string): readonly string[] {
   const dot = segment.lastIndexOf(".");
   const base = dot > 0 ? segment.slice(0, dot) : segment;
   const extension = dot > 0 ? segment.slice(dot + 1) : "";
-  const shortBase = shortened(base);
-  const shortExtension = shortened(extension).slice(0, 3);
   if (
-    shortBase === base &&
+    shortened(base, "") === base &&
     base.length <= 8 &&
-    shortExtension === extension &&
+    shortened(extension, "") === extension &&
     extension.length <= 3
   ) {
     // The name is a short name already: Windows generates no second form.
     return [];
   }
-  if (shortBase === "") {
-    return [];
-  }
-  const tail = shortExtension === "" ? "" : `\\.${escaped(shortExtension)}`;
-  const patterns = [`${escaped(shortBase.slice(0, 6))}~[0-9]+${tail}`];
-  if (shortBase.length >= 2) {
-    patterns.push(
+  const patterns = new Set<string>();
+  for (const written of WRITTEN_FOR_DEL_AND_ABOVE) {
+    const shortBase = shortened(base, written);
+    const shortExtension = shortened(extension, written).slice(0, 3);
+    const tail = shortExtension === "" ? "" : `\\.${escaped(shortExtension)}`;
+    // Only a name that keeps three characters or more has this form: `A~1`
+    // is another folder than `ağış`.
+    if (shortBase.length >= 3) {
+      patterns.add(`${escaped(shortBase.slice(0, 6))}~[0-9]+${tail}`);
+    }
+    // As many of the first two characters as the name keeps, none included.
+    patterns.add(
       `${escaped(shortBase.slice(0, 2))}[0-9A-Fa-f]{4}~[0-9]+${tail}`,
     );
   }
-  return patterns;
+  return [...patterns];
 }
 
 /** One path segment: its own name, or a short name of it on Windows. */

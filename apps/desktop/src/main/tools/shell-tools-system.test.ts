@@ -451,6 +451,38 @@ test("a command that prints the repository's folder answers the placeholder, in 
   expect(short.stdout).not.toContain(path.basename(base).slice(0, 6));
 });
 
+test("on Windows, a command that prints the short name of a folder whose names hold characters of U+007F and above answers the placeholder", async (context) => {
+  if (process.platform !== "win32") {
+    context.skip("only Windows gives a folder a short (8.3) name");
+  }
+  const { base } = await layout();
+  // The folder of the bug search's probe: NTFS drops these letters from a
+  // short name (`DEIRME~1`, `ALMAKL~1`), and `ğışöçü` keeps none of its
+  // own, so its short name is four hexadecimal digits and a number. It
+  // drops DEL as well (`ABCDEF~1`).
+  const folders = [
+    path.join(base, "Değirmen", "Çalışma Klasörü", "my repository"),
+    path.join(base, "ğışöçü"),
+    path.join(base, "a\u007fbcdefghij"),
+  ];
+  const tool = toolOf({ timeoutMs: LIMITS.timeoutMs, maxBytes: 4_096 });
+  for (const folder of folders) {
+    await mkdir(folder, { recursive: true });
+    const printed = resultOf(
+      await runCommand(tool, folder, 'for %I in (".") do @echo %~sfI'),
+    ).stdout.trim();
+    // Where the volume generates no short names, `cmd.exe` prints the long
+    // name in its own code page instead, which this test is not about.
+    if (
+      printed !== SHELL_FOLDER_PLACEHOLDER &&
+      !path.win32.basename(printed).includes("~")
+    ) {
+      context.skip("8.3 short names are turned off on this volume");
+    }
+    expect(printed, folder).toBe(SHELL_FOLDER_PLACEHOLDER);
+  }
+});
+
 test("a command that leaves a program behind is answered on its own exit, not held until the wall clock", async () => {
   const { repo } = await layout();
   const pidFile = await processTree(repo);

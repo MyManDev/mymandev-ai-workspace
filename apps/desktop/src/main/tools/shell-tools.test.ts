@@ -986,12 +986,142 @@ test("the folder is replaced where a line puts punctuation in front of it, which
       `${before}${SHELL_FOLDER_PLACEHOLDER}`,
     );
   }
-  // The same characters stay part of a name **after** the folder, where
-  // making them a boundary would replace a sibling folder.
+  // The same characters, the backtick apart, stay part of a name **after**
+  // the folder, where making them a boundary would replace a sibling folder.
   expect(await hidden(LINK, `${REAL_FOLDER}+1/x`)).toBe(`${REAL_FOLDER}+1/x`);
   expect(await hidden(WINDOWS, `${WINDOWS.real}@2\\x`)).toBe(
     `${WINDOWS.real}@2\\x`,
   );
+});
+
+test("the folder is replaced where a line closes it with a backtick, a typographic quote, or a run of periods before a closing character, while a period that continues a name leaves it alone", async () => {
+  // cargo's own line, which puts the folder in backticks. The dispatcher's
+  // rule refused the whole answer while the closing backtick counted as a
+  // part of a name.
+  expect(
+    await hidden(
+      LINK,
+      `error: could not find \`Cargo.toml\` in \`${REAL_FOLDER}\` or any parent directory`,
+    ),
+  ).toBe(
+    `error: could not find \`Cargo.toml\` in \`${SHELL_FOLDER_PLACEHOLDER}\` or any parent directory`,
+  );
+  // A typographic quote closes the folder, and a line that closes it with
+  // one opens it with one, so each is a boundary on both sides.
+  for (const quote of ["‘", "’", "“", "”", "«", "»"]) {
+    expect(await hidden(LINK, `in ${quote}${REAL_FOLDER}${quote}`), quote).toBe(
+      `in ${quote}${SHELL_FOLDER_PLACEHOLDER}${quote}`,
+    );
+  }
+  expect(
+    await hidden(LINK, `ls: cannot access ‘${REAL_FOLDER}/x’: No such file`),
+  ).toBe(`ls: cannot access ‘${SHELL_FOLDER_PLACEHOLDER}/x’: No such file`);
+  // A period followed by whitespace or by the end of the text ends a
+  // sentence, in either spelling of the folder.
+  expect(await hidden(LINK, `Working folder is ${REAL_FOLDER}.`)).toBe(
+    `Working folder is ${SHELL_FOLDER_PLACEHOLDER}.`,
+  );
+  expect(await hidden(LINK, `Working folder is ${FOLDER}.\nDone.`)).toBe(
+    `Working folder is ${SHELL_FOLDER_PLACEHOLDER}.\nDone.`,
+  );
+  expect(
+    await hidden(WINDOWS, `In ${WINDOWS.real}. Then ${WINDOWS.real}.\r\n`),
+  ).toBe(
+    `In ${SHELL_FOLDER_PLACEHOLDER}. Then ${SHELL_FOLDER_PLACEHOLDER}.\r\n`,
+  );
+  expect(await hidden(WINDOWS, "C:\\Users\\dev\\Projects\\SHELL-~1.")).toBe(
+    `${SHELL_FOLDER_PLACEHOLDER}.`,
+  );
+  // A run of periods closes the folder wherever a character that closes it
+  // follows, or the end of the text: an ellipsis, a period inside a closing
+  // quote or bracket, and a period before the escape sequence that ends a
+  // colour. A miss cost the long spelling an `answer_has_path` refusal and
+  // leaked the short one, which the dispatcher's rule cannot see.
+  const short = "C:\\Users\\dev\\Projects\\SHELL-~1";
+  const spellings = [
+    [LINK, REAL_FOLDER],
+    [WINDOWS, WINDOWS.real],
+    [WINDOWS, short],
+  ] as const;
+  for (const [before, after] of [
+    ["Scanning ", "..."],
+    ['"', '."'],
+    ["'", ".'"],
+    ["(", ".)"],
+    ["[", ".]"],
+    ["`", ".`"],
+    ["‘", ".’"],
+    ["“", ".”"],
+    ["«", ".»"],
+    ["", ".\u001b[0m"],
+    ["", ".:"],
+  ]) {
+    for (const [where, folder] of spellings) {
+      const line = `${before}${folder}${after}`;
+      expect(await hidden(where, line), line).toBe(
+        `${before}${SHELL_FOLDER_PLACEHOLDER}${after}`,
+      );
+    }
+  }
+  // Two periods at the end of a line or before whitespace close it as well:
+  // on Windows `C:\repo..` names the folder itself.
+  for (const [where, folder] of spellings) {
+    expect(await hidden(where, `${folder}..`), folder).toBe(
+      `${SHELL_FOLDER_PLACEHOLDER}..`,
+    );
+    expect(await hidden(where, `In ${folder}.. then`), folder).toBe(
+      `In ${SHELL_FOLDER_PLACEHOLDER}.. then`,
+    );
+  }
+  // A period followed by a name character or by a separator continues the
+  // name: `repo.d` and `repo..d` are other folders, and so is `repo.` on
+  // Linux.
+  for (const other of [
+    `${REAL_FOLDER}.d`,
+    `${REAL_FOLDER}.d/x`,
+    `${REAL_FOLDER}..d`,
+    `${REAL_FOLDER}...d`,
+    `${REAL_FOLDER}./x`,
+    `${REAL_FOLDER}../x`,
+  ]) {
+    expect(await hidden(LINK, other), other).toBe(other);
+  }
+  for (const other of [`${WINDOWS.real}.d\\x`, `${short}.d\\x`]) {
+    expect(await hidden(WINDOWS, other), other).toBe(other);
+  }
+});
+
+test("the folder is replaced where a no-break space closes it, on either side, as a space does", async () => {
+  // French writes a no-break space (U+00A0, or the narrow U+202F) inside
+  // `« »`, where it closes the folder as a space does. Counted as a part of
+  // a name, it cost the long spelling an `answer_has_path` refusal and
+  // leaked the short one.
+  const short = "C:\\Users\\dev\\Projects\\SHELL-~1";
+  for (const space of ["\u00a0", "\u202f"]) {
+    for (const [where, folder, below] of [
+      [LINK, REAL_FOLDER, ""],
+      [LINK, REAL_FOLDER, "/src"],
+      [WINDOWS, WINDOWS.real, ""],
+      [WINDOWS, short, "\\src"],
+    ] as const) {
+      expect(
+        await hidden(where, `«${space}${folder}${below}${space}»`),
+        folder,
+      ).toBe(`«${space}${SHELL_FOLDER_PLACEHOLDER}${below}${space}»`);
+      expect(await hidden(where, `${folder}${space}`), folder).toBe(
+        `${SHELL_FOLDER_PLACEHOLDER}${space}`,
+      );
+    }
+  }
+  // Whitespace is one class on both sides of the folder and after a
+  // period, so the folder closes the same way with or without the period.
+  for (const space of ["\u2003", "\u2009", "\u3000", "\u2028"]) {
+    const label = `U+${space.charCodeAt(0).toString(16)}`;
+    expect(await hidden(LINK, `x${space}${REAL_FOLDER}${space}y`), label) //
+      .toBe(`x${space}${SHELL_FOLDER_PLACEHOLDER}${space}y`);
+    expect(await hidden(LINK, `x${space}${REAL_FOLDER}.${space}y`), label) //
+      .toBe(`x${space}${SHELL_FOLDER_PLACEHOLDER}.${space}y`);
+  }
 });
 
 test("the folder is replaced with either separator, and where a command escaped the separators itself", async () => {
@@ -1033,6 +1163,92 @@ test("the folder is replaced in its Windows short (8.3) form, which realpath nev
   // The link's own name, which is ten characters as well, in its short form.
   expect(await hidden(WINDOWS, "C:\\Users\\dev\\Projects\\SHELL-~1.TMP")) //
     .toBe("C:\\Users\\dev\\Projects\\SHELL-~1.TMP");
+});
+
+test("the folder is replaced in the short (8.3) form of a name with characters of U+007F and above, which Windows drops from it, also where the name keeps fewer than three characters or none", async () => {
+  // The folder of the bug search's probe and the short path that `cmd.exe`
+  // printed for it. NTFS drops such a letter from a short name, while the
+  // replacement wrote `_` for it, so no segment matched.
+  const probe = "C:\\Temp\\zz-probe-shortnames";
+  const folder = `${probe}\\Değirmen\\Çalışma Klasörü\\my repository`;
+  const turkish: Repository = { folder, real: folder, platform: "win32" };
+  expect(
+    await hidden(
+      turkish,
+      "cwd C:\\Temp\\ZZ-PRO~1\\DEIRME~1\\ALMAKL~1\\MYREPO~1/src",
+    ),
+  ).toBe(`cwd ${SHELL_FOLDER_PLACEHOLDER}/src`);
+  // The form with `_` for such a letter is still matched.
+  expect(
+    await hidden(turkish, "C:\\Temp\\ZZ-PRO~1\\DE_IRM~1\\_AL__M~1\\MYREPO~1"),
+  ).toBe(SHELL_FOLDER_PLACEHOLDER);
+  // Each name with the short name that `cmd.exe` printed for it on Windows
+  // 11. A name that keeps fewer than three characters gets the form with
+  // four hexadecimal digits at once, and one that keeps none gets the digits
+  // alone.
+  for (const [name, short] of [
+    ["résumé", "RSUM~1"],
+    ["dosya.çğü", "DOSYA~1"],
+    ["longname.ğxt", "LONGNA~1.XT"],
+    ["ağb", "AB25F8~1"],
+    ["ağış", "A1D98~1"],
+    ["ğışöçü", "D95A~1"],
+    ["ğış.txt", "B7E1~1.TXT"],
+    ["日本語フォルダ", "97A7~1"],
+    // DEL is dropped as well, where the replacement wrote `_` for it.
+    ["a\u007fbcdefghij", "ABCDEF~1"],
+  ] as const) {
+    const named = `${probe}\\${name}`;
+    expect(
+      await hidden(
+        { folder: named, real: named, platform: "win32" },
+        `C:\\Temp\\ZZ-PRO~1\\${short}\\src`,
+      ),
+      name,
+    ).toBe(`${SHELL_FOLDER_PLACEHOLDER}\\src`);
+  }
+  // A name that keeps no letter matches any such short name in its place,
+  // but only under the folder's own parents.
+  const none = `${probe}\\ğışöçü`;
+  expect(
+    await hidden(
+      { folder: none, real: none, platform: "win32" },
+      "C:\\Temp\\OTHER-~1\\D95A~1",
+    ),
+  ).toBe("C:\\Temp\\OTHER-~1\\D95A~1");
+});
+
+test("a name that keeps fewer than three characters has only the short form with four hexadecimal digits, so the other form in its place is another folder", async () => {
+  // Windows writes the form of six characters only for a name that keeps
+  // three characters or more before its extension, as `dir /x` lists these
+  // names on Windows 11, the ASCII ones among them. Matched for a name that
+  // keeps fewer, that form would replace another folder: `A~1` next to
+  // `ağış`, `AB~1` next to `a b`.
+  const probe = "C:\\Temp\\zz-probe-shortnames";
+  for (const [name, own, other] of [
+    ["ğışöçü", "D95A~1", "~1"],
+    ["ağış", "A1D98~1", "A~1"],
+    ["ağb", "AB25F8~1", "AB~1"],
+    ["a b", "AB2761~1", "AB~1"],
+    ["my.folder", "MYA913~1.FOL", "MY~1.FOL"],
+  ] as const) {
+    const named = `${probe}\\${name}`;
+    const where: Repository = { folder: named, real: named, platform: "win32" };
+    expect(await hidden(where, `C:\\Temp\\ZZ-PRO~1\\${own}`), name).toBe(
+      SHELL_FOLDER_PLACEHOLDER,
+    );
+    expect(await hidden(where, `C:\\Temp\\ZZ-PRO~1\\${other}`), name).toBe(
+      `C:\\Temp\\ZZ-PRO~1\\${other}`,
+    );
+  }
+  // A name that keeps three characters has the form of six characters.
+  const three = `${probe}\\ağbc`;
+  expect(
+    await hidden(
+      { folder: three, real: three, platform: "win32" },
+      "C:\\Temp\\ZZ-PRO~1\\ABC~1",
+    ),
+  ).toBe(SHELL_FOLDER_PLACEHOLDER);
 });
 
 test("the folder is replaced in its prefixed forms, the drive's and the network share's", async () => {
