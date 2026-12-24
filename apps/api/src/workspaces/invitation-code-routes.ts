@@ -229,6 +229,7 @@ export function registerInvitationCodeRoutes(
           if (!result.accepted) {
             throw refused(request, result);
           }
+          request.changedWorkspaces = [result.membership.workspace.id];
           return result.membership;
         }),
       );

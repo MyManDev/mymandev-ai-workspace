@@ -337,11 +337,17 @@ export async function registerDeviceRoutes(
               reason: "lost",
             });
           }
-          return {
+          const changes = {
             disabledAgents: await disabledAgentsOf(tx, result.disabledAgentIds),
             revokedGrants: await revokedGrantsOf(tx, result.revokedGrantIds),
             cancelledRuns: result.cancelledRuns,
           };
+          request.changedWorkspaces = [
+            ...changes.disabledAgents,
+            ...changes.revokedGrants,
+            ...changes.cancelledRuns,
+          ].map(({ workspaceId }) => workspaceId);
+          return changes;
         });
         tokens.dropDevice(deviceId);
         // The revoked device learns it from its close; the account's other

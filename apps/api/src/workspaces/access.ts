@@ -9,6 +9,7 @@ import {
   type ProjectId,
   ProjectIdSchema,
   type UserId,
+  type WorkspaceId,
   WorkspaceIdSchema,
 } from "@mymandev/protocol";
 import { and, eq, isNull } from "drizzle-orm";
@@ -52,10 +53,11 @@ export function requireActiveMember(
           userId: authOf(request).userId,
         })
       : undefined;
-    if (person === undefined) {
+    if (!params.success || person === undefined) {
       throw new ApiError("not_found");
     }
     request.person = person;
+    request.changedWorkspaces = [params.data.workspaceId];
   });
 }
 
@@ -73,17 +75,18 @@ export const ProjectPathParamsSchema = z.object({
 });
 
 /**
- * Whether the account is an active member of the project's workspace: it
+ * The project's workspace when the account is an active member of it: it
  * has a claimed person there whose `removed_at` is empty. A project that does
- * not exist gives false, like one of a workspace without the account. Also
- * true for an archived project, whose history stays readable (#27).
+ * not exist gives undefined, like one of a workspace without the account. An
+ * archived project gives its workspace too, because its history stays
+ * readable (#27).
  */
-export async function isProjectMember(
+export async function memberWorkspaceOf(
   database: Database,
   input: Readonly<{ projectId: ProjectId; userId: UserId }>,
-): Promise<boolean> {
+): Promise<WorkspaceId | undefined> {
   const [row] = await database
-    .select({ id: workspaceMembers.id })
+    .select({ workspaceId: projects.workspaceId })
     .from(projects)
     .innerJoin(
       workspaceMembers,
@@ -95,7 +98,7 @@ export async function isProjectMember(
     )
     .where(eq(projects.id, input.projectId))
     .limit(1);
-  return row !== undefined;
+  return row?.workspaceId;
 }
 
 /**
@@ -116,14 +119,15 @@ export function requireProjectMember(
 ): void {
   scope.addHook("preValidation", async (request) => {
     const params = ProjectPathParamsSchema.safeParse(request.params);
-    if (
-      !params.success ||
-      !(await isProjectMember(database, {
-        projectId: params.data.projectId,
-        userId: authOf(request).userId,
-      }))
-    ) {
+    const workspaceId = params.success
+      ? await memberWorkspaceOf(database, {
+          projectId: params.data.projectId,
+          userId: authOf(request).userId,
+        })
+      : undefined;
+    if (workspaceId === undefined) {
       throw new ApiError("not_found");
     }
+    request.changedWorkspaces = [workspaceId];
   });
 }
