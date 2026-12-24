@@ -46,6 +46,7 @@ import {
   type ProjectRepositoryActionsView,
   type RepositoryActionRequest,
 } from "./project-repositories-view.ts";
+import { runRepositories } from "./run-request-view.ts";
 import type { RepositoryPanelView } from "./repository-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
@@ -53,6 +54,7 @@ const PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
 const OTHER_PROJECT = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
 const REPOSITORY_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b1";
 const REPOSITORY_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b2";
+const REPOSITORY_C = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b3";
 const MOUNT_1 = "0b9e2f7c-5d0a-4c8e-9f3b-2a1d6e4c8b71";
 const MOUNT_2 = "0b9e2f7c-5d0a-4c8e-9f3b-2a1d6e4c8b72";
 const MOUNT_3 = "0b9e2f7c-5d0a-4c8e-9f3b-2a1d6e4c8b73";
@@ -115,12 +117,14 @@ function model(
 function request(
   kind: RepositoryActionRequest["kind"],
   target: ProjectRepositoryView = A,
+  label: string = target.name,
 ): RepositoryActionRequest {
   return {
     kind,
     projectId: PROJECT,
     repositoryId: target.repositoryId,
     name: target.name,
+    label,
   };
 }
 
@@ -546,6 +550,43 @@ test("each row offers its actions: Link and Remove while the list is ready, Unli
     );
     expect(shown.linksProjectId, links).toBeNull();
     expect(kindsOf(shown), links).toEqual([[], []]);
+  }
+});
+
+test("repositories with the same name get the numbers of the run form and the permission screen, in the rows and in what the actions name, whatever the list's and the links' state", () => {
+  // Beside one named "app (1)", that number is left out.
+  const repositories = [
+    repository(REPOSITORY_A, "app"),
+    repository(REPOSITORY_B, "app", MOUNT_1),
+    repository(REPOSITORY_C, "app (1)", MOUNT_2),
+  ];
+  const labels = ["app (2)", "app (3)", "app (1)"];
+  const shown = model(known({ repositories }));
+  expect(shown.rows?.map((row) => row.label)).toEqual(labels);
+  expect(
+    shown.rows?.map((row) =>
+      Array.from(
+        new Set(repositoryActions(shown, row).map((action) => action.label)),
+      ),
+    ),
+  ).toEqual(labels.map((label) => [label]));
+  // The name itself stays: the folder chosen at first is found by it.
+  expect(shown.rows?.map((row) => row.name)).toEqual(["app", "app", "app (1)"]);
+  // The run form offers the linked ones, under the same labels.
+  expect(
+    runRepositories(state({ repositories }), PROJECT)?.map(({ id, label }) => [
+      id,
+      label,
+    ]),
+  ).toEqual([
+    [REPOSITORY_B, "app (3)"],
+    [REPOSITORY_C, "app (1)"],
+  ]);
+  for (const view of [
+    known({ repositories, links: "unavailable" }),
+    known({ repositories, status: "unavailable", problem: "failed" }),
+  ]) {
+    expect(model(view).rows?.map((row) => row.label)).toEqual(labels);
   }
 });
 
@@ -1207,6 +1248,56 @@ test("a question ends once the panel no longer offers it as it was asked, and a 
     model(known({ repositories: [{ ...A, removable: false }, B] })),
   );
   expect(linking.last().dialog?.kind).toBe("link");
+});
+
+test("a question ends when the number of its repository changes, and only the new label asks again; what is sent holds no number", async () => {
+  const twin = repository(REPOSITORY_B, "app");
+  const third = repository(REPOSITORY_C, "app");
+  const before = model(known({ repositories: [A, twin, third] }));
+  for (const kind of ["remove", "link"] as const) {
+    const { actions, calls, last } = controllerWith(before);
+    await actions.start(request(kind, third, "app (3)"));
+    expect(last().dialog?.request.label, kind).toBe("app (3)");
+    // Another repository is linked, which changes no number.
+    actions.follow(
+      model(known({ repositories: [A, { ...twin, linked: true }, third] })),
+    );
+    expect(last().dialog?.kind, kind).toBe(kind);
+    // An older one is removed: the same repository is now "app (2)", the
+    // label that another one had.
+    actions.follow(model(known({ repositories: [A, third] })));
+    expect(last().dialog, kind).toBeUndefined();
+    actions.follow(before);
+    expect(last().dialog, kind).toBeUndefined();
+    await actions.confirm();
+    expect(calls, kind).toEqual([]);
+  }
+  const { actions, calls, last } = controllerWith(
+    model(known({ repositories: [A, third] })),
+  );
+  // A button of an earlier render asks nothing.
+  await actions.start(request("remove", third, "app (3)"));
+  expect(last().dialog).toBeUndefined();
+  await actions.start(request("remove", third, "app (2)"));
+  expect(last().dialog?.kind).toBe("remove");
+  void actions.confirm();
+  expect(calls).toEqual([`remove ${PROJECT} ${REPOSITORY_C}`]);
+});
+
+test("the folder chosen at first is the one with the repository's name, not with its number", async () => {
+  const twin = repository(REPOSITORY_B, "app");
+  const { actions, last } = controllerWith(
+    model(
+      known({ repositories: [A, twin] }),
+      mounts(
+        mount(MOUNT_1, "app (2)", "/home/ada/app (2)"),
+        mount(MOUNT_2, "app", "/home/ada/app"),
+      ),
+    ),
+  );
+  await actions.start(request("link", twin, "app (2)"));
+  const { dialog } = last();
+  expect(dialog?.kind === "link" ? dialog.mountId : undefined).toBe(MOUNT_2);
 });
 
 test("a removal's question does not open for a repository that the account may no longer remove, as a button of an earlier render asks, and a confirmation then sends nothing (#309)", async () => {

@@ -87,9 +87,19 @@ function activity(
     agents: [
       agent({}),
       agent({ id: SECOND, name: "Reviewer" }),
-      agent({ id: ELSEWHERE, grantableHere: false, hostedElsewhere: true }),
+      agent({
+        id: ELSEWHERE,
+        name: "Tester",
+        grantableHere: false,
+        hostedElsewhere: true,
+      }),
       agent({ id: THEIRS, ownedByMe: false, grantableHere: false }),
-      agent({ id: DISABLED, disabledAt: AT, grantableHere: false }),
+      agent({
+        id: DISABLED,
+        name: "Writer",
+        disabledAt: AT,
+        grantableHere: false,
+      }),
     ],
     unfinishedRuns: [],
     moreUnfinishedRuns: 0,
@@ -122,6 +132,18 @@ function connections(
     ],
     ...overrides,
   } as ProviderConnectionListView;
+}
+
+/** Three connections with the same label, the last two of one provider. */
+function sameConnections(third: string): ProviderConnectionListView {
+  const [claude, codex] = connections().connections;
+  return connections({
+    connections: [
+      { ...claude!, label: "Work" },
+      { ...codex!, label: "Work" },
+      { ...codex!, id: third, label: "Work" },
+    ],
+  });
 }
 
 function repository(
@@ -255,6 +277,43 @@ test("the connections offered are this device's, each with its provider's name",
       problem: "unavailable",
     } as ProviderConnectionListView),
   ).toHaveLength(2);
+});
+
+test("the person's own agents with the same name get a number, also when only one of them is offered; another member's agent does not count", () => {
+  const LAST = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192f6";
+  expect(
+    runnableAgents(
+      activity({
+        agents: [
+          agent({ id: THEIRS, ownedByMe: false, grantableHere: false }),
+          // Neither is offered, but both are the person's own.
+          agent({ id: DISABLED, disabledAt: AT, grantableHere: false }),
+          agent({}),
+          agent({ id: SECOND, name: "Reviewer" }),
+          agent({
+            id: ELSEWHERE,
+            grantableHere: false,
+            hostedElsewhere: true,
+          }),
+          agent({ id: LAST }),
+        ],
+      }),
+      PROJECT,
+    ),
+  ).toEqual([
+    { id: RUNNABLE, label: "Builder (2)" },
+    { id: SECOND, label: "Reviewer" },
+    { id: LAST, label: "Builder (4)" },
+  ]);
+});
+
+test("connections get a number only when their label and their provider both repeat", () => {
+  const THIRD = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
+  expect(runConnections(sameConnections(THIRD))).toEqual([
+    { id: CONNECTION, label: "Work (Claude)" },
+    { id: OTHER_CONNECTION, label: "Work (Codex) (1)" },
+    { id: THIRD, label: "Work (Codex) (2)" },
+  ]);
 });
 
 test("a form opens on an own message only, with the first agent and connection chosen until the person chooses others", () => {
@@ -779,6 +838,78 @@ test("a confirmation whose repository's label changed since Continue goes back t
   expect(model?.step).toBe("confirm");
   expect(model?.repositoryLabel).toBe("web (1)");
   expect(confirmedRunRequest(again, model, PROJECT)?.repositoryId).toBe(WEB_2);
+});
+
+test("a confirmation whose agent's or connection's label changed since Continue goes back to the choice, which shows the new label; the request holds IDs only", () => {
+  const THIRD = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
+  const before = {
+    activity: activity({
+      agents: [agent({}), agent({ id: SECOND })],
+    }),
+    connections: sameConnections(THIRD),
+  };
+  const opened = chooseRunConnection(
+    chooseRunAgent(openRunForm(IDLE_RUN_REQUEST, MINE), SECOND),
+    THIRD,
+  );
+  const confirming = continueRunForm(opened, form(opened, before));
+  const asked = form(confirming, before);
+  expect(asked).toMatchObject({
+    step: "confirm",
+    agentLabel: "Builder (2)",
+    connectionLabel: "Work (Codex) (2)",
+  });
+  expect(confirmedRunRequest(confirming, asked, PROJECT)).toEqual({
+    projectId: PROJECT,
+    agentId: SECOND,
+    providerConnectionId: THIRD,
+    inputMessageId: MINE,
+    repositoryId: WEB,
+  });
+  const cases = [
+    [
+      // The older agent goes: the chosen one has no number now.
+      { ...before, activity: activity({ agents: [agent({ id: SECOND })] }) },
+      { agentLabel: "Builder", connectionLabel: "Work (Codex) (2)" },
+    ],
+    [
+      // The older connection of the same provider was removed.
+      {
+        ...before,
+        connections: connections({
+          connections: before.connections.connections.filter(
+            (connection) => connection.id !== OTHER_CONNECTION,
+          ),
+        }),
+      },
+      { agentLabel: "Builder (2)", connectionLabel: "Work (Codex)" },
+    ],
+  ] as const;
+  for (const [after, labels] of cases) {
+    const changed = form(confirming, after);
+    expect(changed).toMatchObject({
+      step: "choose",
+      agentId: SECOND,
+      connectionId: THIRD,
+      ...labels,
+    });
+    expect(confirmedRunRequest(confirming, changed, PROJECT)).toBeNull();
+    // Continue again confirms the labels shown now.
+    const again = continueRunForm(confirming, changed);
+    expect(form(again, after)).toMatchObject({ step: "confirm", ...labels });
+  }
+  // Disabling the older agent moves no number, so the confirmation stays.
+  expect(
+    form(confirming, {
+      ...before,
+      activity: activity({
+        agents: [
+          agent({ disabledAt: AT, grantableHere: false }),
+          agent({ id: SECOND }),
+        ],
+      }),
+    }),
+  ).toMatchObject({ step: "confirm", agentLabel: "Builder (2)" });
 });
 
 test("exactly one linked repository is preselected; with none or several, no repository is, and the form can still continue", () => {
@@ -1322,6 +1453,47 @@ test("the confirmation sends the request once; while it waits, nothing else chan
   expect(c.form()).toBeNull();
   expect(c.state().focus).toBe("notice");
   expect(c.fake.calls).toHaveLength(1);
+});
+
+test("a confirmed request that waits keeps its confirmation when a label in it changes; nothing more is sent, and the answer closes the form", async () => {
+  const c = controlled();
+  c.controller.open(MINE);
+  c.controller.continue(c.form());
+  c.controller.confirm(c.form());
+  const [claude, codex] = connections().connections;
+  // Meanwhile each of the three gets a second one with the same name.
+  const waiting = form(c.state(), {
+    activity: activity({ agents: [agent({}), agent({ id: SECOND })] }),
+    connections: connections({
+      connections: [
+        claude!,
+        { ...codex!, kind: "claude", label: claude!.label },
+      ],
+    }),
+    repositories: repositories({
+      repositories: [
+        repository({}),
+        repository({ repositoryId: DOCS, linked: false }),
+      ],
+    }),
+  });
+  expect(waiting).toMatchObject({
+    step: "confirm",
+    sending: true,
+    agentId: RUNNABLE,
+    agentLabel: "Builder (1)",
+    connectionId: CONNECTION,
+    connectionLabel: "Work laptop (Claude) (1)",
+    repositoryId: WEB,
+    repositoryLabel: "web (1)",
+  });
+  c.controller.confirm(waiting);
+  expect(c.fake.calls).toHaveLength(1);
+
+  c.fake.answers[0]?.resolve({ outcome: "ok", runId: RUN });
+  await settle();
+  expect(c.form()).toBeNull();
+  expect(c.state().notice).toBe(RUN_REQUEST_MESSAGES.requested);
 });
 
 test("an uncertain answer and a rejected call say that the run may have been created, and nothing is sent again", async () => {

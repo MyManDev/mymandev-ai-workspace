@@ -14,7 +14,6 @@ import type {
   GrantView,
   ProviderConnectionReadProblem,
   ProviderConnectionsResult,
-  ProviderConnectionView,
   RevokeGrantRefusal,
   RevokeGrantResult,
 } from "../shared/ipc-contract.ts";
@@ -32,8 +31,11 @@ import {
   type Statement,
 } from "./permission-view.ts";
 import type { ProjectRepositoriesPanelView } from "./project-repositories-view.ts";
-import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
-import { numberedNames, repositoryLabels } from "./repeated-names.ts";
+import {
+  connectionLabels,
+  ownAgentLabels,
+  repositoryLabels,
+} from "./repeated-names.ts";
 import { describeWait } from "./wait-text.ts";
 
 // The grant form and the grant list of the permission screen (#342): which
@@ -723,22 +725,6 @@ export interface GrantSectionInput {
   readonly timeFormat: Intl.DateTimeFormat;
 }
 
-/**
- * What to call each of this device's connections, by its ID: "label
- * (provider)", as the run form does, because the provider is where an agent
- * may send a repository's content. A number follows only when both repeat.
- */
-function connectionLabels(
-  connections: readonly ProviderConnectionView[],
-): ReadonlyMap<string, string> {
-  return numberedNames(
-    connections.map(({ id, kind, label }) => ({
-      id,
-      name: `${label} (${PROVIDER_KIND_NAMES[kind]})`,
-    })),
-  );
-}
-
 /** The choices with these labels by ID, in the map's order. */
 function choicesOf(labels: ReadonlyMap<string, string>): readonly Choice[] {
   return Array.from(labels, ([id, label]) => ({ id, label }));
@@ -764,14 +750,12 @@ export function needsProviderConnections(agents: AgentPanelView): boolean {
  * only be revoked here (#345). A disabled agent is not offered: disabling
  * it revoked its grants. Nor is an agent whose host is not known: it may be
  * this device's own, and the main process sets neither flag for it. Names
- * that repeat are numbered over all of the account's own agents of the
- * project, also those not offered, so a number does not move when an agent
- * is disabled.
+ * that repeat are numbered by `ownAgentLabels`.
  */
 function offeredAgents(
   agents: readonly AgentView[],
 ): readonly (AgentChoice & { readonly name: string })[] {
-  const names = numberedNames(agents.filter((agent) => agent.ownedByMe));
+  const names = ownAgentLabels(agents);
   const nameOf = (agent: AgentView) => names.get(agent.id) ?? agent.name;
   const grantable = agents.filter((agent) => agent.grantableHere);
   const elsewhere = agents.filter(

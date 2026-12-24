@@ -248,6 +248,29 @@ test("a ready list offers Link to a folder, Unlink on a linked repository, and R
   expect(repositoryNameId(3)).toBe("project-repository-name-3");
 });
 
+test("two repositories with the same name show their numbers in the list, where they describe the buttons, and in the questions", () => {
+  const html = render(
+    model(known({ repositories: [LINKED, { ...PLAIN, name: "app" }] })),
+  );
+  expect(html).toContain(
+    '<h4 class="repository-name" id="project-repository-name-0" dir="auto" translate="no">app (1)</h4>',
+  );
+  expect(html).toContain(
+    '<h4 class="repository-name" id="project-repository-name-1" dir="auto" translate="no">app (2)</h4>',
+  );
+  // The folder keeps its own name.
+  expect(html).toContain(
+    'Linked to the folder <span dir="auto" translate="no">app</span>',
+  );
+  const name = (label: string) =>
+    `<p class="people-dialog-name" id="project-repository-dialog-name" dir="auto" translate="no">${label}</p>`;
+  const request = { ...REMOVE.request, label: "app (2)" };
+  expect(dialogHtml({ kind: "remove", request })).toContain(name("app (2)"));
+  expect(
+    dialogHtml(linkDialog({ request: { ...request, kind: "link" } })),
+  ).toContain(name("app (2)"));
+});
+
 test("a repository that the account may not remove offers no Remove from the project (#309)", () => {
   const html = render(
     model(known({ repositories: [LINKED, { ...PLAIN, removable: false }] })),
@@ -471,15 +494,16 @@ function dialogHtml(dialog: ProjectRepositoryDialog | undefined): string {
   );
 }
 
-const REMOVE: ProjectRepositoryDialog = {
+const REMOVE = {
   kind: "remove",
   request: {
     kind: "remove",
     projectId: PROJECT,
     repositoryId: REPOSITORY_A,
     name: "app",
+    label: "app",
   },
-};
+} as const satisfies ProjectRepositoryDialog;
 
 function linkDialog(
   overrides: Partial<Extract<ProjectRepositoryDialog, { kind: "link" }>> = {},
@@ -491,6 +515,7 @@ function linkDialog(
       projectId: PROJECT,
       repositoryId: REPOSITORY_A,
       name: "app",
+      label: "app",
     },
     choices: folderChoices(model(), REPOSITORY_A),
     mountId: MOUNT_1,
@@ -598,7 +623,7 @@ test("the dialog's controls: a choice chooses, the form confirms, Cancel, Escape
 test("the dialog renders the repository's name and the folders as text, not as markup", () => {
   const html = dialogHtml(
     linkDialog({
-      request: { ...REMOVE.request, kind: "link", name: "<b>app</b>" },
+      request: { ...REMOVE.request, kind: "link", label: "<b>app</b>" },
       choices: [{ mountId: MOUNT_1, name: "<i>x</i>", path: "/tmp/<script>" }],
     }),
   );
@@ -652,6 +677,7 @@ test("the handlers pass each input on to the controller: a choice chooses, Conti
       projectId: PROJECT,
       repositoryId: REPOSITORY_A,
       name: "app",
+      label: "app",
     },
     button,
   );

@@ -78,7 +78,11 @@ import {
   SHELL_STATEMENTS,
   shellGitStatement,
 } from "./permission-view.ts";
-import { runConnections, runRepositories } from "./run-request-view.ts";
+import {
+  runConnections,
+  runnableAgents,
+  runRepositories,
+} from "./run-request-view.ts";
 
 afterEach(() => {
   vi.doUnmock("@mymandev/permissions/capabilities");
@@ -1433,11 +1437,36 @@ test("a repository has the same label in the run form and in the grant form, als
   ).toEqual(granted.slice(1));
 });
 
-test("two connections with the same label show their providers, as the run form names them", () => {
+test("an agent of the account's own has the same label in the run form and in the grant form, also when neither offers all of them", () => {
+  const state = agentsState([
+    { ...agent(THEIRS, "Builder", { ownedByMe: true }), disabledAt: AT },
+    agent(HERE, "Builder", { ownedByMe: true, grantableHere: true }),
+    agent(ELSEWHERE, "Builder", { ownedByMe: true, hostedElsewhere: true }),
+    agent(SECOND, "Builder", { ownedByMe: true, grantableHere: true }),
+  ]);
+  const view = describeGrantSection(
+    input({ agents: { kind: "known", state } }),
+  );
+  const granted =
+    view.kind === "form"
+      ? view.agents
+          .filter((choice) => choice.grantable)
+          .map(({ id, label }) => ({ id, label }))
+      : [];
+  expect(granted).toEqual([
+    { id: HERE, label: "Builder (2)" },
+    { id: SECOND, label: "Builder (4)" },
+  ]);
+  expect(runnableAgents(state, PROJECT)).toEqual(granted);
+});
+
+test("two connections with the same label show their providers, and a number when the provider repeats too, as the run form names them", () => {
   const CODEX = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819302";
+  const OTHER_CODEX = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
   const connections = [
     { id: CONNECTION, kind: "claude", label: "Work" },
     { id: CODEX, kind: "codex", label: "Work" },
+    { id: OTHER_CODEX, kind: "codex", label: "Work" },
   ] as const;
   const granted = formOf(
     describeGrantSection(
@@ -1452,7 +1481,8 @@ test("two connections with the same label show their providers, as the run form 
   ).scopes;
   expect(granted).toEqual([
     { id: CONNECTION, label: "Work (Claude)" },
-    { id: CODEX, label: "Work (Codex)" },
+    { id: CODEX, label: "Work (Codex) (1)" },
+    { id: OTHER_CODEX, label: "Work (Codex) (2)" },
   ]);
   expect(
     runConnections({
