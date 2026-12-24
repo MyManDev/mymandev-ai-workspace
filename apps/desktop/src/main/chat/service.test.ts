@@ -21,10 +21,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type {
   ConnectionIdentity,
@@ -108,6 +109,12 @@ const SIGNED_OUT = Object.freeze({
   ...accountStatus(),
   account: Object.freeze({ kind: "signed_out" }),
   device: "signed_out",
+}) as AccountStatus;
+
+/** The device record of the signed-in device cannot be read now. */
+const RECORD_UNREAD = Object.freeze({
+  ...accountStatus(),
+  device: "unavailable",
 }) as AccountStatus;
 
 function hex(n: number): string {
@@ -341,6 +348,7 @@ class Harness {
   /** When set, `sendAs` answers it after building the event. */
   forcedOutcome: SendOutcome | null = null;
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaces = new FakeWorkspaces();
@@ -364,6 +372,10 @@ class Harness {
       onStatusChange: (listener) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name, params, query) =>
         new Promise((resolve) => {
@@ -449,6 +461,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(
@@ -730,6 +750,192 @@ test("a failed newest page is retried with the workspace service's backoff, and 
   expect(h.state.problem).toBeUndefined();
 });
 
+test("a failed newest page is retried without a subscription too, for example after the server ended the connection", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.setConnection("offline");
+  h.workspaces.change(WS_A, PROJECT_1);
+  await h.answer(failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  await h.answer(failure("rate_limited"));
+  expect(h.state.problem).toBe("rate_limited");
+  h.advance(RATE_LIMITED_RETRY_MS);
+  await h.answer(ok(page([1, 2])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a newest page on its way when the connection ends is read again, as for a project opened while offline", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.receive(subscribed());
+  h.workspaces.change(WS_A, PROJECT_1);
+  const dropped = h.take();
+  h.disconnect();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_1 },
+  ]);
+  dropped.answer(ok(page([1])));
+  await settle();
+  expect(h.state.status).toBe("loading");
+  await h.answer(ok(page([1, 2])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+});
+
+test("after a lost connection, a chat that shows a failure still tries again, and one that is ready waits for the next subscription", async () => {
+  const h = await withChat();
+  h.receive(subscribed());
+  const dropped = h.take();
+  h.disconnect();
+  dropped.answer(ok(page([1, 2, 3, 4])));
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(failure("unavailable"));
+  h.disconnect();
+  expect(h.reads).toEqual([]);
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  expect(h.reads).toHaveLength(1);
+  h.setConnection("connected");
+  h.disconnect();
+  expect(h.reads).toHaveLength(2);
+  h.take();
+  await h.answer(ok(page([1, 2, 3, 4])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2, 3, 4]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a newest page that the account service held back is no failure: the events keep waiting, and it loads once reads go on", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.receive(subscribed());
+  h.workspaces.change(WS_A, PROJECT_1);
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("loading");
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.receive(created(2));
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  await h.answer(ok(page([1])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+
+  // A later load keeps the messages. Another one that starts meanwhile
+  // waits as well, and only one goes.
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("ready");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  // The first failure in a row: no held-back load counts.
+  await h.answer(failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  expect(h.openTimers().map((timer) => timer.delayMs)).toEqual([
+    WORKSPACE_RETRY_BASE_MS,
+  ]);
+});
+
+test("a newest page that was held back loads only for the project that is still open, and not after a sign-out or, for a chat that is ready, a lost connection", async () => {
+  const h = await withChat();
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.workspaces.change(WS_A, PROJECT_2);
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_2 },
+  ]);
+
+  // Its page is missing, so it is asked for again, and held back as well.
+  await h.answer(workspaceReadHeldBack());
+  h.disconnect();
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  await h.answer(ok(page([1], PROJECT_2)));
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.disconnect();
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("an older page that the account service held back stays on its way, and loads once reads go on, unless a reload began", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.loadingOlder).toBe(true);
+  expect(h.state).not.toHaveProperty("olderProblem");
+  expect(h.service.loadOlder()).toBe("busy");
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  await g.answer(workspaceReadHeldBack());
+  g.receive(subscribed());
+  await g.answer(ok(page(range(51, 100))));
+  await g.resumeReads();
+  expect(g.reads).toEqual([]);
+  expect(g.state.loadingOlder).toBe(false);
+});
+
+test("an older page asked for while the newest page is held back loads too once reads go on, as for two slow reads", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  h.receive(subscribed());
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.reads).toEqual([]);
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { limit: 50 },
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(51, 100))));
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  // The other way round, the reload drops the older page.
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  g.receive(subscribed());
+  await g.answer(workspaceReadHeldBack());
+  await g.answer(workspaceReadHeldBack());
+  await g.resumeReads();
+  expect(g.reads.map((read) => read.query)).toEqual([{ limit: 50 }]);
+  expect(g.state.loadingOlder).toBe(false);
+});
+
 test("older pages load with beforeSeq, and a late answer is dropped by generation or project", async () => {
   const h = await withChat({ seqs: range(51, 100) });
   expect(h.service.loadOlder()).toBe("started");
@@ -771,6 +977,33 @@ test("older pages load with beforeSeq, and a late answer is dropped by generatio
   expect(f.state.olderProblem).toBe("rate_limited");
   expect(f.service.loadOlder()).toBe("started");
   expect(f.state.olderProblem).toBeUndefined();
+});
+
+test("the older pages that the person loaded stay after a reconnect, unless more messages than a page were missed", async () => {
+  const h = await withChat({ seqs: range(101, 150) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(ok(page(range(51, 100))));
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  // Messages 151 to 153 were missed.
+  await h.answer(ok(page(range(104, 153))));
+  expect(seqsOf(h.state)).toEqual(range(51, 153));
+  expect(h.state.hasOlder).toBe(true);
+  expect(h.service.loadOlder()).toBe("started");
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 153));
+  expect(h.state.hasOlder).toBe(false);
+
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page(range(251, 300))));
+  expect(seqsOf(h.state)).toEqual(range(251, 300));
+  expect(h.state.hasOlder).toBe(true);
 });
 
 test("a message sent while live goes out at once with the connection's identity, and created with its causationId replaces it", async () => {
@@ -1123,6 +1356,66 @@ test("waiting messages are dropped without asking on sign-out and on another dev
     expect(h.state.status).toBe("no_project");
     expect(h.state.pending).toEqual([]);
     // Back to the first device: nothing comes back, and nothing is sent.
+    h.setAccount(accountStatus());
+    h.setConnection("connected");
+    h.workspaces.setLive(WS_A, true);
+    expect(h.state.pending).toEqual([]);
+    expect(h.sent).toEqual([]);
+  }
+});
+
+test("while the device record cannot be read, the open chat, its messages, and the waiting messages stay and nothing is sent, and the messages go out once the device is back", async () => {
+  const h = await withChat();
+  const result = h.service.send("Hello from the composer");
+  const eventId = result.kind === "accepted" ? result.eventId : undefined;
+  expect(h.pendingStatuses()).toEqual(["sending"]);
+
+  // The connection client closes the connection for the same status.
+  h.setAccount(RECORD_UNREAD);
+  h.disconnect();
+  expect(h.state).toMatchObject({ status: "ready", projectId: PROJECT_1 });
+  expect(seqsOf(h.state)).toEqual([1, 2, 3]);
+  expect(h.pendingStatuses()).toEqual(["waiting"]);
+  // A message written meanwhile waits too.
+  h.service.send("Hello from the composer");
+  h.advance(60_000);
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.sentIds()).toEqual([eventId]);
+  expect(h.reads).toEqual([]);
+
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page([1, 2, 3])));
+  h.workspaces.setLive(WS_A, true);
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  expect(h.sentIds()).toHaveLength(3);
+  expect(h.sentIds()[1]).toBe(eventId);
+  expect(h.sent.every((event) => event.deviceId === DEVICE_ID)).toBe(true);
+});
+
+test("waiting messages that stayed while the device record could not be read are dropped as soon as the status names a sign-out, no account, another device, or a device that ended", async () => {
+  for (const status of [
+    { ...RECORD_UNREAD, account: { kind: "hidden" } },
+    { ...RECORD_UNREAD, account: { kind: "signed_out" } },
+    { ...RECORD_UNREAD, account: accountStatus(OTHER_DEVICE_ID).account },
+    accountStatus(OTHER_DEVICE_ID),
+    SIGNED_OUT,
+    ...(["sign_in_required", "removal_pending", "removed", "revoked"].map(
+      (device) => ({ ...accountStatus(), device }),
+    ) as AccountStatus[]),
+  ] as AccountStatus[]) {
+    const h = await withChat({ live: false });
+    h.service.send("Hello from the composer");
+    h.setAccount(RECORD_UNREAD);
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    h.setAccount(status);
+    expect(h.state).toMatchObject({
+      status: "no_project",
+      messages: [],
+      pending: [],
+    });
+    // Nothing comes back, and nothing is sent.
     h.setAccount(accountStatus());
     h.setConnection("connected");
     h.workspaces.setLive(WS_A, true);
@@ -1604,6 +1897,7 @@ test("authorName without an agent activity shows every agent as unknown", () => 
     account: {
       status: () => accountStatus(),
       onStatusChange: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readWorkspaceData: () => new Promise(() => undefined),
     },
     connection: {

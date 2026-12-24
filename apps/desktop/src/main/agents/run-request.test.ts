@@ -1038,6 +1038,21 @@ test("a take while signed out or on another device gives nothing and drops every
   expect(await d.service.takeOutcome(project(1))).toBeNull();
 });
 
+test("while the device record cannot be read, a request is unavailable without a request to the server, and a kept outcome is still given", async () => {
+  const h = setup();
+  const answer = h.service.request(REQUEST);
+  h.sent[0]?.resolve(workspaceActionFailed("unknown"));
+  await answer;
+  h.setStatus({ ...signedIn(), device: "unavailable" } as AccountStatus);
+  expect(await h.service.request(REQUEST)).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+    retryAfterMs: null,
+  });
+  expect(h.sent).toHaveLength(1);
+  expect(await h.service.takeOutcome(PROJECT)).toEqual({ outcome: "unknown" });
+});
+
 test("after close, nothing kept is given", async () => {
   const h = setup();
   const answer = h.service.request(REQUEST);

@@ -23,6 +23,7 @@ import {
 } from "./creation-view.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import { focusesTitleAfterLeave } from "./join-invitation-view.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import { focusesTitleAfterClose } from "./people-actions-view.ts";
 import type { WorkspacePanelView } from "./workspace-view.ts";
 
@@ -472,7 +473,11 @@ function onPage(id: string): boolean {
  * - The home screen's form leaves the page once the confirmed workspace is
  *   listed, so after a confirmed create there the focus moves to the home
  *   screen's title, while it is still in the form or on the page
- *   (`focusesTitleAfterAction`).
+ *   (`focusesTitleAfterAction`). After any other create there, the form can
+ *   leave later: after an uncertain one the list loads again, and the form
+ *   goes when the list holds the workspace or cannot be read. The focus
+ *   then moves to the title when it fell to the page
+ *   (`decideFocusAfterLeave`, #274).
  * - "Open this workspace" and "Open this project" go through `paths`
  *   (`createdOpenPaths`). When one leaves the page while the focus fell to
  *   the page, for example once the workspace is selected or the project
@@ -514,6 +519,23 @@ export function useCreation(
     }
     wasOpen.current = open;
   }, [open]);
+  /** The home screen's form of the last create there, until it left the page. */
+  const actedForm = useRef<Element | null>(null);
+  const { running } = view;
+  const homeOffered = offer.home;
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        actedForm,
+        open,
+        running,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      focusElement(HOME_TITLE_ID);
+    }
+  }, [homeOffered, open, running]);
   const created = useMemo(
     () => describeCreatedOffer(view.message, workspaces),
     [view.message, workspaces],
@@ -559,6 +581,7 @@ export function useCreation(
             onOpen,
             onHomeDraft: controller.editHomeDraft,
             onCreateFromHome: () => {
+              actedForm.current = document.getElementById(HOME_FORM_ID);
               void controller.createFromHome().then((done) => {
                 if (
                   focusesTitleAfterAction(done, focusOnPageOrIn(HOME_FORM_ID))

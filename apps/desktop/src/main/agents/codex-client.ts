@@ -42,9 +42,11 @@
 // request and the session that sends it, is one copy in
 // `provider-request.ts`. This module is where that hardening is applied for
 // Codex: `createOpenAIClientFactory` wraps the `fetch` it was given, or the
-// global `fetch` it falls back to, in `withProviderRequestOptions` last, and
-// hands the result to the SDK's own `fetch` option, whose type checks the
-// hand-off (`CodexFetch`).
+// global `fetch` it falls back to, in `withWholeAnswer`, so that the time
+// limit of a request covers its answer's body, and in
+// `withProviderRequestOptions` last, and hands the result to the SDK's own
+// `fetch` option, whose type checks the hand-off (`CodexFetch`). This SDK
+// limits the body of an answer itself, but not the body of a refusal.
 //
 // Both ways a request can fail end in a code of `CODEX_FAILURES`:
 // `codexFailureOf` maps a request that rejected (an error of the SDK, an
@@ -61,7 +63,10 @@
 // `claude-client.ts` does for a Claude connection. There is therefore one
 // way to the provider and no second one to harden.
 import OpenAI from "openai";
-import { withProviderRequestOptions } from "./provider-request.ts";
+import {
+  withProviderRequestOptions,
+  withWholeAnswer,
+} from "./provider-request.ts";
 
 /**
  * OpenAI's API, set in code so that `OPENAI_BASE_URL` is never read. It is
@@ -73,23 +78,25 @@ export const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
- * `429`, a `5xx`, or a lost connection (its default; default until the
+ * `429`, a `5xx`, or a lost connection, also one that is lost while a good
+ * answer arrives (`withWholeAnswer`) (its default; default until the
  * Project Manager decides, #450).
  */
 export const CODEX_MAX_RETRIES = 2;
 
 /**
- * The time that one request may take, retries not included, in
- * milliseconds: the SDK's default of 10 minutes (default until the Project
- * Manager decides, #450).
+ * The time that one request may take until its whole answer is here,
+ * retries not included, in milliseconds: the SDK's default of 10 minutes
+ * (default until the Project Manager decides, #450). A request that reached
+ * it is retried as one whose connection was lost.
  */
 export const CODEX_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
- * The time that the key check's one request may take, in milliseconds. A
- * person is waiting for it, so it is far shorter than a run's request; the
- * value of `CLAUDE_KEY_CHECK_TIMEOUT_MS` (default until the Project Manager
- * decides, #450).
+ * The time that the key check's one request may take until its whole answer
+ * is here, in milliseconds. A person is waiting for it, so it is far
+ * shorter than a run's request; the value of `CLAUDE_KEY_CHECK_TIMEOUT_MS`
+ * (default until the Project Manager decides, #450).
  */
 export const CODEX_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
 
@@ -232,7 +239,9 @@ export function createOpenAIClientFactory(
       logger: SILENT_LOGGER,
       defaultHeaders: credentialHeaders(apiKey),
       fetch: withProviderRequestOptions(
-        options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        withWholeAnswer(
+          options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        ),
       ),
     });
     return Object.freeze({
@@ -281,8 +290,8 @@ export function createOpenAIClientFactory(
  * - `provider_unavailable`: `408` or another `5xx`, after the SDK's
  *   retries.
  * - `provider_timeout`: the request took longer than
- *   `CODEX_REQUEST_TIMEOUT_MS`, or, for the key check's `readModel`, than
- *   `CODEX_KEY_CHECK_TIMEOUT_MS`.
+ *   `CODEX_REQUEST_TIMEOUT_MS`, after the SDK's retries, or, for the key
+ *   check's `readModel`, than `CODEX_KEY_CHECK_TIMEOUT_MS`.
  * - `provider_unreachable`: the connection failed.
  * - `provider_request_invalid`: `400` or another `4xx`, the `409` that the
  *   SDK retries and the `422` of a request it parsed included. A prompt

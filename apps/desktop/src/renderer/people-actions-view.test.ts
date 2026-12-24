@@ -33,6 +33,7 @@ import {
   type PeopleActionsView,
 } from "./people-actions-view.ts";
 import type { PeopleScreenView } from "./people-view.ts";
+import type { WorkspacePanelView } from "./workspace-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
 const OTHER_WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a4";
@@ -133,12 +134,14 @@ test("the owner defines people, renames and removes unclaimed ones, removes any 
       workspaceId: WORKSPACE,
       memberId: UNCLAIMED,
       name: "Margaret",
+      login: null,
     },
     {
       kind: "remove",
       workspaceId: WORKSPACE,
       memberId: UNCLAIMED,
       name: "Margaret",
+      login: null,
       claimed: false,
     },
   ]);
@@ -200,6 +203,7 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
   expect(model.offer).toEqual({
     kind: "made",
     targetName: "Linus",
+    targetLogin: "octocat",
     expiresAt: EXPIRES_AT,
     withdraw: {
       kind: "withdraw",
@@ -213,7 +217,7 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
     Linus: ["promote", "remove"],
     Margaret: ["rename", "remove"],
   });
-  // A target that the screen does not list has no name.
+  // A target that the screen does not list has no name and no login.
   expect(
     describePeopleActions(
       known({
@@ -224,7 +228,69 @@ test("the owner sees a live offer with its target and its withdrawal, and offers
       }),
       NOW,
     ).offer,
-  ).toMatchObject({ kind: "made", targetName: null });
+  ).toMatchObject({ kind: "made", targetName: null, targetLogin: null });
+});
+
+test("the questions about people with the same display name, and the owner's line of a live offer, carry each person's own GitHub login", () => {
+  const people = [
+    person(OWNER, "Ada", { role: "owner", login: "ada" }),
+    person(ADMIN, "Alice Smith", { role: "admin", login: "alice-smith" }),
+    person(MEMBER, "Alice Smith", { login: "a1ice-smith" }),
+    person(UNCLAIMED, "Alice Smith", {
+      claimed: false,
+      login: null,
+      verifiedAt: null,
+    }),
+  ];
+  const questions = (memberId: string) =>
+    Object.fromEntries(
+      (
+        describePeopleActions(known({ people }), NOW).personActions.get(
+          memberId,
+        ) ?? []
+      ).map((request) => {
+        const question = describePeopleActionQuestion(request);
+        return [
+          request.kind,
+          question === undefined
+            ? undefined
+            : { name: question.name, login: question.login },
+        ];
+      }),
+    );
+  const admin = { name: "Alice Smith", login: "alice-smith" };
+  const member = { name: "Alice Smith", login: "a1ice-smith" };
+  // Nobody claimed this person, so there is no login.
+  const unclaimed = { name: "Alice Smith", login: null };
+  expect(questions(ADMIN)).toEqual({
+    demote: admin,
+    offer: admin,
+    remove: admin,
+  });
+  expect(questions(MEMBER)).toEqual({
+    // A promotion asks nothing.
+    promote: undefined,
+    offer: member,
+    remove: member,
+  });
+  expect(questions(UNCLAIMED)).toEqual({
+    rename: unclaimed,
+    remove: unclaimed,
+  });
+
+  const offerTo = (memberId: string) =>
+    describePeopleActions(
+      known({ people, ownershipOffer: { memberId, expiresAt: EXPIRES_AT } }),
+      NOW,
+    ).offer;
+  expect(offerTo(ADMIN)).toMatchObject({
+    targetName: "Alice Smith",
+    targetLogin: "alice-smith",
+  });
+  expect(offerTo(MEMBER)).toMatchObject({
+    targetName: "Alice Smith",
+    targetLogin: "a1ice-smith",
+  });
 });
 
 test("only the offer's target may accept it, and only before it expires", () => {
@@ -286,6 +352,7 @@ test("a request is offered while the screen offers the same action on the same p
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   };
   expect(isOffered(model, remove)).toBe(true);
@@ -293,15 +360,17 @@ test("a request is offered while the screen offers the same action on the same p
     false,
   );
   expect(isOffered(model, { ...remove, memberId: FORMER })).toBe(false);
-  // The same person with another claim or name is another question.
+  // The same person with another claim, name, or login is another question.
   expect(isOffered(model, { ...remove, claimed: false })).toBe(false);
   expect(isOffered(model, { ...remove, name: "Linus T." })).toBe(false);
+  expect(isOffered(model, { ...remove, login: "linus" })).toBe(false);
   expect(
     isOffered(model, {
       kind: "rename",
       workspaceId: WORKSPACE,
       memberId: MEMBER,
       name: "Linus",
+      login: "octocat",
     }),
   ).toBe(false);
   // The person went away.
@@ -367,6 +436,7 @@ test("every destructive action, every role change except a promotion, and a rena
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "<i>Linus</i>",
+    login: "octocat",
   };
   expect(
     describePeopleActionQuestion({ kind: "remove", ...target, claimed: true }),
@@ -375,6 +445,7 @@ test("every destructive action, every role change except a promotion, and a rena
     text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
     confirm: "Remove",
     name: "<i>Linus</i>",
+    login: "octocat",
   });
   expect(
     describePeopleActionQuestion({ kind: "remove", ...target, claimed: false }),
@@ -408,6 +479,7 @@ test("every destructive action, every role change except a promotion, and a rena
     text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
     confirm: "Leave",
     name: "<b>Team</b>",
+    login: null,
   });
   expect(
     describePeopleActionQuestion({ kind: "accept", ...workspace }),
@@ -415,6 +487,7 @@ test("every destructive action, every role change except a promotion, and a rena
     title: "Accept the ownership of this workspace?",
     confirm: "Accept the ownership",
     name: "<b>Team</b>",
+    login: null,
   });
   expect(
     describePeopleActionQuestion({ kind: "promote", ...target }),
@@ -574,7 +647,8 @@ function fakeBridge(
 
 /**
  * A controller over a fake bridge that has seen `first`, the owner's ready
- * people by default, as the screen shows them before any click.
+ * people by default, as the screen shows them before any click. Every answer
+ * comes at `NOW`.
  */
 function controllerWith(
   answer: () => Promise<PersonActionResult | DefinePersonResult>,
@@ -582,7 +656,11 @@ function controllerWith(
 ) {
   const { bridge, calls } = fakeBridge(answer);
   const views: PeopleActionsView[] = [];
-  const actions = createPeopleActions(bridge, (view) => views.push(view));
+  const actions = createPeopleActions(
+    bridge,
+    (view) => views.push(view),
+    () => NOW,
+  );
   actions.listChanged(first, NOW);
   const last = () => views.at(-1) ?? IDLE_PEOPLE_ACTIONS;
   return { actions, calls, views, last };
@@ -607,7 +685,12 @@ async function settle(): Promise<void> {
   }
 }
 
-const TARGET = { workspaceId: WORKSPACE, memberId: MEMBER, name: "Linus" };
+const TARGET = {
+  workspaceId: WORKSPACE,
+  memberId: MEMBER,
+  name: "Linus",
+  login: "octocat",
+};
 const IN_WORKSPACE = { workspaceId: WORKSPACE, workspaceName: "Team" };
 
 test("an action that asks first opens its question and sends nothing until it is confirmed, once, with its arguments", async () => {
@@ -812,6 +895,28 @@ test("a definition sends the trimmed name, empties the field once confirmed, and
   });
 });
 
+test("a confirmed definition takes only the name that it sent out of the field, so a name typed meanwhile stays", async () => {
+  for (const [typed, left] of [
+    ["Margaret", "Margaret"],
+    // The same name, compared trimmed, was added.
+    [" Grace ", ""],
+  ] as const) {
+    const { answer, resolve } = pending();
+    const { actions, calls, last } = controllerWith(answer);
+    actions.editDefineDraft("Grace");
+    const defined = actions.define(WORKSPACE);
+    actions.editDefineDraft(typed);
+    resolve({ outcome: "ok", memberId: UNCLAIMED });
+    await defined;
+    expect(calls).toEqual([{ name: "define", args: [WORKSPACE, "Grace"] }]);
+    expect(last()).toMatchObject({
+      running: false,
+      message: "The person was added.",
+      defineDraft: left,
+    });
+  }
+});
+
 // 64 characters outside the Basic Multilingual Plane are 64 code points and
 // 128 UTF-16 code units: the most that the contract and the protocol's zod
 // `.max` allow, because zod counts a string's code points.
@@ -839,6 +944,7 @@ test("a name is counted in characters (code points), as the contract and the pro
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
   });
   actions.editDialogDraft(TOO_WIDE_NAME);
   await actions.confirm();
@@ -857,6 +963,7 @@ test("a name is counted in characters (code points), as the contract and the pro
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: WIDE_NAME,
+    login: null,
   });
   await actions.confirm();
   expect(calls).toEqual([
@@ -1046,10 +1153,11 @@ test("an answer after a switch away and back to its workspace counts as after a 
   const defined = actions.define(WORKSPACE);
   actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
   actions.listChanged(known(), NOW);
-  actions.editDefineDraft("Edsger");
+  // Also the name that was sent, typed again since the switch, stays.
+  actions.editDefineDraft("Grace");
   resolve({ outcome: "ok", memberId: UNCLAIMED });
   await defined;
-  expect(last()).toMatchObject({ message: undefined, defineDraft: "Edsger" });
+  expect(last()).toMatchObject({ message: undefined, defineDraft: "Grace" });
 
   const promotion = pending();
   const other = controllerWith(promotion.answer);
@@ -1062,6 +1170,212 @@ test("an answer after a switch away and back to its workspace counts as after a 
   promotion.resolve({ outcome: "ok" });
   await expect(promoted).resolves.toBe(false);
   expect(other.last().message).toBeUndefined();
+});
+
+/** What a screen that opens passes on first, before its first people. */
+const OPENING: PeopleScreenView = { kind: "pending" };
+
+const RATE_LIMITED: DefinePersonResult = {
+  outcome: "refused",
+  reason: "rate_limited",
+  retryAfterMs: 60_000,
+};
+
+/** The workspaces as the shell follows them. */
+function workspaces(
+  selectedWorkspaceId: string | null,
+  status: "ready" | "signed_out" = "ready",
+): WorkspacePanelView {
+  return {
+    kind: "known",
+    state: {
+      revision: 1,
+      status,
+      workspaces: [],
+      selectedWorkspaceId,
+      projects: [],
+      openProjectId: null,
+    },
+  };
+}
+
+/** A definition of Grace that still ran as the person left the screen. */
+function definedAndLeft() {
+  const { answer, resolve } = pending();
+  const controller = controllerWith(answer);
+  controller.actions.editDefineDraft("Grace");
+  const defined = controller.actions.define(WORKSPACE);
+  controller.actions.screenLeft();
+  controller.actions.workspacesChanged(workspaces(WORKSPACE));
+  return {
+    ...controller,
+    answer: async (result: DefinePersonResult) => {
+      resolve(result);
+      await defined;
+    },
+  };
+}
+
+test("an action that still runs when the person leaves the screen keeps the name and lets nothing else start until its answer, which the screen says when it is shown again", async () => {
+  const { actions, calls, last, answer } = definedAndLeft();
+  expect(last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    running: true,
+    defineDraft: "Grace",
+  });
+  // The person comes back before the answer.
+  actions.listChanged(OPENING, NOW);
+  actions.listChanged(known(), NOW);
+  expect(last()).toMatchObject({ running: true, defineDraft: "Grace" });
+  await actions.define(WORKSPACE);
+  await actions.start({ kind: "promote", ...TARGET });
+  expect(calls).toHaveLength(1);
+  const sentence = describePeopleActionResult("define", RATE_LIMITED);
+  await answer(RATE_LIMITED);
+  expect(last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    message: sentence,
+    defineDraft: "Grace",
+  });
+
+  // The answer comes first: the sentence waits for the first people that
+  // the screen shows again, so that a screen reader announces it.
+  const away = definedAndLeft();
+  await away.answer(RATE_LIMITED);
+  expect(away.last()).toMatchObject({ running: false, message: undefined });
+  away.actions.listChanged(OPENING, NOW);
+  expect(away.last().message).toBeUndefined();
+  // It also waits when the person leaves again before those people.
+  away.actions.screenLeft();
+  away.actions.listChanged(OPENING, NOW);
+  expect(away.last().message).toBeUndefined();
+  away.actions.listChanged(known(), NOW);
+  expect(away.last()).toMatchObject({
+    message: sentence,
+    defineDraft: "Grace",
+  });
+
+  // A confirmed one empties the field.
+  const confirmed = definedAndLeft();
+  await confirmed.answer({ outcome: "ok", memberId: UNCLAIMED });
+  confirmed.actions.listChanged(known(), NOW);
+  expect(confirmed.last()).toEqual({
+    ...IDLE_PEOPLE_ACTIONS,
+    message: PEOPLE_ACTION_DONE_MESSAGES.define,
+  });
+});
+
+test("a sentence that waited for the screen says what is left of the server's wait, and that the ownership was offered without a number of days", async () => {
+  const start = PEOPLE_ACTION_NOT_DONE_MESSAGES.define;
+  for (const [passed, wait] of [
+    [0, "1 minute"],
+    [20_000, "40 seconds"],
+    // A wait that is over is the shortest one.
+    [60_000, "1 second"],
+    [3 * 3_600_000, "1 second"],
+  ] as const) {
+    const { actions, last, answer } = definedAndLeft();
+    await answer(RATE_LIMITED);
+    actions.listChanged(OPENING, NOW + passed);
+    actions.listChanged(known(), NOW + passed);
+    expect(last().message).toBe(
+      `${start} The server asked to wait. Try again in ${wait}.`,
+    );
+  }
+
+  const { answer, resolve } = pending();
+  const { actions, last } = controllerWith(answer);
+  await actions.start({ kind: "offer", ...TARGET });
+  const offered = actions.confirm();
+  actions.screenLeft();
+  resolve({ outcome: "ok" });
+  await offered;
+  actions.listChanged(known(), NOW + 3 * 86_400_000);
+  expect(last().message).toBe("The ownership was offered.");
+});
+
+test("without an action that runs, leaving the screen ends the question, the name field, and the sentence, also one that was shown after a return", async () => {
+  const { actions, last } = controllerWith(() =>
+    Promise.resolve({ outcome: "ok" }),
+  );
+  await actions.start({ kind: "promote", ...TARGET });
+  await actions.start({ kind: "remove", ...TARGET, claimed: true });
+  actions.editDefineDraft(" ");
+  await actions.define(WORKSPACE);
+  expect(last()).toMatchObject({
+    message: PEOPLE_ACTION_DONE_MESSAGES.promote,
+    defineProblem: "Enter a name.",
+  });
+  expect(last().dialog).toBeDefined();
+  actions.screenLeft();
+  expect(last()).toEqual(IDLE_PEOPLE_ACTIONS);
+  actions.listChanged(known(), NOW);
+  expect(last()).toEqual(IDLE_PEOPLE_ACTIONS);
+  await expect(actions.confirm()).resolves.toBe(false);
+
+  const returned = definedAndLeft();
+  await returned.answer(RATE_LIMITED);
+  returned.actions.listChanged(known(), NOW);
+  expect(returned.last().message).toBeDefined();
+  returned.actions.screenLeft();
+  returned.actions.listChanged(known(), NOW);
+  expect(returned.last()).toEqual(IDLE_PEOPLE_ACTIONS);
+});
+
+test("while the screen is not shown, a sign-out and another workspace, also one away and back, end the name and the answer, before the answer and after it, and nothing else starts before it", async () => {
+  type Controller = ReturnType<typeof controllerWith>["actions"];
+  const endings: ((actions: Controller) => void)[] = [
+    (actions) => actions.sessionEnded(),
+    (actions) => actions.workspacesChanged(workspaces(null, "signed_out")),
+    (actions) => {
+      actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+      actions.workspacesChanged(workspaces(WORKSPACE));
+    },
+    // The shell passed no switch on; the screen shows another workspace.
+    (actions) =>
+      actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW),
+  ];
+  for (const [index, end] of endings.entries()) {
+    for (const answered of [false, true]) {
+      const { actions, calls, last, answer } = definedAndLeft();
+      if (answered) {
+        await answer(RATE_LIMITED);
+      }
+      end(actions);
+      expect(last().defineDraft, String(index)).toBe("");
+      if (!answered) {
+        // The first one may still happen, so a second one could repeat it.
+        expect(last().running, String(index)).toBe(true);
+        await actions.start({ kind: "promote", ...TARGET });
+        expect(calls, String(index)).toHaveLength(1);
+      }
+      await answer(RATE_LIMITED);
+      actions.workspacesChanged(workspaces(WORKSPACE));
+      actions.listChanged(known(), NOW);
+      expect(last(), String(index)).toEqual(IDLE_PEOPLE_ACTIONS);
+    }
+  }
+});
+
+test("the sentence of a confirmed leave shows when the screen is shown again, whether its switch came before the answer or after it", async () => {
+  for (const switchFirst of [true, false]) {
+    const { answer, resolve } = pending();
+    const { actions, last } = controllerWith(
+      answer,
+      known({ ownMemberId: MEMBER }),
+    );
+    await actions.start({ kind: "leave", ...IN_WORKSPACE });
+    const done = actions.confirm();
+    actions.screenLeft();
+    if (switchFirst) {
+      actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+    }
+    resolve({ outcome: "ok" });
+    await done;
+    actions.workspacesChanged(workspaces(OTHER_WORKSPACE));
+    actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
+    expect(last().message).toBe(PEOPLE_ACTION_DONE_MESSAGES.leave);
+  }
 });
 
 test("editing a name ends the problem of the name as it was", async () => {
@@ -1079,6 +1393,7 @@ test("editing a name ends the problem of the name as it was", async () => {
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
   });
   actions.editDialogDraft("");
   await actions.confirm();
@@ -1140,10 +1455,11 @@ test("an answer that arrives after another workspace was selected or after a sig
   actions.editDefineDraft("Grace");
   const defined = actions.define(WORKSPACE);
   actions.listChanged(known({ workspaceId: OTHER_WORKSPACE }), NOW);
-  actions.editDefineDraft("Edsger");
+  // Also the name that was sent, typed again since the switch, stays.
+  actions.editDefineDraft("Grace");
   resolve({ outcome: "ok", memberId: UNCLAIMED });
   await defined;
-  expect(last()).toMatchObject({ message: undefined, defineDraft: "Edsger" });
+  expect(last()).toMatchObject({ message: undefined, defineDraft: "Grace" });
 });
 
 test("an open question that the screen stops offering ends in the controller, never comes back on its own, and sends nothing", async () => {
@@ -1210,6 +1526,7 @@ test("an open Remove question ends when its person is claimed or renamed, so it 
     workspaceId: WORKSPACE,
     memberId: UNCLAIMED,
     name: "Margaret",
+    login: null,
     claimed: false,
   } as const;
   for (const change of [

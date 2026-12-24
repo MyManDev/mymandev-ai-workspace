@@ -21,9 +21,10 @@
 // request and the session that sends it, is one copy in
 // `provider-request.ts`. This module is where that hardening is applied for
 // Claude: `createAnthropicClientFactory` wraps the `fetch` it was given, or
-// the global `fetch` it falls back to, in `withProviderRequestOptions` last,
-// and hands the result to the SDK's own `fetch` option, whose type checks the
-// hand-off (`ClaudeFetch`).
+// the global `fetch` it falls back to, in `withWholeAnswer`, so that the
+// time limit of a request covers its answer's body, and in
+// `withProviderRequestOptions` last, and hands the result to the SDK's own
+// `fetch` option, whose type checks the hand-off (`ClaudeFetch`).
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
 // the SDK's error, whose message is the provider's text, is never read for
 // anything but that code.
@@ -34,29 +35,35 @@
 // with a short timeout and no retry because a person is waiting. There is
 // therefore one way to the provider and no second one to harden.
 import Anthropic from "@anthropic-ai/sdk";
-import { withProviderRequestOptions } from "./provider-request.ts";
+import {
+  withProviderRequestOptions,
+  withWholeAnswer,
+} from "./provider-request.ts";
 
 /** Anthropic's API, set in code so that `ANTHROPIC_BASE_URL` is never read. */
 export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
- * `429`, a `5xx`, or a lost connection (its default; default until the
+ * `429`, a `5xx`, or a lost connection, also one that is lost while a good
+ * answer arrives (`withWholeAnswer`) (its default; default until the
  * Project Manager decides, #450).
  */
 export const CLAUDE_MAX_RETRIES = 2;
 
 /**
- * The time that one request may take, retries not included, in
- * milliseconds: the SDK's default of 10 minutes (default until the Project
- * Manager decides, #450).
+ * The time that one request may take until its whole answer is here,
+ * retries not included, in milliseconds: the SDK's default of 10 minutes
+ * (default until the Project Manager decides, #450). A request that reached
+ * it is retried as one whose connection was lost.
  */
 export const CLAUDE_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
- * The time that the key check's one request may take, in milliseconds. A
- * person is waiting for it, so it is far shorter than a run's request
- * (default until the Project Manager decides, #450).
+ * The time that the key check's one request may take until its whole answer
+ * is here, in milliseconds. A person is waiting for it, so it is far
+ * shorter than a run's request (default until the Project Manager decides,
+ * #450).
  */
 export const CLAUDE_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
 
@@ -183,7 +190,9 @@ export function createAnthropicClientFactory(
       openTelemetry: false,
       defaultHeaders: credentialHeaders(apiKey),
       fetch: withProviderRequestOptions(
-        options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        withWholeAnswer(
+          options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        ),
       ),
     });
     return Object.freeze({
@@ -219,19 +228,22 @@ export function createAnthropicClientFactory(
  * - `provider_model_unavailable`: `404`, the model does not exist or the
  *   key's organization may not use it.
  * - `provider_context_too_long`: `413`, the request is too large.
- * - `provider_spend_limit`: `429` because the organization reached its
- *   spend limit, which no wait lifts soon.
+ * - `provider_spend_limit`: `429` because the organization reached the
+ *   spend limit of its usage tier or of its contract, which no wait lifts
+ *   soon. A limit that the organization set itself is a `400`, below.
  * - `provider_rate_limited`: another `429`, after the SDK's retries.
  * - `provider_overloaded`: `529`, after the SDK's retries.
  * - `provider_unavailable`: `408` or another `5xx`, after the SDK's
  *   retries.
  * - `provider_timeout`: the request took longer than
- *   `CLAUDE_REQUEST_TIMEOUT_MS`.
+ *   `CLAUDE_REQUEST_TIMEOUT_MS`, after the SDK's retries, or, for the key
+ *   check's `readModel`, than `CLAUDE_KEY_CHECK_TIMEOUT_MS`.
  * - `provider_unreachable`: the connection failed.
  * - `provider_request_invalid`: `400` or another `4xx`. The API answers a
- *   prompt that is longer than the model's context with a `400` that has no
- *   stable code, so it is this code too: the adapter never reads the
- *   provider's text.
+ *   prompt that is longer than the model's context, and a request once the
+ *   organization reached a spend limit that it set itself, with a `400`
+ *   that has no stable code, so both are this code too: the adapter never
+ *   reads the provider's text.
  * - `provider_failed`: anything else.
  */
 export const CLAUDE_FAILURES = Object.freeze([
@@ -252,8 +264,14 @@ export const CLAUDE_FAILURES = Object.freeze([
 ] as const);
 export type ClaudeFailure = (typeof CLAUDE_FAILURES)[number];
 
-/** The SDK's code of a `429` for an organization's spend limit. */
-const SPEND_LIMIT_CODE = "enforced_spend_limit_reached";
+/**
+ * The SDK's codes of a `429` for an organization's spend limit: the one of
+ * its usage tier and the one of its contract.
+ */
+const SPEND_LIMIT_CODES: ReadonlySet<string | null> = new Set([
+  "enforced_spend_limit_reached",
+  "contract_spend_limit_reached",
+]);
 
 /**
  * The code of a failed request: `error` is what `ClaudeMessages.create`
@@ -295,7 +313,7 @@ export function claudeFailureOf(
       case 413:
         return "provider_context_too_long";
       case 429:
-        return error.errorCode === SPEND_LIMIT_CODE
+        return SPEND_LIMIT_CODES.has(error.errorCode)
           ? "provider_spend_limit"
           : "provider_rate_limited";
       case 529:

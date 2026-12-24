@@ -64,10 +64,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 import {
@@ -172,7 +176,7 @@ export type ClaimConnection = Pick<
 >;
 
 export interface ClaimServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: ClaimConnection;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -647,8 +651,9 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listClaims", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listClaims", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -665,10 +670,13 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
       return;
     }
     inFlight = false;
-    if (again && (result.ok || result.reason !== "rate_limited")) {
-      // A trigger came after this load was sent: only a newer answer
-      // counts. After `rate_limited`, the retry at the end of the wait
-      // reads it instead.
+    if (
+      isHeldBack(result) ||
+      (again && (result.ok || result.reason !== "rate_limited"))
+    ) {
+      // This load was held back or overtaken, and reads go on now; or a
+      // trigger came after it was sent: only a newer answer counts. After
+      // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;
     }

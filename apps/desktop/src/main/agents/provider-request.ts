@@ -1,8 +1,9 @@
 // The hardening of every request that a provider adapter sends (#30, #31):
-// the options of each request, and the Electron session that only those
-// requests use. One copy, so that every provider adapter sends its requests
-// the same way; a second copy would be a second place where a redirect, a
-// session's credentials, or a cache can come back.
+// the options of each request, the wait for its whole answer, and the
+// Electron session that only those requests use. One copy, so that every
+// provider adapter sends its requests the same way; a second copy would be a
+// second place where a redirect, a session's credentials, or a cache can come
+// back.
 //
 // This module offers the hardening; it does not impose it. Both of its
 // producers, `providerSessionFetch` and `providerFetchFrom`, return a `fetch`
@@ -18,7 +19,8 @@
 // module it names to the call. An adapter's client module belongs next to that
 // test and is called `<provider>-client.ts`; both that guard and the import
 // boundary of `eslint.config.mjs` read that shape, so a module placed or named
-// otherwise is covered by neither.
+// otherwise is covered by neither. `withWholeAnswer` is offered in the same
+// way, and the same guard holds each client module to it.
 //
 // In production the `fetch` is the one of an in-memory Electron session that
 // only the requests to the provider use (`providerSessionFetch`), never the
@@ -61,6 +63,55 @@ export function withProviderRequestOptions(
 ): ProviderFetch {
   return (input, init) =>
     fetch(input, { ...init, ...PROVIDER_REQUEST_OPTIONS });
+}
+
+/**
+ * `fetch` that resolves only once the whole body of the answer is here, so
+ * that the time limit of a provider SDK covers the body as well. An SDK stops
+ * its timer when its `fetch` resolves, which is at the headers, so that an
+ * answer whose body then stalls could be waited for without an end. With this
+ * `fetch`, the SDK's own timer, abort, and retries hold until the body is
+ * here, and nothing here adds a timer or a listener. Only for requests that
+ * are not streamed.
+ *
+ * The answer is the one of the given `fetch`, with its body still to be read:
+ * what is read here is a clone. When its body fails without an abort:
+ *
+ * - A good answer rejects with that failure, as a `fetch` does whose
+ *   connection is lost before the headers. The SDK then sends the request
+ *   again as often as after any lost connection, and says at the end that
+ *   the connection failed. Left to itself, the Anthropic SDK does so only
+ *   for a `TypeError`, which Electron's `fetch` does not give here, and the
+ *   OpenAI SDK never. An answer that was produced and lost is produced, and
+ *   may be paid, again (default until the Project Manager decides, #450).
+ * - A good answer that forbids another attempt (`x-should-retry: false`,
+ *   which both SDKs obey for a refusal) is returned, and fails again where
+ *   the SDK reads it, which then sends nothing again.
+ * - A refusal keeps its status and its headers but loses its body: an SDK
+ *   cancels the body of a refusal before it sends the request again, and a
+ *   failed body cannot be cancelled. So the SDK decides by the status.
+ *
+ * A refusal is waited for as well, also one after which the SDK sends the
+ * request again: when its body stalls, the next attempt starts only once the
+ * time limit of this one has ended.
+ */
+export function withWholeAnswer(fetch: ProviderFetch): ProviderFetch {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    try {
+      await response.clone().arrayBuffer();
+    } catch (error) {
+      init?.signal?.throwIfAborted();
+      if (!response.ok) {
+        return new Response(null, response);
+      }
+      if (response.headers.get("x-should-retry") !== "false") {
+        throw error;
+      }
+    }
+    init?.signal?.throwIfAborted();
+    return response;
+  };
 }
 
 /**

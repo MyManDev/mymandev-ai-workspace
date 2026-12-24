@@ -4,7 +4,8 @@
 // system folder (`shell-process.ts`, from `SYSTEMROOT` or `WINDIR`), and the
 // folders of `PATH` in which the Git executable is looked up
 // (`findGitExecutable` of `git-process.ts`, #428) and that Git is given
-// (`gitPathEntries` of `git-process.ts`, #430).
+// (`gitPathEntries` of `git-process.ts`, #430). The folder in which a command
+// of the shell tool starts is held to it as well (`shell-process.ts`).
 import path from "node:path";
 
 /**

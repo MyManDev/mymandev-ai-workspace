@@ -444,3 +444,66 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "a repository inside another one that loses its .git is missing, not the enclosing repository",
+  async () => {
+    const outer = path.join(root, "outer");
+    const inner = path.join(outer, "inner");
+    await mkdir(inner, { recursive: true });
+    git(outer, "init", "--quiet", "--initial-branch=outer-branch");
+    git(outer, "remote", "add", "origin", "https://example.com/outer.git");
+    git(inner, "init", "--quiet", "--initial-branch=inner-branch");
+    const located = await inspector.locate(inner);
+    if (located.kind !== "repository") {
+      throw new Error(`expected a repository, got ${located.reason}`);
+    }
+    expect(await inspector.inspect(located.location)).toMatchObject({
+      kind: "ready",
+      branch: { name: "inner-branch" },
+      remotes: [],
+    });
+
+    await rm(path.join(inner, ".git"), { recursive: true, force: true });
+
+    expect(await inspector.inspect(located.location)).toEqual({
+      kind: "unavailable",
+      problem: "missing",
+    });
+  },
+  TIMEOUT,
+);
+
+test(
+  "a worktree inside a bare repository that loses its .git is missing",
+  async () => {
+    const bare = path.join(root, "project.git");
+    const worktree = path.join(bare, "wt");
+    const seed = path.join(root, "seed");
+    await mkdir(seed);
+    git(seed, "init", "--quiet", "--initial-branch=main");
+    git(
+      seed,
+      ...["-c", "user.name=Test", "-c", "user.email=test@example.com"],
+      ...["commit", "--quiet", "--allow-empty", "--message=first"],
+    );
+    git(root, "clone", "--quiet", "--bare", seed, bare);
+    git(bare, "worktree", "add", "--quiet", worktree, "main");
+    const located = await inspector.locate(worktree);
+    if (located.kind !== "repository") {
+      throw new Error(`expected a repository, got ${located.reason}`);
+    }
+    expect(await inspector.inspect(located.location)).toMatchObject({
+      kind: "ready",
+      branch: { name: "main" },
+    });
+
+    await rm(path.join(worktree, ".git"));
+
+    expect(await inspector.inspect(located.location)).toEqual({
+      kind: "unavailable",
+      problem: "missing",
+    });
+  },
+  TIMEOUT,
+);

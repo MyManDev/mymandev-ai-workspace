@@ -360,11 +360,23 @@ export type WorkspaceReadResult<T> =
       readonly reason: WorkspaceReadFailure;
       /**
        * Set only on an `unavailable` that the account service gave without
-       * sending anything, because an action of the person, a sign-in, or the
-       * key's load held the reads back (`workspaceReadHeldBack`). Its
-       * `onReadsResumed` tells when they may go on (#318).
+       * sending anything, because an action of the person, a sign-in, the
+       * key's load, or a pause of the device (`pausedDevice`) held the reads
+       * back (`workspaceReadHeldBack`). Its `onReadsResumed` tells when they
+       * may go on (#318).
        */
       readonly heldBack?: true;
+      /**
+       * Set only on an `unavailable` whose read was sent, and whose answer
+       * the account service dropped, because an action of the person, a
+       * sign-in, or a pause of the device began meanwhile
+       * (`workspaceReadOvertaken`). The same device is still signed in, and
+       * `onReadsResumed` tells when reads go on. It is apart from
+       * `heldBack`: the server was asked and may have answered a change, so
+       * the grant store treats it as a failed read, not as one that was
+       * never sent.
+       */
+      readonly overtaken?: true;
     };
 
 export function workspaceReadFailed(
@@ -379,6 +391,15 @@ export function workspaceReadFailed(
  */
 export function workspaceReadHeldBack(): WorkspaceReadResult<never> {
   return Object.freeze({ ok: false, reason: "unavailable", heldBack: true });
+}
+
+/**
+ * The `unavailable` of a read whose answer the account service dropped,
+ * because an account action began while it was on its way: the server did
+ * not fail, and the read can go again once reads go on.
+ */
+export function workspaceReadOvertaken(): WorkspaceReadResult<never> {
+  return Object.freeze({ ok: false, reason: "unavailable", overtaken: true });
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

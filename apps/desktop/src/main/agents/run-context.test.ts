@@ -962,7 +962,7 @@ function realSetup(
     recorder,
   });
   const harness = setup({
-    decide: (request) => enforcement.check(RUN, request),
+    decide: (request) => enforcement.check(RUN, request, undefined),
     recorder,
   });
   return { ...harness, recorded };

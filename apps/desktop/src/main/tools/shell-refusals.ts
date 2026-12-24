@@ -15,8 +15,8 @@
 
 /**
  * Why the shell tool refuses, a closed list (defaults until the Project
- * Manager decides). It is the `reason` of the call refusal `shell_failed`,
- * as `GIT_TOOL_REFUSALS` is the reason of `git_failed`.
+ * Manager decides, #450). It is the `reason` of the call refusal
+ * `shell_failed`, as `GIT_TOOL_REFUSALS` is the reason of `git_failed`.
  *
  * - `shell_unavailable`: the system's command interpreter is not where it
  *   must be (`cmd.exe` under the system folder on Windows, `/bin/sh`

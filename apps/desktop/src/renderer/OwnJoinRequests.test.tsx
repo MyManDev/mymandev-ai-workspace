@@ -21,10 +21,13 @@ import {
   JoinScreen,
   JoinScreenContent,
   joinRequestPart,
+  useHeldJoinActions,
+  useHeldJoinInvitation,
 } from "./JoinScreen.tsx";
 import {
   IDLE_OWN_JOIN_REQUEST_ACTIONS,
   describeOwnJoinRequests,
+  type OwnJoinRequestActions,
   type OwnJoinRequestActionsView,
   type OwnJoinRequestsScreenView,
   type WithdrawRequest,
@@ -571,15 +574,28 @@ test("the join screen has the request part only with both bridges that it uses, 
     preview: call("preview"),
     accept: call("accept"),
   };
-  const props = {
-    invitationActions,
-    ownJoinRequests,
-    ownJoinRequestActions,
-    account: { kind: "pending" } as const,
-    workspaces: known(),
-    onOpenWorkspace: () => undefined,
-  };
-  const html = renderToString(<JoinScreen {...props} />);
+  const props = { invitationActions, ownJoinRequests, ownJoinRequestActions };
+  /** The screen with the actions that the shell holds for it. */
+  function Screen(bridges: {
+    readonly [Name in keyof typeof props]: (typeof props)[Name] | undefined;
+  }) {
+    const held = useHeldJoinActions(
+      useHeldJoinInvitation(bridges.invitationActions),
+      bridges,
+      true,
+      { kind: "pending" },
+      known(),
+    );
+    return (
+      <JoinScreen
+        ownJoinRequests={bridges.ownJoinRequests}
+        heldActions={held}
+        workspaces={known()}
+        onOpenWorkspace={() => undefined}
+      />
+    );
+  }
+  const html = renderToString(<Screen {...props} />);
   expect(html).toContain('<input id="join-request-workspace"');
   expect(html).toContain(
     '<p class="people-status" role="status">Checking your join requests.</p>',
@@ -596,7 +612,7 @@ test("the join screen has the request part only with both bridges that it uses, 
   expect(calls).toEqual([]);
   for (const name of ["ownJoinRequests", "ownJoinRequestActions"] as const) {
     const without = renderToString(
-      <JoinScreen {...props} {...{ [name]: undefined }} />,
+      <Screen {...props} {...{ [name]: undefined }} />,
     );
     expect(without, name).toContain(
       "<p>Asking to join with a workspace ID is not available.</p>",
@@ -605,7 +621,7 @@ test("the join screen has the request part only with both bridges that it uses, 
   }
   // The invitation code does not need them, nor they it.
   const codeOnly = renderToString(
-    <JoinScreen
+    <Screen
       {...props}
       ownJoinRequests={undefined}
       ownJoinRequestActions={undefined}
@@ -613,7 +629,7 @@ test("the join screen has the request part only with both bridges that it uses, 
   );
   expect(codeOnly).toContain('<input id="join-code"');
   expect(
-    renderToString(<JoinScreen {...props} invitationActions={undefined} />),
+    renderToString(<Screen {...props} invitationActions={undefined} />),
   ).toContain('<input id="join-request-workspace"');
 });
 
@@ -661,23 +677,18 @@ test("a new list keeps the Withdraw that was used only while its question is ope
   expect(keepsWithdrawTrigger(false, false)).toBe(false);
 });
 
-test("the join screen subscribes to the own join requests only with both bridges", () => {
+test("the join screen subscribes to the own join requests only with their actions, which need both bridges", () => {
   const ownJoinRequests: OwnJoinRequestsBridge = {
     getState: () => Promise.reject(new Error("not called")),
     subscribeState: () => () => undefined,
     load: () => Promise.reject(new Error("not called")),
   };
-  const ownJoinRequestActions: OwnJoinRequestActionsBridge = {
-    create: () => Promise.reject(new Error("not called")),
-    withdraw: () => Promise.reject(new Error("not called")),
-  };
-  expect(followedOwnJoinRequests(ownJoinRequests, ownJoinRequestActions)).toBe(
+  const actions = {} as OwnJoinRequestActions;
+  expect(followedOwnJoinRequests(ownJoinRequests, actions)).toBe(
     ownJoinRequests,
   );
   expect(followedOwnJoinRequests(ownJoinRequests, undefined)).toBeUndefined();
-  expect(
-    followedOwnJoinRequests(undefined, ownJoinRequestActions),
-  ).toBeUndefined();
+  expect(followedOwnJoinRequests(undefined, actions)).toBeUndefined();
 });
 
 test("the join screen gives the part the workspace state, so that a request shows the name of a workspace that the account's list holds, and no part without the handlers", () => {
@@ -698,4 +709,37 @@ test("the join screen gives the part the workspace state, so that a request show
       handlers: undefined,
     }),
   ).toBeUndefined();
+});
+
+// The sources of the shell and of the two screens, to check how the shell
+// holds their actions.
+const HOLDERS = import.meta.glob<string>(
+  ["./App.tsx", "./JoinScreen.tsx", "./DevicesSection.tsx"],
+  { query: "?raw", import: "default", eager: true },
+);
+
+/** The source `file` without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
+function wiringOf(file: string): string {
+  return (HOLDERS[file] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+}
+
+test("the shell passes the actions that it holds on to the join screen and the devices section, which say a sentence that waited only once their first list is there", () => {
+  const shell = wiringOf("./App.tsx");
+  expect(shell).toContain("heldActions={heldJoinActions}");
+  expect(shell).toContain("heldDeviceActions={heldDeviceActions}");
+  const join = wiringOf("./JoinScreen.tsx");
+  expect(join).toContain(
+    'useJoinInvitation(heldActions.invitation, heldActions.invitationView, list.kind !== "pending", workspaces, onOpenWorkspace);',
+  );
+  expect(join).toContain(
+    "useEffect(() => { if (listShown) { controller?.screenShown(); } }, [controller, listShown]);",
+  );
+  expect(wiringOf("./DevicesSection.tsx")).toContain(
+    "followDeviceList(bridge, setView, controller), [bridge, controller]);",
+  );
 });

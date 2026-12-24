@@ -7,20 +7,18 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { PeopleActionsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import {
   clockDelay,
-  createPeopleActions,
   describePeopleActionQuestion,
   focusesTitleAfterClose,
-  IDLE_PEOPLE_ACTIONS,
   nextPeopleActionsChange,
   PEOPLE_ACTION_LABELS,
   PEOPLE_ACTION_MESSAGES,
   type OwnershipOfferRow,
   type PeopleActionDialog,
   type PeopleActionRequest,
+  type PeopleActions,
   type PeopleActionsView,
   watchClockReads,
 } from "./people-actions-view.ts";
@@ -130,8 +128,24 @@ export function ActionButton({
 }
 
 /**
- * The actions on one person, each described by the person's name, after
- * `leading`, the person's other buttons, such as "Invite".
+ * A person's GitHub login after the name, in the monospace font and never
+ * translated, so that a name cannot pass for it; nothing without a login.
+ */
+function LoginAfterName({ login }: { readonly login: string | null }) {
+  return login === null ? null : (
+    <>
+      {" "}
+      <span className="person-login" translate="no">
+        {login}
+      </span>
+    </>
+  );
+}
+
+/**
+ * The actions on one person, each described by the person's name, and in
+ * the list of people also by the GitHub login, after `leading`, the
+ * person's other buttons, such as "Invite".
  */
 export function PersonActionButtons({
   requests,
@@ -141,7 +155,7 @@ export function PersonActionButtons({
   leading,
 }: {
   readonly requests: readonly PeopleActionRequest[];
-  /** The ID of the person's name. */
+  /** The IDs of the person's name and login, or of the name alone. */
   readonly describedBy: string;
   readonly inert: boolean;
   readonly onStart: PeopleActionHandlers["onStart"];
@@ -164,9 +178,10 @@ export function PersonActionButtons({
 }
 
 /**
- * The live ownership offer: to the owner, its target's name as text and
- * when it ends, with "Withdraw the offer"; to its target, when it ends,
- * with "Accept the ownership". The button is described by the line.
+ * The live ownership offer: to the owner, its target's name as text with
+ * the GitHub login, and when it ends, with "Withdraw the offer"; to its
+ * target, when it ends, with "Accept the ownership". The button is
+ * described by the line.
  */
 export function OwnershipOffer({
   offer,
@@ -201,6 +216,7 @@ export function OwnershipOffer({
           <>
             {PEOPLE_ACTION_MESSAGES.offerMade}
             <span dir="auto">{offer.targetName}</span>
+            <LoginAfterName login={offer.targetLogin} />
           </>
         )}
         {until}
@@ -354,8 +370,9 @@ export function PeopleActionDialogBox(props: PeopleActionDialogProps) {
  * The dialog for a question, without state. The element stays in the page
  * while no question is open, empty and closed, so that closing it can
  * return the focus. The person's or the workspace's name is text with
- * `dir="auto"`, and it describes the dialog before the sentence, so that a
- * screen reader says whom the question is about; its element ID is fixed.
+ * `dir="auto"`, followed by the person's GitHub login, and it describes the
+ * dialog before the sentence, so that a screen reader says whom the
+ * question is about; its element ID is fixed.
  * "Cancel" comes first, so that a destructive action is not the default
  * focus. A rename's problem shows in an alert inside the dialog, because
  * the page behind it is inert.
@@ -404,6 +421,7 @@ export function PeopleActionDialogContent({
         {question.name === null ? null : (
           <p className="people-dialog-name" id="people-dialog-name">
             <span dir="auto">{question.name}</span>
+            <LoginAfterName login={question.login} />
           </p>
         )}
         <p id="people-dialog-text">{question.text}</p>
@@ -471,15 +489,17 @@ function focusAfterAction(done: boolean, button: Element | null): void {
 }
 
 /**
- * The people actions of the screen (`createPeopleActions`) while it is
- * shown, which follow every view of the people and every reading of the
- * clock `now`; undefined handlers without the bridge. A question remembers
- * the button that opened it, which the dialog gives the focus back to;
- * when the question ends after that button left the page, the focus moves
- * to the screen's title (`focusesTitleAfterClose`).
+ * The people actions of the screen while it is shown (`controller`, which
+ * the shell holds, with its view `actions`), which follow every view of the
+ * people and every reading of the clock `now`; undefined handlers without
+ * the bridge. A question remembers the button that opened it, which the
+ * dialog gives the focus back to; when the question ends after that button
+ * left the page, the focus moves to the screen's title
+ * (`focusesTitleAfterClose`).
  */
 export function usePeopleActions(
-  bridge: PeopleActionsBridge | undefined,
+  controller: PeopleActions | undefined,
+  actions: PeopleActionsView,
   view: PeopleScreenView,
   now: number,
 ): {
@@ -488,14 +508,6 @@ export function usePeopleActions(
   /** Ends the sentence of the last action (#319); undefined without the bridge. */
   readonly clearMessage: (() => void) | undefined;
 } {
-  const [actions, setActions] = useState(IDLE_PEOPLE_ACTIONS);
-  const controller = useMemo(
-    () =>
-      bridge === undefined
-        ? undefined
-        : createPeopleActions(bridge, setActions),
-    [bridge],
-  );
   useEffect(() => controller?.listChanged(view, now), [controller, view, now]);
   const trigger = useRef<Element | null>(null);
   const wasOpen = useRef(false);

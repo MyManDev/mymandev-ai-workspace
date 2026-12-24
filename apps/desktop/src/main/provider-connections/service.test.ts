@@ -27,9 +27,18 @@ import {
   createAnthropicClientFactory,
 } from "../agents/claude-client.ts";
 import {
+  type ClaudeExecutorOptions,
+  createClaudeExecutor,
+} from "../agents/claude-executor.ts";
+import {
   type CodexFetch,
   createOpenAIClientFactory,
 } from "../agents/codex-client.ts";
+import {
+  type CodexExecutorOptions,
+  createCodexExecutor,
+} from "../agents/codex-executor.ts";
+import type { RunExecution } from "../agents/run-executor.ts";
 import {
   WORKSPACE_ACTION_FAILURES,
   type WorkspaceActionFailure,
@@ -47,6 +56,7 @@ import { registerProviderConnectionIpc } from "../provider-connection-ipc.ts";
 import {
   createClaudeCredentialLoader,
   createCodexCredentialLoader,
+  type ProviderCredentialLoaderOptions,
 } from "../provider-keys/credential.ts";
 import {
   ProviderKeyError,
@@ -59,6 +69,7 @@ import type {
   ProviderModel,
 } from "../provider-keys/models.ts";
 import type { ProviderKeyCheck } from "../provider-keys/store.ts";
+import { API_REQUEST_TIMEOUT_MS } from "../session/api-call.ts";
 import {
   RATE_LIMITED_RETRY_MS,
   WORKSPACE_RETRY_BASE_MS,
@@ -82,6 +93,7 @@ import {
 } from "./key-check.ts";
 import {
   createProviderConnectionService,
+  PROVIDER_LIST_WAIT_MS,
   type ProviderConnectionAccount,
   type ProviderConnectionConnection,
   type ProviderConnectionKeys,
@@ -550,6 +562,41 @@ test("a read waits for a sign-in that runs, and another device drops the list an
   expect(harness.service.state().connections).toHaveLength(1);
 });
 
+test("while the device record cannot be read, the list stays, a check on its way answers, and no other one starts, and a sign-out then drops the list", async () => {
+  const check = new FakeCheck();
+  check.answer = null;
+  const { harness } = await readyCheckable({ check: check.check });
+  const pending = harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  const before = harness.service.state();
+
+  harness.setAccount(accountStatus({ device: "unavailable" }));
+  expect(harness.service.state()).toBe(before);
+  expect(check.signals[0]?.aborted).toBe(false);
+  check.release(providerCheckVerdict("accepted", MODEL));
+  expect(await pending).toEqual({ outcome: "ok", verdict: "accepted" });
+  // The device cannot open the key now, and it is not signed out either.
+  expect(await harness.service.checkConnection(CONNECTION_1)).toEqual({
+    outcome: "refused",
+    reason: "failed",
+    retryAfterMs: null,
+  });
+  expect(check.signals).toHaveLength(1);
+
+  harness.setAccount(accountStatus());
+  expect(harness.service.state()).toMatchObject({
+    status: "ready",
+    connections: [{ id: CONNECTION_1, status: "accepted" }],
+  });
+  expect(harness.reads).toEqual([]);
+  harness.setAccount(accountStatus({ device: "unavailable" }));
+  harness.setAccount(SIGNED_OUT);
+  expect(harness.service.state()).toMatchObject({
+    status: "signed_out",
+    connections: [],
+  });
+});
+
 test("offline, every connection is unknown, and the next connection reads the list again", async () => {
   const harness = new Harness();
   await harness.ready();
@@ -648,6 +695,38 @@ test("a read that the account service held back waits for the reads to go on, wi
   // Without a held-back read, a resume reads nothing.
   harness.resumeReads();
   expect(harness.reads).toHaveLength(0);
+});
+
+test("a read whose answer an account action overtook waits for the reads to go on, without a problem", async () => {
+  const harness = new Harness();
+  await harness.answer({ ok: false, reason: "unavailable", overtaken: true });
+  expect(harness.service.state().status).toBe("loading");
+  expect(harness.openTimers()).toEqual([]);
+  harness.resumeReads();
+  await harness.ready();
+  expect(harness.service.state().status).toBe("ready");
+});
+
+test("a read that was held back goes again at once when reads went on before its answer arrived", async () => {
+  const harness = new Harness();
+  harness.resumeReads();
+  expect(harness.reads).toHaveLength(1);
+  await harness.answer({ ok: false, reason: "unavailable", heldBack: true });
+  expect(harness.reads).toHaveLength(1);
+  // That notice counts once: held back again, the read waits for the next.
+  await harness.answer({ ok: false, reason: "unavailable", heldBack: true });
+  expect(harness.reads).toHaveLength(0);
+  harness.resumeReads();
+  await harness.ready();
+  expect(harness.readNames).toHaveLength(3);
+
+  // A read that was sent needs no other one.
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  harness.resumeReads();
+  await harness.ready(TWO);
+  expect(harness.reads).toHaveLength(0);
+  expect(harness.openTimers()).toEqual([]);
 });
 
 test("a registration sends the kind and the label only, as they are, and the list is read again", async () => {
@@ -1272,6 +1351,109 @@ test("a key that cannot be checked is unknown; a damaged one or one bound to ano
   expect(statuses(third)).toEqual(["credential_missing"]);
 });
 
+test("a key whose check failed for a passing reason is checked again with the next list read that succeeds, and a key that was checked is not", async () => {
+  for (const code of ["read_failed", "folder_unavailable"] as const) {
+    const keys = new FakeKeys();
+    keys.files.set(CONNECTION_1, {
+      deviceId: DEVICE_ID,
+      key: SENTINEL_KEY,
+      model: MODEL,
+    });
+    keys.failures.check = code;
+    const harness = new Harness(accountStatus(), "connected", keys);
+    const checks = () =>
+      keys.calls.filter((call) => call === `check:${CONNECTION_1}`).length;
+    const readAgain = async (
+      result: WorkspaceReadResult<ProviderConnectionListResponse>,
+    ) => {
+      harness.setConnection("offline");
+      harness.setConnection("connected");
+      await harness.answer(result);
+      await settle();
+    };
+    await harness.ready(ONE);
+    await settle();
+    expect(statuses(harness), code).toEqual(["unknown"]);
+    // It fails for as long as the reason lasts, however often that is.
+    for (const count of [2, 3, 4]) {
+      await readAgain(ok(ONE));
+      expect(statuses(harness), code).toEqual(["unknown"]);
+      expect(checks(), code).toBe(count);
+    }
+    // A list read that fails checks nothing.
+    keys.failures.check = undefined;
+    await readAgain(failure("unavailable"));
+    expect(checks(), code).toBe(4);
+
+    await readAgain(ok(ONE));
+    expect(statuses(harness), code).toEqual(["not_checked"]);
+    expect(checks(), code).toBe(5);
+    await readAgain(ok(ONE));
+    expect(checks(), code).toBe(5);
+  }
+});
+
+test("a check that failed when the system may have been asked to decrypt the key is made again with the next list read, and then no more, so that a refused system prompt does not come back with every reconnect; a new key has its own repetition", async () => {
+  for (const code of ["unreadable", "newer_format"] as const) {
+    const keys = new FakeKeys();
+    keys.files.set(CONNECTION_1, {
+      deviceId: DEVICE_ID,
+      key: SENTINEL_KEY,
+      model: MODEL,
+    });
+    keys.failures.check = code;
+    const harness = new Harness(accountStatus(), "connected", keys);
+    const checks = () =>
+      keys.calls.filter((call) => call === `check:${CONNECTION_1}`).length;
+    const readListAgain = async (times: number, expected: number) => {
+      for (let read = 0; read < times; read += 1) {
+        harness.setConnection("offline");
+        harness.setConnection("connected");
+        await harness.ready(ONE);
+        await settle();
+        expect(statuses(harness), code).toEqual(["unknown"]);
+        expect(checks(), code).toBe(expected);
+      }
+    };
+    await harness.ready(ONE);
+    await settle();
+    expect(checks(), code).toBe(1);
+    await readListAgain(4, 2);
+
+    // The failures of the old key do not count for one that the person
+    // enters: its check is repeated once as well.
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL);
+    await settle();
+    expect(checks(), code).toBe(3);
+    await readListAgain(3, 4);
+
+    // A key whose check succeeds has its status at once.
+    keys.failures.check = undefined;
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL);
+    await settle();
+    expect(statuses(harness), code).toEqual(["not_checked"]);
+  }
+
+  // When the repeated check opens the key, the status follows.
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  keys.failures.check = "unreadable";
+  const harness = new Harness(accountStatus(), "connected", keys);
+  await harness.ready(ONE);
+  await settle();
+  expect(statuses(harness)).toEqual(["unknown"]);
+  keys.failures.check = undefined;
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  await harness.ready(ONE);
+  await settle();
+  expect(statuses(harness)).toEqual(["not_checked"]);
+});
+
 test("a key is stored once, bound to this device and the connection, and the connection becomes not_checked; removing it makes it credential_missing", async () => {
   const keys = new FakeKeys();
   const harness = new Harness(accountStatus(), "connected", keys);
@@ -1860,6 +2042,287 @@ test("a removal that the server confirms while the Claude credential loader read
   const result = await pending;
   expect(result).toEqual({ ok: false, reason: "not_listed" });
   expect(JSON.stringify(result)).not.toContain(SENTINEL_KEY);
+});
+
+// ---- A credential that is asked for before the first list (#30, #31) -----
+
+/**
+ * The credential loaders of a run over the harness's service and `keys`, as
+ * the entry point builds them, with the IDs of the key files they read.
+ */
+function runLoaders(
+  harness: Harness,
+  keys: FakeKeys,
+  deviceId: () => string | null = () => DEVICE_ID,
+) {
+  const reads: string[] = [];
+  const options: ProviderCredentialLoaderOptions = {
+    keys: {
+      read: (binding) => {
+        reads.push(binding.providerConnectionId);
+        const file = keys.files.get(binding.providerConnectionId);
+        return file === undefined || file.deviceId !== binding.deviceId
+          ? Promise.reject(new ProviderKeyError("missing"))
+          : Promise.resolve({ key: file.key, model: file.model ?? null });
+      },
+    },
+    deviceId,
+    connectionKind: (id) => harness.service.connectionKind(id),
+    listKnown: () => harness.service.listKnown(),
+  };
+  return {
+    reads,
+    claude: createClaudeCredentialLoader(options),
+    codex: createCodexCredentialLoader(options),
+  };
+}
+
+/** The keys of a Claude and of a Codex connection, each with its model. */
+function bothKeys(): FakeKeys {
+  const keys = new FakeKeys();
+  keys.files.set(CONNECTION_1, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: MODEL,
+  });
+  keys.files.set(CONNECTION_2, {
+    deviceId: DEVICE_ID,
+    key: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  return keys;
+}
+
+/** What `promise` gave, or `waiting` while it has not answered. */
+async function answerOf(promise: Promise<unknown>): Promise<unknown> {
+  await settle();
+  return Promise.race([promise, Promise.resolve("waiting")]);
+}
+
+/** Fires the one open timer of `delayMs`. */
+function fireTimer(harness: Harness, delayMs: number): void {
+  const due = harness.openTimers().filter((timer) => timer.delayMs === delayMs);
+  expect(due).toHaveLength(1);
+  for (const timer of due) {
+    timer.cancelled = true;
+    timer.callback();
+  }
+}
+
+test("a credential asked for before the first list was read waits for that list: a listed connection's key is read then, and one that the list does not hold is not_listed", async () => {
+  const keys = bothKeys();
+  const harness = new Harness(accountStatus(), "connected", keys);
+  const loaders = runLoaders(harness, keys);
+  const UNLISTED = "0192f0a0-7b3c-7d4e-8f50-000000000103";
+  // The first read is refused, and the next one waits for a minute.
+  await harness.answer(failure("rate_limited"));
+  const claude = loaders.claude(CONNECTION_1);
+  const codex = loaders.codex(CONNECTION_2);
+  const otherKind = loaders.claude(CONNECTION_2);
+  const unlisted = loaders.claude(UNLISTED);
+  for (const pending of [claude, codex, otherKind, unlisted]) {
+    expect(await answerOf(pending)).toBe("waiting");
+  }
+  expect(loaders.reads).toEqual([]);
+
+  fireTimer(harness, RATE_LIMITED_RETRY_MS);
+  await harness.ready(TWO);
+  expect(await claude).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: MODEL,
+  });
+  expect(await codex).toEqual({
+    ok: true,
+    apiKey: SENTINEL_KEY,
+    model: CODEX_MODEL,
+  });
+  expect(await otherKind).toEqual({ ok: false, reason: "not_claude" });
+  expect(await unlisted).toEqual({ ok: false, reason: "not_listed" });
+  expect(loaders.reads.sort()).toEqual([CONNECTION_1, CONNECTION_2]);
+  // Nothing of the waits is left.
+  expect(harness.openTimers()).toEqual([]);
+
+  // From now on the list is known: a failed read later changes nothing.
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  await harness.answer(failure("rate_limited"));
+  expect(await answerOf(loaders.claude(CONNECTION_1))).toMatchObject({
+    ok: true,
+  });
+  expect(await answerOf(loaders.claude(UNLISTED))).toEqual({
+    ok: false,
+    reason: "not_listed",
+  });
+});
+
+test("a wait for the first list covers the pause after rate_limited and one request, and then ends as credential_unavailable, with no key read", async () => {
+  const keys = bothKeys();
+  const harness = new Harness(accountStatus(), "connected", keys);
+  const loaders = runLoaders(harness, keys);
+  await harness.answer(failure("rate_limited"));
+  const claude = loaders.claude(CONNECTION_1);
+  const codex = loaders.codex(CONNECTION_2);
+  expect(await answerOf(claude)).toBe("waiting");
+  expect(PROVIDER_LIST_WAIT_MS).toBeGreaterThanOrEqual(
+    RATE_LIMITED_RETRY_MS + API_REQUEST_TIMEOUT_MS,
+  );
+  for (const timer of harness
+    .openTimers()
+    .filter((item) => item.delayMs === PROVIDER_LIST_WAIT_MS)) {
+    timer.cancelled = true;
+    timer.callback();
+  }
+  const unavailable = { ok: false, reason: "credential_unavailable" };
+  expect(await answerOf(claude)).toEqual(unavailable);
+  expect(await answerOf(codex)).toEqual(unavailable);
+  expect(loaders.reads).toEqual([]);
+  // The service's own retry goes on.
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([
+    RATE_LIMITED_RETRY_MS,
+  ]);
+});
+
+test("a wait for the first list ends at once when the device signs out, when another device signs in, and when the service closes, with no key read, and none begins while signed out or after the close", async () => {
+  /** The case, what ends the wait, its reason, and what the next one gets. */
+  const ends: [
+    string,
+    (harness: Harness) => string | null,
+    string,
+    false | "waiting",
+  ][] = [
+    [
+      "signed out",
+      (harness) => {
+        harness.setAccount(SIGNED_OUT);
+        return null;
+      },
+      "not_signed_in",
+      false,
+    ],
+    [
+      "another device",
+      (harness) => {
+        harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+        return OTHER_DEVICE_ID;
+      },
+      "not_signed_in",
+      "waiting",
+    ],
+    [
+      "closed",
+      (harness) => {
+        harness.service.close();
+        return DEVICE_ID;
+      },
+      "credential_unavailable",
+      false,
+    ],
+  ];
+  for (const [name, end, reason, next] of ends) {
+    const keys = bothKeys();
+    const harness = new Harness(accountStatus(), "connected", keys);
+    let device: string | null = DEVICE_ID;
+    const loaders = runLoaders(harness, keys, () => device);
+    const pending = loaders.claude(CONNECTION_1);
+    expect(await answerOf(pending), name).toBe("waiting");
+    device = end(harness);
+    expect(await answerOf(pending), name).toEqual({ ok: false, reason });
+    expect(harness.openTimers(), name).toEqual([]);
+    expect(loaders.reads, name).toEqual([]);
+
+    expect(await answerOf(harness.service.listKnown()), name).toBe(next);
+    expect(harness.openTimers(), name).toHaveLength(next === false ? 0 : 1);
+  }
+});
+
+test("a run of either executor that starts before the first list goes on once the list is read, and an abort during the wait ends it at once", async () => {
+  /** A run of the real executor of `kind`, whose client only takes the key. */
+  function startRun(
+    kind: "claude" | "codex",
+    loaders: ReturnType<typeof runLoaders>,
+    signal: AbortSignal,
+  ) {
+    const taken: string[] = [];
+    const options = {
+      context: {
+        build: async () => ({
+          ok: true,
+          context: {
+            message: { body: "Why does the build fail?" },
+            repository: { included: false, reason: "no_repository" },
+          },
+        }),
+      },
+      dispatcher: {},
+      client: (apiKey: string) => {
+        taken.push(apiKey);
+        throw new Error("This test sends no request.");
+      },
+      postAnswer: async () => ({ ok: true }),
+    };
+    const executor =
+      kind === "claude"
+        ? createClaudeExecutor({
+            ...options,
+            credentials: loaders.claude,
+          } as unknown as ClaudeExecutorOptions)
+        : createCodexExecutor({
+            ...options,
+            credentials: loaders.codex,
+          } as unknown as CodexExecutorOptions);
+    const outcome = executor.start({
+      run: {
+        providerConnectionId: kind === "claude" ? CONNECTION_1 : CONNECTION_2,
+      },
+      providerKind: kind,
+      signal,
+    } as unknown as RunExecution);
+    return { outcome, taken };
+  }
+
+  for (const kind of ["claude", "codex"] as const) {
+    const keys = bothKeys();
+    const harness = new Harness(accountStatus(), "connected", keys);
+    const loaders = runLoaders(harness, keys);
+    await harness.answer(failure("rate_limited"));
+    const controller = new AbortController();
+    const stopped = startRun(kind, loaders, controller.signal);
+    const run = startRun(kind, loaders, new AbortController().signal);
+    expect(await answerOf(stopped.outcome), kind).toBe("waiting");
+    expect(await answerOf(run.outcome), kind).toBe("waiting");
+
+    controller.abort();
+    expect(await answerOf(stopped.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "aborted",
+    });
+
+    fireTimer(harness, RATE_LIMITED_RETRY_MS);
+    await harness.ready(TWO);
+    // The run got as far as the client of its provider, with the key.
+    expect(await answerOf(run.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "provider_failed",
+    });
+    expect(run.taken, kind).toEqual([SENTINEL_KEY]);
+    expect(stopped.taken, kind).toEqual([]);
+
+    // A list that never came is not a connection that is not this device's.
+    const late = new Harness(accountStatus(), "connected", keys);
+    const lateRun = startRun(
+      kind,
+      runLoaders(late, keys),
+      new AbortController().signal,
+    );
+    await settle();
+    fireTimer(late, PROVIDER_LIST_WAIT_MS);
+    expect(await answerOf(lateRun.outcome), kind).toEqual({
+      outcome: "failed",
+      reason: "credential_unavailable",
+    });
+    expect(lateRun.taken, kind).toEqual([]);
+  }
 });
 
 // ---- The model of a connection, of its own kind (#30, #31) ---------------
@@ -3145,6 +3608,271 @@ test("a verdict recorded before the file's first read answered keeps the file's 
     [CONNECTION_1, "accepted"],
     [CONNECTION_2, "key_refused"],
   ]);
+});
+
+/** The verdict of the key that `checkable` holds, as the file has it. */
+const OLD_VERDICT: ProviderCheckEntry = {
+  providerConnectionId: CONNECTION_1,
+  model: MODEL,
+  verdict: "accepted",
+  at: AT,
+};
+const NEW_KEY = `${SENTINEL_KEY}-new`;
+
+/** A service whose stored key was checked before this start. */
+async function checkedBefore(checks: FakeCheckStore): Promise<{
+  harness: Harness;
+  keys: FakeKeys;
+}> {
+  checks.entries = [OLD_VERDICT];
+  const made = checkable({ check: new FakeCheck().check, checks });
+  await made.harness.ready(ONE);
+  await settle();
+  expect(statuses(made.harness)).toEqual(["accepted"]);
+  return made;
+}
+
+/** What the next start shows with the files as they are now. */
+async function afterRestart(
+  keys: FakeKeys,
+  checks: FakeCheckStore,
+): Promise<{ status: string | undefined; checkedAt: string | null }> {
+  const files = new FakeCheckStore();
+  files.entries = checks.entries;
+  const harness = new Harness(accountStatus(), "connected", keys, {
+    checks: files,
+  });
+  await harness.ready(ONE);
+  await settle();
+  const [entry] = harness.service.state().connections;
+  return { status: entry?.status, checkedAt: entry?.checkedAt ?? null };
+}
+
+test("a key is replaced only once the file no longer holds the verdict of the key before it, so that a stop at any moment leaves no verdict for the new key", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.held.add("write");
+  keys.held.add("save");
+  const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  // The write of the file is on its way: the old key is still the stored one,
+  // and no check and no other key action comes between.
+  expect(checks.writes).toEqual([[]]);
+  expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([]);
+  expect(await harness.service.checkConnection(CONNECTION_1)).toMatchObject({
+    reason: "busy",
+  });
+  expect(await harness.service.removeKey(CONNECTION_1)).toMatchObject({
+    reason: "busy",
+  });
+
+  checks.held.clear();
+  checks.release();
+  await vi.waitFor(() => expect(keys.waiting).toHaveLength(1));
+  expect(checks.entries).toEqual([]);
+  keys.held.clear();
+  keys.release();
+  expect(await saving).toEqual({ outcome: "ok" });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(await afterRestart(keys, checks)).toEqual({
+    status: "not_checked",
+    checkedAt: null,
+  });
+});
+
+test("a check file that cannot be written does not keep a key from being replaced, and the write is tried again until the old verdict is out of the file", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.writeFails = true;
+  expect(await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL)).toEqual({
+    outcome: "ok",
+  });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.logs).toEqual([
+    "The provider connection checks could not be kept.",
+  ]);
+
+  // The wait doubles with each failure.
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([1_000]);
+  harness.fire();
+  await settle();
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([2_000]);
+
+  // Another replacement does not wait for that time, and tries at once.
+  const writes = checks.writes.length;
+  checks.writeFails = false;
+  expect(
+    await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  expect(checks.writes).toHaveLength(writes + 1);
+  expect(checks.entries).toEqual([]);
+  await settle();
+  expect(harness.openTimers()).toEqual([]);
+  expect((await afterRestart(keys, checks)).status).toBe("not_checked");
+
+  // The verdict of the new key is kept like any other, and a write that
+  // failed waits as long as after a first failure again.
+  checks.writeFails = true;
+  await harness.service.checkConnection(CONNECTION_1);
+  await settle();
+  expect(checks.entries).toEqual([]);
+  expect(harness.openTimers().map((timer) => timer.delayMs)).toEqual([1_000]);
+  checks.writeFails = false;
+  harness.fire();
+  await settle();
+  expect(checks.entries.map((entry) => entry.at)).toEqual([CHECKED_AT]);
+  expect(harness.openTimers()).toEqual([]);
+});
+
+test("a close writes the check file once more when its last write failed, and waits for no other time", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  checks.writeFails = true;
+  await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  const writes = checks.writes.length;
+  checks.writeFails = false;
+  harness.service.close();
+  await settle();
+  expect(checks.writes).toHaveLength(writes + 1);
+  expect(checks.entries).toEqual([]);
+  expect(harness.openTimers()).toEqual([]);
+  expect((await afterRestart(keys, checks)).status).toBe("not_checked");
+
+  // Nothing is tried again after the close.
+  const failing = new FakeCheckStore();
+  const { harness: closing } = await checkedBefore(failing);
+  failing.writeFails = true;
+  await closing.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  closing.service.close();
+  await settle();
+  expect(closing.openTimers()).toEqual([]);
+});
+
+test("a write of the check file that is on its way at the close and then fails is tried once more, before the new key is stored, and not again after that", async () => {
+  for (const [secondFails, status] of [
+    [false, "not_checked"],
+    // The file still holds the old verdict then, and names no key.
+    [true, "accepted"],
+  ] as const) {
+    const checks = new FakeCheckStore();
+    const { harness, keys } = await checkedBefore(checks);
+    checks.held.add("write");
+    const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+    await settle();
+    expect(checks.writes).toHaveLength(1);
+    harness.service.close();
+    checks.writeFails = true;
+    checks.release();
+    await settle();
+    expect(checks.writes).toHaveLength(2);
+    expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([]);
+
+    checks.writeFails = secondFails;
+    checks.held.clear();
+    checks.release();
+    expect(await saving).toEqual({ outcome: "ok" });
+    await settle();
+    expect(keys.files.get(CONNECTION_1)?.key).toBe(NEW_KEY);
+    expect(checks.writes).toHaveLength(2);
+    expect(harness.openTimers()).toEqual([]);
+    expect((await afterRestart(keys, checks)).status).toBe(status);
+  }
+});
+
+test("a new key that cannot be stored leaves the key before it not checked", async () => {
+  const checks = new FakeCheckStore();
+  const { harness, keys } = await checkedBefore(checks);
+  keys.failures.save = "write_failed";
+  expect(
+    await harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL),
+  ).toMatchObject({ outcome: "refused", reason: "failed" });
+  await settle();
+  expect(keys.files.get(CONNECTION_1)?.key).toBe(SENTINEL_KEY);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(checks.entries).toEqual([]);
+});
+
+test("a key replaced before the check file was read, or after that read failed, gets no verdict from the file", async () => {
+  const reading = new FakeCheckStore();
+  reading.entries = [OLD_VERDICT];
+  reading.held.add("read");
+  const early = checkable({ checks: reading });
+  await early.harness.ready(ONE);
+  await settle();
+  const saving = early.harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+  await settle();
+  reading.held.clear();
+  reading.release();
+  expect(await saving).toEqual({ outcome: "ok" });
+  await settle();
+  expect(statuses(early.harness)).toEqual(["not_checked"]);
+  expect(reading.entries).toEqual([]);
+
+  const unreadable = new FakeCheckStore();
+  unreadable.entries = [OLD_VERDICT];
+  unreadable.readFails = true;
+  const blind = checkable({ checks: unreadable });
+  await blind.harness.ready(ONE);
+  await settle();
+  expect(
+    await blind.harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL),
+  ).toEqual({ outcome: "ok" });
+  await settle();
+  expect(await afterRestart(blind.keys, unreadable)).toEqual({
+    status: "not_checked",
+    checkedAt: null,
+  });
+});
+
+test("while a replacement waits for the check file, a connection that was removed or left the list, or another device, ends it before the key is stored, and a sign-out does not", async () => {
+  for (const [meanwhile, answer, stored] of [
+    ["removed", { outcome: "refused", reason: "not_listed" }, undefined],
+    // The sign-out drops the list, but the connection stays removed.
+    [
+      "removed, signed out",
+      { outcome: "refused", reason: "not_listed" },
+      undefined,
+    ],
+    ["left the list", { outcome: "refused", reason: "not_listed" }, "old"],
+    ["other device", { outcome: "refused", reason: "not_signed_in" }, "old"],
+    ["signed out", { outcome: "ok" }, "new"],
+  ] as const) {
+    const checks = new FakeCheckStore();
+    const { harness, keys } = await checkedBefore(checks);
+    checks.held.add("write");
+    const saving = harness.service.saveKey(CONNECTION_1, NEW_KEY, MODEL);
+    await settle();
+    if (meanwhile.startsWith("removed")) {
+      const removing = harness.service.remove(CONNECTION_1);
+      harness.writes[0]?.answer({ ok: true, value: null });
+      expect(await removing).toEqual({ outcome: "ok" });
+    }
+    if (meanwhile === "left the list") {
+      harness.setConnection("offline");
+      harness.setConnection("connected");
+      await harness.ready(listOf());
+    }
+    if (meanwhile.endsWith("signed out")) {
+      harness.setAccount(SIGNED_OUT);
+    }
+    if (meanwhile === "other device") {
+      harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+    }
+    checks.held.clear();
+    checks.release();
+    expect(await saving, meanwhile).toMatchObject(answer);
+    const key = keys.files.get(CONNECTION_1)?.key;
+    expect(
+      key === undefined ? undefined : key === NEW_KEY ? "new" : "old",
+      meanwhile,
+    ).toBe(stored);
+  }
 });
 
 test("end to end, a 401 whose body repeats the key reaches no state, result, log, record, or IPC answer", async () => {

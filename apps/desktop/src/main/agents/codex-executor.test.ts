@@ -14,6 +14,7 @@ import type {
   EnforcementRecord,
   HeldRun,
 } from "../permissions/enforcement.ts";
+import { TOOL_CALL_ID_PATTERN } from "../permissions/tool-call-record.ts";
 import {
   createToolDispatcher,
   createToolRegistry,
@@ -240,6 +241,8 @@ interface HarnessOptions {
 function harness(options: HarnessOptions = {}) {
   const controller = new AbortController();
   const checks: Record<string, unknown>[] = [];
+  /** The capability of each check, and the call ID it got beside it. */
+  const checkIds: { capability: string; callId: string | undefined }[] = [];
   const ends: string[] = [];
   const counts = new Map<string, number>();
   const requests: Params[] = [];
@@ -273,7 +276,14 @@ function harness(options: HarnessOptions = {}) {
     };
   };
 
-  const check = (request: unknown): RunActionCheck => {
+  const check = (
+    request: unknown,
+    callId: string | undefined,
+  ): RunActionCheck => {
+    checkIds.push({
+      capability: String((request as Record<string, unknown>)["capability"]),
+      callId,
+    });
     const decision = decide(request, "check");
     if (!decision.allowed) {
       return decision;
@@ -415,6 +425,7 @@ function harness(options: HarnessOptions = {}) {
   return {
     controller,
     checks,
+    checkIds,
     ends,
     requests,
     keys,
@@ -564,6 +575,7 @@ test("a run without a repository asks Codex once, statelessly, with the model of
       runId: RUN_ID,
       agentId: AGENT_ID,
       body: "The build fails because of a typo.",
+      signal: h.controller.signal,
     },
   ]);
 });
@@ -894,6 +906,24 @@ test("tool calls run through the dispatcher, which checks repo.read and records 
     "invalid_input",
   ]);
   expect(firstMessageTexts(h.requests[1])).toHaveLength(2);
+  // Each tool call's check got the ID that the dispatcher made for the
+  // call, beside the request, and the call's record holds the same one.
+  // The executor's own checks, of provider.use and its recheck of
+  // repo.read before a request, got none (#36).
+  const callIds = h.records.map(
+    (record) => (record as { callId?: unknown }).callId,
+  );
+  for (const callId of callIds) {
+    expect(callId).toMatch(TOOL_CALL_ID_PATTERN);
+  }
+  expect(new Set(callIds).size).toBe(5);
+  expect(h.checkIds).toEqual([
+    { capability: "repo.read", callId: undefined },
+    { capability: "provider.use", callId: undefined },
+    ...callIds.map((callId) => ({ capability: "repo.read", callId })),
+    { capability: "repo.read", callId: undefined },
+    { capability: "provider.use", callId: undefined },
+  ]);
 });
 
 test("a tool call that the enforcement point denies runs nothing and is answered as denied", async () => {

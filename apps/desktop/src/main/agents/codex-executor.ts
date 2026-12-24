@@ -67,8 +67,8 @@
 //    each (`max_output_tokens`, which a reasoning model's reasoning tokens
 //    count against too), and at most `maxRunTokens` input and output tokens
 //    over the run. Before each request, its input is estimated from the size
-//    of its body (`estimateCodexRequestTokens`), scaled up by how far a
-//    previous request's reported `usage.input_tokens` passed its own
+//    of its body (`estimateCodexRequestTokens`), scaled up by the highest
+//    ratio so far in the run of a request's `usage.input_tokens` to its own
 //    estimate, never down. OpenAI's `input_tokens` already holds the cached
 //    tokens (`input_tokens_details.cached_tokens` is a part of it), so they
 //    are not added again. A response without `usage`, or whose
@@ -105,7 +105,7 @@
 // SDK, no tool and no request starts, no post starts, and the executor
 // settles at once with `aborted`.
 //
-// Defaults until the Project Manager decides (#31), beyond those of the
+// Defaults until the Project Manager decides (#450), beyond those of the
 // Claude executor that this one shares: the estimate's bytes per token for
 // OpenAI's tokenizers, counting the estimate for a response without
 // `usage` or with counts that cannot be read, `strict: false`, leaving out a
@@ -163,12 +163,13 @@ type FunctionCallOutput = OpenAI.Responses.ResponseInputItem.FunctionCallOutput;
 
 /**
  * Why the credential of a connection is not usable, a closed list: the
- * seven reasons of the key store's loader (`CODEX_CREDENTIAL_FAILURES`),
+ * eight reasons of the key store's loader (`CODEX_CREDENTIAL_FAILURES`),
  * which mean what the Claude executor's mean, `not_codex` in the place of
- * `not_claude`, and the executor's own `credential_unavailable`: the source
- * rejected, or answered something that is not a credential or a reason of
- * this list. An empty key is `credential_missing`, a model outside
- * `CODEX_MODEL_PATTERN` `model_missing`.
+ * `not_claude`. The last, `credential_unavailable`, is the loader's when the
+ * list of this device's connections was not read in time, and the
+ * executor's own as well: the source rejected, or answered something that
+ * is not a credential or a reason of this list. An empty key is
+ * `credential_missing`, a model outside `CODEX_MODEL_PATTERN` `model_missing`.
  */
 export const CODEX_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
   "invalid_connection",
@@ -194,8 +195,8 @@ export type CodexCredential =
 
 /**
  * The credential of a provider connection of this device. The key store's
- * `createCodexCredentialLoader({ keys, deviceId, connectionKind })` fits it
- * as it is. A source that rejects fails the run with
+ * `createCodexCredentialLoader({ keys, deviceId, connectionKind, listKnown })`
+ * fits it as it is. A source that rejects fails the run with
  * `credential_unavailable`.
  */
 export type CodexCredentialSource = (
@@ -233,7 +234,7 @@ export interface CodexRunLimits {
 }
 
 /**
- * The limits (defaults until the Project Manager decides): the Claude
+ * The limits (defaults until the Project Manager decides, #450): the Claude
  * executor's values (`CLAUDE_RUN_LIMITS`), so that a run is held to the
  * same bounds whichever provider answers it.
  */
@@ -248,11 +249,11 @@ export const CODEX_RUN_LIMITS: CodexRunLimits = Object.freeze({
 
 /**
  * The bytes of a request's JSON body that the estimate counts as one input
- * token (default until the Project Manager decides): the Claude executor's
- * conservative bound. OpenAI's tokenizers give about 4 bytes of English or
- * code per token, so 3 overestimates plain text, and the encrypted reasoning
- * of the history, which is base64 in the body, counts by its bytes. Text
- * that counts more tokens than its bytes divided by 3 is corrected by the
+ * token (default until the Project Manager decides, #450): the Claude
+ * executor's conservative bound. OpenAI's tokenizers give about 4 bytes of
+ * English or code per token, so 3 overestimates plain text, and the encrypted
+ * reasoning of the history, which is base64 in the body, counts by its bytes.
+ * Text that counts more tokens than its bytes divided by 3 is corrected by the
  * scale (`estimateCodexRequestTokens`).
  */
 export const CODEX_ESTIMATE_BYTES_PER_TOKEN = 3;
@@ -260,7 +261,7 @@ export const CODEX_ESTIMATE_BYTES_PER_TOKEN = 3;
 /**
  * Tokens added to each estimate for what the API adds to a request, such as
  * the tools' definitions in the model's own format, with room to spare
- * (default until the Project Manager decides).
+ * (default until the Project Manager decides, #450).
  */
 export const CODEX_ESTIMATE_OVERHEAD_TOKENS = 1_000;
 
@@ -860,8 +861,10 @@ export function createCodexExecutor(
         params = within;
       }
 
+      // The executor's own check, which no tool call makes: no call ID.
       const check = execution.check(
         providerUseRequest(execution, providerConnectionId),
+        undefined,
       );
       if (!check.allowed) {
         return fail(signal.aborted ? "aborted" : "provider_use_refused");
@@ -993,6 +996,7 @@ export function createCodexExecutor(
             runId: execution.run.runId,
             agentId: execution.run.agentId,
             body,
+            signal: execution.signal,
           }),
           execution.signal,
         );

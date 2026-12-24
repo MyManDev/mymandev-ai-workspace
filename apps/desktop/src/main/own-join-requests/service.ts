@@ -53,6 +53,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { workspaceRetryDelayMs } from "../workspace/service.ts";
 
@@ -129,7 +131,7 @@ export type OwnJoinRequestLoadOutcome =
 /** The part of the account service that the service uses. */
 export type OwnJoinRequestAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the service uses: no way to send. */
@@ -197,23 +199,6 @@ const TOO_SOON: OwnJoinRequestLoadOutcome = Object.freeze({
 });
 const NO_REQUESTS: readonly OwnJoinRequestState[] = Object.freeze([]);
 
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * and device list services. The device ID is only compared; it never
- * reaches a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -271,7 +256,7 @@ export function createOwnJoinRequestService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -490,8 +475,9 @@ export function createOwnJoinRequestService(
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listOwnJoinRequests", {})
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listOwnJoinRequests", {}),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -508,8 +494,9 @@ export function createOwnJoinRequestService(
       return;
     }
     inFlight = false;
-    if (again) {
+    if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
+      // Or it was held back or overtaken, and reads go on now.
       // The server's wait after `rate_limited` still holds for this account
       // and device, so the newer load goes at its end.
       again = false;
@@ -585,7 +572,7 @@ export function createOwnJoinRequestService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== device) {
       if (device !== null) {
         reset();

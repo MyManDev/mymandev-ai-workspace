@@ -10,7 +10,10 @@ import type {
   OtherDeviceRevocation,
   RevokeOtherDeviceResult,
 } from "../shared/ipc-contract.ts";
-import { DEVICE_ACTION_FAILURE_MESSAGES } from "./account-view.ts";
+import {
+  DEVICE_ACTION_FAILURE_MESSAGES,
+  type AccountView,
+} from "./account-view.ts";
 
 /** What the devices section knows about the account's devices. */
 export type DeviceSectionView =
@@ -244,6 +247,29 @@ export function liftRegistrationLockOutcome(
   }
 }
 
+/**
+ * The sentence after a confirmed revocation as lost that waited for the
+ * section: the 7 days of the lock have begun by then, and the lock's own
+ * line says its end.
+ */
+const REVOKED_AS_LOST_BEFORE =
+  "The device was revoked as lost. Follow the advice below.";
+
+/**
+ * The device that `account` names as signed in, null when it names none,
+ * and undefined when the shell does not know. Another account always comes
+ * with another device.
+ */
+export function signedInDevice(
+  account: AccountView,
+): string | null | undefined {
+  if (account.kind !== "known") {
+    return undefined;
+  }
+  const { account: named } = account.status;
+  return named.kind === "signed_in" ? named.deviceId : null;
+}
+
 /** What the section shows of its device actions. */
 export interface DeviceActionsView {
   /**
@@ -281,9 +307,22 @@ export interface DeviceActions {
    * `ready` or `unavailable`), and when it names another device as this
    * one. An action whose answer comes after such a drop shows no sentence.
    * The list's first load for a device keeps the sentence of an action that
-   * ran before it, such as a notice's action.
+   * ran before it, such as a notice's action. The first view of the list
+   * also shows a sentence that waited for the section (`screenLeft`).
    */
   readonly listChanged: (view: DeviceSectionView) => void;
+  /**
+   * The shell no longer shows the section: the sentence that it showed
+   * ends. While an action runs, nothing else starts, and the action's
+   * sentence waits until the section follows the list again.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * Follows the account status, because the list is followed only while the
+   * section is shown: a sign-out and a sign-in as another device end the
+   * sentence, also that of an action whose answer is still on its way.
+   */
+  readonly accountChanged: (account: AccountView) => void;
 }
 
 /**
@@ -291,7 +330,8 @@ export interface DeviceActions {
  * bridge; `onView` gets every change of what the section shows. One action
  * runs at a time, and a new action clears the last sentence. The advice
  * after a revocation as lost is part of the device list instead
- * (`lostDeviceAdvice`).
+ * (`lostDeviceAdvice`). The shell holds the actions, so that they outlive
+ * the section (`screenLeft`).
  */
 export function createDeviceActions(
   devices: Pick<DeviceListBridge, "revokeDevice" | "liftRegistrationLock">,
@@ -306,9 +346,31 @@ export function createDeviceActions(
   let thisDevice: string | undefined;
   /** The status of the last list, or undefined before the first one. */
   let lastStatus: DeviceListView["status"] | undefined;
-  /** Grows by one with every drop of the list. */
+  /**
+   * Grows by one with every drop of the list, and with every end of the
+   * signed-in device.
+   */
   let drops = 0;
-  const show = () => onView(Object.freeze({ running, message }));
+  /** The signed-in device; undefined before the first account status. */
+  let signedIn: string | null | undefined;
+  /** Whether the section is not shown, so that a sentence waits. */
+  let away = false;
+  const show = () =>
+    onView(
+      Object.freeze({
+        running,
+        // The status paragraph gets the sentence after it is on the page:
+        // only then does a screen reader announce it.
+        message: away ? undefined : message,
+      }),
+    );
+
+  /** Ends the sentence. Returns whether there was one. */
+  function endSentence(): boolean {
+    const ended = message !== undefined;
+    message = undefined;
+    return ended;
+  }
 
   async function act(
     call: () => Promise<DeviceActionOutcome>,
@@ -324,7 +386,10 @@ export function createDeviceActions(
     let done = false;
     try {
       const outcome = await call();
-      message = outcome.message;
+      message =
+        away && outcome.message === DEVICE_ACTION_RESULT_MESSAGES.revokedAsLost
+          ? REVOKED_AS_LOST_BEFORE
+          : outcome.message;
       done = outcome.done;
     } catch {
       message = `${failed} ${DEVICE_ACTION_RESULT_MESSAGES.tryAgain}`;
@@ -355,7 +420,15 @@ export function createDeviceActions(
         DEVICE_ACTION_RESULT_MESSAGES.liftNotDone,
       ),
     listChanged: (view: DeviceSectionView) => {
+      if (view.kind === "pending") {
+        return;
+      }
+      const waited = away && message !== undefined;
+      away = false;
       if (view.kind !== "known") {
+        if (waited) {
+          show();
+        }
         return;
       }
       const { state } = view;
@@ -372,11 +445,37 @@ export function createDeviceActions(
       lastStatus = state.status;
       thisDevice = dropped ? undefined : (named ?? thisDevice);
       if (!dropped && !other) {
+        if (waited) {
+          show();
+        }
         return;
       }
       drops += 1;
-      if (message !== undefined) {
-        message = undefined;
+      if (endSentence() && !waited) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      if (away) {
+        return;
+      }
+      away = true;
+      if (endSentence()) {
+        show();
+      }
+    },
+    accountChanged: (account: AccountView) => {
+      const next = signedInDevice(account);
+      if (next === undefined) {
+        return;
+      }
+      const before = signedIn;
+      signedIn = next;
+      if (before === undefined || before === null || before === next) {
+        return;
+      }
+      drops += 1;
+      if (endSentence()) {
         show();
       }
     },

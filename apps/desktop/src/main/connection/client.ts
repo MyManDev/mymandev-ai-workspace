@@ -21,6 +21,15 @@
 // event type is additive; every other message that does not decode closes
 // the socket.
 //
+// Before it passes on a frame that ends the account's membership of a
+// workspace (`workspace.unsubscribed` with `membership_ended`, or
+// `account.removed_from_workspace`), the client records that end
+// (`membershipEnded`) until the workspace's next `workspace.subscribed`. The
+// host run supervisor asks it before each send, also when another
+// listener's change reaches it before its own listener hears the frame: the
+// server answers an event of that workspace by closing the whole connection
+// (`not_a_member`).
+//
 // The renderer gets the status only: fixed codes and a time. No frame,
 // nonce, signature, key, or user ID is logged or reaches the renderer. The
 // signed frame and the events of `sendAs` go only to the socket. `sendAs`
@@ -127,6 +136,17 @@ const RECONNECTABLE_STOPS: ReadonlySet<ConnectionStopReason> = new Set([
   "connection_replaced",
   "protocol_violation",
 ]);
+
+/**
+ * Whether a sign-in of the device that succeeds ends a stop with `reason`,
+ * also while the device stays signed in (`signInSucceeded`): every one but
+ * `update_required`, which the server's protocol version causes. The session
+ * moves a refused device out of the signed-in state, but not when it could
+ * not read the device's record.
+ */
+function endsWithSignIn(reason: ConnectionStopReason | null): boolean {
+  return reason !== null && reason !== "update_required";
+}
 
 /**
  * A stop of `RECONNECTABLE_STOPS` that ended because its device was no
@@ -328,6 +348,18 @@ export interface ConnectionClient {
   /** The workspaces asked for, in the order they were asked for. */
   readonly workspaces: () => readonly WorkspaceId[];
   /**
+   * Whether the server ended the account's membership of `workspaceId`
+   * (`workspace.unsubscribed` with `membership_ended`, or
+   * `account.removed_from_workspace`) since that workspace's last
+   * `workspace.subscribed`, which only an active member gets. The client
+   * records it before any `onMessage` listener hears the frame, so code that
+   * another listener's change reaches in the same call already sees it. The
+   * server closes the whole connection (`not_a_member`) at an event of such
+   * a workspace. A change of the device, a sign-out included, forgets every
+   * recorded end.
+   */
+  readonly membershipEnded: (workspaceId: WorkspaceId) => boolean;
+  /**
    * The only way to send a client event. Builds it from the identity of the
    * current socket's `auth.ok` and sends it on that socket in the same call,
    * so that no other socket, and no other identity, can come between the
@@ -444,6 +476,8 @@ export function createConnectionClient(
   const statusListeners = new Set<(status: ConnectionStatus) => void>();
   const messageListeners = new Set<(message: ServerMessage) => void>();
   const workspaces = new Set<WorkspaceId>();
+  /** The workspaces whose membership ended; see `membershipEnded`. */
+  const endedMemberships = new Set<WorkspaceId>();
 
   const log = (message: string): void => {
     try {
@@ -461,9 +495,9 @@ export function createConnectionClient(
   /** A reconnectable stop that ended with its device, while that device is not eligible. */
   let remembered: RememberedStop | null = null;
   /**
-   * Whether a sign-in ran since the current stop of `RECONNECTABLE_STOPS`
-   * began, while it holds and while it is remembered: a sign-in that
-   * already ran when the stop came counts too.
+   * Whether a sign-in ran since the current stop began (`endsWithSignIn`),
+   * while it holds and while it is remembered: a sign-in that already ran
+   * when the stop came counts too.
    */
   let signInSeen = false;
   /** Whether the last account status showed a sign-in that runs. */
@@ -863,6 +897,9 @@ export function createConnectionClient(
           // It only keeps the connection live, which it did above.
           return;
         }
+        if (decoded.kind === "frame") {
+          followMembership(decoded.frame);
+        }
         deliver(
           decoded.kind === "event"
             ? Object.freeze({ kind: "event", event: decoded.event })
@@ -918,6 +955,31 @@ export function createConnectionClient(
         type: "workspace.subscribe",
         workspaceId,
       });
+    }
+  }
+
+  /**
+   * Records the end of a membership, or a new one, before any listener hears
+   * `frame`: a listener's change may reach other code, such as the host run
+   * supervisor through the grant store, before that code's own listener
+   * hears the frame.
+   */
+  function followMembership(frame: ServerFrame): void {
+    switch (frame.type) {
+      case "workspace.unsubscribed":
+        if (frame.reason === "membership_ended") {
+          endedMemberships.add(frame.workspaceId);
+        }
+        return;
+      case "account.removed_from_workspace":
+        endedMemberships.add(frame.workspaceId);
+        return;
+      case "workspace.subscribed":
+        // Only an active member gets it: the person was added again.
+        endedMemberships.delete(frame.workspaceId);
+        return;
+      default:
+        return;
     }
   }
 
@@ -1102,10 +1164,12 @@ export function createConnectionClient(
     offlineReason = "reason" in eligible ? eligible.reason : undefined;
     const previous = target;
     target = next;
+    if (next !== previous) {
+      // The ends were those of the previous device's account.
+      endedMemberships.clear();
+    }
     signingIn = status.signIn.kind !== "idle";
-    const reconnectableStop =
-      remembered !== null || (latch !== null && RECONNECTABLE_STOPS.has(latch));
-    if (reconnectableStop && signingIn) {
+    if (signingIn && (remembered !== null || endsWithSignIn(latch))) {
       signInSeen = true;
     }
     if (next !== null && next !== previous) {
@@ -1131,13 +1195,14 @@ export function createConnectionClient(
       }
     } else if (
       next !== null &&
-      latch !== null &&
-      RECONNECTABLE_STOPS.has(latch) &&
+      endsWithSignIn(latch) &&
       signInSucceeded(signInSeen, status)
     ) {
       // A sign-in of this device succeeded while the stop held (#217). It
       // replaced the key, so a copy that another installation used stops
       // working (ADR 0014), and "The key is in use there" no longer holds.
+      // A refusal was about the key or the sign-in before it; a revoked
+      // device cannot sign in again.
       // A sign-in that was cancelled or failed keeps the stop.
       latch = null;
     }
@@ -1282,6 +1347,8 @@ export function createConnectionClient(
       });
     },
     workspaces: () => Object.freeze([...workspaces]),
+    membershipEnded: (workspaceId: WorkspaceId) =>
+      endedMemberships.has(workspaceId),
     sendAs,
     identity: () => (live?.phase === "open" ? live.identity : null),
     onMessage: (listener: (message: ServerMessage) => void) => {

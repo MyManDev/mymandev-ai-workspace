@@ -38,7 +38,10 @@ import {
   registerInvitationActionsIpc,
 } from "./invitation-actions-ipc.ts";
 import { registerInvitationIpc } from "./invitation-ipc.ts";
-import { createInvitationService } from "./invitations/service.ts";
+import {
+  createInvitationService,
+  type InvitationServiceOptions,
+} from "./invitations/service.ts";
 import type {
   IpcFrame,
   IpcInvokeEvent,
@@ -947,7 +950,7 @@ test("a create and a revocation reload the live invitations after ok, unknown, n
   }
 });
 
-test("an accept loads the workspace list again after ok, unknown, and an answer that throws, and nothing else does", async () => {
+test("an accept loads the workspace list again after ok, unknown, already_member, and an answer that throws, a preview after already_member, and nothing else does", async () => {
   for (const entry of CASES) {
     for (const answer of [
       null,
@@ -967,8 +970,12 @@ test("an accept loads the workspace list again after ok, unknown, and an answer 
       );
       await call(entry.channel, ...entry.args);
       const reloads =
-        entry.name === "acceptInvitation" &&
-        (answer === null || answer === "unknown" || answer === "throws");
+        entry.name === "acceptInvitation"
+          ? answer === null ||
+            answer === "unknown" ||
+            answer === "already_member" ||
+            answer === "throws"
+          : entry.name === "previewInvitation" && answer === "already_member";
       expect(workspaces.listReloads(), `${entry.name} ${String(answer)}`).toBe(
         reloads ? 1 : 0,
       );
@@ -1148,6 +1155,7 @@ test("an invitation code appears in exactly one create answer, and never in a pu
     account: {
       status: () => SIGNED_IN,
       onStatusChange: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readWorkspaceData,
     } as unknown as WorkspaceAccount,
     connection,
@@ -1160,8 +1168,9 @@ test("an invitation code appears in exactly one create answer, and never in a pu
   };
   const invitations = createInvitationService({
     account: {
+      onReadsResumed: () => () => undefined,
       readWorkspaceData,
-    } as unknown as Pick<WorkspaceAccount, "readWorkspaceData">,
+    } as unknown as InvitationServiceOptions["account"],
     connection,
     workspaces,
     scheduleTimer: schedule,

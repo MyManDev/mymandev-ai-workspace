@@ -54,6 +54,19 @@ async function flowApp(t: TestContext, options: FlowOptions = {}) {
   return { app, github };
 }
 
+/** The cookie that a browser holding `cookie` sends after this answer. */
+function cookieAfter(
+  cookie: string,
+  answer: Awaited<ReturnType<typeof callback>>,
+): string | null {
+  const header = answer.headers["set-cookie"];
+  if (header === undefined) {
+    return cookie;
+  }
+  const [pair = "", ...attributes] = String(header).split("; ");
+  return attributes.includes("Max-Age=0") ? null : pair;
+}
+
 function pathsOf(requests: readonly { method: string; url: string }[]) {
   return requests.map(
     (request) => `${request.method} ${new URL(request.url).pathname}`,
@@ -348,6 +361,7 @@ test("GitHub's error and a declined consent reach the listener as error and stat
       error: expected,
       state: attempt.desktopState,
     });
+    assert.equal(cookieAfter(attempt.cookie, response), null);
   }
   assert.equal(github.requests.length, 0);
 });
@@ -391,6 +405,77 @@ test("GitHub's rate limit answers sign_in_unavailable with Retry-After", async (
     listenerForm(response.body)?.fields.error,
     "sign_in_unavailable",
   );
+});
+
+test("a newer sign-in in the same browser still works after an earlier one failed at GitHub, and the earlier one is over", async (t) => {
+  const failures: [label: string, failure: Partial<FakeGitHubScenario>][] = [
+    ["GitHub does not answer the exchange", { exchange: "network_error" }],
+    ["GitHub's rate limit", { exchange: "rate_limited" }],
+    ["the account cannot be read", { user: "fail" }],
+    [
+      "the login is not supported",
+      {
+        user: {
+          id: 7,
+          login: "has.dot",
+          name: null,
+          created_at: "2020-01-01T00:00:00Z",
+        },
+      },
+    ],
+  ];
+  for (const [label, failure] of failures) {
+    const { app, github } = await flowApp(t);
+    const working = { ...github.scenario };
+    const asked = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    Object.assign(github.scenario, failure, {
+      hold: () => {
+        asked.resolve();
+        return released.promise;
+      },
+    });
+    const earlier = await startAttempt(app);
+    const failing = callback(app, earlier, {
+      code: "c",
+      state: earlier.apiState,
+    });
+    await asked.promise;
+    // The newer sign-in replaces the browser's cookie while GitHub is slow.
+    const newer = await startAttempt(app);
+    released.resolve();
+    const failed = await failing;
+    const ended = listenerForm(failed.body)?.fields;
+    assert.equal(ended?.state, earlier.desktopState, label);
+    assert.equal(typeof ended?.error, "string", label);
+
+    Object.assign(github.scenario, working);
+    const cookie = cookieAfter(newer.cookie, failed);
+    const page = await callback(
+      app,
+      newer,
+      { code: "c", state: newer.apiState },
+      cookie,
+    );
+    assert.equal(page.statusCode, 200, label);
+    const done = await confirm(app, newer, "continue", { cookie });
+    assert.match(
+      listenerForm(done.body)?.fields.code ?? "",
+      SIGN_IN_CODE_PATTERN,
+      label,
+    );
+
+    // The earlier attempt stays over, also for a request with its cookie.
+    const requests = github.requests.length;
+    const again = { code: "c", state: earlier.apiState };
+    assert.equal((await callback(app, earlier, again)).statusCode, 400, label);
+    assert.equal(
+      (await confirm(app, earlier, "continue")).statusCode,
+      400,
+      label,
+    );
+    assert.equal(github.requests.length, requests, label);
+  }
 });
 
 test("Cancel tells the listener access_denied, and the attempt is gone", async (t) => {

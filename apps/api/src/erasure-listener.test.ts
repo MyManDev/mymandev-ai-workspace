@@ -168,7 +168,15 @@ test("a listener that cannot connect starts anyway and tries again after waits t
     ],
   );
   assert.deepEqual(entries[0]?.["errorType"], "Error");
-  for (const line of lines) {
+  // Without the logger's own fields: the digits of a time or a process ID can
+  // hold the port by chance.
+  for (const entry of entries) {
+    const line = JSON.stringify({
+      ...entry,
+      time: undefined,
+      pid: undefined,
+      hostname: undefined,
+    });
     for (const secret of ["10.0.0.1", "5432", "mymandev", "ECONNREFUSED"]) {
       assert.equal(line.includes(secret), false, line);
     }

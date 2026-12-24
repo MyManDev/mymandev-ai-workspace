@@ -10,6 +10,11 @@
 //   connection reaches `connected`, because account frames sent while it was
 //   offline are lost. One load at a time; a trigger during a load makes its
 //   answer stale and loads again. A failed load is retried with a backoff.
+//   A load that the account service held back without sending it, because an
+//   account action or a sign-in is open (`heldBack`), or whose answer such
+//   an action overtook (`overtaken`), is no failed load: it changes nothing
+//   that is shown, and goes as soon as reads go on (`onReadsResumed`). The
+//   reload of the selected workspace follows the same rule.
 // - The selection is kept in memory only. It defaults to the first workspace
 //   of the list, the most recently claimed (decided on #27 on 2026-11-05).
 //   Only the selected workspace is subscribed.
@@ -63,6 +68,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "./resync.ts";
 
@@ -194,7 +201,7 @@ export interface WorkspaceState {
 /** The part of the account service that the workspace service uses. */
 export type WorkspaceAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "onReadsResumed" | "readWorkspaceData"
 >;
 
 /** The part of the connection client that the workspace service uses. */
@@ -432,23 +439,6 @@ function samePerson(held: PersonState, next: PersonState): boolean {
   );
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. The device ID is kept only to notice a change
- * of the device; it never reaches the state or a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -476,11 +466,16 @@ export function createWorkspaceService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
   let connected = false;
+  /**
+   * How often reads went on after one was held back (`onReadsResumed`), so
+   * that a load whose held-back answer comes after that does not wait.
+   */
+  let resumes = 0;
 
   let workspaces = NO_WORKSPACES;
   /** The account's own person in each listed workspace. */
@@ -496,6 +491,8 @@ export function createWorkspaceService(
   let listAgain = false;
   let listAttempt = 0;
   let cancelListRetry: (() => void) | null = null;
+  /** The last load was held back and waits for `onReadsResumed`. */
+  let listHeldBack = false;
   /**
    * Workspaces that refused the subscription. They are never selected by
    * default, so that a list that still holds one does not subscribe to it
@@ -512,6 +509,8 @@ export function createWorkspaceService(
   let viewProblem: WorkspaceReadFailure | null = null;
   let viewAttempt = 0;
   let cancelViewRetry: (() => void) | null = null;
+  /** The last reload was held back and waits for `onReadsResumed`. */
+  let viewHeldBack = false;
   /**
    * `reload` was asked while a reload was open, whose answer may be older
    * than the change: one more reload follows that answer.
@@ -622,11 +621,13 @@ export function createWorkspaceService(
   function stopListRetry(): void {
     cancelListRetry?.();
     cancelListRetry = null;
+    listHeldBack = false;
   }
 
   function stopViewRetry(): void {
     cancelViewRetry?.();
     cancelViewRetry = null;
+    viewHeldBack = false;
   }
 
   function endSubscription(): void {
@@ -759,14 +760,19 @@ export function createWorkspaceService(
     }
     listInFlight = true;
     const at = epoch;
+    const resumesBefore = resumes;
     account.readWorkspaceData("listWorkspaces", {}).then(
-      (result) => run(() => listAnswered(at, result)),
-      () => run(() => listAnswered(at, { ok: false, reason: "unavailable" })),
+      (result) => run(() => listAnswered(at, resumesBefore, result)),
+      () =>
+        run(() =>
+          listAnswered(at, resumesBefore, { ok: false, reason: "unavailable" }),
+        ),
     );
   }
 
   function listAnswered(
     at: number,
+    resumesBefore: number,
     result: WorkspaceReadResult<WorkspaceListResponse>,
   ): void {
     if (closed || at !== epoch) {
@@ -776,6 +782,15 @@ export function createWorkspaceService(
     if (listAgain) {
       listAgain = false;
       loadList();
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken: not a failed load. Offline, the next
+      // `connected` loads anyway.
+      listHeldBack = connected;
+      if (resumes !== resumesBefore) {
+        loadHeldBack();
+      }
       return;
     }
     if (!result.ok) {
@@ -843,18 +858,29 @@ export function createWorkspaceService(
     reloadAgain = false;
     touch();
     const at = epoch;
+    const resumesBefore = resumes;
     Promise.all([
       account.readWorkspaceData("getWorkspace", { workspaceId }),
       account.readWorkspaceData("listProjects", { workspaceId }),
     ]).then(
       ([view, list]) =>
-        run(() => reloadAnswered(at, workspaceId, generation, view, list)),
+        run(() =>
+          reloadAnswered(
+            at,
+            workspaceId,
+            generation,
+            resumesBefore,
+            view,
+            list,
+          ),
+        ),
       () =>
         run(() =>
           reloadAnswered(
             at,
             workspaceId,
             generation,
+            resumesBefore,
             { ok: false, reason: "unavailable" },
             { ok: false, reason: "unavailable" },
           ),
@@ -866,10 +892,23 @@ export function createWorkspaceService(
     at: number,
     workspaceId: WorkspaceId,
     generation: number,
+    resumesBefore: number,
     view: WorkspaceReadResult<WorkspaceViewResponse>,
     list: WorkspaceReadResult<ProjectListResponse>,
   ): void {
     if (closed || at !== epoch || workspaceId !== selected) {
+      return;
+    }
+    const failed = [view, list].filter((result) => !result.ok);
+    if (failed.length > 0 && failed.every(isHeldBack)) {
+      // Held back or overtaken, as for the list. The events keep waiting in
+      // the gate.
+      if (gate.reloadFailed(generation)) {
+        viewHeldBack = true;
+        if (resumes !== resumesBefore) {
+          loadHeldBack();
+        }
+      }
       return;
     }
     if (
@@ -878,7 +917,14 @@ export function createWorkspaceService(
       view.value.workspace.id !== workspaceId ||
       list.value.projects.some((project) => project.workspaceId !== workspaceId)
     ) {
-      const reason = !view.ok ? view.reason : !list.ok ? list.reason : "failed";
+      // A read that was held back or overtaken beside one that failed gives
+      // no reason.
+      const reason =
+        !view.ok && !isHeldBack(view)
+          ? view.reason
+          : !list.ok
+            ? list.reason
+            : "failed";
       if (!gate.reloadFailed(generation)) {
         return;
       }
@@ -1132,9 +1178,10 @@ export function createWorkspaceService(
       reloadAgain = true;
       return true;
     }
-    if (cancelViewRetry !== null) {
+    if (cancelViewRetry !== null || viewHeldBack) {
       // A failed reload or an overflow waits out its backoff, also the
-      // wait after `rate_limited`; the retry reads everything.
+      // wait after `rate_limited`, and one that was held back waits until
+      // reads go on; it then reads everything.
       return true;
     }
     startReload(gate.begin("all").generation);
@@ -1232,8 +1279,23 @@ export function createWorkspaceService(
 
   // The account and the connection.
 
+  /** Loads what was held back, now that reads go on. */
+  function loadHeldBack(): void {
+    if (listHeldBack) {
+      loadList();
+    }
+    if (viewHeldBack) {
+      startReload(gate.begin("all").generation);
+    }
+  }
+
+  function readsResumed(): void {
+    resumes += 1;
+    loadHeldBack();
+  }
+
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -1266,6 +1328,7 @@ export function createWorkspaceService(
 
   const removers = [
     account.onStatusChange((status) => run(() => accountChanged(status))),
+    account.onReadsResumed(() => run(readsResumed)),
     connection.onStatusChange((status) =>
       run(() => connectionChanged(status.state)),
     ),

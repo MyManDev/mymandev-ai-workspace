@@ -180,8 +180,8 @@ function failed(reason: WorkspaceActionFailure): Answer {
 }
 
 /**
- * The workspace service's selection and `addWorkspace`, and the chat
- * service's switch, which answers `switch` and selects on `switched`.
+ * The workspace service's selection, `addWorkspace`, and list loads, and the
+ * chat service's switch, which answers `switch` and selects on `switched`.
  */
 function fakeWorkspaces(
   selected: string | null = WORKSPACE,
@@ -194,15 +194,20 @@ function fakeWorkspaces(
 ) {
   const added: [WorkspaceSummary, MemberId][] = [];
   const switches: [WorkspaceId, ChatSwitchOptions][] = [];
+  let listReloads = 0;
   const workspaces: Pick<
     WorkspaceService,
-    "selectedWorkspaceId" | "addWorkspace"
+    "selectedWorkspaceId" | "addWorkspace" | "reloadList"
   > = {
     selectedWorkspaceId: () => selected as WorkspaceId | null,
     addWorkspace: (workspace, memberId) => {
       added.push([workspace, memberId]);
       options.onAdd?.();
       return options.added ?? true;
+    },
+    reloadList: () => {
+      listReloads += 1;
+      return true;
     },
   };
   const switcher = {
@@ -221,6 +226,7 @@ function fakeWorkspaces(
   return {
     added,
     switches,
+    listReloads: () => listReloads,
     workspaces,
     switcher,
     select: (next: string | null) => {
@@ -796,6 +802,34 @@ test("an uncertain answer, also one that throws, is unknown and is never sent ag
   }
 });
 
+test("a workspace create loads the workspace list again after unknown and an answer that throws, once, and nothing else does", async () => {
+  for (const entry of CASES) {
+    for (const answer of [
+      null,
+      ...WORKSPACE_ACTION_FAILURES,
+      "throws" as const,
+    ]) {
+      const account = fakeAccount((name) =>
+        answer === null
+          ? defaultAnswer(name)
+          : answer === "throws"
+            ? Promise.reject(new Error("no answer"))
+            : failed(answer),
+      );
+      const workspaces = fakeWorkspaces();
+      const { call } = register(account, workspaces);
+      await call(entry.channel, ...entry.args);
+      const reloads =
+        entry.name === "createWorkspace" &&
+        (answer === "unknown" || answer === "throws");
+      expect(workspaces.listReloads(), `${entry.name} ${String(answer)}`).toBe(
+        reloads ? 1 : 0,
+      );
+      expect(account.sent).toHaveLength(1);
+    }
+  }
+});
+
 test("the budget's too_soon and the API's rate_limited pass through with their wait, without a second write", async () => {
   for (const reason of ["too_soon", "rate_limited"] as const) {
     const account = fakeAccount(() => ({
@@ -838,9 +872,10 @@ async function settle(): Promise<void> {
  * account's workspace `WORKSPACE` selected, subscribed, and loaded, the
  * creates over the same account, and a switch that selects like the chat
  * service's while no message waits. `listed` is what the next list read
- * answers.
+ * answers. `answered` is what the caller gets of a workspace create that the
+ * server did.
  */
-async function liveService() {
+async function liveService(answered: () => Answer = createdWorkspace) {
   const listeners = new Set<(message: ServerMessage) => void>();
   const reads: string[] = [];
   let listed: WorkspaceId[] = [WORKSPACE];
@@ -890,6 +925,7 @@ async function liveService() {
   const workspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData,
   } as unknown as WorkspaceAccount;
   const connection = {
@@ -928,7 +964,7 @@ async function liveService() {
   const account = fakeAccount((name) => {
     if (name === "createWorkspace") {
       listed = [NEW_WORKSPACE, ...listed];
-      return createdWorkspace();
+      return answered();
     }
     const created = createdProject();
     projects.push(
@@ -946,6 +982,7 @@ async function liveService() {
           ? { kind: "switched" }
           : { kind: "refused" },
     },
+    onError: () => undefined,
   });
   return { service, actions, account, reads, requested, receive };
 }
@@ -986,6 +1023,31 @@ test("a created workspace shows in the list at once and is selected and subscrib
     USER_ID,
   );
   live.service.close();
+});
+
+test("a workspace that was created although its answer was lost shows in the list after one more load, with the selection kept and nothing sent again", async () => {
+  for (const answered of [
+    () => failed("unknown"),
+    () => {
+      throw new Error("no answer");
+    },
+  ]) {
+    const live = await liveService(answered);
+    live.reads.length = 0;
+    await expect(live.actions.createWorkspace(WORKSPACE_NAME)).resolves.toEqual(
+      { outcome: "unknown" },
+    );
+    await settle();
+    const view = workspaceView(live.service.state());
+    expect(view.workspaces.map((entry) => entry.id)).toEqual([
+      NEW_WORKSPACE,
+      WORKSPACE,
+    ]);
+    expect(view.selectedWorkspaceId).toBe(WORKSPACE);
+    expect(live.reads).toEqual(["listWorkspaces"]);
+    expect(live.account.sent).toHaveLength(1);
+    live.service.close();
+  }
 });
 
 test("a created project shows in the project list through its workspace event, without a reload", async () => {

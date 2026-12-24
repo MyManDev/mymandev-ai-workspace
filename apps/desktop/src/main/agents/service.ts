@@ -46,6 +46,12 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   createResyncGate,
@@ -119,7 +125,7 @@ export type AgentConnection = Pick<
 export type AgentWorkspaces = Pick<WorkspaceService, "state" | "onChange">;
 
 export interface AgentActivityServiceOptions {
-  readonly account: WorkspaceAccount;
+  readonly account: WorkspaceAccount & ReadingAccount;
   readonly connection: AgentConnection;
   readonly workspaces: AgentWorkspaces;
   /** Defaults to `setTimeout`. */
@@ -193,23 +199,6 @@ function isAgentEvent(event: ReceivedServerEvent): event is AgentEvent {
   );
 }
 
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared; it never reaches the state or a
- * log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -245,7 +234,7 @@ export function createAgentActivityService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -460,9 +449,11 @@ export function createAgentActivityService(
   }
 
   function read<T>(
-    request: Promise<WorkspaceReadResult<T>>,
+    request: () => Promise<WorkspaceReadResult<T>>,
   ): Promise<WorkspaceReadResult<T>> {
-    return request.catch(() => ({ ok: false, reason: "unavailable" }) as const);
+    return answerOnceReadsGoOn(account, request).catch(
+      () => ({ ok: false, reason: "unavailable" }) as const,
+    );
   }
 
   /** Whether the open project is still the one `request` was sent for. */
@@ -478,27 +469,30 @@ export function createAgentActivityService(
   function send(request: ReloadRequest): void {
     const params = { projectId: request.projectId };
     if (request.scope === "part") {
-      void read(account.readWorkspaceData("listAgents", params)).then(
+      void read(() => account.readWorkspaceData("listAgents", params)).then(
         (agents) => run(() => reloadAnswered(request, null, agents)),
       );
       return;
     }
     // The runs first: every agent of a run that they list already exists
     // when the agents are read afterwards.
-    void read(account.readWorkspaceData("listRuns", params)).then((runs) =>
-      run(() => {
-        if (
-          runs.ok &&
-          stillOpen(request) &&
-          request.generation === gate.generation()
-        ) {
-          void read(account.readWorkspaceData("listAgents", params)).then(
-            (agents) => run(() => reloadAnswered(request, runs, agents)),
-          );
-          return;
-        }
-        reloadAnswered(request, runs, null);
-      }),
+    void read(() => account.readWorkspaceData("listRuns", params)).then(
+      (runs) =>
+        run(() => {
+          if (
+            runs.ok &&
+            stillOpen(request) &&
+            request.generation === gate.generation()
+          ) {
+            void read(() =>
+              account.readWorkspaceData("listAgents", params),
+            ).then((agents) =>
+              run(() => reloadAnswered(request, runs, agents)),
+            );
+            return;
+          }
+          reloadAnswered(request, runs, null);
+        }),
     );
   }
 
@@ -531,6 +525,14 @@ export function createAgentActivityService(
     runs: WorkspaceReadResult<AgentRunListResponse> | null,
     agents: WorkspaceReadResult<AgentListResponse> | null,
   ): void {
+    if (isHeldBack(runs) || isHeldBack(agents)) {
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
+      if (gate.reloadFailed(request.generation)) {
+        reload("all");
+      }
+      return;
+    }
     if (runs !== null && !runs.ok) {
       reloadFailed(request.generation, runs.reason);
       return;
@@ -786,7 +788,7 @@ export function createAgentActivityService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

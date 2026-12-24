@@ -40,8 +40,8 @@
 //   `permissions/context-walk-record.ts` with the format of the records) to
 //   the enforcement point's own recorder, which writes it to the series of
 //   the tool calls. It holds the run, the agent, the repository, the run's
-//   provider connection, the result code, the number of files and of
-//   folders listed, whether the list was cut, and the time: never a file's
+//   provider connection, the result code, the counts of files and of
+//   folders, whether the list was cut, and the time: never a file's
 //   or a folder's name, a path, or a file's content. The run's abort that
 //   lands before the record is recorded as `aborted`; one that lands right
 //   after it still fails the build, although the record says `ok` (the list
@@ -321,11 +321,15 @@ function checkRepositoryRead(
   }
   let decision: RunActionCheck;
   try {
-    decision = check({
-      agentId: run.agentId,
-      capability: "repo.read",
-      repositoryId: run.repositoryId,
-    });
+    // No tool call makes this check, so it passes no call ID.
+    decision = check(
+      {
+        agentId: run.agentId,
+        capability: "repo.read",
+        repositoryId: run.repositoryId,
+      },
+      undefined,
+    );
   } catch {
     return null;
   }
@@ -499,7 +503,7 @@ export function createRunContextBuilder(
       !Array.isArray(files) ||
       typeof truncated !== "boolean" ||
       !Number.isSafeInteger(folders) ||
-      // A list read at least the repository's folder.
+      // A list counts at least the repository's folder.
       folders < 1 ||
       folders > REPOSITORY_FILE_LIST_LIMITS.maxFolders
     ) {

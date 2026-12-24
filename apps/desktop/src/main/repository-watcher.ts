@@ -131,8 +131,10 @@ export interface RepositoryWatcherOptions {
  * supports it (macOS, Windows, and Linux with Node.js 20 or later), else its
  * top-level folder only. A Git directory outside the working tree (a linked
  * worktree, a submodule) and the common Git directory are watched without
- * their subfolders, which covers HEAD, the index, and packed refs. Returns
- * undefined when the working tree cannot be watched at all.
+ * their subfolders, which covers HEAD, the index, and packed refs, and the
+ * `refs` folder of that common directory with its subfolders, because a push
+ * may change nothing but a ref in there. The object store is never watched
+ * for them. Returns undefined when the working tree cannot be watched at all.
  */
 export function watchRepository(
   location: RepositoryLocation,
@@ -200,14 +202,18 @@ export function watchRepository(
   workTree.on("error", fail);
   watchers.push(workTree);
 
-  // Git directories outside the working tree, without their subfolders.
-  const extraFolders = new Set<string>();
+  // Git directories outside the working tree, each with the place of its
+  // events in the Git directory.
+  const extraFolders = new Map<string, readonly string[]>();
   for (const folder of [location.gitDir, location.commonDir]) {
     if (relativeInside(location.topLevel, folder, pathApi) === undefined) {
-      extraFolders.add(folder);
+      extraFolders.set(folder, []);
     }
   }
-  for (const folder of extraFolders) {
+  if (extraFolders.has(location.commonDir)) {
+    extraFolders.set(pathApi.join(location.commonDir, "refs"), ["refs"]);
+  }
+  for (const [folder, place] of extraFolders) {
     try {
       // The working tree watcher still reports; this one just stops.
       const stop = () => {
@@ -219,14 +225,14 @@ export function watchRepository(
       };
       const watcher = watch(
         folder,
-        { recursive: false, persistent: false, encoding: "utf8" },
+        { recursive: place.length > 0, persistent: false, encoding: "utf8" },
         (_eventType, filename) => {
           if (isWatchedFolderDeleted(filename, pathApi)) {
             stop();
             report();
           } else if (
             filename === null ||
-            isRelevantGitChange(segments(filename, pathApi))
+            isRelevantGitChange([...place, ...segments(filename, pathApi)])
           ) {
             report();
           }

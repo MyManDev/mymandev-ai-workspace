@@ -35,8 +35,12 @@
 //    spent on a tool that may not be used; an offering decides as a check
 //    decides and records nothing). The system prompt of a request names the
 //    tools of that request and the rules of the tools it holds
-//    (`agentSystemPrompt`). The shell tool `run_command` goes with the
-//    file list instead, for every request of a run with a repository,
+//    (`agentSystemPrompt`). Claude binds the thinking of an answer to the
+//    system prompt and the tools of its request, and the API may refuse a
+//    request (`400`) that sends it back with others. So a request that
+//    offers something else than the last one goes without the thinking
+//    blocks of every earlier answer. The shell tool `run_command` goes with
+//    the file list instead, for every request of a run with a repository,
 //    because no adapter may ask whether to offer `terminal.execute`: the
 //    enforcement point's offering refuses that capability outright
 //    (decision of 2026-12-16), since a shell tool is asked for together with
@@ -52,9 +56,10 @@
 //    `maxOutputTokens` output tokens in each, and at most `maxRunTokens`
 //    input and output tokens over the run. Before each request, its input
 //    is estimated from the size of its body (`estimateRequestTokens`),
-//    scaled up by how far the previous request's reported input tokens
-//    passed its own estimate, so that text which counts more tokens than
-//    its bytes suggest is not undercounted again on every turn; a
+//    scaled up by the furthest that the reported input tokens of a request
+//    of the run so far passed its own estimate, so that text which counts
+//    more tokens than its bytes suggest is not undercounted again on every
+//    turn; a
 //    request whose estimate and `max_tokens` exceed what is left of the run
 //    is replaced by the last request, with the oldest tool results left out
 //    as needed, or the run fails with `token_limit` before anything is
@@ -78,18 +83,19 @@
 // was already sent may still be stored by the server.
 //
 // Defaults until the Project Manager decides (#450): the limits' values, the
-// estimate of a request's tokens and its scale from the previous request's
-// reported input, the tool results that count as content,
+// estimate of a request's tokens and its scale from the reported input of
+// the run's requests so far, the tool results that count as content, the
 // system prompt's text, the shape of the first message, requests that are
 // not streamed, no `thinking`, `effort`, sampling, or caching parameter
 // (the model is the person's choice, and those differ between models), the
 // tools offered only when the context holds the file list, one check of
 // each of `repo.write`, `git.commit`, and `git.push` per request, the
-// thinking blocks left out of the history once the list is left out or the
-// last request is trimmed, the failure codes, and posting the answer before
-// `running -> completed`. The shell tool is declared for every request of a
-// run with a repository, which is not a default but what the decision of
-// 2026-12-16 leaves (`SHELL_TOOLS`).
+// thinking blocks left out of the history once the list is left out, a
+// request offers something else than the last one, or the last request is
+// trimmed, the failure codes, and posting the answer before `running ->
+// completed`. The shell tool is declared for every request of a run with a
+// repository, which is not a default but what the decision of 2026-12-16
+// leaves (`SHELL_TOOLS`).
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderConnectionId } from "@mymandev/protocol";
 import type {
@@ -143,8 +149,9 @@ import {
  * - `model_missing`: no model of the closed list is stored with the key;
  *   the executor also gives it for a model outside `CLAUDE_MODEL_PATTERN`.
  * - `unreadable`: the key could not be read now.
- * - `credential_unavailable`: the executor's own: the source rejected, or
- *   answered something that is not a credential or a reason of this list.
+ * - `credential_unavailable`: the source rejected, or answered something
+ *   that is not a credential or a reason of this list; the loader also gives
+ *   it when the list of this device's connections was not read in time.
  */
 export const CLAUDE_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
   "invalid_connection",
@@ -175,11 +182,10 @@ export type ClaudeCredential =
  * with the key store (#357), which keeps the model next to the key (the
  * second slice of #30). It reads the key on demand, for the main process
  * only; nothing caches it. The loader of that slice,
- * `createClaudeCredentialLoader({ keys, deviceId, connectionKind })`, fits
- * it as it is: it takes the connection ID as a string and answers `{ ok:
- * true, apiKey, model }` or `{ ok: false, reason }` with one of its seven
- * reasons. A source that rejects fails the run with
- * `credential_unavailable`.
+ * `createClaudeCredentialLoader`, fits it as it is: it takes the connection
+ * ID as a string and answers `{ ok: true, apiKey, model }` or `{ ok: false,
+ * reason }` with one of its closed list of reasons. A source that rejects
+ * fails the run with `credential_unavailable`.
  */
 export type ClaudeCredentialSource = (
   providerConnectionId: ProviderConnectionId,
@@ -242,8 +248,8 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
  * and line breaks is escaped twice. Text that is mostly rare characters
  * could still count more tokens than its bytes divided by 3; the run's
  * tally then corrects with the counts that Claude reports, and the estimate
- * of every later request is scaled by how far the previous request's
- * reported input passed its estimate (`estimateRequestTokens`). The SDK's
+ * of every later request is scaled by the furthest that the reported input
+ * of a request so far passed its estimate (`estimateRequestTokens`). The SDK's
  * `countTokens` is not used: it is another request to the provider that
  * sends the same repository content, so it would need its own checks of
  * `provider.use` and `repo.read`, and it adds a round trip and its own rate
@@ -571,6 +577,27 @@ export function createClaudeExecutor(
       },
     ];
 
+    // The system prompt and the tools of the last request, as JSON text.
+    let lastOffer: string | null = null;
+
+    /**
+     * Leaves every thinking block out of the history, for good. Each block
+     * is bound to all that its request held before it: the system prompt,
+     * the tools, and the earlier messages. Once one of them changed, the
+     * API may refuse a request that still holds the block, while a history
+     * without any thinking block is valid.
+     */
+    const leaveOutThinking = () => {
+      for (const [index, message] of messages.entries()) {
+        if (message.role === "assistant") {
+          messages[index] = {
+            role: "assistant",
+            content: withoutThinking(message.content),
+          };
+        }
+      }
+    };
+
     // The scale of the input estimate, the highest ratio of the reported
     // input tokens of a request of the run so far (`estimateRequestTokens`):
     // 1 until a request answered.
@@ -670,9 +697,8 @@ export function createClaudeExecutor(
       // (the Project Manager's decision of 2026-11-27). Otherwise the list
       // is left out of this request and every later one, the request's
       // block says that the repository is no longer available, and every
-      // thinking block of the history is left out: each is bound to the
-      // history that held the list, and removing all of them keeps the
-      // history valid for the API. The tools stay declared, because the
+      // thinking block of the history is left out, because each is bound to
+      // the list (`leaveOutThinking`). The tools stay declared, because the
       // history holds their calls; the dispatcher refuses each new call on
       // its own check of `repo.read`, and a result with content that it
       // still gives after the grant came back is checked again before the
@@ -689,15 +715,7 @@ export function createClaudeExecutor(
           role: "user",
           content: [{ type: "text", text: requestText(context, false) }],
         };
-        for (let index = 1; index < messages.length; index += 1) {
-          const message = messages[index] as Anthropic.MessageParam;
-          if (message.role === "assistant") {
-            messages[index] = {
-              role: "assistant",
-              content: withoutThinking(message.content),
-            };
-          }
-        }
+        leaveOutThinking();
       }
       stopIfAborted();
 
@@ -727,14 +745,24 @@ export function createClaudeExecutor(
       }
       stopIfAborted();
 
+      let last = request >= limits.maxRequests;
+      let params = paramsOf(messages, last);
+      // The thinking of the earlier answers goes back only with the system
+      // prompt and the tools that it was made with. They are compared as
+      // the request holds them, and `tool_choice` is no part of them.
+      const offer = JSON.stringify([params.system, params.tools]);
+      if (offer !== lastOffer) {
+        lastOffer = offer;
+        leaveOutThinking();
+        params = paramsOf(messages, last);
+      }
+
       // The run's token limit is a cap: a request goes only when its
       // estimate fits what is left of the run. Otherwise the last request,
       // which allows no tool, goes instead, trimmed to fit
       // (`lastParamsWithin`), and when even that does not fit, the run fails
       // before anything is sent.
       const left = limits.maxRunTokens - tokens;
-      let last = request >= limits.maxRequests;
-      let params = paramsOf(messages, last);
       if (estimateRequestTokens(params, inputScale) > left) {
         last = true;
         const within = lastParamsWithin(left);
@@ -744,8 +772,10 @@ export function createClaudeExecutor(
         params = within;
       }
 
+      // The executor's own check, which no tool call makes: no call ID.
       const check = execution.check(
         providerUseRequest(execution, providerConnectionId),
+        undefined,
       );
       if (!check.allowed) {
         return fail(signal.aborted ? "aborted" : "provider_use_refused");
@@ -866,6 +896,7 @@ export function createClaudeExecutor(
             runId: execution.run.runId,
             agentId: execution.run.agentId,
             body,
+            signal: execution.signal,
           }),
           execution.signal,
         );
