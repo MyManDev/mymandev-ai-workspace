@@ -1,7 +1,9 @@
 import type {
   AgentBridge,
+  ConnectionBridge,
   GrantBridge,
   ProjectRepositoriesBridge,
+  ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
 import { PermissionGrants } from "./PermissionGrants.tsx";
 import {
@@ -70,10 +72,14 @@ export function PermissionsScreen({
   agents,
   projectRepositories,
   grants,
+  providerConnections,
+  connection,
 }: {
   readonly agents?: AgentBridge | undefined;
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
   readonly grants?: GrantBridge | undefined;
+  readonly providerConnections?: ProviderConnectionsBridge | undefined;
+  readonly connection?: ConnectionBridge | undefined;
 } = {}) {
   const view = describePermissionScreen();
   return (
@@ -89,6 +95,8 @@ export function PermissionsScreen({
         agents={agents}
         projectRepositories={projectRepositories}
         grants={grants}
+        providerConnections={providerConnections}
+        connection={connection}
       />
       <ul className="permission-statements">
         {view.statements.map((statement, index) => (
