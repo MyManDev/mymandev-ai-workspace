@@ -18,7 +18,9 @@ import { StatementText } from "./StatementText.tsx";
 export function TasksScreen() {
   return (
     <section aria-labelledby="tasks-title">
-      <h2 id="tasks-title">Tasks</h2>
+      <h2 id="tasks-title" tabIndex={-1}>
+        Tasks
+      </h2>
       <p>No tasks yet.</p>
       <p className="placeholder-note">
         The tasks of this project, for people and agents, appear here.
@@ -30,7 +32,9 @@ export function TasksScreen() {
 export function DecisionsScreen() {
   return (
     <section aria-labelledby="decisions-title">
-      <h2 id="decisions-title">Decisions</h2>
+      <h2 id="decisions-title" tabIndex={-1}>
+        Decisions
+      </h2>
       <p>No decisions yet.</p>
       <p className="placeholder-note">
         The decisions made in this project appear here.
@@ -74,7 +78,9 @@ export function PermissionsScreen({
   const view = describePermissionScreen();
   return (
     <section aria-labelledby="permissions-title">
-      <h2 id="permissions-title">Permissions</h2>
+      <h2 id="permissions-title" tabIndex={-1}>
+        Permissions
+      </h2>
       <p>
         An agent gets only the permissions that its owner grants, each for one
         capability on one repository or on one AI provider connection.

@@ -176,31 +176,31 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   },
   {
     view: { screen: "about" },
-    title: '<h2 id="about-title">About</h2>',
+    title: '<h2 id="about-title" tabindex="-1">About</h2>',
     placeholder: "Electron 44.9.0",
     current: ["About (page)", "Workspace B (true)"],
   },
   {
     view: { screen: "chat", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="chat-title">Chat</h2>',
+    title: '<h2 id="chat-title" tabindex="-1">Chat</h2>',
     placeholder: "The chat is not available.",
     current: ["Workspace B (true)", "Project B (true)", "Chat (page)"],
   },
   {
     view: { screen: "tasks", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="tasks-title">Tasks</h2>',
+    title: '<h2 id="tasks-title" tabindex="-1">Tasks</h2>',
     placeholder: "No tasks yet.",
     current: ["Workspace B (true)", "Project A (true)", "Tasks (page)"],
   },
   {
     view: { screen: "decisions", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="decisions-title">Decisions</h2>',
+    title: '<h2 id="decisions-title" tabindex="-1">Decisions</h2>',
     placeholder: "No decisions yet.",
     current: ["Workspace B (true)", "Project A (true)", "Decisions (page)"],
   },
   {
     view: { screen: "permissions", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="permissions-title">Permissions</h2>',
+    title: '<h2 id="permissions-title" tabindex="-1">Permissions</h2>',
     placeholder: "Granting permissions is not available here.",
     current: ["Workspace B (true)", "Project B (true)", "Permissions (page)"],
   },
@@ -212,6 +212,10 @@ test.each(SCREEN_CASES)(
     const html = render({ initialView: view, electronVersion: "44.9.0" });
 
     expect(html).toContain(title);
+    // The title is the first `h2` of the main area, where the focus goes
+    // once the last stopped command has left with its button.
+    const main = html.slice(html.indexOf("<main"));
+    expect(main.slice(main.indexOf("<h2"))).toMatch(new RegExp(`^${title}`));
     expect(html).toContain(placeholder);
     expect(currentItems(html)).toEqual(current);
 
@@ -294,7 +298,7 @@ test("without the bridge, the chat is not available and its composer is disabled
   });
 
   expect(html).toContain(
-    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
+    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
   );
   expect(html).not.toContain("<ol");
   expect(html).toContain('<form class="composer" aria-label="New message">');
