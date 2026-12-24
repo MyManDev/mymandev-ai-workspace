@@ -915,7 +915,13 @@ test("the home screen offers a sign-in only while the account panel offers one t
     ],
   ];
   for (const [name, account, expected] of cases) {
-    expect(homeSignIn(SIGNED_OUT_WORKSPACES, account), name).toBe(expected);
+    expect(homeSignIn(SIGNED_OUT_WORKSPACES, account, false), name).toBe(
+      expected,
+    );
+    // A sign-in that cannot start yet is not offered.
+    expect(homeSignIn(SIGNED_OUT_WORKSPACES, account, true), name).toBe(
+      expected === "sign_in" ? "must_wait" : expected,
+    );
   }
 
   // Nothing unless no device is signed in and ready, whatever the account says.
@@ -931,7 +937,9 @@ test("the home screen offers a sign-in only while the account panel offers one t
   ];
   for (const workspaces of otherWorkspaces) {
     for (const [name, account] of cases) {
-      expect(homeSignIn(workspaces, account), name).toBe("none");
+      for (const waits of [false, true]) {
+        expect(homeSignIn(workspaces, account, waits), name).toBe("none");
+      }
     }
   }
 });
@@ -940,6 +948,8 @@ test("the home screen's sentences are fixed, and the one without a sign-in is th
   expect(HOME_SIGN_IN_MESSAGES).toEqual({
     sign_in:
       "Sign in with GitHub to see your workspaces. The sign-in continues on the Account screen.",
+    must_wait:
+      "A new sign-in cannot start yet. The Account screen says when it can.",
     not_ready: "Workspaces appear once this device is signed in and ready.",
   });
   expect(HOME_SIGN_IN_MESSAGES.not_ready).toBe(WORKSPACE_MESSAGES.signedOut);

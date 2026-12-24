@@ -1142,6 +1142,17 @@ test("the shell keeps the text of each project's chat above the chat screen, whi
   expect(code).toContain("drafts={chatDrafts}");
 });
 
+test("the home screen and the connection status follow the same wait for a new sign-in", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "const signInWaits = useSignInWait(accountView);",
+    "homeSignIn(workspaceSidebar.view, accountView, signInWaits)",
+    "signInWaits={signInWaits}",
+  ]) {
+    expect(code.split(part)).toHaveLength(2);
+  }
+});
+
 test("another screen and another project's screen show from their start, and the chat goes to its newest message itself (#575)", () => {
   const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
   expect(code).toContain("useScreenStart(view); switch (view.screen) {");
@@ -2399,6 +2410,12 @@ test("the home screen says the sentence of its case, with Go to Account whenever
         { signIn: HOME_SIGN_IN_BUTTON },
       ),
   );
+  expect(renderHome("must_wait")).toBe(
+    HOME_HINT +
+      goToAccount(
+        "A new sign-in cannot start yet. The Account screen says when it can.",
+      ),
+  );
   expect(renderHome("not_ready")).toBe(
     HOME_HINT +
       goToAccount("Workspaces appear once this device is signed in and ready."),
@@ -2551,7 +2568,7 @@ test.each(SIGN_IN_RULE_CASES)(
       );
       const panelOffers = panel.includes(true);
       const home = signInButtons(
-        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view)),
+        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
       );
       // The home screen's button is never disabled while it is idle.
       expect(home, name).toEqual(panelOffers ? [true] : []);
@@ -2565,9 +2582,9 @@ test.each(SIGN_IN_RULE_CASES)(
 test.each([{ kind: "pending" }, { kind: "unavailable" }] as const)(
   "the home screen offers no Sign in with GitHub while the account status is $kind",
   (view) => {
-    expect(renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view))).not.toContain(
-      "Sign in with GitHub</button>",
-    );
+    expect(
+      renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
+    ).not.toContain("Sign in with GitHub</button>");
   },
 );
 

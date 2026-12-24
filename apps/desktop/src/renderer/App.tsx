@@ -285,7 +285,7 @@ export function App({
     describeConnectionView(connectionView, accountView).actions,
   );
   const focusAfterShow = useFocusAfterShow(state.view);
-  const homeCase = homeSignIn(workspaceSidebar.view, accountView);
+  const homeCase = homeSignIn(workspaceSidebar.view, accountView, signInWaits);
   const homeStart = useHomeSignInStart(
     account,
     accountView,
@@ -825,9 +825,9 @@ function useAccountView(account: AccountBridge | undefined): AccountView {
 
 /**
  * Whether a new sign-in cannot start yet (`signInMustWait`), for the
- * connection indicator, which shows on every screen. The clock is read as
- * in the account panel, so that both change their sentences at the same
- * time and by themselves: when the time of the wait changes
+ * connection indicator, which shows on every screen, and the home screen.
+ * The clock is read as in the account panel, so that all of them change
+ * their sentences at the same time and by themselves: when the time of the wait changes
  * (`signInRetryReading`), when it comes (`watchSignInRetry`), and, while
  * there is one, when the window gets the focus or becomes visible, because
  * a timer can fire late after the computer slept.
