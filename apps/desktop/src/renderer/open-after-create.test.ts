@@ -7,7 +7,10 @@
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves. The last
-// test checks when `App` forgets the texts of the chat composers.
+// eight tests check when `App` forgets the texts of the chat composers, the
+// people action that waits, a pasted invitation code, and the answers for
+// the join screen, for the devices section, and for the AI providers
+// section, and when its header stops saying that a new sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -15,10 +18,25 @@
 // first instead of reaching React without a renderer.
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { WorkspaceBridge } from "../shared/desktop-bridge.ts";
 import type {
+  AccountBridge,
+  DeviceListBridge,
+  InvitationActionsBridge,
+  OwnJoinRequestActionsBridge,
+  OwnJoinRequestsBridge,
+  PeopleActionsBridge,
+  ProviderConnectionsBridge,
+  WorkspaceBridge,
+} from "../shared/desktop-bridge.ts";
+import type {
+  AcceptInvitationResult,
+  AccountStatus,
+  CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DefinePersonResult,
+  RegisterProviderConnectionResult,
+  RevokeOtherDeviceResult,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
 
@@ -152,6 +170,8 @@ const {
   PROJECTS_HEADING_ID,
   WORKSPACES_HEADING_ID,
 } = await import("./Creation.tsx");
+const { describeProviderConnections, PROVIDER_CONNECTION_UNKNOWN_MESSAGES } =
+  await import("./provider-connection-view.ts");
 
 const WORKSPACE_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
 const WORKSPACE_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
@@ -184,6 +204,7 @@ const focused: string[] = [];
 const missing = new Set<string>();
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -268,14 +289,24 @@ function fakeWorkspaces(createResult: CreateWorkspaceResult) {
   };
 }
 
-/** The shell over `bridge`, rendered again after every change. */
-function shell(bridge: WorkspaceBridge) {
+/** The shell over the bridges, rendered again after every change. */
+function shell(
+  bridge: WorkspaceBridge,
+  account?: AccountBridge,
+  peopleActions?: PeopleActionsBridge,
+  others: Partial<import("./App.tsx").AppProps> = {},
+) {
   let tree: ReactElement | undefined;
   const render = () => {
     for (let round = 0; round < 50; round += 1) {
       hooks.store.dirty = false;
       hooks.store.index = 0;
-      tree = App({ workspaces: bridge }) as ReactElement;
+      tree = App({
+        workspaces: bridge,
+        account,
+        peopleActions,
+        ...others,
+      }) as ReactElement;
       const effects = hooks.store.effects;
       hooks.store.effects = [];
       for (const effect of effects) {
@@ -345,6 +376,46 @@ function shell(bridge: WorkspaceBridge) {
       propsWith<{ chatDrafts: import("./chat-view.ts").ChatDrafts }>(
         "chatDrafts",
       ).chatDrafts,
+    /** Shows another screen, as the sidebar does. */
+    show: (screen: "account" | "people" | "join" | "about") => {
+      propsWith<{
+        dispatch: (action: import("./screens.ts").ShellAction) => void;
+      }>("dispatch").dispatch({ type: "show-screen", screen });
+      render();
+    },
+    /** The people actions and what they show, as the people screen gets them. */
+    heldPeople: () => {
+      const { people, peopleView } = propsWith<{
+        heldPeopleActions: import("./PeopleScreen.tsx").HeldPeopleActions;
+      }>("heldPeopleActions").heldPeopleActions;
+      if (people === undefined) {
+        throw new Error("The shell holds no people actions.");
+      }
+      return { people, view: peopleView };
+    },
+    /** The join screen's controllers and what they show, as it gets them. */
+    heldJoin: () =>
+      propsWith<{
+        heldJoinActions: import("./JoinScreen.tsx").HeldJoinActions;
+      }>("heldJoinActions").heldJoinActions,
+    /** The device actions and what they show, as the account screen gets them. */
+    heldDevices: () =>
+      propsWith<{
+        heldDeviceActions: import("./DevicesSection.tsx").HeldDeviceActions;
+      }>("heldDeviceActions").heldDeviceActions,
+    /** The provider connection actions and what they show, as the account screen gets them. */
+    heldProviders: () => {
+      const { controller, view } = propsWith<{
+        heldProviderConnectionActions: import("./ProviderConnectionsSection.tsx").HeldProviderConnectionActions;
+      }>("heldProviderConnectionActions").heldProviderConnectionActions;
+      if (controller === undefined) {
+        throw new Error("The shell holds no provider connection actions.");
+      }
+      return { controller, view };
+    },
+    /** Whether the header gets that a new sign-in cannot start yet. */
+    signInWaits: () =>
+      propsWith<{ signInWaits: boolean }>("signInWaits").signInWaits,
   };
 }
 
@@ -688,4 +759,515 @@ test("App keeps the text of each project's chat through a switch of the workspac
   fake.publish(workspaceState());
   app.render();
   expect(texts()).toEqual(["", ""]);
+});
+
+/** The shell, on the About screen, after a definition of Grace that waits. */
+function definitionWaits() {
+  const answers: ((result: DefinePersonResult) => void)[] = [];
+  const calls: string[] = [];
+  const peopleActions = {
+    define: (workspaceId: string, name: string) => {
+      calls.push(`${workspaceId} ${name}`);
+      return new Promise<DefinePersonResult>((resolve) => {
+        answers.push(resolve);
+      });
+    },
+  } as unknown as PeopleActionsBridge;
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge, undefined, peopleActions);
+  fake.publish(workspaceState());
+  app.render();
+  app.show("people");
+  /** The people screen shows its first people, which the main process sends. */
+  const peopleShown = () => {
+    app.heldPeople().people.listChanged(peopleOf(WORKSPACE_A), Date.now());
+    app.render();
+  };
+  peopleShown();
+  app.heldPeople().people.editDefineDraft("Grace");
+  void app.heldPeople().people.define(WORKSPACE_A);
+  app.render();
+  app.show("about");
+  return {
+    app,
+    fake,
+    calls,
+    answer: async () => {
+      answers[0]?.({
+        outcome: "refused",
+        reason: "rate_limited",
+        retryAfterMs: 60_000,
+      });
+      await settle();
+      app.render();
+    },
+    /** What the people screen shows of its actions once it is shown again. */
+    returned: () => {
+      app.show("people");
+      peopleShown();
+      return app.heldPeople().view;
+    },
+  };
+}
+
+function peopleOf(
+  workspaceId: string,
+): import("./people-view.ts").PeopleScreenView {
+  return {
+    kind: "known",
+    state: {
+      revision: 1,
+      status: "ready",
+      workspaceId,
+      workspaceName: "Team Alpha",
+      ownMemberId: null,
+      people: [],
+      morePeople: 0,
+      ownershipOffer: null,
+      maxUnclaimedMembers: null,
+    },
+  };
+}
+
+test("App keeps a people action that waits while another screen is shown, with its lock, its name, and its answer, and forgets them with another workspace and with a state without a signed-in device, also when the next state comes before App renders again", async () => {
+  const start = Date.parse("2026-11-09T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date"] });
+  const back = definitionWaits();
+  expect(back.returned()).toMatchObject({
+    running: true,
+    defineDraft: "Grace",
+  });
+  await back.app.heldPeople().people.define(WORKSPACE_A);
+  expect(back.calls).toEqual([`${WORKSPACE_A} Grace`]);
+
+  const away = definitionWaits();
+  await away.answer();
+  // The wait of 1 minute counts from the answer.
+  vi.setSystemTime(start + 20_000);
+  expect(away.returned()).toMatchObject({
+    running: false,
+    defineDraft: "Grace",
+    message:
+      "The person could not be added. The server asked to wait. Try again in 40 seconds.",
+  });
+
+  for (const [name, between] of [
+    ["another workspace", { selectedWorkspaceId: WORKSPACE_B }],
+    [
+      "a sign-out",
+      { status: "signed_out", workspaces: [], selectedWorkspaceId: null },
+    ],
+  ] as const) {
+    const ended = definitionWaits();
+    await ended.answer();
+    ended.fake.publish(workspaceState(between as Partial<WorkspaceView>));
+    if (name === "another workspace") {
+      ended.app.render();
+    }
+    ended.fake.publish(workspaceState());
+    ended.app.render();
+    expect(ended.returned(), name).toMatchObject({
+      running: false,
+      defineDraft: "",
+      message: undefined,
+    });
+  }
+});
+
+/** An account bridge that names the signed-in device that the test sets. */
+function fakeAccount() {
+  let listener: (status: AccountStatus) => void = () => undefined;
+  const bridge = {
+    subscribeStatus: (next: (status: AccountStatus) => void) => {
+      listener = next;
+      return () => undefined;
+    },
+  } as unknown as AccountBridge;
+  /** Signs in as `deviceId`, or signs out with null. */
+  const publish = (deviceId: string | null) =>
+    listener({
+      device: { state: "ok" },
+      signIn: { state: "idle" },
+      account:
+        deviceId === null
+          ? { kind: "signed_out" }
+          : {
+              kind: "signed_in",
+              login: "octocat",
+              displayName: "Octo",
+              deviceId,
+              signInExpiresAt: "2026-12-06T10:00:00.000Z",
+            },
+      session: { state: "ready" },
+      lastOutcome: null,
+      retryAfter: null,
+    } as unknown as AccountStatus);
+  return { bridge, publish };
+}
+
+const DEVICE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1";
+const OTHER_DEVICE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d2";
+const CODE = `mmdi_${"A".repeat(43)}`;
+
+test("App drops a pasted invitation code when another workspace is selected while the join screen is shown", () => {
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge, undefined, undefined, {
+    invitationActions: {} as InvitationActionsBridge,
+  });
+  fake.publish(workspaceState());
+  app.render();
+  app.show("join");
+  app.heldJoin().invitation?.editCode(CODE);
+  fake.publish(workspaceState());
+  app.render();
+  expect(app.heldJoin().invitationView.code).toBe(CODE);
+  fake.publish(workspaceState({ selectedWorkspaceId: WORKSPACE_B }));
+  app.render();
+  expect(app.heldJoin().invitationView.code).toBe("");
+});
+
+/**
+ * The shell on the About screen after three actions that wait for their
+ * answers: an accept and a request to join on the join screen, and a
+ * revocation of another device on the account screen. The person goes
+ * straight from `last`, one of the two, to the About screen.
+ */
+async function answersWait(last: "account" | "join") {
+  const answers: {
+    accept?: (result: AcceptInvitationResult) => void;
+    create?: (result: CreateJoinRequestResult) => void;
+    revoke?: (result: RevokeOtherDeviceResult) => void;
+  } = {};
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const account = fakeAccount();
+  const app = shell(fake.bridge, account.bridge, undefined, {
+    invitationActions: {
+      preview: () =>
+        Promise.resolve({
+          outcome: "ok",
+          workspaceName: "Team Beta",
+          displayName: "Kate",
+          inviterName: "Ada",
+          inviterLogin: "ada",
+          inviterVerifiedAt: "2026-11-06T10:00:00.000Z",
+          expiresAt: "2999-01-01T00:00:00.000Z",
+        }),
+      accept: () =>
+        new Promise((resolve) => {
+          answers.accept = resolve;
+        }),
+    } as unknown as InvitationActionsBridge,
+    ownJoinRequests: {} as OwnJoinRequestsBridge,
+    ownJoinRequestActions: {
+      create: () =>
+        new Promise((resolve) => {
+          answers.create = resolve;
+        }),
+    } as unknown as OwnJoinRequestActionsBridge,
+    devices: {
+      revokeDevice: () =>
+        new Promise((resolve) => {
+          answers.revoke = resolve;
+        }),
+    } as unknown as DeviceListBridge,
+  });
+  fake.publish(workspaceState());
+  account.publish(DEVICE);
+  app.render();
+
+  /** Shows a screen with its first list, after which it says its sentences. */
+  const open = (screen: "account" | "join") => {
+    app.show(screen);
+    if (screen === "account") {
+      app.heldDevices().controller?.listChanged({ kind: "unavailable" });
+    } else {
+      app.heldJoin().invitation?.screenShown();
+      app.heldJoin().requests?.listChanged({ kind: "unavailable" });
+    }
+    app.render();
+  };
+  const start = {
+    account: () => {
+      void app.heldDevices().controller?.revoke(OTHER_DEVICE, "lost");
+    },
+    join: async () => {
+      const { invitation, requests } = app.heldJoin();
+      invitation?.editCode(CODE);
+      await invitation?.preview();
+      invitation?.ask();
+      void invitation?.confirm();
+      requests?.editWorkspaceId(WORKSPACE_B);
+      void requests?.submit();
+    },
+  };
+  for (const screen of [last === "join" ? "account" : "join", last] as const) {
+    open(screen);
+    await start[screen]();
+    app.render();
+  }
+  app.show("about");
+  /** The sentences that the two screens get now. */
+  const held = () => [
+    app.heldDevices().view.message,
+    app.heldJoin().invitationView.message,
+    app.heldJoin().requestsView.formMessage,
+  ];
+  return {
+    app,
+    fake,
+    account,
+    running: () => [
+      app.heldDevices().view.running,
+      app.heldJoin().invitationView.running,
+      app.heldJoin().requestsView.running,
+    ],
+    answer: async () => {
+      answers.accept?.({
+        outcome: "refused",
+        reason: "rate_limited",
+        retryAfterMs: 60_000,
+      });
+      answers.create?.({
+        outcome: "refused",
+        reason: "rate_limited",
+        retryAfterMs: 60_000,
+      });
+      answers.revoke?.({ outcome: "failed", reason: "failed" });
+      await settle();
+      app.render();
+    },
+    held,
+    /** The sentences of the two screens once each is shown again with its first list. */
+    sentences: () => {
+      open("account");
+      const [device] = held();
+      open("join");
+      return [device, ...held().slice(1)];
+    },
+  };
+}
+
+test("App keeps an accept, a request to join, and a revocation of another device that wait while another screen is shown, and their answers for the join screen and the devices section", async () => {
+  const start = Date.parse("2026-11-09T12:00:00.000Z");
+  const none = [undefined, undefined, undefined];
+  for (const last of ["account", "join"] as const) {
+    vi.useFakeTimers({ now: start, toFake: ["Date"] });
+    const waits = await answersWait(last);
+    expect(waits.running(), last).toEqual([true, true, true]);
+    expect(waits.app.heldJoin().invitationView.code, last).toBe("");
+    expect(waits.app.heldJoin().requestsView.workspaceId, last).toBe("");
+    await waits.answer();
+    expect(waits.running(), last).toEqual([false, false, false]);
+    // A sentence waits until its screen has its first list, so that a
+    // screen reader announces it.
+    expect(waits.held(), last).toEqual(none);
+    for (const screen of ["account", "join"] as const) {
+      waits.app.show(screen);
+      expect(waits.held(), last).toEqual(none);
+    }
+    // The wait of 1 minute counts from the answer.
+    vi.setSystemTime(start + 20_000);
+    expect(waits.sentences(), last).toEqual([
+      expect.stringContaining("The device could not be revoked."),
+      expect.stringMatching(
+        /^You did not join the workspace\..* Try again in 40 seconds\.$/,
+      ),
+      expect.stringMatching(
+        /^No request to join was made\..* Try again in 40 seconds\.$/,
+      ),
+    ]);
+    // Each one shows once.
+    expect(waits.sentences(), last).toEqual(none);
+  }
+});
+
+test("App forgets the answers that wait for the join screen and the devices section with a sign-out and with another device, also when the next workspace state comes before App renders again", async () => {
+  for (const next of [null, OTHER_DEVICE]) {
+    for (const answered of [false, true]) {
+      const waits = await answersWait("account");
+      if (answered) {
+        await waits.answer();
+      }
+      waits.account.publish(next);
+      waits.fake.publish(
+        workspaceState({
+          status: "signed_out",
+          workspaces: [],
+          selectedWorkspaceId: null,
+        }),
+      );
+      waits.fake.publish(workspaceState());
+      waits.app.render();
+      await waits.answer();
+      expect(waits.sentences()).toEqual([undefined, undefined, undefined]);
+    }
+  }
+});
+
+const CONNECTIONS = describeProviderConnections({
+  kind: "known",
+  state: {
+    revision: 1,
+    status: "ready",
+    connections: [
+      {
+        id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1",
+        kind: "claude",
+        label: "Work",
+        createdAt: "2026-11-24T09:00:00.000Z",
+        status: "credential_missing",
+        model: null,
+        checkedAt: null,
+      },
+    ],
+  },
+});
+
+/** The shell on the Account screen with a listed AI provider connection. */
+function withConnections() {
+  let answer: (result: RegisterProviderConnectionResult) => void = () =>
+    undefined;
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const account = fakeAccount();
+  const app = shell(fake.bridge, account.bridge, undefined, {
+    providerConnections: {
+      register: () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    } as unknown as ProviderConnectionsBridge,
+  });
+  fake.publish(workspaceState());
+  account.publish(DEVICE);
+  app.render();
+  const open = () => {
+    app.show("account");
+    app.heldProviders().controller.follow(CONNECTIONS, "known");
+    app.render();
+  };
+  open();
+  return {
+    app,
+    account,
+    open,
+    answer: async (result: RegisterProviderConnectionResult) => {
+      answer(result);
+      await settle();
+      app.render();
+    },
+  };
+}
+
+test("App keeps the adding of an AI provider connection that waits while another screen is shown, and its answer for the account screen, until a sign-out or another device", async () => {
+  for (const [next, kept] of [
+    [DEVICE, true],
+    [null, false],
+    [OTHER_DEVICE, false],
+  ] as const) {
+    for (const answered of [false, true]) {
+      const { app, account, open, answer } = withConnections();
+      app.heldProviders().controller.editLabel("Work name");
+      void app.heldProviders().controller.register();
+      app.show("about");
+      expect(app.heldProviders().view).toMatchObject({
+        running: true,
+        draftLabel: "",
+      });
+      const unknown = () => answer({ outcome: "unknown" });
+      if (answered) {
+        await unknown();
+      }
+      account.publish(next);
+      app.render();
+      if (!answered) {
+        await unknown();
+      }
+      expect(app.heldProviders().view).toMatchObject({
+        running: false,
+        message: undefined,
+      });
+      open();
+      expect(app.heldProviders().view.message).toBe(
+        kept ? PROVIDER_CONNECTION_UNKNOWN_MESSAGES.register : undefined,
+      );
+    }
+  }
+});
+
+test("App never holds a typed API key in what it shows, and the key ends as the person leaves the account screen", () => {
+  const { app, open } = withConnections();
+  const typed: string[] = [];
+  app.heldProviders().controller.followKey((key) => typed.push(key));
+  app.heldProviders().controller.askKey(CONNECTIONS.rows![0]!);
+  app.heldProviders().controller.editKey("FAKE-PROVIDER-KEY-SENTINEL");
+  app.render();
+  expect(typed.at(-1)).toBe("FAKE-PROVIDER-KEY-SENTINEL");
+  expect(app.heldProviders().view).toMatchObject({
+    keyFor: { label: "Work" },
+    draftKey: "",
+  });
+  app.show("about");
+  expect(typed.at(-1)).toBe("");
+  open();
+  expect(app.heldProviders().view.keyFor).toBeUndefined();
+});
+
+test("App tells its header that a new sign-in must wait until the time that the account panel names, and stops by itself at that time, or on the window's focus when the timer is late", () => {
+  vi.useFakeTimers({ now: Date.parse("2026-11-06T10:00:00.000Z") });
+  const win = new EventTarget();
+  const doc = new EventTarget();
+  vi.stubGlobal("window", win);
+  Object.assign(document, {
+    addEventListener: doc.addEventListener.bind(doc),
+    removeEventListener: doc.removeEventListener.bind(doc),
+  });
+  let publish: (status: AccountStatus) => void = () => undefined;
+  const account = {
+    subscribeStatus: (next: (status: AccountStatus) => void) => {
+      publish = next;
+      return () => undefined;
+    },
+  } as unknown as AccountBridge;
+  const waiting = (lostKeyWaitEnd: string): AccountStatus => ({
+    revision: 1,
+    account: {
+      kind: "signed_in",
+      login: "octocat",
+      displayName: "The Octocat",
+      deviceId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a9",
+      signInExpiresAt: "2026-12-02T10:00:00.000Z",
+    },
+    deviceKey: "ready",
+    replacementPending: true,
+    lostKeyWaitEnd,
+    apiOrigin: "set",
+    device: "auth_failed",
+    signIn: { kind: "idle" },
+    lastOutcome: null,
+  });
+  const app = shell(fakeWorkspaces({ outcome: "unknown" }).bridge, account);
+  expect(app.signInWaits()).toBe(false);
+
+  publish(waiting("2026-11-06T10:09:30.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  vi.advanceTimersByTime(569_999);
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  // No status and no click: the time alone.
+  vi.advanceTimersByTime(1);
+  app.render();
+  expect(app.signInWaits()).toBe(false);
+
+  // The computer slept past the time of the next wait: the timer has not
+  // fired yet when the window gets the focus.
+  publish(waiting("2026-11-06T10:20:00.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  vi.setSystemTime(Date.parse("2026-11-06T10:20:00.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  win.dispatchEvent(new Event("focus"));
+  app.render();
+  expect(app.signInWaits()).toBe(false);
 });

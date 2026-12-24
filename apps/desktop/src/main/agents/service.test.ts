@@ -1433,6 +1433,25 @@ test("a sign-out clears everything and drops the answers on their way", async ()
   expect(f.openTimers()).toEqual([]);
 });
 
+test("while the device record cannot be read, the agents and runs stay and nothing is read, and they load again once the device is back", async () => {
+  const h = await liveHarness();
+  const before = h.state;
+  // The connection client closes the connection for the same status.
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setConnection("offline");
+  expect(h.state).toBe(before);
+  expect(h.reads).toEqual([]);
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answerReload();
+  expect(h.state).toMatchObject({ status: "ready", projectId: PROJECT_1 });
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setAccount(SIGNED_OUT);
+  expect(h.state).toMatchObject({ status: "no_project", agents: [] });
+});
+
 test("another device clears everything, and its reload does not wait for the dropped one", async () => {
   const h = await liveHarness();
   h.receive(subscribed());

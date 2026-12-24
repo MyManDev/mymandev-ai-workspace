@@ -39,7 +39,14 @@ import type {
 import { PRODUCT_NAME } from "../shared/product.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
 import { RunningCommandsIndicator } from "./AgentPanel.tsx";
-import { initialAccountView, type AccountView } from "./account-view.ts";
+import {
+  initialAccountView,
+  signInMustWait,
+  signInRetryAt,
+  signInRetryReading,
+  watchSignInRetry,
+  type AccountView,
+} from "./account-view.ts";
 import { ChatScreen } from "./ChatScreen.tsx";
 import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
@@ -67,7 +74,16 @@ import {
   type ConnectionView,
   type DeviceRemovalView,
 } from "./connection-status.ts";
-import { JoinScreen } from "./JoinScreen.tsx";
+import {
+  useHeldDeviceActions,
+  type HeldDeviceActions,
+} from "./DevicesSection.tsx";
+import {
+  JoinScreen,
+  useHeldJoinActions,
+  useHeldJoinInvitation,
+  type HeldJoinActions,
+} from "./JoinScreen.tsx";
 import {
   ProjectNav,
   WorkspaceNav,
@@ -75,10 +91,16 @@ import {
 } from "./Navigation.tsx";
 import {
   PeopleScreen,
+  useHeldPeople,
   useHeldPeopleActions,
   type HeldPeopleActions,
 } from "./PeopleScreen.tsx";
+import { watchClockReads } from "./people-actions-view.ts";
 import { ProjectPanel } from "./ProjectPanel.tsx";
+import {
+  useHeldProviderConnectionActions,
+  type HeldProviderConnectionActions,
+} from "./ProviderConnectionsSection.tsx";
 import { useClaimsScreen } from "./RecentClaims.tsx";
 import {
   DecisionsScreen,
@@ -222,16 +244,29 @@ export function App({
   );
   // The composer of each project's chat, which outlives the chat screen.
   const [chatDrafts] = useState(createChatDrafts);
+  // The people actions, which outlive the people screen.
+  const heldPeople = useHeldPeople(peopleActions);
+  const endPeopleSession = heldPeople.people?.sessionEnded;
+  // The invitation code of the join screen, whose answers outlive it.
+  const heldJoinInvitation = useHeldJoinInvitation(invitationActions);
+  const endJoinSession = heldJoinInvitation.invitation?.sessionEnded;
+  const onSignedOut = useCallback(() => {
+    chatDrafts.sessionEnded();
+    endPeopleSession?.();
+    endJoinSession?.();
+  }, [chatDrafts, endPeopleSession, endJoinSession]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
+    chat,
     initialWorkspaceState,
     dispatch,
     isProjectView(state.view) ? state.view.projectId : null,
-    chatDrafts.sessionEnded,
+    onSignedOut,
   );
   const runtimeView = useRuntimeView(runtime);
   const connectionView = useConnectionView(connection);
   const accountView = useAccountView(account);
+  const signInWaits = useSignInWait(accountView);
   const removal = useDeviceRemoval(account, accountView);
   const onActionFocus = useConnectionStatusFocus(
     describeConnectionView(connectionView, accountView).actions,
@@ -260,9 +295,27 @@ export function App({
     openPaths,
   );
   const heldPeopleActions = useHeldPeopleActions(
+    heldPeople,
     { invitations, invitationActions, joinRequests, joinRequestActions },
     state.view.screen === "people",
     workspaceSidebar.view,
+  );
+  const heldJoinActions = useHeldJoinActions(
+    heldJoinInvitation,
+    { ownJoinRequests, ownJoinRequestActions },
+    state.view.screen === "join",
+    accountView,
+    workspaceSidebar.view,
+  );
+  const heldDeviceActions = useHeldDeviceActions(
+    devices,
+    state.view.screen === "account",
+    accountView,
+  );
+  const heldProviderConnectionActions = useHeldProviderConnectionActions(
+    providerConnections,
+    state.view.screen === "account",
+    accountView,
   );
   // The shell follows the claims for the sidebar's marker; the people
   // screen follows them on its own while it is shown.
@@ -286,6 +339,7 @@ export function App({
           <ConnectionStatusIndicator
             view={connectionView}
             account={accountView}
+            signInWaits={signInWaits}
             onReconnect={
               connection === undefined
                 ? undefined
@@ -329,22 +383,21 @@ export function App({
           electronVersion={electronVersion}
           workspaceBridge={workspaces}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
-          invitationActions={invitationActions}
           joinRequests={joinRequests}
           heldPeopleActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
+          heldJoinActions={heldJoinActions}
           workspaces={workspaceSidebar}
           account={account}
-          accountView={accountView}
           chat={chat}
           chatDrafts={chatDrafts}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
@@ -384,22 +437,21 @@ function ScreenContent({
   electronVersion,
   workspaceBridge,
   people,
-  peopleActions,
   invitations,
-  invitationActions,
   joinRequests,
   heldPeopleActions,
   claims,
   shellDialogOpen,
   ownJoinRequests,
-  ownJoinRequestActions,
+  heldJoinActions,
   workspaces,
   account,
-  accountView,
   chat,
   chatDrafts,
   devices,
+  heldDeviceActions,
   providerConnections,
+  heldProviderConnectionActions,
   agents,
   projectRepositories,
   grants,
@@ -415,9 +467,7 @@ function ScreenContent({
   /** The workspace functions, for the copy of the workspace ID. */
   readonly workspaceBridge: WorkspaceBridge | undefined;
   readonly people: PeopleBridge | undefined;
-  readonly peopleActions: PeopleActionsBridge | undefined;
   readonly invitations: InvitationsBridge | undefined;
-  readonly invitationActions: InvitationActionsBridge | undefined;
   readonly joinRequests: JoinRequestsBridge | undefined;
   /** The people screen's actions that outlive it. */
   readonly heldPeopleActions: HeldPeopleActions;
@@ -425,17 +475,20 @@ function ScreenContent({
   /** Whether a modal dialog of the shell is open, for the people screen. */
   readonly shellDialogOpen: boolean;
   readonly ownJoinRequests: OwnJoinRequestsBridge | undefined;
-  readonly ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined;
+  /** The join screen's actions that outlive it. */
+  readonly heldJoinActions: HeldJoinActions;
   /** The workspace part of the sidebar, for the join screen. */
   readonly workspaces: WorkspaceSidebar;
   readonly account: AccountBridge | undefined;
-  /** The account status that the shell follows, for the join screen. */
-  readonly accountView: AccountView;
   readonly chat: ChatBridge | undefined;
   /** The composer of each project, which outlives the chat screen. */
   readonly chatDrafts: ChatDrafts;
   readonly devices: DeviceListBridge | undefined;
+  /** The devices section's actions that outlive the account screen. */
+  readonly heldDeviceActions: HeldDeviceActions;
   readonly providerConnections: ProviderConnectionsBridge | undefined;
+  /** The AI providers section's actions that outlive the account screen. */
+  readonly heldProviderConnectionActions: HeldProviderConnectionActions;
   /** For the permission screen (#342) and the chat's run request (#35). */
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
@@ -467,7 +520,9 @@ function ScreenContent({
         <AccountScreen
           account={account}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
         />
       );
     case "people":
@@ -475,7 +530,6 @@ function ScreenContent({
         <PeopleScreen
           workspaces={workspaceBridge}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
           joinRequests={joinRequests}
           heldActions={heldPeopleActions}
@@ -486,10 +540,8 @@ function ScreenContent({
     case "join":
       return (
         <JoinScreen
-          invitationActions={invitationActions}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
-          account={accountView}
+          heldActions={heldJoinActions}
           workspaces={workspaces.view}
           onOpenWorkspace={workspaces.onSelect}
         />
@@ -532,12 +584,14 @@ function ScreenContent({
  * Follows the workspace state while the shell is mounted, reports the open
  * project to the main process at the start and after every change,
  * switches workspaces, and asks the person before a switch while chat
- * messages wait to be sent. The logic is in `createWorkspaceSidebar`.
+ * messages wait to be sent. The question follows the chat while it is
+ * open. The logic is in `createWorkspaceSidebar`.
  * `onSignedOut` is called with every state without a signed-in device as it
  * arrives, because a render can skip a state that the next one follows.
  */
 function useWorkspaces(
   workspaces: WorkspaceBridge | undefined,
+  chat: ChatBridge | undefined,
   initialState: WorkspaceView | undefined,
   dispatch: Dispatch<ShellAction>,
   openProjectId: string | null,
@@ -574,8 +628,9 @@ function useWorkspaces(
             },
             setMessage,
             setQuestion,
+            chat,
           ),
-    [workspaces, dispatch, onSignedOut],
+    [workspaces, chat, dispatch, onSignedOut],
   );
 
   useEffect(() => controller?.start(), [controller]);
@@ -676,6 +731,46 @@ function useAccountView(account: AccountBridge | undefined): AccountView {
     );
   }, [account]);
   return view;
+}
+
+/**
+ * Whether a new sign-in cannot start yet (`signInMustWait`), for the
+ * connection indicator, which shows on every screen. The clock is read as
+ * in the account panel, so that both change their sentences at the same
+ * time and by themselves: when the time of the wait changes
+ * (`signInRetryReading`), when it comes (`watchSignInRetry`), and, while
+ * there is one, when the window gets the focus or becomes visible, because
+ * a timer can fire late after the computer slept.
+ */
+function useSignInWait(account: AccountView): boolean {
+  const retryAt =
+    account.kind === "known" ? signInRetryAt(account.status) : undefined;
+  const [heldReading, setReading] = useState(() =>
+    signInRetryReading(undefined, retryAt),
+  );
+  const reading = signInRetryReading(heldReading, retryAt);
+  if (reading !== heldReading) {
+    setReading(reading);
+  }
+  const { now } = reading;
+  useEffect(
+    () =>
+      watchSignInRetry(retryAt, now, (later) =>
+        setReading(Object.freeze({ retryAt, now: later })),
+      ),
+    [retryAt, now],
+  );
+  const timed = retryAt !== undefined;
+  useEffect(
+    () =>
+      timed
+        ? watchClockReads(window, document, () =>
+            setReading((last) => Object.freeze({ ...last, now: Date.now() })),
+          )
+        : undefined,
+    [timed],
+  );
+  return signInMustWait(account, now);
 }
 
 /**
@@ -834,6 +929,7 @@ function useConnectionStatusFocus(
 export function ConnectionStatusIndicator({
   view,
   account,
+  signInWaits = false,
   onReconnect,
   onReconnecting,
   onRemoveDevice,
@@ -843,6 +939,8 @@ export function ConnectionStatusIndicator({
   readonly view: ConnectionView;
   /** The account status: it decides the sign-in sentence and the actions after `connection_replaced`. */
   readonly account: AccountView;
+  /** Whether a new sign-in cannot start yet, so that no sentence asks for one. */
+  readonly signInWaits?: boolean | undefined;
   readonly onReconnect?: (() => void) | undefined;
   /**
    * The removal's `reconnecting`: "Retry now" and "Reconnect here once"
@@ -863,6 +961,7 @@ export function ConnectionStatusIndicator({
     view,
     account,
     removal.message,
+    signInWaits,
   );
   const reconnect =
     onReconnect === undefined

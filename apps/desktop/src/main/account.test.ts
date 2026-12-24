@@ -59,7 +59,7 @@ import {
   type DeviceKeyErrorCode,
 } from "./device-key/errors.ts";
 import { PASSPHRASE_MAX_CHARACTERS } from "./device-key/key-file.ts";
-import type { DeviceKeyStatus } from "./device-key/store.ts";
+import type { DeviceKeys, DeviceKeyStatus } from "./device-key/store.ts";
 import type { DeviceRecord, DeviceRecordRead } from "./device-record.ts";
 import {
   ACTION_RATE_LIMITED_WAIT_MS,
@@ -88,6 +88,8 @@ const DEVICE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3" as DeviceId;
 const OTHER_DEVICE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192b7" as DeviceId;
 const USER_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a4" as UserId;
 const PUBLIC_KEY = "ab".repeat(32);
+/** The key that replaces the one of `RECORD` while a replacement is pending. */
+const NEW_PUBLIC_KEY = "cd".repeat(32);
 const AUTHORIZE_URL =
   "https://api.mymandev.example/auth/github/authorize?code_challenge=c&state=s";
 const PASSPHRASE = "correct horse battery staple";
@@ -158,6 +160,12 @@ const HELD_BACK = Object.freeze({
   ok: false,
   reason: "unavailable",
   heldBack: true,
+});
+/** A read that was sent, and whose answer an account action overtook. */
+const OVERTAKEN = Object.freeze({
+  ok: false,
+  reason: "unavailable",
+  overtaken: true,
 });
 const WORKSPACE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" as WorkspaceId;
 const PROJECT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1" as ProjectId;
@@ -275,7 +283,7 @@ interface Harness {
   /** Sets the session's state and calls its listeners, as the session does. */
   emit: (state: DeviceSessionState) => void;
   authenticate: () => Promise<SessionResult<SessionAccount>>;
-  signOut: () => Promise<SessionResult<"reported" | "pending">>;
+  signOut: () => Promise<SessionResult<"reported" | "pending" | "not_saved">>;
   reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
   removeDevice: () => Promise<SessionResult<"removed" | "pending">>;
   listDevices: () => Promise<SessionResult<DeviceList>>;
@@ -293,6 +301,24 @@ interface Harness {
     deviceId: DeviceId,
   ) => Promise<DeviceSessionState>;
   createSession: () => AccountSession;
+}
+
+/**
+ * The keys that the store holds with `status`: the key of `RECORD`, which a
+ * pending replacement makes the previous one.
+ */
+function keysOf(status: DeviceKeyStatus | Error): DeviceKeys | null {
+  if (
+    status instanceof Error ||
+    status.protection === "none" ||
+    !status.loaded
+  ) {
+    return null;
+  }
+  const key = (publicKey: string) => ({ publicKey, sign: () => "" });
+  return status.replacementPending
+    ? { current: key(NEW_PUBLIC_KEY), previous: key(PUBLIC_KEY) }
+    : { current: key(PUBLIC_KEY), previous: null };
 }
 
 function harness(
@@ -462,6 +488,7 @@ function harness(
         }
         return state.keyStatus;
       },
+      keys: () => keysOf(state.keyStatus),
       delete: async () => {
         state.log.push("delete key");
         await state.keyDelete();
@@ -683,7 +710,7 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
   }
 });
 
-test("a read of the record that fails after the session read it keeps the account of the device that is signed in", async () => {
+test("a read of the record that fails keeps the account of the device that was signed in, until the session signs it out", async () => {
   const h = harness();
   await h.service.initialize();
   const { account } = h.service.status();
@@ -692,10 +719,8 @@ test("a read of the record that fails after the session read it keeps the accoun
   h.record = new Error("EBUSY");
   h.emit(UNREAD_RECORD);
   await settle();
-  expect(h.service.status()).toMatchObject({
-    account: { kind: "signed_out" },
-    device: "unavailable",
-  });
+  // The session's read and the one here failed: the person did not sign out.
+  expect(h.service.status()).toMatchObject({ account, device: "unavailable" });
 
   h.emit(SESSION_SIGNED_IN);
   await settle();
@@ -708,6 +733,61 @@ test("a read of the record that fails after the session read it keeps the accoun
     account: { kind: "signed_out" },
     device: "sign_in_required",
   });
+});
+
+test("a device whose record cannot be read is signed out by a corrupt record, a missing one, a sign-out, or This is not me", async () => {
+  for (const [name, change, account] of [
+    [
+      "a corrupt record",
+      (h: Harness) => {
+        h.record = { kind: "corrupt" };
+        h.emit(UNREAD_RECORD);
+      },
+      { kind: "signed_out" },
+    ],
+    [
+      "no record",
+      (h: Harness) => {
+        h.record = { kind: "none" };
+        h.emit(UNREAD_RECORD);
+      },
+      { kind: "signed_out" },
+    ],
+    [
+      "a sign-out",
+      (h: Harness) => {
+        h.record = new Error("EBUSY");
+        h.emit({ ...UNREAD_RECORD, signedOut: true } as DeviceSessionState);
+      },
+      { kind: "hidden" },
+    ],
+    [
+      "This is not me",
+      async (h: Harness) => {
+        h.record = new Error("EBUSY");
+        h.sessionState = UNREAD_RECORD;
+        h.emit(UNREAD_RECORD);
+        await settle();
+        // The session finds it corrupt later, which is no other state.
+        h.record = { kind: "corrupt" };
+        await settle();
+        expect(h.service.status().account.kind).toBe("signed_in");
+        expect(await h.service.forgetAccount()).toMatchObject({
+          outcome: "forgotten",
+        });
+      },
+      { kind: "signed_out" },
+    ],
+  ] as const) {
+    const h = harness();
+    await h.service.initialize();
+    await change(h);
+    await settle();
+    expect(h.service.status(), name).toMatchObject({
+      account,
+      device: "unavailable",
+    });
+  }
 });
 
 test("a system resume lets the session read an unread record again, and the close ends its waits, also of a session that is created later", async () => {
@@ -747,6 +827,36 @@ test("a pending key replacement and the API origin reach the status", async () =
     [{ ok: false, reason: "api_origin_invalid" }, "invalid"],
   ] as const) {
     expect(harness({ apiOrigin }).service.status().apiOrigin).toBe(state);
+  }
+});
+
+test("a previous key whose file is still there is a pending replacement until the record names the new key or is gone", async () => {
+  const names = (publicKey: string): DeviceRecordRead => ({
+    kind: "record",
+    record: { ...RECORD, publicKey },
+  });
+  const cases: [string, DeviceRecordRead | Error, boolean, boolean][] = [
+    ["the new key", names(NEW_PUBLIC_KEY), true, false],
+    ["the previous key", names(PUBLIC_KEY), true, true],
+    ["another key", names("ef".repeat(32)), true, true],
+    ["a record that cannot be read", new Error("EBUSY"), true, true],
+    ["a corrupt record", { kind: "corrupt" }, true, true],
+    // "This is not me" deleted it, and could not delete the keys.
+    ["no record", { kind: "none" }, true, false],
+    // Which keys the files hold is not known before the passphrase.
+    ["keys that are not loaded", names(NEW_PUBLIC_KEY), false, true],
+  ];
+  for (const [name, record, loaded, pending] of cases) {
+    const h = harness();
+    h.record = record;
+    h.keyStatus = {
+      protection: "passphrase",
+      loaded,
+      replacementPending: true,
+      passphraseRequired: !loaded,
+    };
+    await h.service.initialize();
+    expect(h.service.status().replacementPending, name).toBe(pending);
   }
 });
 
@@ -1665,6 +1775,7 @@ test("a listener that throws and a window that cannot come up are reported and c
       keyStore: {
         load: async () => null,
         status: async () => ({ protection: "none" }),
+        keys: () => null,
         delete: async () => undefined,
       },
       deviceRecords: {
@@ -2481,6 +2592,33 @@ test("a pending replacement that an authentication resolves starts the flow once
   expect(h.flows).toBe(1);
 });
 
+test("after an authentication that confirmed the new key, the flow is asked once more, also when the store still holds the previous key", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const starts = [REPLACEMENT_PENDING, startedSignIn().start];
+  h.start = async () => starts.shift() ?? REPLACEMENT_PENDING;
+  h.keyStatus = {
+    protection: "system",
+    loaded: true,
+    replacementPending: true,
+    passphraseRequired: false,
+  };
+  h.authenticate = async () => {
+    // The new key authenticated: the session wrote the record with it, and
+    // the store still holds the previous key.
+    h.record = {
+      kind: "record",
+      record: { ...RECORD, publicKey: NEW_PUBLIC_KEY },
+    };
+    return { ok: true, value: SESSION_ACCOUNT };
+  };
+
+  await expect(h.service.startSignIn()).resolves.toEqual({
+    outcome: "started",
+  });
+  expect(h.log.filter((step) => step === "start")).toHaveLength(2);
+});
+
 test("a start in another browser keeps its option when the flow starts once more after a resolved replacement", async () => {
   const h = harness();
   await h.service.initialize();
@@ -2851,7 +2989,7 @@ test("a read of the end of the wait that was on its way when the device was revo
   expect(forgotten.h.service.status()).not.toHaveProperty("lostKeyWaitEnd");
 });
 
-test("a sign-in that finishes, or a start that is refused, with no replacement pending any more drops the end of the wait at once (#303)", async () => {
+test("a sign-in that starts or finishes, or a start that is refused, with no replacement pending any more drops the end of the wait at once (#303)", async () => {
   const WAIT_END = "2026-11-06T10:10:00.000Z";
   /**
    * A harness during the wait, whose later reads of the end never answer,
@@ -2883,6 +3021,26 @@ test("a sign-in that finishes, or a start that is refused, with no replacement p
     replacementPending: false,
     passphraseRequired: false,
   };
+
+  // A start whose authentication resolved the replacement, while the sign-in
+  // waits in the browser.
+  const started = await waiting();
+  const open = startedSignIn();
+  const starts = [REPLACEMENT_PENDING, open.start];
+  started.start = async () => starts.shift() ?? REPLACEMENT_PENDING;
+  started.authenticate = async () => {
+    started.keyStatus = resolved;
+    return { ok: true, value: SESSION_ACCOUNT };
+  };
+  await expect(started.service.startSignIn()).resolves.toEqual({
+    outcome: "started",
+  });
+  expect(started.service.status()).toMatchObject({
+    signIn: { kind: "waiting" },
+    replacementPending: false,
+  });
+  expect(started.service.status()).not.toHaveProperty("lostKeyWaitEnd");
+  open.settle({ kind: "cancelled" });
 
   // A sign-in that finishes: the flow resolved the replacement.
   const finished = await waiting();
@@ -3794,6 +3952,104 @@ test("onReadsResumed tells once, after the lock that held a read back ends, also
   expect(h.errors).toEqual(["A read listener failed."]);
 });
 
+test("while the device record cannot be read, reads and writes are held back and nothing is asked, and both are told once the device is back", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const told: string[] = [];
+  h.service.onReadsResumed(() => told.push("reads"));
+  h.service.onWritesResumed(() => told.push("writes"));
+  h.emit(UNREAD_RECORD);
+  await settle();
+  h.log.length = 0;
+
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  await expect(h.service.readDeviceList()).resolves.toEqual(HELD_BACK);
+  await expect(
+    h.service.sendWorkspaceAction("leaveWorkspace", {
+      workspaceId: WORKSPACE_ID,
+    }),
+  ).resolves.toEqual(HELD_BACK);
+  // The person is not asked to confirm what cannot be sent.
+  for (const action of [
+    () => h.service.revokeOtherDevice(OTHER_DEVICE, "lost"),
+    () => h.service.liftRegistrationLock(LOCK_END),
+  ]) {
+    await expect(action()).resolves.toEqual({
+      outcome: "failed",
+      reason: "record_unreadable",
+    });
+  }
+  await settle();
+  expect(h.log).toEqual([]);
+  expect(told).toEqual([]);
+
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toEqual(["reads", "writes"]);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+});
+
+test("a read for which the session could not read the device record was never sent, so it is held back while the device waits", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  const during = (reason: "record_unreadable" | "no_answer") => async () => {
+    h.emit(UNREAD_RECORD);
+    return { ok: false, reason } as const;
+  };
+  h.request = during("record_unreadable");
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toBe(1);
+
+  // One that was sent failed, also when the record cannot be read after it.
+  h.request = during("no_answer");
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "unavailable" });
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  // The session read the record again right away: the retry can go.
+  h.request = async () => ({ ok: false, reason: "record_unreadable" });
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await settle();
+  expect(told).toBe(1);
+});
+
+test("a read held back while the device record could not be read finds no account once the person signed out", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  h.emit(UNREAD_RECORD);
+  await settle();
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual(HELD_BACK);
+  h.record = { kind: "none" };
+  h.emit({ kind: "no_device" });
+  await settle();
+  expect(told).toBe(1);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: false, reason: "not_signed_in" });
+  expect(h.requests).toEqual([]);
+});
+
 test("onWritesResumed tells once, after the lock that held a write back ends, and never for a read, as onReadsResumed never does for a write", async () => {
   const h = harness();
   await h.service.initialize();
@@ -4135,7 +4391,7 @@ test("a device list read is unavailable during a device action, and its answer i
     outcome: "cancelled",
   });
   answer({ ok: true, value: DEVICE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // During the removal's confirmation, no read is sent.
   let confirm: (value: boolean) => void = () => undefined;
@@ -4439,7 +4695,32 @@ test("a device list read takes no lock: the person's actions run while it is on 
     outcome: "signed_out",
   });
   answer();
-  await expect(listing).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(listing).resolves.toEqual(OVERTAKEN);
+});
+
+test("a sign-out that could not be saved is not named as done, says so before its report ends, and the next action waits for that report", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.signOut = async () => {
+    h.emit(SIGNED_OUT_PENDING);
+    return { ok: true, value: "not_saved" };
+  };
+  const release = holdReport(h);
+
+  await expect(h.service.signOut()).resolves.toEqual({
+    outcome: "failed",
+    reason: "failed",
+  });
+  expect(h.log.at(-1)).toBe("session reportSignOut");
+
+  const starting = h.service.startSignIn();
+  await settle();
+  expect(h.service.status().signIn).toEqual({ kind: "starting" });
+  expect(h.log).not.toContain("session signInStarted");
+  release();
+  await starting;
+  expect(h.log).toContain("session signInStarted");
+  expect(h.errors).toEqual([]);
 });
 
 test("a cancel while the sign-in waits for the background refresh never opens the browser", async () => {
@@ -4691,6 +4972,17 @@ test("device_revoked stops local execution also when the session still holds tha
   expect(h.stopped).toBe(2);
 });
 
+test("a late device_revoked for an earlier device never stops the local execution of the device that is signed in, also when the session fails", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.refuseDevice = () => Promise.reject(new Error("broken"));
+
+  await h.service.deviceRefused("device_revoked", OTHER_DEVICE_ID);
+
+  expect(h.stopped).toBe(0);
+  expect(h.service.status().device).toBe("signed_in");
+});
+
 // ---- Workspace reads (#27, #28) ----------------------------------------
 
 /** Waits until the pending promise callbacks and I/O callbacks have run. */
@@ -4902,10 +5194,7 @@ test("a read is unavailable during a sign-in, also with a pending key replacemen
   expect(h.requests).toHaveLength(1);
 
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(overtaken).resolves.toEqual({
-    ok: false,
-    reason: "unavailable",
-  });
+  await expect(overtaken).resolves.toEqual(OVERTAKEN);
   signIn.settle({ kind: "cancelled" });
 });
 
@@ -5009,7 +5298,7 @@ test("an answer is dropped when an action began and ended while the read was on 
     deviceId: DEVICE_ID,
   });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // A removal that ends as pending.
   finish = heldAnswer(h);
@@ -5022,7 +5311,7 @@ test("an answer is dropped when an action began and ended while the read was on 
     outcome: "pending",
   });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // A sign-in attempt that starts and is cancelled.
   finish = heldAnswer(h);
@@ -5037,13 +5326,86 @@ test("an answer is dropped when an action began and ended while the read was on 
   await tick();
   expect(h.service.status().signIn).toEqual({ kind: "idle" });
   finish({ ok: true, value: WORKSPACE_LIST });
-  await expect(reading).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
 
   // Without a change, the next answer comes back.
   h.request = async () => ({ ok: true, value: WORKSPACE_LIST });
   await expect(
     h.service.readWorkspaceData("listWorkspaces", {}),
   ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+});
+
+test("a read whose answer an account action overtook says so while the same device is signed in, and its caller is told once reads go on, also when the action has ended already", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+
+  // The question of "Remove this device" is still open.
+  let finish = heldAnswer(h);
+  let reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  let keep: () => void = () => undefined;
+  h.confirmRemoval = () =>
+    new Promise((resolve) => {
+      keep = () => resolve(false);
+    });
+  const removing = h.service.removeDevice();
+  await tick();
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(0);
+  keep();
+  await expect(removing).resolves.toEqual({ outcome: "cancelled" });
+  await settle();
+  expect(told).toBe(1);
+
+  // "This is not me", kept before the answer arrives.
+  finish = heldAnswer(h);
+  reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  h.confirm = async () => false;
+  await expect(h.service.forgetAccount()).resolves.toEqual({
+    outcome: "cancelled",
+  });
+  await settle();
+  expect(told).toBe(1);
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(2);
+
+  // The answer of a read that no action overtook tells nobody.
+  answerAll(h);
+  await expect(
+    h.service.readWorkspaceData("listWorkspaces", {}),
+  ).resolves.toEqual({ ok: true, value: WORKSPACE_LIST });
+  await settle();
+  expect(told).toBe(2);
+});
+
+test("a read on its way when the device record cannot be read any more goes again once the device is back", async () => {
+  const h = harness();
+  await h.service.initialize();
+  let told = 0;
+  h.service.onReadsResumed(() => {
+    told += 1;
+  });
+  const finish = heldAnswer(h);
+  const reading = h.service.readWorkspaceData("listWorkspaces", {});
+  await tick();
+  h.emit(UNREAD_RECORD);
+  await settle();
+  finish({ ok: true, value: WORKSPACE_LIST });
+  await expect(reading).resolves.toEqual(OVERTAKEN);
+  await settle();
+  expect(told).toBe(0);
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(told).toBe(1);
 });
 
 test("an answer is dropped when the device signed out without an action while the read was on its way, and kept when it only became signed in", async () => {
@@ -6132,7 +6494,6 @@ const RENEWED_OUTCOME: SignInOutcome = Object.freeze({
   login: "octocat",
 });
 
-const UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
 const LISTED = Object.freeze({ ok: true, value: WORKSPACE_LIST });
 const LEFT = Object.freeze({ ok: true, value: null });
 
@@ -6345,7 +6706,7 @@ test("a read or a write on its way when the code of a renewal arrives has its an
   h.callback?.();
   finishRead({ ok: true, value: WORKSPACE_LIST });
   finishWrite({ ok: true, value: null });
-  await expect(reading).resolves.toEqual(UNAVAILABLE);
+  await expect(reading).resolves.toEqual(OVERTAKEN);
   await expect(writing).resolves.toEqual(SENT_UNKNOWN);
   expect(h.service.status().account).toMatchObject({ deviceId: DEVICE_ID });
 
@@ -6380,7 +6741,7 @@ test("the answer of a read or a write on its way across the key replacement of a
 
     finishRead({ ok: true, value: WORKSPACE_LIST });
     finishWrite({ ok: true, value: null });
-    await expect(reading, name).resolves.toEqual(UNAVAILABLE);
+    await expect(reading, name).resolves.toEqual(OVERTAKEN);
     await expect(writing, name).resolves.toEqual(SENT_UNKNOWN);
     await expect(readList(h), name).resolves.toEqual(LISTED);
   }
@@ -6398,7 +6759,7 @@ test("an outcome of a renewal that came without its code still drops the answers
   await done;
   finishRead({ ok: true, value: WORKSPACE_LIST });
 
-  await expect(reading).resolves.toEqual(UNAVAILABLE);
+  await expect(reading).resolves.toEqual(OVERTAKEN);
   await expect(readList(h)).resolves.toEqual(LISTED);
 });
 

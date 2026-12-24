@@ -1408,7 +1408,11 @@ test("every failure of a device action has its own message, and a success none",
   );
   for (const reason of DEVICE_ACTION_FAILURES) {
     const failed = { outcome: "failed", reason } as const;
-    expect(signOutMessage(failed)).toBe(DEVICE_ACTION_FAILURE_MESSAGES[reason]);
+    expect(signOutMessage(failed)).toBe(
+      reason === "failed"
+        ? DEVICE_ACTION_MESSAGES.signOutNotSaved
+        : DEVICE_ACTION_FAILURE_MESSAGES[reason],
+    );
     expect(removeDeviceMessage(failed)).toBe(
       DEVICE_ACTION_FAILURE_MESSAGES[reason],
     );
@@ -1423,6 +1427,10 @@ test("every failure of a device action has its own message, and a success none",
   }
   expect(signOutMessage({ outcome: "signed_out" })).toBeUndefined();
   expect(signOutMessage({ outcome: "pending" })).toBeUndefined();
+  // A sign-out that is not on the disk says what a restart may do.
+  expect(DEVICE_ACTION_MESSAGES.signOutNotSaved).toBe(
+    "The sign-out could not be saved on this computer. This device may be signed in again after a restart of the application.",
+  );
   for (const outcome of ["removed", "pending", "cancelled"] as const) {
     expect(removeDeviceMessage({ outcome })).toBeUndefined();
   }

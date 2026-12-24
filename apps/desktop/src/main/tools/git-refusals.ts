@@ -11,11 +11,13 @@
 
 /**
  * Why a Git tool refuses, a closed list (defaults until the Project Manager
- * decides). It is the `reason` of the call refusal `git_failed`, as
+ * decides, #450). It is the `reason` of the call refusal `git_failed`, as
  * `REPOSITORY_PATH_REFUSALS` is the reason of `path_refused`.
  *
- * - `git_unavailable`: no `git` was found, or it is older than
- *   `MIN_GIT_VERSION`. Nothing ran.
+ * - `git_unavailable`: no `git` was found, it is older than
+ *   `MIN_GIT_VERSION`, or its version check failed: `git version` could not
+ *   run, failed, or wrote no version that can be read (one that passed its
+ *   time limit is `timeout`). Nothing ran.
  * - `not_a_repository`: the folder that the repository link resolved is not
  *   a Git working tree any more, or it is no longer the top level of the one
  *   Git finds when it starts there, which would be a folder above it.
@@ -26,8 +28,9 @@
  *   be made under one that Git invented from the machine's user and host
  *   name. What is checked is the identity Git would really write (`git var
  *   GIT_AUTHOR_IDENT` and `GIT_COMMITTER_IDENT`), which reads `author.*` and
- *   `committer.*` as well as `user.*`. The agent never sets one (Project
- *   Manager decision of 2026-12-07).
+ *   `committer.*` as well as `user.*`. The Git tools never set one (Project
+ *   Manager decision of 2026-12-07); a terminal command can, under
+ *   `terminal.execute`.
  * - `nothing_staged`: a commit of what is staged found nothing staged, or a
  *   commit of named paths found a named path that is no change of its own:
  *   every named path must be the exact path of a non-ignored change that
@@ -60,7 +63,7 @@
  * - `behind_upstream`: the branch is behind its upstream as the local
  *   remote-tracking ref knows it. The push is refused rather than brought up
  *   to date, because merging or rebasing changes the working tree (default
- *   until the Project Manager decides).
+ *   until the Project Manager decides, #450).
  * - `push_rejected`: the remote refused the update, as the `!` flag of the
  *   ref in the output of `git push --porcelain` says. Nothing is retried,
  *   and a force is never offered.

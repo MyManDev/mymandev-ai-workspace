@@ -11,10 +11,10 @@
 //   offline are lost. One load at a time; a trigger during a load makes its
 //   answer stale and loads again. A failed load is retried with a backoff.
 //   A load that the account service held back without sending it, because an
-//   account action or a sign-in is open (`heldBack`), is no failed load: it
-//   changes nothing that is shown, and goes as soon as reads go on
-//   (`onReadsResumed`). The reload of the selected workspace follows the
-//   same rule.
+//   account action or a sign-in is open (`heldBack`), or whose answer such
+//   an action overtook (`overtaken`), is no failed load: it changes nothing
+//   that is shown, and goes as soon as reads go on (`onReadsResumed`). The
+//   reload of the selected workspace follows the same rule.
 // - The selection is kept in memory only. It defaults to the first workspace
 //   of the list, the most recently claimed (decided on #27 on 2026-11-05).
 //   Only the selected workspace is subscribed.
@@ -68,6 +68,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "./resync.ts";
 
@@ -437,34 +439,12 @@ function samePerson(held: PersonState, next: PersonState): boolean {
   );
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. The device ID is kept only to notice a change
- * of the device; it never reaches the state or a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
 ): () => void {
   const handle = setTimeout(callback, delayMs);
   return () => clearTimeout(handle);
-}
-
-/** Whether the account service held the read back and never sent it. */
-function isHeldBack(result: WorkspaceReadResult<unknown>): boolean {
-  return !result.ok && result.heldBack === true;
 }
 
 const NO_WORKSPACES: readonly WorkspaceSummary[] = Object.freeze([]);
@@ -486,7 +466,7 @@ export function createWorkspaceService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -805,8 +785,8 @@ export function createWorkspaceService(
       return;
     }
     if (isHeldBack(result)) {
-      // Never sent: not a failed load. Offline, the next `connected` loads
-      // anyway.
+      // Held back or overtaken: not a failed load. Offline, the next
+      // `connected` loads anyway.
       listHeldBack = connected;
       if (resumes !== resumesBefore) {
         loadHeldBack();
@@ -921,7 +901,8 @@ export function createWorkspaceService(
     }
     const failed = [view, list].filter((result) => !result.ok);
     if (failed.length > 0 && failed.every(isHeldBack)) {
-      // Never sent, as for the list. The events keep waiting in the gate.
+      // Held back or overtaken, as for the list. The events keep waiting in
+      // the gate.
       if (gate.reloadFailed(generation)) {
         viewHeldBack = true;
         if (resumes !== resumesBefore) {
@@ -936,7 +917,8 @@ export function createWorkspaceService(
       view.value.workspace.id !== workspaceId ||
       list.value.projects.some((project) => project.workspaceId !== workspaceId)
     ) {
-      // A read that was held back beside one that failed gives no reason.
+      // A read that was held back or overtaken beside one that failed gives
+      // no reason.
       const reason =
         !view.ok && !isHeldBack(view)
           ? view.reason
@@ -1313,7 +1295,7 @@ export function createWorkspaceService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }

@@ -565,6 +565,30 @@ test("while a sign-in runs, a load waits for its end, also when the status alrea
   expect(h.sent).toBe(4);
 });
 
+test("while the device record cannot be read, the list, the notices, and the advice stay, and a sign-out then drops them", async () => {
+  const h = new Harness();
+  await h.loaded(list([item(DEVICE_ID)], LOCK_END));
+  h.receive(registered());
+  await h.answer(ok(list([item(DEVICE_ID)], LOCK_END)));
+  const before = h.service.state();
+  expect(before).toMatchObject({ status: "ready", newDevices: [{}] });
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setConnection("offline");
+  expect(h.service.state()).toBe(before);
+  h.setAccount(accountStatus());
+  expect(h.service.state()).toBe(before);
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setAccount(SIGNED_OUT);
+  expect(h.service.state()).toMatchObject({
+    status: "signed_out",
+    devices: [],
+    registrationLockedUntil: null,
+    newDevices: [],
+  });
+});
+
 test("a load that the account service held back, for example during a sign-out or an unlock, is no failure: what was shown stays, and one load goes once reads go on", async () => {
   const h = new Harness();
   h.service.load();

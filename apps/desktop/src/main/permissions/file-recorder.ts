@@ -20,7 +20,10 @@
 //   repository), a `ToolActionRecord` (tool-action-record.ts; IDs, closed
 //   vocabularies, a time, the subject of the action: a path relative to
 //   the repository, or at most 1 KiB of a command's text, whether that
-//   text was cut, and whether it is escaped), or a
+//   text was cut, and whether it is escaped, and for a push where its
+//   commits go, `destination`: a remote's name and a branch ref of the
+//   rules of git-push-destination.ts, which a line of
+//   `DESTINATION_CAPABILITY` must hold and no other line may), or a
 //   `ContextWalkRecord` (context-walk-record.ts; IDs, a result code, counts
 //   within the bounds of the file list, at least one folder, a flag, and a
 //   time) is refused, an unexpected field included. A tool call's path with
@@ -69,7 +72,12 @@
 //   the field, and reads such a line as it reads a version-1 line of the
 //   kind: no ID, a tool call and an action matched by the run and the tool,
 //   and a shell start paired with the next `run_command` of its run by the
-//   time.
+//   time. A push's `destination` (Project Manager decision of 2026-12-23 on
+//   #36) joined version 2 the same way, after `callId` and still before any
+//   release: within version 2 a `tool_action_started` line of `git.push`
+//   holds it, and a line of version 1 has none. The only version-2 lines of
+//   a push without it were written by development builds of `develop` before
+//   the change that added it, so a reader checks for the field here as well.
 // - Three series (Project Manager decisions of 2026-11-26 and 2026-12-14).
 //   The denials and the shell starts are written to
 //   `enforcement-<8 digits>.jsonl`, the allowed tool calls and the walks of
@@ -111,9 +119,9 @@
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
 //   the next shell start, the next rotation of their series, or when their
-//   file is dropped or closed. Default until the Project Manager decides: a
-//   denial loop of a misbehaving executor, or the many reads of an agent,
-//   then do not flush once for every record on the main process.
+//   file is dropped or closed. Default until the Project Manager decides
+//   (#450): a denial loop of a misbehaving executor, or the many reads of an
+//   agent, then do not flush once for every record on the main process.
 // - Rotation. A file of the denials and shell starts or of the tool calls
 //   holds at most `maxFileBytes`, and a file of the actions at most
 //   `maxActionFileBytes`. A record that does not fit starts the next
@@ -121,8 +129,8 @@
 //   each of the first two series, and the newest `maxActionFiles` files of
 //   the actions, are kept: the older ones of that series are deleted. A
 //   closed file's content is never changed, and a file is never renamed.
-//   Defaults until the Project Manager decides: 2 MiB per file and 5 files
-//   for the denials and shell starts and for the tool calls, so at most
+//   Defaults until the Project Manager decides (#450): 2 MiB per file and 5
+//   files for the denials and shell starts and for the tool calls, so at most
 //   10 MiB for each, and 2 MiB per file and 20 files for the actions, so at
 //   most 40 MiB for them, and 60 MiB together.
 // - Failure. A record that cannot be written, of any kind, makes `record`
@@ -170,6 +178,7 @@ import {
   UtcTimestampSchema,
 } from "@mymandev/protocol";
 import * as z from "zod";
+import { isBranchRef, REMOTE_NAME } from "../tools/git-push-destination.ts";
 import { REPOSITORY_FILE_LIST_LIMITS } from "../tools/repository-files.ts";
 import { parseRepositoryPath } from "../tools/repository-path.ts";
 import { CONTEXT_WALK_RECORD_RESULTS } from "./context-walk-record.ts";
@@ -179,6 +188,7 @@ import {
   type EnforcementRecorder,
 } from "./enforcement.ts";
 import {
+  DESTINATION_CAPABILITY,
   escapeSubjectText,
   holdsInvisibleCharacter,
   MAX_RECORDED_COMMAND_BYTES,
@@ -209,7 +219,9 @@ export const ENFORCEMENT_RECORD_FOLDER = "enforcement-records";
  * `tool_call_allowed`, `tool_action_started`, and `shell_start_allowed`
  * (Project Manager decisions of 2026-12-23 on #36), so it stayed 2: a line
  * of these kinds that a release writes under version 2 always holds it, and
- * a line of version 1 never does.
+ * a line of version 1 never does. The same holds for a push's `destination`
+ * in `tool_action_started` (Project Manager decision of 2026-12-23 on #36),
+ * which joined version 2 after `callId` and still before any release.
  */
 export const ENFORCEMENT_RECORD_FORMAT_VERSION = 2;
 
@@ -230,30 +242,40 @@ export interface EnforcementRecordLimits {
 }
 
 /**
- * The defaults until the Project Manager decides. For the denials and shell
+ * Defaults until the Project Manager decides (#450). For the denials and shell
  * starts, and for the tool calls, each on its own: a file holds at most
  * 2 MiB, about 6,300 to 6,500 denials, 7,700 shell starts, or 5,100 tool
  * calls, and the newest 5 files are kept, so each of the two series takes
- * at most 10 MiB. For the actions about to happen: a file holds at most 2 MiB as
- * well, and the newest 20 files are kept, so the series takes at most
- * 40 MiB; all three take at most 60 MiB. No tool call, refused attempt,
- * walk, or denial can rotate an action away, only later actions: about
- * 89,000 short ones (a line of about 470 bytes), about 11,900 writes with
- * the longest paths of CJK characters (about 3,530 bytes), or about 6,300
- * of the longest lines (about 6,620 bytes), a command of control
+ * at most 10 MiB. For the actions about to happen: a file holds at most
+ * 2 MiB as well, and the newest 20 files are kept, so the series takes at
+ * most 40 MiB; all three take at most 60 MiB. No tool call, refused
+ * attempt, walk, or denial can rotate an action away, only later actions:
+ * about 89,000 short ones (a line of about 470 bytes), about 11,900 writes
+ * with the longest paths of CJK characters (about 3,530 bytes), or about
+ * 6,300 of the longest lines (about 6,620 bytes), a command of control
  * characters, or a path of line separators (U+2028) or of format
  * characters, which the line writes as 6 bytes each, a path's characters in
  * their escaped form (`escapeSubjectText`). The call's ID (`callId`) takes
  * 48 bytes of every action's, every tool call's, and every shell start's
- * line. The dispatcher records an action before the write deny list runs,
- * so a write that the list refuses, which changes nothing, still counts. A
- * line holds at most 8 KiB, so that an action's record holds the
+ * line. A push's destination takes 37 bytes and its two texts of a push's
+ * line, 378 at most: a push's line is about 520 bytes, so the series keeps
+ * about 81,000 pushes, or about 46,900 with the longest destination and a
+ * tool name of 64 characters (about 890 bytes). The dispatcher records an
+ * action before the write deny list runs, so a write that the list refuses,
+ * which changes nothing, still counts. A line holds at most 8 KiB, so that
+ * an action's record holds the
  * longest path that a tool takes (`MAX_REPOSITORY_PATH_LENGTH`, 1,024
  * UTF-16 code units, at most 6 bytes each as the line writes them) and the
  * longest command text that it holds (`MAX_RECORDED_COMMAND_BYTES`, 1 KiB
  * of UTF-8, at most 6 bytes each as the line writes them): about 6,670
  * bytes with a tool name of 64 characters, about 1,500 bytes below the
- * bound. Escaping does not lengthen the longest line: a command's bound
+ * bound. A destination adds at most 378 bytes, to a line of `git.push`
+ * only, so the longest line that the recorder takes is about 7,040 bytes,
+ * about 1,150 below the bound: a line of `git.push` with the longest
+ * destination and the longest command text as its subject, which no push
+ * has, since a push's subject is `.`. A destination is never cut or
+ * escaped: a push refuses one that its rules do not take before anything is
+ * recorded. Escaping does not lengthen the longest line: a command's bound
  * counts its escapes, and an escaped path spends at most 6 bytes on a
  * UTF-16 code unit, as JSON does on a control character. A tool call's line
  * is shorter, about 3,550 bytes at most (a path of CJK characters, a tool
@@ -286,7 +308,7 @@ export const ENFORCEMENT_RECORD_FOLDER_MODE = 0o700;
  * walk within this many milliseconds of the last attempt fails at once with
  * the last code, without touching the disk; a shell start and an action
  * about to happen always try to write, so the series of the actions never
- * waits. Default until the Project Manager decides.
+ * waits. Default until the Project Manager decides (#450).
  */
 export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 
@@ -663,6 +685,21 @@ function isValidEscapedSubject(
 }
 
 /**
+ * The remote and the ref that a push names (`ToolActionDestination`;
+ * Project Manager decision of 2026-12-23 on #36): exactly a destination
+ * that the push takes (`git-push-destination.ts`), a remote's name of
+ * `REMOTE_NAME` and a branch ref of `isBranchRef`, and nothing else, never a
+ * URL. Both rules admit ASCII letters, digits, and a few marks only, at most
+ * 100 and 241 of them, so a destination holds no character that a reader
+ * would not see, no `<`, and nothing that JSON escapes, and is written whole
+ * and as it is.
+ */
+const DestinationSchema = z.strictObject({
+  remote: z.string().regex(REMOTE_NAME),
+  ref: z.string().refine(isBranchRef),
+});
+
+/**
  * An action that a tool is about to take (#36, #37, Project Manager decision
  * of 2026-12-07): its subject must fit the kind that the tool declared, a
  * path exactly as a tool call's path and a command as `RecordCommandSchema`,
@@ -672,7 +709,9 @@ function isValidEscapedSubject(
  * `subjectEscaped` says whether the subject is written in the escaped form,
  * which it then must be exactly (`isValidEscapedSubject`); it must be false
  * for no subject. `callId` is the ID of the call that takes the action,
- * which the call's `tool_call_allowed` line holds as well.
+ * which the call's `tool_call_allowed` line holds as well. `destination`
+ * is the remote and the ref that a push names: the line of an action of
+ * `DESTINATION_CAPABILITY` must hold it, and no other line may.
  */
 const ToolActionLineSchema = z
   .strictObject({
@@ -684,6 +723,7 @@ const ToolActionLineSchema = z
     subject: z.string().nullable(),
     subjectTruncated: z.boolean(),
     subjectEscaped: z.boolean(),
+    destination: DestinationSchema.optional(),
     runId: RunIdSchema,
     agentId: AgentIdSchema,
     repositoryId: RepositoryIdSchema,
@@ -691,6 +731,14 @@ const ToolActionLineSchema = z
     at: UtcTimestampSchema,
   })
   .refine((action) => {
+    // A push's line names the remote and the ref that it pushes to, and no
+    // other line names a destination.
+    if (
+      (action.destination !== undefined) !==
+      (action.capability === DESTINATION_CAPABILITY)
+    ) {
+      return false;
+    }
     if (action.subject === null) {
       return !action.subjectTruncated && !action.subjectEscaped;
     }
@@ -803,6 +851,12 @@ export function enforcementRecordLine(
   if (copy === null) {
     return null;
   }
+  // A destination is held to the same rule as the record: its own data,
+  // never an accessor or an inherited field. A key that names no object,
+  // `undefined` included, is refused.
+  if (Object.hasOwn(copy, "destination")) {
+    copy.destination = plainCopy(copy.destination);
+  }
   const parsed = RecordLineSchema.safeParse(copy);
   if (!parsed.success) {
     return null;
@@ -862,6 +916,15 @@ export function enforcementRecordLine(
         subject: record.subject,
         subjectTruncated: record.subjectTruncated,
         subjectEscaped: record.subjectEscaped,
+        // A push's line alone holds it, right after the subject.
+        ...(record.destination === undefined
+          ? {}
+          : {
+              destination: {
+                remote: record.destination.remote,
+                ref: record.destination.ref,
+              },
+            }),
         runId: record.runId,
         agentId: record.agentId,
         repositoryId: record.repositoryId,

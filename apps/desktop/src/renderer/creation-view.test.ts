@@ -1031,6 +1031,7 @@ function shellWithWaitingMessages() {
     () => undefined,
     () => undefined,
     (question) => questions.push(question),
+    undefined,
   );
   return {
     calls,

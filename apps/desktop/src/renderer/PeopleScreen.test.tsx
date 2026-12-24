@@ -49,6 +49,7 @@ import {
   endingOtherSentences,
   PeopleScreen,
   PeopleScreenContent,
+  useHeldPeople,
   useHeldPeopleActions,
   type PeopleScreenActionParts,
 } from "./PeopleScreen.tsx";
@@ -376,14 +377,12 @@ test("the screen with a bridge waits for the first people, and without one says 
     getState: () => new Promise<PeopleView>(() => undefined),
     subscribeState: () => () => undefined,
   };
-  expect(
-    renderToString(<PeopleScreen people={people} peopleActions={undefined} />),
-  ).toContain(status("Checking the people."));
-  expect(
-    renderToString(
-      <PeopleScreen people={undefined} peopleActions={undefined} />,
-    ),
-  ).toContain(status("People are not available."));
+  expect(renderToString(<PeopleScreen people={people} />)).toContain(
+    status("Checking the people."),
+  );
+  expect(renderToString(<PeopleScreen people={undefined} />)).toContain(
+    status("People are not available."),
+  );
 });
 
 /** Handlers of every name, each of which records its calls with its arguments. */
@@ -799,12 +798,8 @@ test("the hooks give the end of their sentence with their bridges, and none with
   const ends: Record<string, unknown> = {};
   function Harness({ bridges }: { readonly bridges: boolean }) {
     const view = known();
-    ends["people"] = usePeopleActions(
-      bridges ? ({} as PeopleActionsBridge) : undefined,
-      view,
-      0,
-    ).clearMessage;
     const held = useHeldPeopleActions(
+      useHeldPeople(bridges ? ({} as PeopleActionsBridge) : undefined),
       bridges
         ? {
             invitations: {} as InvitationsBridge,
@@ -816,6 +811,12 @@ test("the hooks give the end of their sentence with their bridges, and none with
       true,
       { kind: "unavailable" },
     );
+    ends["people"] = usePeopleActions(
+      held.people,
+      held.peopleView,
+      view,
+      0,
+    ).clearMessage;
     ends["invitations"] = useInvitationActions(
       held.invitations,
       held.invitationsView,
@@ -849,7 +850,7 @@ test("the hooks give the end of their sentence with their bridges, and none with
 });
 
 // The sources of the shell and of the screen, to check how the shell holds
-// the invitation and the join request actions.
+// the people, the invitation, and the join request actions.
 const SOURCES = import.meta.glob<string>(["./App.tsx", "./PeopleScreen.tsx"], {
   query: "?raw",
   import: "default",
@@ -866,15 +867,15 @@ function wiringOf(source: string): string {
     .replace(/,? \)/g, ")");
 }
 
-test("the shell holds the invitation and the join request actions while it is mounted, and tells them when it no longer shows the people screen and when the session ends", () => {
+test("the shell holds the people, the invitation, and the join request actions while it is mounted, and tells them when it no longer shows the people screen and when the session ends, and the people actions which workspace is selected", () => {
   const shell = wiringOf(SOURCES["./App.tsx"] ?? "");
   expect(shell).toContain(
-    'const heldPeopleActions = useHeldPeopleActions({ invitations, invitationActions, joinRequests, joinRequestActions }, state.view.screen === "people", workspaceSidebar.view);',
+    'const heldPeopleActions = useHeldPeopleActions(heldPeople, { invitations, invitationActions, joinRequests, joinRequestActions }, state.view.screen === "people", workspaceSidebar.view);',
   );
   expect(shell).toContain("heldActions={heldPeopleActions}");
   const code = wiringOf(SOURCES["./PeopleScreen.tsx"] ?? "");
   expect(code).toContain(
-    "useEffect(() => { if (!shown) { invitations?.screenLeft(); joinRequests?.screenLeft(); } }, [shown, invitations, joinRequests]);",
+    "useEffect(() => { if (!shown) { people?.screenLeft(); invitations?.screenLeft(); joinRequests?.screenLeft(); } }, [shown, people, invitations, joinRequests]); useEffect(() => people?.workspacesChanged(workspaces), [shown, people, workspaces]);",
   );
   expect(code).toContain(
     'const signedOut = workspaces.kind === "known" && workspaces.state.status === "signed_out"; useEffect(() => { if (signedOut) { invitations?.sessionEnded(); joinRequests?.sessionEnded(); } }, [signedOut, invitations, joinRequests]);',

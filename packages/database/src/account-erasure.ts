@@ -189,6 +189,13 @@ export const ARCHIVED_PROJECT_NAME = "Archived project";
 /** The fixed placeholder for the names of the repositories of an archived workspace. */
 export const ARCHIVED_REPOSITORY_NAME = "Archived repository";
 
+/**
+ * How many audit records of an archive one statement inserts. Each record
+ * takes six parameters, and PostgreSQL allows 65,535 per statement, which the
+ * open invitations of the archived workspaces can exceed.
+ */
+const AUDIT_RECORDS_AT_ONCE = 1_000;
+
 export type EraseAccountInput = Readonly<{ userId: UserId; now: Date }>;
 
 /** A device that the erasure revoked with the reason `account_erased`. */
@@ -731,14 +738,19 @@ export async function eraseAccount(
             subjectId: row.id,
             reason: "account_erased" as const,
           }));
-        await tx.insert(auditEvents).values([
+        const records = [
           ...archivedRecords(
             "workspace.archived",
             ownedWorkspaceIds.map((id) => ({ id, workspaceId: id })),
           ),
           ...archivedRecords("invitation.revoked", openInvitations),
           ...archivedRecords("join_request.denied", workspaceRequests),
-        ]);
+        ];
+        for (let at = 0; at < records.length; at += AUDIT_RECORDS_AT_ONCE) {
+          await tx
+            .insert(auditEvents)
+            .values(records.slice(at, at + AUDIT_RECORDS_AT_ONCE));
+        }
       }
 
       // The agents that the account owns, before the removals and the device

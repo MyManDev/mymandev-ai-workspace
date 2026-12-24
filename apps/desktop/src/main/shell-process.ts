@@ -82,7 +82,10 @@ export type ShellCommandEnd = (typeof SHELL_COMMAND_ENDS)[number];
 export type ShellFailure =
   /** The system's interpreter is not where it must be. */
   | "shell_unavailable"
-  /** The process could not be started. */
+  /**
+   * The process could not be started, or was not, because its folder on
+   * Windows is not on a drive (`run` of `createShellRunner`).
+   */
   | "spawn"
   /** The run's signal aborted, or local execution was stopped. */
   | "aborted";
@@ -206,8 +209,9 @@ export type ScheduleTimer = (
 
 export interface ShellRunner {
   /**
-   * Runs `command` in the folder `cwd`. Never rejects: every failure is an
-   * outcome.
+   * Runs `command` in the folder `cwd` and in no other: on Windows, a folder
+   * that `cmd.exe` cannot start in is a failure. Never rejects: every failure
+   * is an outcome.
    */
   run(
     cwd: string,
@@ -378,6 +382,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
     new Promise<ShellOutcome>((resolve) => {
       if (signal?.aborted === true) {
         resolve(failed("aborted"));
+        return;
+      }
+      // `cmd.exe` takes no working folder that begins with two separators: it
+      // warns on standard error and runs the command in the Windows folder
+      // instead, which nobody checked or allowed. The folder is a real path,
+      // so one on a network share has this form also when the person reaches
+      // it through a drive letter that is mapped to the share.
+      if (platform === "win32" && !isLocalDrivePath(cwd)) {
+        resolve(failed("spawn"));
         return;
       }
       const program = shellProgram(platform, options.environment, command);
