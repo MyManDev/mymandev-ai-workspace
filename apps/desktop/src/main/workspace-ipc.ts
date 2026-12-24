@@ -81,8 +81,8 @@ export function workspaceView(state: WorkspaceState): WorkspaceView {
  * At most this many switches to another workspace within
  * `WORKSPACE_SWITCH_WINDOW_MS`; more are refused (`too_soon`). Each switch
  * sends an unsubscribe and a subscribe frame, and each subscription makes
- * two reads of the API, so a renderer that selects in a loop makes at most
- * 40 reads a minute. A person who clicks through a few workspaces quickly
+ * several reads of the API, so this bounds the reads of a renderer that
+ * selects in a loop. A person who clicks through a few workspaces quickly
  * stays far below it. Selecting the selected workspace sends nothing and
  * is not counted. It works like the reconnect budget of the connection
  * client, without its cooldown, so that a few quick clicks all pass.
