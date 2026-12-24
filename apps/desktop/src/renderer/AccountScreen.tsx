@@ -5,7 +5,10 @@ import type {
 } from "../shared/desktop-bridge.ts";
 import { AccountPanel } from "./AccountPanel.tsx";
 import { DevicesSection, type HeldDeviceActions } from "./DevicesSection.tsx";
-import { ProviderConnectionsSection } from "./ProviderConnectionsSection.tsx";
+import {
+  ProviderConnectionsSection,
+  type HeldProviderConnectionActions,
+} from "./ProviderConnectionsSection.tsx";
 
 /**
  * The ID of the account screen's title. "Go to Account" on the home screen
@@ -27,6 +30,7 @@ export function AccountScreen({
   devices,
   heldDeviceActions,
   providerConnections,
+  heldProviderConnectionActions,
 }: {
   /** The account functions from the preload script; undefined outside Electron. */
   readonly account?: AccountBridge | undefined;
@@ -36,6 +40,12 @@ export function AccountScreen({
   readonly heldDeviceActions?: HeldDeviceActions | undefined;
   /** The provider connection functions from the preload script; undefined outside Electron. */
   readonly providerConnections?: ProviderConnectionsBridge | undefined;
+  /**
+   * The provider connection actions, which the shell holds
+   * (`useHeldProviderConnectionActions`).
+   */
+  readonly heldProviderConnectionActions?:
+    HeldProviderConnectionActions | undefined;
 }) {
   return (
     <section aria-labelledby={ACCOUNT_SCREEN_TITLE_ID}>
@@ -49,7 +59,10 @@ export function AccountScreen({
       </p>
       <AccountPanel account={account} />
       <DevicesSection devices={devices} heldActions={heldDeviceActions} />
-      <ProviderConnectionsSection providerConnections={providerConnections} />
+      <ProviderConnectionsSection
+        providerConnections={providerConnections}
+        heldActions={heldProviderConnectionActions}
+      />
     </section>
   );
 }

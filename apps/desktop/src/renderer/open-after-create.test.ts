@@ -7,10 +7,10 @@
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves. The last
-// six tests check when `App` forgets the texts of the chat composers, the
+// eight tests check when `App` forgets the texts of the chat composers, the
 // people action that waits, a pasted invitation code, and the answers for
-// the join screen and for the devices section, and when its header stops
-// saying that a new sign-in must wait.
+// the join screen, for the devices section, and for the AI providers
+// section, and when its header stops saying that a new sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -25,6 +25,7 @@ import type {
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
   PeopleActionsBridge,
+  ProviderConnectionsBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
@@ -34,6 +35,7 @@ import type {
   CreateProjectResult,
   CreateWorkspaceResult,
   DefinePersonResult,
+  RegisterProviderConnectionResult,
   RevokeOtherDeviceResult,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
@@ -168,6 +170,8 @@ const {
   PROJECTS_HEADING_ID,
   WORKSPACES_HEADING_ID,
 } = await import("./Creation.tsx");
+const { describeProviderConnections, PROVIDER_CONNECTION_UNKNOWN_MESSAGES } =
+  await import("./provider-connection-view.ts");
 
 const WORKSPACE_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
 const WORKSPACE_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
@@ -399,6 +403,16 @@ function shell(
       propsWith<{
         heldDeviceActions: import("./DevicesSection.tsx").HeldDeviceActions;
       }>("heldDeviceActions").heldDeviceActions,
+    /** The provider connection actions and what they show, as the account screen gets them. */
+    heldProviders: () => {
+      const { controller, view } = propsWith<{
+        heldProviderConnectionActions: import("./ProviderConnectionsSection.tsx").HeldProviderConnectionActions;
+      }>("heldProviderConnectionActions").heldProviderConnectionActions;
+      if (controller === undefined) {
+        throw new Error("The shell holds no provider connection actions.");
+      }
+      return { controller, view };
+    },
     /** Whether the header gets that a new sign-in cannot start yet. */
     signInWaits: () =>
       propsWith<{ signInWaits: boolean }>("signInWaits").signInWaits,
@@ -1088,6 +1102,114 @@ test("App forgets the answers that wait for the join screen and the devices sect
       expect(waits.sentences()).toEqual([undefined, undefined, undefined]);
     }
   }
+});
+
+const CONNECTIONS = describeProviderConnections({
+  kind: "known",
+  state: {
+    revision: 1,
+    status: "ready",
+    connections: [
+      {
+        id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1",
+        kind: "claude",
+        label: "Work",
+        createdAt: "2026-11-24T09:00:00.000Z",
+        status: "credential_missing",
+        model: null,
+        checkedAt: null,
+      },
+    ],
+  },
+});
+
+/** The shell on the Account screen with a listed AI provider connection. */
+function withConnections() {
+  let answer: (result: RegisterProviderConnectionResult) => void = () =>
+    undefined;
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const account = fakeAccount();
+  const app = shell(fake.bridge, account.bridge, undefined, {
+    providerConnections: {
+      register: () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    } as unknown as ProviderConnectionsBridge,
+  });
+  fake.publish(workspaceState());
+  account.publish(DEVICE);
+  app.render();
+  const open = () => {
+    app.show("account");
+    app.heldProviders().controller.follow(CONNECTIONS, "known");
+    app.render();
+  };
+  open();
+  return {
+    app,
+    account,
+    open,
+    answer: async (result: RegisterProviderConnectionResult) => {
+      answer(result);
+      await settle();
+      app.render();
+    },
+  };
+}
+
+test("App keeps the adding of an AI provider connection that waits while another screen is shown, and its answer for the account screen, until a sign-out or another device", async () => {
+  for (const [next, kept] of [
+    [DEVICE, true],
+    [null, false],
+    [OTHER_DEVICE, false],
+  ] as const) {
+    for (const answered of [false, true]) {
+      const { app, account, open, answer } = withConnections();
+      app.heldProviders().controller.editLabel("Work name");
+      void app.heldProviders().controller.register();
+      app.show("about");
+      expect(app.heldProviders().view).toMatchObject({
+        running: true,
+        draftLabel: "",
+      });
+      const unknown = () => answer({ outcome: "unknown" });
+      if (answered) {
+        await unknown();
+      }
+      account.publish(next);
+      app.render();
+      if (!answered) {
+        await unknown();
+      }
+      expect(app.heldProviders().view).toMatchObject({
+        running: false,
+        message: undefined,
+      });
+      open();
+      expect(app.heldProviders().view.message).toBe(
+        kept ? PROVIDER_CONNECTION_UNKNOWN_MESSAGES.register : undefined,
+      );
+    }
+  }
+});
+
+test("App never holds a typed API key in what it shows, and the key ends as the person leaves the account screen", () => {
+  const { app, open } = withConnections();
+  const typed: string[] = [];
+  app.heldProviders().controller.followKey((key) => typed.push(key));
+  app.heldProviders().controller.askKey(CONNECTIONS.rows![0]!);
+  app.heldProviders().controller.editKey("FAKE-PROVIDER-KEY-SENTINEL");
+  app.render();
+  expect(typed.at(-1)).toBe("FAKE-PROVIDER-KEY-SENTINEL");
+  expect(app.heldProviders().view).toMatchObject({
+    keyFor: { label: "Work" },
+    draftKey: "",
+  });
+  app.show("about");
+  expect(typed.at(-1)).toBe("");
+  open();
+  expect(app.heldProviders().view.keyFor).toBeUndefined();
 });
 
 test("App tells its header that a new sign-in must wait until the time that the account panel names, and stops by itself at that time, or on the window's focus when the timer is late", () => {

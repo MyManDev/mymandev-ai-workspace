@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
+import type { AccountView } from "./account-view.ts";
 import { deviceTimeFormat, formatDeviceTime } from "./device-view.ts";
 import {
   decideFocusAfterLeave,
@@ -815,11 +816,65 @@ export function providerConnectionHandlers(
 }
 
 /**
+ * The provider connection actions, which the shell holds for the section,
+ * with what they show, but never a typed API key; the controller is
+ * undefined without the bridge.
+ */
+export interface HeldProviderConnectionActions {
+  readonly controller: ProviderConnectionActions | undefined;
+  readonly view: ProviderConnectionActionsView;
+}
+
+const NO_HELD_ACTIONS: HeldProviderConnectionActions = Object.freeze({
+  controller: undefined,
+  view: IDLE_PROVIDER_CONNECTION_ACTIONS,
+});
+
+/**
+ * Holds the provider connection actions while the shell is mounted. An
+ * action's answer can come after the person left the Account screen, for
+ * example that a connection could not be removed: the actions then know it,
+ * because `shown` says whether the shell shows the screen, and they say it
+ * once the screen is shown again. A sign-out and another device, which end
+ * that, come from `account`, because the connections are followed only
+ * while the section is shown. The state of the shell never gets a typed API
+ * key, because React can keep an earlier state of a part that stays
+ * mounted; the section follows the key itself.
+ */
+export function useHeldProviderConnectionActions(
+  bridge: ProviderConnectionsBridge | undefined,
+  shown: boolean,
+  account: AccountView,
+): HeldProviderConnectionActions {
+  const [view, setView] = useState(IDLE_PROVIDER_CONNECTION_ACTIONS);
+  const controller = useMemo(
+    () =>
+      bridge === undefined
+        ? undefined
+        : createProviderConnectionActions(bridge, (next) =>
+            setView(
+              next.draftKey === ""
+                ? next
+                : Object.freeze({ ...next, draftKey: "" }),
+            ),
+          ),
+    [bridge],
+  );
+  useEffect(() => {
+    if (!shown) {
+      controller?.screenLeft();
+    }
+  }, [shown, controller]);
+  useEffect(() => controller?.accountChanged(account), [controller, account]);
+  return { controller, view };
+}
+
+/**
  * The section as the Account screen shows it: it follows the connections
- * while it is shown, runs its actions (`createProviderConnectionActions`),
- * which follow every model, and shows the question before a removal.
- * Without the bridge, it says that the connections are not available and
- * offers nothing.
+ * while it is shown, passes every model on to the actions that the shell
+ * holds (`createProviderConnectionActions`), and shows the question before
+ * a removal. Without the bridge, it says that the connections are not
+ * available and offers nothing.
  *
  * The focus is not lost with a control that leaves the page: after a form
  * closed, it goes to the button that opened it (`focusAfterProviderForm`),
@@ -829,9 +884,15 @@ export function providerConnectionHandlers(
  */
 export function ProviderConnectionsSection({
   providerConnections,
+  heldActions = NO_HELD_ACTIONS,
 }: {
   /** The provider connection functions from the preload script; undefined outside Electron. */
   readonly providerConnections: ProviderConnectionsBridge | undefined;
+  /**
+   * The provider connection actions, which the shell holds
+   * (`useHeldProviderConnectionActions`); none without it.
+   */
+  readonly heldActions?: HeldProviderConnectionActions | undefined;
 }) {
   const [view, setView] = useState(() =>
     initialProviderConnectionSectionView(providerConnections !== undefined),
@@ -844,15 +905,17 @@ export function ProviderConnectionsSection({
     [providerConnections],
   );
   const model = useMemo(() => describeProviderConnections(view), [view]);
-  const [actions, setActions] = useState(IDLE_PROVIDER_CONNECTION_ACTIONS);
-  const controller = useMemo(
-    () =>
-      providerConnections === undefined
-        ? undefined
-        : createProviderConnectionActions(providerConnections, setActions),
-    [providerConnections],
+  const { controller } = heldActions;
+  useEffect(
+    () => controller?.follow(model, view.kind),
+    [controller, model, view.kind],
   );
-  useEffect(() => controller?.follow(model), [controller, model]);
+  const [draftKey, setDraftKey] = useState("");
+  useEffect(() => controller?.followKey(setDraftKey), [controller]);
+  const actions = useMemo(
+    () => ({ ...heldActions.view, draftKey }),
+    [heldActions.view, draftKey],
+  );
   const openForm = useRef<OpenProviderForm | undefined>(undefined);
   useEffect(() => {
     const before = openForm.current;

@@ -27,6 +27,7 @@ import {
   CODEX_MODEL_VIEWS,
   SET_PROVIDER_MODEL_REFUSALS,
 } from "../shared/ipc-contract.ts";
+import type { AccountView } from "./account-view.ts";
 import {
   CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES,
   CLAUDE_MODELS_OFFERED,
@@ -1469,4 +1470,274 @@ test("a check sends the listed connection's ID alone, once, and keeps the verdic
   actions.follow(describeProviderConnections(known({ connections: [] })));
   await actions.check(model.rows![0]!);
   expect(fake.calls).toHaveLength(3);
+});
+
+// ---- Leaving the Account screen while an action runs ------------------------
+
+const DEVICE = "0192f0a0-7b3c-7d4e-8f50-000000000201";
+const OTHER_DEVICE = "0192f0a0-7b3c-7d4e-8f50-000000000202";
+
+/** The account status that names `deviceId` as signed in, or none. */
+function account(deviceId: string | null): AccountView {
+  return {
+    kind: "known",
+    status: {
+      account:
+        deviceId === null
+          ? { kind: "hidden" }
+          : { kind: "signed_in", deviceId, login: "octo", displayName: "Octo" },
+    },
+  } as AccountView;
+}
+
+/** The connections of the section, with a stored key and a model each. */
+const KEYED = describeProviderConnections(
+  known({
+    connections: [
+      item(ID_1, "Work", { status: "accepted", model: "claude-haiku-5-5" }),
+      item(ID_2, "Home", { status: "not_checked", kind: "codex" }),
+    ],
+  }),
+);
+
+type Actions = ReturnType<typeof createProviderConnectionActions>;
+
+/** The section's actions on the Account screen, with a clock of the test. */
+function onTheScreen() {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const clock = { now: 1_000_000 };
+  const actions = createProviderConnectionActions(
+    fake.bridge,
+    (view) => views.push(view),
+    () => clock.now,
+  );
+  actions.accountChanged(account(DEVICE));
+  actions.follow(KEYED, "known");
+  return { fake, actions, clock, last: () => views.at(-1) };
+}
+
+const FAILED = {
+  outcome: "refused",
+  reason: "failed",
+  retryAfterMs: null,
+} as const;
+
+/** Each action of the section, started, with the answer that refuses it. */
+const RUNNING_ACTIONS: readonly [
+  name: string,
+  start: (actions: Actions) => Promise<unknown>,
+  sentence: string,
+][] = [
+  [
+    "adding a connection",
+    (actions) => {
+      actions.editLabel("Work name");
+      return actions.register();
+    },
+    describeRegisterProviderConnection(FAILED),
+  ],
+  [
+    "removing a connection",
+    (actions) => {
+      actions.askRemove(KEYED.rows![0]!);
+      return actions.confirm();
+    },
+    describeRemoveProviderConnection(FAILED),
+  ],
+  [
+    "storing a key",
+    (actions) => {
+      actions.askKey(KEYED.rows![0]!);
+      actions.editKey(SENTINEL_KEY);
+      return actions.saveKey();
+    },
+    describeSaveProviderKey(FAILED),
+  ],
+  [
+    "storing a model",
+    (actions) => {
+      actions.askModel(KEYED.rows![0]!);
+      return actions.saveModel();
+    },
+    describeSetProviderModel(FAILED),
+  ],
+  [
+    "removing a key",
+    (actions) => {
+      actions.askRemoveKey(KEYED.rows![0]!);
+      return actions.confirm();
+    },
+    describeRemoveProviderKey(FAILED),
+  ],
+  [
+    "a check",
+    (actions) => actions.check(KEYED.rows![0]!),
+    describeCheckProviderConnection(FAILED),
+  ],
+];
+
+test("an action that still runs when the person leaves the Account screen lets nothing else start until its answer, and the section says how it ended when it is shown again, once", async () => {
+  for (const [name, start, sentence] of RUNNING_ACTIONS) {
+    // The person comes back before the answer: only the running state is left.
+    const back = onTheScreen();
+    const running = start(back.actions);
+    back.actions.screenLeft();
+    const left = { ...IDLE_PROVIDER_CONNECTION_ACTIONS, running: true };
+    expect(back.last(), name).toEqual(left);
+    back.actions.follow(KEYED, "known");
+    await back.actions.check(KEYED.rows![0]!);
+    expect(back.fake.calls, name).toHaveLength(1);
+    back.fake.pending[0]?.resolve(FAILED);
+    await running;
+    expect(back.last(), name).toEqual({
+      ...IDLE_PROVIDER_CONNECTION_ACTIONS,
+      message: sentence,
+    });
+
+    // The answer comes first: the sentence waits for the first state, or
+    // for the refused subscription, so that a screen reader announces it.
+    for (const first of ["known", "unavailable"] as const) {
+      const away = onTheScreen();
+      const answered = start(away.actions);
+      away.actions.screenLeft();
+      away.fake.pending[0]?.resolve(FAILED);
+      await answered;
+      expect(away.last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+      const show = (kind: "pending" | typeof first) =>
+        away.actions.follow(
+          kind === "known"
+            ? KEYED
+            : describeProviderConnections(
+                initialProviderConnectionSectionView(kind === "pending"),
+              ),
+          kind,
+        );
+      show("pending");
+      expect(away.last()?.message, name).toBeUndefined();
+      // Leaving again before the first state keeps the sentence waiting.
+      away.actions.screenLeft();
+      show("pending");
+      expect(away.last()?.message, name).toBeUndefined();
+      show(first);
+      expect(away.last()?.message, name).toBe(sentence);
+      away.actions.screenLeft();
+      expect(away.last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+      show(first);
+      expect(away.last()?.message, name).toBeUndefined();
+    }
+  }
+});
+
+test("an open question, an open form with what was typed, and a sentence that was shown end when the person leaves the Account screen", async () => {
+  const { actions, fake, last } = onTheScreen();
+  const typed: string[] = [];
+  actions.followKey((key) => typed.push(key));
+  actions.editKind("codex");
+  actions.editLabel("Work name");
+  actions.askKey(KEYED.rows![0]!);
+  actions.editKey(SENTINEL_KEY);
+  expect(typed).toEqual(["", SENTINEL_KEY]);
+  actions.screenLeft();
+  expect(last()).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+  expect(typed).toEqual(["", SENTINEL_KEY, ""]);
+
+  for (const ask of [actions.askRemove, actions.askRemoveKey]) {
+    actions.follow(KEYED, "known");
+    ask(KEYED.rows![0]!);
+    expect(last()?.question).toBeDefined();
+    actions.screenLeft();
+    expect(last()).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+    await expect(actions.confirm()).resolves.toBe(false);
+  }
+
+  actions.follow(KEYED, "known");
+  const checked = actions.check(KEYED.rows![0]!);
+  fake.pending[0]?.resolve(FAILED);
+  await checked;
+  expect(last()?.message).toBeDefined();
+  actions.screenLeft();
+  actions.follow(KEYED, "known");
+  expect(last()?.message).toBeUndefined();
+});
+
+test("the wait of a refusal that came while another screen was shown counts from the answer, and is never less than a second", async () => {
+  for (const [passed, wait] of [
+    [20_000, "40 seconds"],
+    [90_000, "1 second"],
+  ] as const) {
+    const { actions, fake, clock, last } = onTheScreen();
+    actions.editLabel("Work name");
+    const adding = actions.register();
+    actions.screenLeft();
+    fake.pending[0]?.resolve({
+      outcome: "refused",
+      reason: "too_soon",
+      retryAfterMs: 60_000,
+    });
+    await adding;
+    clock.now += passed;
+    actions.follow(KEYED, "known");
+    expect(last()?.message).toContain(`Try again in ${wait}.`);
+  }
+});
+
+test("a removal that was confirmed before the person left the Account screen moves no focus when they are back", async () => {
+  const { actions, fake, last } = onTheScreen();
+  actions.askRemove(KEYED.rows![0]!);
+  const removing = actions.confirm();
+  actions.screenLeft();
+  actions.follow(KEYED, "known");
+  fake.pending[0]?.resolve({ outcome: "ok" });
+  await expect(removing).resolves.toBe(false);
+  expect(last()?.message).toContain("The connection was removed");
+});
+
+test("a sign-out and another device end the answer of an action, before it comes and after it, while another screen is shown and as the section opens; the same device and an unknown account keep it", async () => {
+  const signedOut = describeProviderConnections(
+    known({ status: "signed_out", connections: [] }),
+  );
+  const endings: [string, (actions: Actions) => void][] = [
+    ["a sign-out", (actions) => actions.accountChanged(account(null))],
+    [
+      "another device",
+      (actions) => actions.accountChanged(account(OTHER_DEVICE)),
+    ],
+    [
+      "a sign-out and the same device again",
+      (actions) => {
+        actions.accountChanged(account(null));
+        actions.accountChanged(account(DEVICE));
+      },
+    ],
+    ["signed-out connections", (actions) => actions.follow(signedOut, "known")],
+  ];
+  for (const [name, end] of endings) {
+    for (const answered of [false, true]) {
+      const { actions, fake, last } = onTheScreen();
+      actions.editLabel("Work name");
+      const adding = actions.register();
+      actions.screenLeft();
+      if (answered) {
+        fake.pending[0]?.resolve(FAILED);
+        await adding;
+      }
+      end(actions);
+      // The action may still happen, so nothing else starts before its answer.
+      expect(last()?.running, name).toBe(!answered);
+      fake.pending[0]?.resolve(FAILED);
+      await adding;
+      actions.follow(KEYED, "known");
+      expect(last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+    }
+  }
+  const kept = onTheScreen();
+  const adding = kept.actions.check(KEYED.rows![0]!);
+  kept.actions.screenLeft();
+  kept.actions.accountChanged({ kind: "unavailable" });
+  kept.actions.accountChanged(account(DEVICE));
+  kept.fake.pending[0]?.resolve(FAILED);
+  await adding;
+  kept.actions.follow(KEYED, "known");
+  expect(kept.last()?.message).toBe(describeCheckProviderConnection(FAILED));
 });

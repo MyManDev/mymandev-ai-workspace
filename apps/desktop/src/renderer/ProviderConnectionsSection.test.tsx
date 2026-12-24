@@ -5,6 +5,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
+import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
 import type { ProviderConnectionListView } from "../shared/ipc-contract.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
 import { deviceTimeFormat } from "./device-view.ts";
@@ -17,7 +18,6 @@ import {
   PROVIDER_MODEL_INPUT_ID,
   ProviderConnectionQuestionContent,
   ProviderConnectionsContent,
-  ProviderConnectionsSection,
   providerConnectionHandlers,
   providerFormOpenerId,
   REMOVE_KEY_QUESTION_MESSAGES,
@@ -25,6 +25,7 @@ import {
   type ProviderConnectionHandlers,
 } from "./ProviderConnectionsSection.tsx";
 import {
+  createProviderConnectionActions,
   describeProviderConnections,
   IDLE_PROVIDER_CONNECTION_ACTIONS,
   PROVIDER_CONNECTION_MESSAGES,
@@ -462,6 +463,9 @@ test("a confirmed removal moves the focus to the title only once the connection 
     confirm: () => Promise.resolve(removed),
     cancel: () => undefined,
     follow: () => undefined,
+    followKey: () => () => undefined,
+    screenLeft: () => undefined,
+    accountChanged: () => undefined,
   };
   const handlers = providerConnectionHandlers(
     controller,
@@ -583,12 +587,12 @@ test("each action whose button can leave the page remembers the pressed button",
   expect(asked).toEqual([`removeKey ${ID_2}`, `remove ${ID_2}`]);
 });
 
-// The section's source as text, for the hook's part that needs a DOM to run.
-const SOURCES = import.meta.glob<string>(["./ProviderConnectionsSection.tsx"], {
-  query: "?raw",
-  import: "default",
-  eager: true,
-});
+// The sources of the section and of the shell as text, for the parts of the
+// hooks that need a DOM to run.
+const SOURCES = import.meta.glob<string>(
+  ["./ProviderConnectionsSection.tsx", "./App.tsx"],
+  { query: "?raw", import: "default", eager: true },
+);
 
 test("the section looks after each change whether a form closed or the pressed button left, and where the focus goes then", () => {
   const code = (SOURCES["./ProviderConnectionsSection.tsx"] ?? "")
@@ -607,6 +611,18 @@ test("the section looks after each change whether a form closed or the pressed b
   expect(code).toContain(
     "providerConnectionHandlers(controller, () => focusProviderConnectionsTitle(document), acted)",
   );
+  // The actions that the shell holds follow every view of the section, and
+  // the section alone follows the typed key.
+  expect(code).toContain(
+    "useEffect(() => controller?.follow(model, view.kind), [controller, model, view.kind]);",
+  );
+  expect(code).toContain(
+    "useEffect(() => controller?.followKey(setDraftKey), [controller]);",
+  );
+  // The shell's view never holds the key, so the field gets it from here.
+  expect(code).toContain(
+    "const actions = useMemo(() => ({ ...heldActions.view, draftKey }), [heldActions.view, draftKey]);",
+  );
 });
 
 test("the Account screen shows the section after the devices, also without the bridge", () => {
@@ -616,24 +632,47 @@ test("the Account screen shows the section after the devices, also without the b
   );
   expect(html.indexOf("Devices")).toBeLessThan(html.indexOf("AI providers"));
   expect(html).toContain(PROVIDER_CONNECTION_MESSAGES.unavailable);
-  // With a bridge, the section waits for the first state, and offers the
-  // question's dialog closed.
+  // With a bridge and the actions that the shell holds, the section waits
+  // for the first state, and offers the question's dialog closed.
+  const bridge: ProviderConnectionsBridge = {
+    getState: () => new Promise(() => undefined),
+    subscribeState: () => () => undefined,
+    register: () => new Promise(() => undefined),
+    remove: () => new Promise(() => undefined),
+    saveKey: () => new Promise(() => undefined),
+    setModel: () => new Promise(() => undefined),
+    removeKey: () => new Promise(() => undefined),
+    check: () => new Promise(() => undefined),
+  };
   const withBridge = renderToString(
-    <ProviderConnectionsSection
-      providerConnections={{
-        getState: () => new Promise(() => undefined),
-        subscribeState: () => () => undefined,
-        register: () => new Promise(() => undefined),
-        remove: () => new Promise(() => undefined),
-        saveKey: () => new Promise(() => undefined),
-        setModel: () => new Promise(() => undefined),
-        removeKey: () => new Promise(() => undefined),
-        check: () => new Promise(() => undefined),
+    <AccountScreen
+      providerConnections={bridge}
+      heldProviderConnectionActions={{
+        controller: createProviderConnectionActions(bridge, () => undefined),
+        view: IDLE_PROVIDER_CONNECTION_ACTIONS,
       }}
     />,
   );
   expect(withBridge).toContain(PROVIDER_CONNECTION_MESSAGES.pending);
   expect(withBridge).toContain('<dialog class="people-dialog"></dialog>');
+  // The sentence that the shell held for the screen gets to the section.
+  const late = "The check failed.";
+  expect(withBridge).not.toContain(late);
+  expect(
+    renderToString(
+      <AccountScreen
+        providerConnections={bridge}
+        heldProviderConnectionActions={{
+          controller: createProviderConnectionActions(bridge, () => undefined),
+          view: { ...IDLE_PROVIDER_CONNECTION_ACTIONS, message: late },
+        }}
+      />,
+    ),
+  ).toContain(late);
+  // The shell passes the actions that it holds on to the screen.
+  expect((SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ")).toContain(
+    "heldProviderConnectionActions={heldProviderConnectionActions} />",
+  );
 });
 
 /** An obvious fake key that the markup may hold only while it is typed. */
@@ -1184,6 +1223,9 @@ test("the handler of a check passes the row to the actions", async () => {
     confirm: () => Promise.resolve(false),
     cancel: () => undefined,
     follow: () => undefined,
+    followKey: () => () => undefined,
+    screenLeft: () => undefined,
+    accountChanged: () => undefined,
   };
   const acted = { current: null };
   const handlers = providerConnectionHandlers(
