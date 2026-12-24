@@ -1,6 +1,7 @@
-// Runs the system `git` for repository inspection (ADR 0016): through
-// `execFile`, never a shell, with a fixed executable path, a minimal
-// environment, a timeout, and an output limit. git-inspector.ts chooses the
+// Runs the system `git` for repository inspection (ADR 0016): never through a
+// shell, with a fixed executable path, a minimal environment, a timeout, and
+// an output limit. git-exec.ts starts it in the place of Node.js's `execFile`,
+// and ends it with everything that it started. git-inspector.ts chooses the
 // read-only commands of the inspection; the Git tools of an agent's run
 // (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
 // and run with the same protections.
@@ -115,10 +116,14 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * programs that answer for a credential, and `remote.<remote>.pushurl` and
  * `url.<base>.pushInsteadOf` move the destination. A repository that was
  * cloned with such a configuration, or that a person set up that way, is
- * taken as it stands. An agent cannot write `.git/config` (`.git` is
- * refused for reading and for writing at every depth), so none of this is
- * reachable by an agent today; it is what the push trusts, and the read
- * commands trust none of it, because they allow no transport at all.
+ * taken as it stands. The read, write, and Git tools of an agent cannot
+ * write `.git/config` (`.git` is refused for reading and for writing at
+ * every depth, and the Git tools write no configuration value), but a
+ * terminal command can, under `terminal.execute`, as it can change any file
+ * that the person can, so a program named there can come from an agent's
+ * terminal command, as it can from a clone. It is what the push trusts, and
+ * the read commands trust none of it, because they allow no transport at
+ * all.
  *
  * PENDING DECISION (Project Manager, #450, raised by the security review of
  * the Git tools): whether to refuse a push when the repository-local scope
@@ -388,7 +393,10 @@ export interface GitLimits {
 export type GitFailure =
   /** No Git executable was found. */
   | "git-missing"
-  /** Git is older than `MIN_GIT_VERSION`, or its version is unknown. */
+  /**
+   * Git is older than `MIN_GIT_VERSION`, or its version is unknown, also
+   * because `git version` failed.
+   */
   | "git-unsupported"
   /** The process ran longer than the timeout and was killed. */
   | "timeout"
@@ -433,6 +441,10 @@ export interface GitRunner {
 }
 
 export interface GitRunnerOptions {
+  /**
+   * Starts Git. In the application it is `createGitExecFile`, whose stops end
+   * the commands that Git started too; Node.js's own ends Git alone.
+   */
   readonly execFile: ExecFileFunction;
   /** The environment from `buildGitEnvironment`. */
   readonly environment: Readonly<Record<string, string>>;
@@ -494,8 +506,10 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
   let located: Promise<LocatedGit> | undefined;
 
   const locate = (): Promise<LocatedGit> => {
-    // A missing or too old Git is checked again on the next command, so
-    // installing or updating Git needs no restart.
+    // A missing or unusable Git is looked for again on the next command, in
+    // the `PATH` that the application was started with. So a Git that was
+    // updated or repaired in its folder is used without a restart, but on
+    // Windows one that an installer has just added to the `PATH` is not.
     located ??= (async (): Promise<LocatedGit> => {
       const git = await options.locateGit();
       if (git === undefined) {
@@ -509,7 +523,18 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
         undefined,
       );
       if (!version.ok) {
-        return { ok: false, outcome: version };
+        // The caller's own command never ran, so the way `git version` failed
+        // must not be read as its answer: an exit code would say something
+        // about the folder.
+        const { failure } = version;
+        return {
+          ok: false,
+          outcome: failed(
+            failure === "timeout" || failure === "git-missing"
+              ? failure
+              : "git-unsupported",
+          ),
+        };
       }
       return isSupportedGitVersion(parseGitVersion(version.stdout))
         ? { ok: true, path: git }

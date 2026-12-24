@@ -8,6 +8,7 @@ import { expect, test } from "vitest";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
+import type { ToolActionRecord } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
 import { GIT_TOOL_REFUSALS } from "./git-refusals.ts";
 import {
@@ -1336,12 +1337,22 @@ const RUN = Object.freeze({
 }) as HeldRun;
 
 /**
- * The Git tools behind a dispatcher that allows `git.commit` and notes every
+ * The Git tools behind a dispatcher that allows `capability` and notes every
  * record and every folder it resolves, so that a refused message can be
- * followed all the way: an allowed call, then the schema, then nothing.
+ * followed all the way: an allowed call, then the schema, then nothing. For
+ * each record it also notes how many commands of each runner had run when
+ * the record was taken (`marks`).
  */
-function dispatched(harness: Harness) {
+function dispatched(
+  harness: Harness,
+  capability: "git.commit" | "git.push" = "git.commit",
+) {
   const records: EnforcementRecord[] = [];
+  const marks: {
+    readonly kind: EnforcementRecord["kind"];
+    readonly reads: number;
+    readonly pushes: number;
+  }[] = [];
   const resolutions: string[] = [];
   const dispatcher = createToolDispatcher({
     registry: createToolRegistry([...harness.tools.values()]),
@@ -1357,6 +1368,11 @@ function dispatched(harness: Harness) {
     recorder: {
       record: (entry) => {
         records.push(entry);
+        marks.push({
+          kind: entry.kind,
+          reads: harness.read.calls.length,
+          pushes: harness.push.calls.length,
+        });
         return undefined;
       },
     },
@@ -1366,12 +1382,12 @@ function dispatched(harness: Harness) {
   const context: ToolCallContext = {
     run: RUN,
     check: () => {
-      checks.push("git.commit");
+      checks.push(capability);
       return {
         allowed: true,
         request: {
           agentId: AGENT_ID,
-          capability: "git.commit",
+          capability,
           repositoryId: REPOSITORY_ID,
         },
         end: () => undefined,
@@ -1379,7 +1395,7 @@ function dispatched(harness: Harness) {
     },
     signal: harness.context.signal,
   };
-  return { dispatcher, context, records, resolutions, checks };
+  return { dispatcher, context, records, marks, resolutions, checks };
 }
 
 test("a commit of a file whose name holds a format character happens, and its action's record holds the name escaped", async () => {
@@ -2061,5 +2077,255 @@ test("git_commit forbids Git to invent an identity, in the check and in the comm
   for (const one of harness.read.calls) {
     expect(one.args.join(" ")).not.toContain("user.name=");
     expect(one.args.join(" ")).not.toContain("user.email=");
+  }
+});
+
+// The record of a push holds the remote and the ref that it pushes to (#36,
+// Project Manager decision of 2026-12-23): the remote's name and the ref,
+// resolved before the record and named to Git exactly.
+
+/** The action's record of the one push that `run` recorded. */
+function pushAction(run: ReturnType<typeof dispatched>): ToolActionRecord {
+  const actions = run.records.filter(
+    (entry) => entry.kind === "tool_action_started",
+  );
+  expect(actions).toHaveLength(1);
+  return actions[0] as ToolActionRecord;
+}
+
+test("a push's action record holds the remote's name and the ref, and the push names exactly those: no Git command reads anything between the record and the push", async () => {
+  const harness = setup();
+  readyToPush(harness);
+  harness.read.answer("status", ok(porcelain([])));
+  harness.push.answer(
+    "push",
+    ok("To remote\n\trefs/heads/main:refs/heads/main\tok\nDone\n"),
+  );
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toEqual({
+    ok: true,
+    tool: "git_push",
+    result: {
+      branch: "main",
+      remote: "origin",
+      ref: "refs/heads/main",
+      result: "pushed",
+    },
+  });
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  const action = pushAction(run);
+  expect(action).toMatchObject({
+    tool: "git_push",
+    capability: "git.push",
+    subjectKind: "path",
+    subject: ".",
+    subjectTruncated: false,
+    subjectEscaped: false,
+    destination: { remote: "origin", ref: "refs/heads/main" },
+  });
+  // The push names exactly the recorded destination.
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    action.destination?.remote,
+    `refs/heads/main:${action.destination?.ref}`,
+  ]);
+  // Every command of the read runner, the configuration's included, ran
+  // before the record, and only the push ran after it.
+  expect(run.marks[0]).toEqual({
+    kind: "tool_action_started",
+    reads: harness.read.calls.length,
+    pushes: 0,
+  });
+  expect(
+    harness.read.calls.filter((one) => one.args.includes("--get")),
+  ).toHaveLength(3);
+  expect(harness.push.calls).toHaveLength(1);
+  // The remote's URL is read only to see that it is set, and no record holds
+  // it.
+  expect(JSON.stringify(run.records)).not.toContain("example.invalid");
+  // The folder resolved once, before the record.
+  expect(run.resolutions).toEqual([REPOSITORY_ID]);
+});
+
+test("a push reads its upstream once, before the record: a configuration that changes after it does not change the remote and the ref that it names", async () => {
+  const harness = setup();
+  // The branch's remote is `origin` at the first read, and another remote
+  // of the repository at any later one.
+  let reads = 0;
+  harness.read.answer("branch.main.remote", () => {
+    reads += 1;
+    return ok(reads === 1 ? "origin\0" : "elsewhere\0");
+  });
+  readyToPush(harness, {
+    "remote.elsewhere.url": ok("https://example.invalid/elsewhere.git\0"),
+  });
+  harness.push.answer("push", ok("To remote\n\tdone\n"));
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toMatchObject({
+    ok: true,
+    result: { remote: "origin" },
+  });
+  expect(reads).toBe(1);
+  expect(pushAction(run).destination).toEqual({
+    remote: "origin",
+    ref: "refs/heads/main",
+  });
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    "origin",
+    "refs/heads/main:refs/heads/main",
+  ]);
+});
+
+test("a push refused before anything is pushed answers as before and leaves no action's record: a detached HEAD, no upstream, a remote that is not a name or not configured, a ref that is not a branch ref, and a branch behind its upstream", async () => {
+  const behind = porcelain(
+    [],
+    [
+      `branch.oid ${SHA}`,
+      "branch.head main",
+      "branch.upstream origin/main",
+      "branch.ab +0 -1",
+    ],
+  );
+  const cases: readonly (readonly [
+    string,
+    (harness: Harness) => void,
+    string,
+  ])[] = [
+    [
+      "detached",
+      (harness) => harness.read.answer("symbolic-ref", exited(1)),
+      "detached_head",
+    ],
+    [
+      "no remote",
+      (harness) => readyToPush(harness, { "branch.main.remote": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "no merge",
+      (harness) => readyToPush(harness, { "branch.main.merge": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "an option",
+      (harness) =>
+        readyToPush(harness, {
+          "branch.main.remote": ok("--upload-pack=touch x\0"),
+        }),
+      "no_upstream",
+    ],
+    [
+      "no URL",
+      (harness) => readyToPush(harness, { "remote.origin.url": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "a tag",
+      (harness) =>
+        readyToPush(harness, { "branch.main.merge": ok("refs/tags/v1\0") }),
+      "no_upstream",
+    ],
+    [
+      "behind",
+      (harness) => {
+        readyToPush(harness);
+        harness.read.answer("status", ok(behind));
+      },
+      "behind_upstream",
+    ],
+  ];
+  for (const [label, ready, reason] of cases) {
+    const harness = setup();
+    ready(harness);
+    const run = dispatched(harness, "git.push");
+    expect(
+      await run.dispatcher.call(run.context, "git_push", {}),
+      label,
+    ).toEqual({ ok: false, code: "git_failed", reason });
+    expect(run.records, label).toHaveLength(1);
+    expect(run.records[0], label).toMatchObject({
+      kind: "tool_call_allowed",
+      tool: "git_push",
+      capability: "git.push",
+      path: null,
+      result: "git_failed",
+    });
+    expect(harness.push.calls, label).toEqual([]);
+  }
+});
+
+test("a destination is recorded whole up to the push's own bounds, 100 characters of a remote's name and 241 of a ref, and one beyond them is refused before anything is recorded or pushed", async () => {
+  const longestRemote = `r${"e".repeat(99)}`;
+  const longestRef = `refs/heads/${"b".repeat(230)}`;
+  expect([longestRemote.length, longestRef.length]).toEqual([100, 241]);
+  const harness = setup();
+  readyToPush(harness, {
+    "branch.main.remote": ok(`${longestRemote}\0`),
+    "branch.main.merge": ok(`${longestRef}\0`),
+    [`remote.${longestRemote}.url`]: ok("https://example.invalid/a.git\0"),
+  });
+  harness.push.answer("push", ok("To remote\n\tdone\n"));
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toMatchObject({
+    ok: true,
+  });
+  expect(pushAction(run).destination).toEqual({
+    remote: longestRemote,
+    ref: longestRef,
+  });
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    longestRemote,
+    `refs/heads/main:${longestRef}`,
+  ]);
+
+  const tooLong: readonly Readonly<Record<string, GitOutcome>>[] = [
+    {
+      "branch.main.remote": ok(`${longestRemote}e\0`),
+      [`remote.${longestRemote}e.url`]: ok("https://example.invalid/a.git\0"),
+    },
+    { "branch.main.merge": ok(`${longestRef}b\0`) },
+  ];
+  for (const values of tooLong) {
+    const refused = setup();
+    readyToPush(refused, values);
+    const call = dispatched(refused, "git.push");
+    expect(await call.dispatcher.call(call.context, "git_push", {})).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(call.records.map((entry) => entry.kind)).toEqual([
+      "tool_call_allowed",
+    ]);
+    expect(refused.push.calls).toEqual([]);
+  }
+});
+
+test("a ref or a remote's name that holds a character a reader would not see, a `<`, or any character outside ASCII is refused before anything is recorded or pushed, so a destination is never escaped", async () => {
+  const unseen: readonly Readonly<Record<string, GitOutcome>>[] = [
+    { "branch.main.merge": ok("refs/heads/ma\u200cin\0") },
+    { "branch.main.merge": ok("refs/heads/main\u2028\0") },
+    { "branch.main.merge": ok("refs/heads/ma\ufe0fin\0") },
+    { "branch.main.merge": ok("refs/heads/a<b\0") },
+    { "branch.main.merge": ok("refs/heads/caf\u00e9\0") },
+    { "branch.main.remote": ok("orig\u200bin\0") },
+    { "branch.main.remote": ok("orig<in\0") },
+  ];
+  for (const values of unseen) {
+    const harness = setup();
+    readyToPush(harness, values);
+    const run = dispatched(harness, "git.push");
+    const label = JSON.stringify(Object.keys(values));
+    expect(
+      await run.dispatcher.call(run.context, "git_push", {}),
+      label,
+    ).toEqual({ ok: false, code: "git_failed", reason: "no_upstream" });
+    expect(
+      run.records.map((entry) => entry.kind),
+      label,
+    ).toEqual(["tool_call_allowed"]);
+    expect(harness.push.calls, label).toEqual([]);
   }
 });

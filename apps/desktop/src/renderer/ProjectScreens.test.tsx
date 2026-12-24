@@ -23,10 +23,10 @@ test("without the bridges, outside Electron, the permission screen says that gra
   const html = render();
 
   expect(html).toContain(
-    '<section aria-labelledby="permissions-title"><h2 id="permissions-title">Permissions</h2><p>An agent gets only the permissions that its owner grants, each for one capability on one repository or on one AI provider connection.</p><section class="grant-section"><h3 id="grant-title">Grant a permission</h3><p class="placeholder-note">Granting permissions is not available here.</p></section>',
+    '<section aria-labelledby="permissions-title"><h2 id="permissions-title" tabindex="-1">Permissions</h2><p>An agent gets only the permissions that its owner grants, each for one capability on one repository or on one AI provider connection.</p><section class="grant-section"><h3 id="grant-title">Grant a permission</h3><p class="placeholder-note">Granting permissions is not available here.</p></section>',
   );
   expect(html).not.toMatch(
-    /<(?:button|input|select|textarea|form|dialog|a)[\s>]|\srole=|\stabindex=|\shref=|\sstyle=/,
+    /<(?:button|input|select|textarea|form|dialog|a)[\s>]|\srole=|\stabindex="(?!-1")|\shref=|\sstyle=/,
   );
   // The confirmation belongs to granting the shell, which needs the bridges.
   for (const confirmation of Object.values(HIGHEST_RISK_CONFIRMATIONS)) {

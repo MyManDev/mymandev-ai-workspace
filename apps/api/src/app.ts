@@ -8,8 +8,12 @@ import {
   pgNotificationSessions,
 } from "@mymandev/database";
 import { genericApiErrorCode, MAX_FRAME_BYTES } from "@mymandev/protocol";
-import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
-import { STATUS_CODES } from "node:http";
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
+import { type ServerResponse, STATUS_CODES } from "node:http";
 import type { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -180,6 +184,9 @@ const healthResponse = {
 /** ApiErrorBodySchema allows at most this many characters in `message`. */
 const MAX_MESSAGE_LENGTH = 100;
 
+/** The versions of the WebSocket protocol that the WebSocket library speaks. */
+const WEBSOCKET_VERSIONS: readonly string[] = ["13", "8"];
+
 const CRLF = String.fromCharCode(13, 10);
 
 /** The error body for a status, with the status text as the message and a generic code. */
@@ -237,6 +244,16 @@ function statusCodeOf(error: unknown): number {
   return 500;
 }
 
+/**
+ * Whether the connection ends with the answer because the request offers
+ * another protocol. Node.js drops what came right behind such a request, also
+ * when the offer is ignored, so on a connection that stays open a client that
+ * sent its next request ahead would take a later answer for that request's.
+ */
+function endsWithAnswer(headers: FastifyRequest["headers"]): boolean {
+  return headers.upgrade !== undefined;
+}
+
 /** Fastify's own client errors (validation, 413, 415) have FST_ codes and safe messages. */
 function isFastifyError(error: unknown): error is Error & { code: string } {
   return (
@@ -256,6 +273,8 @@ export async function buildApp(
 ): Promise<FastifyInstance> {
   const { config } = options;
   const graceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+  /** Set when the shutdown begins (the preClose hook below). */
+  let closing = false;
 
   const app = Fastify({
     logger:
@@ -270,18 +289,38 @@ export async function buildApp(
           },
     bodyLimit: config.bodyLimitBytes,
     trustProxy: false,
+    // Without this, Node.js hands every request that offers another protocol
+    // to the WebSocket plugin, which takes it for a handshake. A server may
+    // ignore such an offer (RFC 9110, section 7.8), so a request that offers
+    // HTTP/2, as `curl --http2` does, gets the answer of its route. While the
+    // API closes, the plugin listens no more, and Node.js would end the
+    // connection of a handshake without the 503. While an earlier request of
+    // the same connection runs, the plugin could not answer a handshake, and
+    // nothing would end the connection, so it counts as a plain request too.
+    http: {
+      shouldUpgradeCallback: (request) =>
+        !closing &&
+        request.headers.upgrade?.toLowerCase() === "websocket" &&
+        !openConnections.isRunning(request.socket),
+    },
     requestTimeout: REQUEST_TIMEOUT_MS,
     // A HEAD route per GET route would get its own rate-limit budget and run
     // the GET handler, which doubles every limit.
     exposeHeadRoutes: false,
     // The default answers to a bad URL and to an over-long path parameter
     // echo the path and carry a Fastify code instead of an API error code.
-    frameworkErrors: (error, _request, reply) => {
+    // No hook runs for them, and the WebSocket plugin ends the connection of a
+    // refused handshake in one, so that is done here.
+    frameworkErrors: (error, request, reply) => {
       const received = statusCodeOf(error);
       const statusCode = received >= 400 && received <= 499 ? received : 400;
-      void (reply as FastifyReply)
-        .code(statusCode)
-        .send(genericBody(statusCode));
+      const answer = reply as FastifyReply;
+      const { headers, socket } = (request as FastifyRequest).raw;
+      if (endsWithAnswer(headers)) {
+        answer.header("connection", "close");
+        answer.raw.once("finish", () => socket.destroySoon());
+      }
+      void answer.code(statusCode).send(genericBody(statusCode));
     },
     clientErrorHandler,
     // Fastify's own 503 while closing has no code; the onRequest hook below
@@ -336,8 +375,20 @@ export async function buildApp(
   // a running request is ended after the grace period, and every other one
   // before the process is ended by force, because the server waits for each
   // open connection, and the onClose hooks wait for the server.
-  let closing = false;
   const openConnections = trackConnections(app.server);
+  // Node.js answers an `Expect` header that it does not know by itself, without
+  // a body, and tells nobody, so a handshake right behind it would come while
+  // that answer is still on its way. This answer ends the connection.
+  app.server.on("checkExpectation", (_request, response: ServerResponse) => {
+    const body = JSON.stringify(genericBody(417));
+    response
+      .writeHead(417, {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+        connection: "close",
+      })
+      .end(body);
+  });
   const closeTimers: NodeJS.Timeout[] = [];
   app.addHook("preClose", async () => {
     closing = true;
@@ -354,8 +405,8 @@ export async function buildApp(
       clearTimeout(timer);
     }
   });
-  app.addHook("onSend", async (_request, reply) => {
-    if (closing) {
+  app.addHook("onSend", async (request, reply) => {
+    if (closing || endsWithAnswer(request.headers)) {
       reply.header("connection", "close");
     }
   });
@@ -425,10 +476,39 @@ export async function buildApp(
 
   // The plugin upgrades a handshake on every GET route, skipping the Origin
   // check of /ws, and logs the full URL when the route has no WebSocket handler.
+  const handshakes = new WeakMap<FastifyRequest["raw"], FastifyReply>();
   app.addHook("onRequest", async (request, reply) => {
-    if (request.ws && request.routeOptions.url !== GATEWAY_PATH) {
-      return reply.code(404).send(NOT_FOUND);
+    if (request.ws) {
+      if (request.routeOptions.url !== GATEWAY_PATH) {
+        return reply.code(404).send(NOT_FOUND);
+      }
+      handshakes.set(request.raw, reply);
     }
+  });
+
+  // The WebSocket library checks a handshake itself once every hook let it
+  // pass, and would write a text of its own to the socket. Fastify has given
+  // the reply out of its hands by then, but still logs the request and ends
+  // the connection when the raw answer is sent.
+  app.websocketServer.on("wsClientError", (_error, socket, request) => {
+    const reply = handshakes.get(request);
+    if (reply === undefined) {
+      socket.destroy();
+      return;
+    }
+    const version = request.headers["sec-websocket-version"];
+    const body = JSON.stringify(genericBody(400));
+    reply.raw
+      .writeHead(400, {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+        connection: "close",
+        // RFC 6455 (section 4.4) asks for the known versions here.
+        ...(version !== undefined && WEBSOCKET_VERSIONS.includes(version)
+          ? {}
+          : { "sec-websocket-version": WEBSOCKET_VERSIONS.join(", ") }),
+      })
+      .end(body);
   });
 
   app.get(

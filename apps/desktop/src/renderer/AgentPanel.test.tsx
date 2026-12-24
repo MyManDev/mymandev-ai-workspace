@@ -1,3 +1,4 @@
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { CreateAgentResult } from "../shared/ipc-contract.ts";
@@ -11,6 +12,7 @@ import {
 } from "../shared/ipc-contract.ts";
 import {
   AgentPanelContent,
+  focusAfterStoppedCommand,
   RunningCommands,
   type AgentCreateControls,
   type RunStopControls,
@@ -31,6 +33,7 @@ import {
   runStopOf,
   type AgentPanelView,
 } from "./agent-view.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import {
   describeMoreRunningCommands,
   NO_ANNOUNCEMENT,
@@ -193,7 +196,7 @@ test("a ready activity without agents or runs says so for each list, with an emp
     '<h2 id="panel-title">Agents</h2>' +
       status("") +
       "<p>No agents yet.</p>" +
-      '<h3 class="agent-runs-heading" id="unfinished-runs-heading">Runs in progress</h3>' +
+      '<h3 class="agent-runs-heading" id="unfinished-runs-heading" tabindex="-1">Runs in progress</h3>' +
       "<p>No runs in progress.</p>" +
       '<h3 class="agent-runs-heading" id="finished-runs-heading">Recently finished runs</h3>' +
       "<p>No finished runs yet.</p>",
@@ -716,13 +719,18 @@ const PANEL_SOURCES = import.meta.glob<string>("./AgentPanel.tsx", {
   eager: true,
 });
 
-test("the hook keeps every project's form in one state and hands its setter to the controls of the shown project", () => {
-  const code = (PANEL_SOURCES["./AgentPanel.tsx"] ?? "")
+/** The code of the panel without its comments and its line breaks. */
+function sourceOfPanel(): string {
+  return (PANEL_SOURCES["./AgentPanel.tsx"] ?? "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/[^\n]*/g, "")
     .replace(/\s+/g, " ")
     .replace(/\( /g, "(")
     .replace(/,? \)/g, ")");
+}
+
+test("the hook keeps every project's form in one state and hands its setter to the controls of the shown project", () => {
+  const code = sourceOfPanel();
   expect(code).toContain(
     "const [forms, setForms] = useState(NO_AGENT_CREATE_FORMS); return bridge === undefined ? undefined : agentCreateControls(bridge, projectId, forms, setForms, onOpenPermissions);",
   );
@@ -961,6 +969,187 @@ test("a stop that waits keeps its button focusable and inert, and the sentence s
   // A button, not a link or a disabled control, so the keyboard reaches it.
   expect(html).not.toMatch(/<button[^>]*\sdisabled[=\s>]/);
   expect(stopped).toEqual([]);
+});
+
+interface FocusProps {
+  readonly children?: ReactNode;
+  readonly onFocus?: (event: { readonly currentTarget: OnPage }) => void;
+  readonly onBlur?: (event: { readonly currentTarget: OnPage }) => void;
+}
+
+/** What the focus handlers read of an element. */
+interface OnPage {
+  isConnected: boolean;
+  readonly ownerDocument: { hasFocus: () => boolean };
+}
+
+/** The elements of a part that take `onFocus`, found by calling its components, which use no hooks. */
+function focusReporters(node: ReactNode): ReactElement<FocusProps>[] {
+  if (Array.isArray(node)) {
+    return node.flatMap((child: ReactNode) => focusReporters(child));
+  }
+  if (!isValidElement<FocusProps>(node)) {
+    return [];
+  }
+  if (typeof node.type === "function") {
+    return focusReporters(
+      (node.type as (props: FocusProps) => ReactNode)(node.props),
+    );
+  }
+  return node.props.onFocus === undefined
+    ? focusReporters(node.props.children)
+    : [node];
+}
+
+/** What leaves the page with a run or a command, and reports its focus. */
+const LEAVING: readonly (readonly [
+  string,
+  readonly unknown[],
+  (
+    onStopFocus?: (element: Element | undefined) => void,
+  ) => ReactElement<FocusProps>[],
+])[] = [
+  [
+    "Stop run",
+    ["button", "button"],
+    (onStopFocus) =>
+      focusReporters(
+        AgentPanelContent({
+          view: hostedHere(),
+          projectId: PROJECT,
+          timeFormat: TOKYO_TIMES,
+          stop: stopControls(),
+          onStopFocus,
+        }),
+      ),
+  ],
+  [
+    "Stop of a running command, and the title that leaves with the last one",
+    ["h3", "button", "button"],
+    (onStopFocus) =>
+      focusReporters(
+        RunningCommands({
+          controls: {
+            view: {
+              kind: "known",
+              state: runningCommands([
+                { id: "1", command: "npm run build" },
+                { id: "2", command: "npm test" },
+              ]),
+            },
+            stopping: NO_STOPPING,
+            onStop: () => undefined,
+          },
+          announcement: NO_ANNOUNCEMENT,
+          format: TOKYO_TIMES,
+          onStopFocus,
+        }),
+      ),
+  ],
+];
+
+test.each(LEAVING)(
+  "%s: when the one that has the focus leaves the page, the focus moves, and not when the person had left it",
+  (_name, types, reporters) => {
+    const body = {} as Element;
+    const noted: { current: Element | null } = { current: null };
+    const parts = reporters((element) => {
+      noted.current = element ?? null;
+    });
+    expect(parts.map((part) => part.type)).toEqual(types);
+    const [first, second] = parts;
+    let windowFocused = true;
+    const element = (): OnPage => ({
+      isConnected: true,
+      ownerDocument: { hasFocus: () => windowFocused },
+    });
+    /** Whether the focus moves with the next state, with the focus on the page. */
+    const moves = () => decideFocusAfterLeave(noted, false, false, body, body);
+
+    // Nothing moves while it is on the page. Once it left, the focus
+    // moves, once, also when the browser reports a blur of the gone element.
+    const gone = element();
+    first?.props.onFocus?.({ currentTarget: gone });
+    expect(moves()).toBe(false);
+    gone.isConnected = false;
+    first?.props.onBlur?.({ currentTarget: gone });
+    expect(moves()).toBe(true);
+    expect(moves()).toBe(false);
+
+    // The focus went from the first to the second and back: the one that has
+    // it counts, not the one that the person used last.
+    const [one, other] = [element(), element()];
+    first?.props.onFocus?.({ currentTarget: one });
+    first?.props.onBlur?.({ currentTarget: one });
+    second?.props.onFocus?.({ currentTarget: other });
+    second?.props.onBlur?.({ currentTarget: other });
+    first?.props.onFocus?.({ currentTarget: one });
+    one.isConnected = false;
+    expect(moves()).toBe(true);
+
+    // The person clicked beside it, and it leaves later.
+    const left = element();
+    first?.props.onFocus?.({ currentTarget: left });
+    first?.props.onBlur?.({ currentTarget: left });
+    left.isConnected = false;
+    expect(moves()).toBe(false);
+
+    // Another window is in front: it stays the focused element of the page.
+    const behind = element();
+    first?.props.onFocus?.({ currentTarget: behind });
+    windowFocused = false;
+    first?.props.onBlur?.({ currentTarget: behind });
+    behind.isConnected = false;
+    expect(moves()).toBe(true);
+
+    // Without the callback, focus and blur do nothing.
+    const [plain] = reporters();
+    plain?.props.onFocus?.({ currentTarget: element() });
+    plain?.props.onBlur?.({ currentTarget: element() });
+    expect(noted.current).toBeNull();
+  },
+);
+
+test("the title that stays when a stop button leaves takes the focus: the runs in progress, the running commands, or the shown screen after the last command", () => {
+  // The heading stays when the last run in progress has left, too.
+  const heading =
+    '<h3 class="agent-runs-heading" id="unfinished-runs-heading" tabindex="-1">Runs in progress</h3>';
+  expect(renderWithStop(hostedHere(), stopControls())).toContain(heading);
+  expect(
+    renderWithStop(known({ unfinishedRuns: [] }), stopControls()),
+  ).toContain(heading);
+  expect(
+    renderCommands(runningCommands([{ id: "1", command: "npm run build" }])),
+  ).toContain(
+    '<h3 class="agent-runs-heading" id="running-commands-title" tabindex="-1">Commands running now</h3>',
+  );
+
+  // App.test.tsx checks that the first `h2` of the main area is the title
+  // of the shown screen, and that it can take the focus.
+  const own = { id: "running-commands-title" } as HTMLElement;
+  const screen = { id: "home-title" } as HTMLElement;
+  const page = (elements: readonly HTMLElement[]) => ({
+    getElementById: (id: string) =>
+      elements.find((element) => element.id === id) ?? null,
+    querySelector: <E extends Element>(selector: string) =>
+      (selector === "main h2" ? screen : null) as unknown as E | null,
+  });
+  expect(focusAfterStoppedCommand(page([own, screen]))).toBe(own);
+  expect(focusAfterStoppedCommand(page([screen]))).toBe(screen);
+});
+
+test("the hooks note the stop button that has the focus, decide with every new state, and move the focus without scrolling", () => {
+  // They need a DOM to run. `decideFocusAfterLeave` has its own tests in
+  // JoinRequests.test.tsx.
+  const code = sourceOfPanel();
+  for (const part of [
+    "const focused = useRef<Element | null>(null); useEffect(() => { if (decideFocusAfterLeave(focused, false, false, document.activeElement, document.body)) { titleOf(document)?.focus({ preventScroll: true }); } }, [state, titleOf]); return useCallback((element: Element | undefined) => { focused.current = element ?? null; }, []);",
+    "const onStopFocus = useFocusAfterStop(view, runsInProgressHeading);",
+    "const onStopFocus = useFocusAfterStop(controls?.view, focusAfterStoppedCommand);",
+  ]) {
+    expect(code).toContain(part);
+  }
+  expect(code.match(/onStopFocus=\{onStopFocus\} \/>\);/g)).toHaveLength(2);
 });
 
 test("no Stop run without the bridge, for runs that this device does not host, or for finished runs", () => {

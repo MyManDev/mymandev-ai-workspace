@@ -49,8 +49,8 @@ import {
   workspaceActionMayHaveSent,
 } from "./api-actions.ts";
 import type { AgentActivityService } from "./agents/service.ts";
+import { pausedDevice, signedInDevice } from "./held-device.ts";
 import { createInvokeHandler, type IpcRegistry } from "./ipc.ts";
-import { signedInDevice } from "./permissions/grant-store.ts";
 import type { WorkspaceService } from "./workspace/service.ts";
 
 /**
@@ -198,9 +198,12 @@ export function createAgentCreation(
     if (creating) {
       return refused("busy");
     }
-    const deviceId = signedInDevice(account.status());
+    const status = account.status();
+    const deviceId = signedInDevice(status);
     if (deviceId === null) {
-      return refused("not_signed_in");
+      return refused(
+        pausedDevice(status) === null ? "not_signed_in" : "unavailable",
+      );
     }
     creating = true;
     let answer: WorkspaceActionResult<

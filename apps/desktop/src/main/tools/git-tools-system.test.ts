@@ -23,6 +23,7 @@ import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import type { RunActionCheck } from "../agents/run-executor.ts";
 import {
   buildGitEnvironment,
   buildGitPushEnvironment,
@@ -31,11 +32,19 @@ import {
   GIT_PUSH_GLOBAL_ARGS,
   parseGitVersion,
 } from "../git-process.ts";
+import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
+import { enforcementRecordLine } from "../permissions/file-recorder.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { isExecutableFile } from "../repository-system.ts";
 import { createGitTools, GIT_TOOL_LIMITS } from "./git-tools.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
-import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+  type Tool,
+  type ToolCallContext,
+  type ToolRunOutcome,
+} from "./tool-dispatcher.ts";
 
 // These tests touch the real file system, so one of them takes a hundred times
 // what a test of the fake file system takes, and on a busy machine a single
@@ -1084,6 +1093,84 @@ test(
       "feat: mine",
     );
     expect(existsSync(path.join(repo, "theirs.txt"))).toBe(false);
+  },
+);
+
+test(
+  "a push through the dispatcher records where its commits go before it pushes, and they arrive there; the record never holds the remote's address",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote } = await withRemote(base, home);
+    git(repo, home, "config", "branch.main.remote", "origin");
+    git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+    const identity = await identityOf(repo);
+    const records: EnforcementRecord[] = [];
+    // What the remote held when the action's record was taken.
+    const remoteAtRecord: (string | null)[] = [];
+    const dispatcher = createToolDispatcher({
+      registry: createToolRegistry([...toolsFor(home).values()]),
+      resolveFolder: async (repositoryId) => ({
+        ok: true,
+        repositoryId,
+        folder: repo,
+        identity,
+      }),
+      recorder: {
+        record: (entry) => {
+          records.push(entry);
+          if (entry.kind === "tool_action_started") {
+            remoteAtRecord.push(remoteHead(remote, home));
+          }
+          return undefined;
+        },
+      },
+      now: () => new Date(),
+    });
+    const run = Object.freeze({
+      runId: "0192f0a0-7b3c-7d4e-8f50-000000000001",
+      agentId: "0192f0a0-7b3c-7d4e-8f50-000000000002",
+      hostDeviceId: "0192f0a0-7b3c-7d4e-8f50-000000000004",
+      repositoryId: "0192f0a0-7b3c-7d4e-8f50-000000000009",
+      providerConnectionId: null,
+    }) as HeldRun;
+    const context: ToolCallContext = {
+      run,
+      check: (request) =>
+        ({ allowed: true, request, end: () => undefined }) as RunActionCheck,
+      signal: new AbortController().signal,
+    };
+    expect(await dispatcher.call(context, "git_push", {})).toEqual({
+      ok: true,
+      tool: "git_push",
+      result: {
+        branch: "main",
+        remote: "origin",
+        ref: "refs/heads/main",
+        result: "pushed",
+      },
+    });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
+    // The record came before the push: the remote held nothing yet.
+    expect(remoteAtRecord).toEqual([null]);
+    expect(records.map((entry) => entry.kind)).toEqual([
+      "tool_action_started",
+      "tool_call_allowed",
+    ]);
+    expect(records[0]).toMatchObject({
+      tool: "git_push",
+      capability: "git.push",
+      subject: ".",
+      destination: { remote: "origin", ref: "refs/heads/main" },
+    });
+    // The recorder takes the line, which names the remote and the ref and
+    // never the remote's address, a folder of this test here.
+    const line = enforcementRecordLine(records[0])?.line ?? "";
+    expect(line).toContain(
+      '"destination":{"remote":"origin","ref":"refs/heads/main"}',
+    );
+    expect(line).not.toContain("remote.git");
+    expect(JSON.stringify(records)).not.toContain(path.basename(base));
   },
 );
 

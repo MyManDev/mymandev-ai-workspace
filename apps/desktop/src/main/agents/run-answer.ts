@@ -13,10 +13,12 @@ import {
   LIMITS,
   PostRunAnswerRequestSchema,
   type AgentId,
+  type PostRunAnswerResponse,
   type ProjectId,
   type RunId,
 } from "@mymandev/protocol";
 import type { AccountService } from "../account.ts";
+import type { WorkspaceActionResult } from "../api-actions.ts";
 
 /**
  * The note that ends an answer cut to fit `LIMITS.messageBody` (default
@@ -82,6 +84,8 @@ export interface RunAnswerPost {
   readonly agentId: AgentId;
   /** A body from `chatAnswerBody`. */
   readonly body: string;
+  /** The run's signal: its abort ends the wait of an answer that is held back. */
+  readonly signal: AbortSignal;
 }
 
 /**
@@ -92,8 +96,10 @@ export interface RunAnswerPost {
  *   `conflict`, or another refusal): for example the run is no longer
  *   `running`, or it already has its answer.
  * - `answer_unavailable`: it was not sent or not answered: the device is
- *   signed out, the API is not reachable, the writes of the account are
- *   too many (`too_soon`, `rate_limited`).
+ *   signed out, also since the answer was held back, the API is not
+ *   reachable, or the writes of the account are too many (`too_soon`,
+ *   `rate_limited`). An answer that is only held back while an action of the
+ *   account runs waits instead (`createRunAnswerPoster`).
  * - `answer_unknown`: it may have been stored (`unknown`), or the API's
  *   answer names another project, author, or body.
  * - `answer_invalid`: the account service refused the request itself.
@@ -121,6 +127,66 @@ function notPosted(reason: RunAnswerPostFailure): RunAnswerPostResult {
   return Object.freeze({ ok: false, reason });
 }
 
+type RunAnswerAccount = Pick<
+  AccountService,
+  "status" | "onWritesResumed" | "sendWorkspaceAction"
+>;
+
+/** The device of the account that is signed in now, or null without one. */
+function accountDevice(account: RunAnswerAccount): string | null {
+  const signedIn = account.status().account;
+  return signedIn.kind === "signed_in" ? signedIn.deviceId : null;
+}
+
+/**
+ * Sends the answer, again each time that writes go on after it was held
+ * back. Null when the run was aborted or the device changed before it was
+ * sent.
+ */
+async function sendAnswer(
+  account: RunAnswerAccount,
+  post: RunAnswerPost,
+): Promise<WorkspaceActionResult<PostRunAnswerResponse> | null> {
+  const { signal } = post;
+  const device = accountDevice(account);
+  // The listener is there before each send, so that an action which ends
+  // between the held-back answer and the wait is not missed.
+  let resumed: boolean;
+  let goOn: () => void = () => undefined;
+  const wake = () => {
+    resumed = true;
+    goOn();
+  };
+  const removeListener = account.onWritesResumed(wake);
+  signal.addEventListener("abort", wake);
+  try {
+    while (!signal.aborted && accountDevice(account) === device) {
+      resumed = false;
+      const result = await account.sendWorkspaceAction(
+        "postRunAnswer",
+        { projectId: post.projectId, runId: post.runId },
+        { body: post.body },
+      );
+      if (
+        result.ok ||
+        result.reason !== "unavailable" ||
+        result.heldBack !== true
+      ) {
+        return result;
+      }
+      if (!resumed) {
+        await new Promise<void>((resolve) => {
+          goOn = resolve;
+        });
+      }
+    }
+    return null;
+  } finally {
+    removeListener();
+    signal.removeEventListener("abort", wake);
+  }
+}
+
 /**
  * The production poster: `postRunAnswer` of the account service's writes.
  * It is sent once: the route has no idempotency key, and a second answer
@@ -128,25 +194,31 @@ function notPosted(reason: RunAnswerPostFailure): RunAnswerPostResult {
  * answer must name the project, the run's agent as its author, and the
  * body that was sent.
  *
- * It takes no `AbortSignal`, because the account service's writes have
- * none: `sendWorkspaceAction` waits for the account's background work and
- * then sends with the device session's `callApi`, which stops only at its
- * own timeout (`API_REQUEST_TIMEOUT_MS`). The executor checks the run's
- * abort right before it posts, and stops waiting for the post at the
- * abort, failing the run with `aborted`; a post that was already on its
- * way when the run was aborted still goes, and the API may store the
+ * An answer that the account service held back (`heldBack`) was never sent:
+ * the person has a confirmation of a device action open, or a sign-in runs.
+ * The agent has finished and its answer cannot be made again, so the poster
+ * waits and sends it once writes go on, as often as it is held back, but
+ * only while the same device is signed in as before the wait. The wait has
+ * no limit of its own, as the confirmation has none: the run's abort ends it.
+ *
+ * The abort ends only that wait, because the account service's writes take
+ * no `AbortSignal`: `sendWorkspaceAction` waits for the account's
+ * background work and then sends with the device session's `callApi`, which
+ * stops only at its own timeout (`API_REQUEST_TIMEOUT_MS`). The executor
+ * checks the run's abort right before it posts, and stops waiting for the
+ * post at the abort, failing the run with `aborted`; a post that was already
+ * on its way when the run was aborted still goes, and the API may store the
  * answer of a run that then fails.
  */
 export function createRunAnswerPoster(
-  account: Pick<AccountService, "sendWorkspaceAction">,
+  account: RunAnswerAccount,
 ): RunAnswerPoster {
   return async (post: RunAnswerPost): Promise<RunAnswerPostResult> => {
     try {
-      const result = await account.sendWorkspaceAction(
-        "postRunAnswer",
-        { projectId: post.projectId, runId: post.runId },
-        { body: post.body },
-      );
+      const result = await sendAnswer(account, post);
+      if (result === null) {
+        return notPosted("answer_unavailable");
+      }
       if (result.ok) {
         const { message } = result.value;
         return message.projectId === post.projectId &&

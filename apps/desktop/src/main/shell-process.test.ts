@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import {
   createShellRunner,
   createSystemKillProcessTree,
+  endOfRunningKills,
   SHELL_COMMAND_ENDS,
   SHELL_EXIT_DRAIN_MS,
   SHELL_KILL_GRACE_MS,
@@ -242,6 +243,28 @@ test("a command on Windows is started with the arguments verbatim and in its own
   expect(call.options.detached).toBe(false);
   child.close(1);
   await expect(running).resolves.toMatchObject({ ok: true, exitCode: 1 });
+});
+
+test("on Windows, a command whose folder is not on a drive starts nothing, because cmd.exe would run it in the Windows folder", async () => {
+  for (const folder of [
+    // A network share, as `realpath` answers it, also for a folder that is
+    // reached through a drive letter mapped to the share.
+    "\\\\server\\share\\repo",
+    "//server/share/repo",
+    "\\\\?\\UNC\\server\\share\\repo",
+    // The device forms of a folder on a local drive.
+    "\\\\?\\C:\\repo",
+    "\\\\.\\C:\\repo",
+  ]) {
+    const harness = setup([childDouble()], "win32");
+    const answer = harness.runner.run(folder, "cd", LIMITS);
+    expect(harness.calls).toEqual([]);
+    await expect(answer).resolves.toEqual({ ok: false, failure: "spawn" });
+  }
+  // Elsewhere such a path names an ordinary folder.
+  const harness = setup([childDouble()]);
+  void harness.runner.run("//server/share/repo", "pwd", LIMITS);
+  expect(harness.calls).toHaveLength(1);
 });
 
 test("a command that ends by itself answers its exit code, both its streams, and nothing of a bound", async () => {
@@ -646,3 +669,19 @@ test("the system's kill of a process tree never throws for a process that is gon
   // A process ID that no system hands out.
   expect(() => kill(2_147_483_600)).not.toThrow();
 });
+
+test("a kill of a process tree counts as running until the system has carried it out, and then no more", async () => {
+  const kill = createSystemKillProcessTree();
+  // The kill of the test before this one.
+  await endOfRunningKills();
+  expect(endOfRunningKills()).toBeUndefined();
+  // A process ID that no system hands out, so the kill fails.
+  const ended = kill(2_147_483_600);
+  const running = endOfRunningKills();
+  // On Windows `taskkill` is a process of its own; elsewhere the kill is over
+  // with the call.
+  expect(running !== undefined).toBe(process.platform === "win32");
+  await ended;
+  await running;
+  expect(endOfRunningKills()).toBeUndefined();
+}, 60_000);

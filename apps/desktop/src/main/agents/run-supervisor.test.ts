@@ -82,6 +82,7 @@ const DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000004" as DeviceId;
 const OTHER_DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000014" as DeviceId;
 const USER_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009" as UserId;
 const WS_A = "0192f0a0-7b3c-7d4e-8f50-0000000000a1" as WorkspaceId;
+const WS_B = "0192f0a0-7b3c-7d4e-8f50-0000000000a2" as WorkspaceId;
 const OWNER = "0192f0a0-7b3c-7d4e-8f50-0000000000c1";
 const PROJECT_1 = "0192f0a0-7b3c-7d4e-8f50-0000000000e1" as ProjectId;
 const PROJECT_2 = "0192f0a0-7b3c-7d4e-8f50-0000000000e2" as ProjectId;
@@ -302,8 +303,17 @@ class Harness {
   connectionStatus: ConnectionStatus = CONNECTED;
   /** Every run that the server holds, of every project. */
   runs: AgentRunListItem[];
+  /** The workspace of the open project. */
+  workspaceId: WorkspaceId = WS_A;
   projectId: ProjectId | null;
   live: boolean;
+  /**
+   * The workspaces whose membership ended, as the connection client records
+   * them (`membershipEnded`): before any listener hears the frame.
+   */
+  readonly endedMemberships = new Set<WorkspaceId>();
+  /** How many times the supervisor or its models called `sendAs`. */
+  sendAsCalls = 0;
   reloads = 1;
   /**
    * Finished runs that the activity's list of recently finished runs no
@@ -387,6 +397,8 @@ class Harness {
           this.connectionListeners.add(listener);
           return () => this.connectionListeners.delete(listener);
         },
+        membershipEnded: (workspaceId) =>
+          this.endedMemberships.has(workspaceId),
       },
       agents: {
         state: () => this.state(),
@@ -522,7 +534,7 @@ class Harness {
     return Object.freeze({
       revision: this.revision,
       status: "ready",
-      workspaceId: WS_A,
+      workspaceId: this.workspaceId,
       projectId: this.projectId,
       agents: agentList(this.projectId).map((agent) =>
         this.disabledAgents.has(agent.id)
@@ -569,6 +581,7 @@ class Harness {
 
   /** Like the connection client: builds from the identity, checks, sends. */
   sendAs(build: BuildClientEvent) {
+    this.sendAsCalls += 1;
     if (this.connectionStatus.state !== "connected") {
       return "not_connected" as const;
     }
@@ -620,9 +633,60 @@ class Harness {
   }
 
   receive(message: ServerMessage): void {
+    if (message.kind === "frame") {
+      // As the connection client, before any listener hears the frame.
+      const { frame } = message;
+      if (
+        (frame.type === "workspace.unsubscribed" &&
+          frame.reason === "membership_ended") ||
+        frame.type === "account.removed_from_workspace"
+      ) {
+        this.endedMemberships.add(frame.workspaceId);
+      } else if (frame.type === "workspace.subscribed") {
+        this.endedMemberships.delete(frame.workspaceId);
+      }
+    }
     for (const listener of [...this.messageListeners]) {
       listener(message);
     }
+  }
+
+  /**
+   * Adds `listener` before every listener of the connection, as a service
+   * that `index.ts` creates before the supervisor.
+   */
+  listenFirst(listener: (message: ServerMessage) => void): void {
+    const later = [...this.messageListeners];
+    this.messageListeners.clear();
+    this.messageListeners.add(listener);
+    for (const item of later) {
+      this.messageListeners.add(item);
+    }
+  }
+
+  /**
+   * The account's person is removed from `workspaceId`, or leaves it, as the
+   * API tells this device: `workspace.unsubscribed` with `membership_ended`
+   * while the device is subscribed to it, then
+   * `account.removed_from_workspace`.
+   */
+  endMembership(workspaceId: WorkspaceId, subscribed = true): void {
+    if (subscribed) {
+      this.receive(
+        serverFrame({
+          type: "workspace.unsubscribed",
+          workspaceId,
+          reason: "membership_ended",
+        }),
+      );
+    }
+    this.receive(
+      serverFrame({
+        type: "account.removed_from_workspace",
+        workspaceId,
+        removedAt: new Date(AT).toISOString(),
+      }),
+    );
   }
 
   /**
@@ -760,6 +824,15 @@ class Harness {
     this.ack();
     this.advance(STEP);
   }
+}
+
+/** A server frame, decoded as the connection client passes it on. */
+function serverFrame(input: Record<string, unknown>): ServerMessage {
+  const decoded = decodeServerMessage({ protocolVersion: 0, ...input });
+  if (!decoded.ok || decoded.kind !== "frame") {
+    throw new Error("The frame does not decode");
+  }
+  return { kind: "frame", frame: decoded.frame };
 }
 
 /** Lets the promises of the reads and the executors settle. */
@@ -2399,6 +2472,289 @@ test("once a start is acknowledged, provider.use is checked again before the exe
   ]);
 });
 
+// The end of a membership: the account's person was removed from the
+// workspace, or left it. The server cancelled the person's runs there, and
+// its next event of the workspace would close the whole connection.
+
+/**
+ * What the grant store does in `index.ts` at the end of the membership of
+ * the open project's workspace: the workspace service, which hears the frame
+ * first, selects another workspace, and the grant store follows in the same
+ * call. It drops its records and tells its listeners at once (`drop()`, then
+ * `flush()`), so the supervisor hears of the change of the grants before its
+ * own listener hears the frame. `first` adds it before the supervisor's own
+ * listener, as in `index.ts`, and otherwise after it. `drop` makes the
+ * checks deny; `store_unusable` by default.
+ */
+function grantStoreFollows(
+  h: Harness,
+  first: boolean,
+  drop: () => void = () => {
+    h.enforcementAnswer = "store_unusable";
+  },
+): void {
+  const listener = (message: ServerMessage) => {
+    if (
+      message.kind === "frame" &&
+      message.frame.type === "workspace.unsubscribed" &&
+      message.frame.workspaceId === h.workspaceId
+    ) {
+      drop();
+      h.grantsChanged();
+    }
+  };
+  if (first) {
+    h.listenFirst(listener);
+  } else {
+    h.messageListeners.add(listener);
+  }
+}
+
+const LISTENER_ORDERS = [
+  ["the grant store first, as in index.ts when no project of it is open", true],
+  ["the supervisor first", false],
+] as const;
+
+/** The log line of a run that a denied re-check stops. */
+const GRANT_CHECK_STOP_LOG = `A run was stopped on this device (${HOST_RUN_REASONS.grantCheckUnavailable}).`;
+
+test("the end of the membership aborts a run with a held action and sends nothing for the workspace, whichever listener hears the frame first", async () => {
+  for (const [order, first] of LISTENER_ORDERS) {
+    const h = await started();
+    const { execution } = h.claude.last;
+    expect(
+      execution.check(
+        { capability: "provider.use", agentId: AGENT_A },
+        undefined,
+      ).allowed,
+      order,
+    ).toBe(true);
+    // The pace would let a report go at once.
+    h.advance(STEP);
+    grantStoreFollows(h, first);
+    const calls = h.sendAsCalls;
+    // The server cancelled the run, and tells only the workspace's remaining
+    // subscribers: the activity still shows it running.
+    h.endMembership(WS_A);
+    expect(execution.signal.aborted, order).toBe(true);
+    // The outcome after the abort, the pace, the retries, and the reload
+    // requests send nothing either.
+    h.claude.last.resolve({ outcome: "completed" });
+    await settle();
+    h.advance(10 * 60_000);
+    expect(h.sendAsCalls, order).toBe(calls);
+    expect(h.walk(), order).toEqual(["1 queued>running"]);
+    expect(h.reloadRequests, order).toEqual([]);
+    // The held action was not checked again: no stop is logged.
+    expect(h.logs, order).not.toContain(GRANT_CHECK_STOP_LOG);
+    expect(h.violations, order).toEqual([]);
+  }
+});
+
+test("the end of the membership aborts a run without a held action at once, and its executor's failure after a denied check sends nothing", async () => {
+  for (const [order, first] of LISTENER_ORDERS) {
+    const h = await started();
+    const { execution } = h.claude.last;
+    h.advance(STEP);
+    grantStoreFollows(h, first);
+    const calls = h.sendAsCalls;
+    // The server cancelled the run, and tells only the workspace's remaining
+    // subscribers: the activity still shows it running.
+    h.endMembership(WS_A);
+    // Nothing was held to check again, and the run stops anyway.
+    expect(execution.signal.aborted, order).toBe(true);
+    expect(
+      execution.check(
+        { capability: "provider.use", agentId: AGENT_A },
+        undefined,
+      ).allowed,
+      order,
+    ).toBe(false);
+    h.claude.last.resolve({ outcome: "failed", reason: "tool_denied" });
+    await settle();
+    h.advance(10 * 60_000);
+    expect(h.sendAsCalls, order).toBe(calls);
+    expect(h.walk(), order).toEqual(["1 queued>running"]);
+    expect(h.violations, order).toEqual([]);
+  }
+});
+
+test("a start that the server acknowledges after the end of the membership starts nothing and reports nothing, whichever listener hears the frame first", async () => {
+  for (const [order, first] of LISTENER_ORDERS) {
+    // With the check of provider.use, the store that the end made unusable
+    // would deny the start; without it, the start would go on.
+    for (const providerUseCheck of [false, true]) {
+      const label = `${order}, ${providerUseCheck ? "with" : "without"} the check of provider.use`;
+      const h = new Harness({ runs: [run(1, "queued")], providerUseCheck });
+      const listenersBefore = h.messageListeners.size;
+      await h.answerProviders();
+      expect(h.walk(), label).toEqual(["1 queued>running"]);
+      const start = h.last;
+      grantStoreFollows(h, first);
+      const calls = h.sendAsCalls;
+      h.endMembership(WS_A);
+      // The start's model is closed with the run, so its listener on the
+      // connection is gone: only this test's grant store listener is added
+      // to the listeners from before the start.
+      expect(h.messageListeners.size, label).toBe(listenersBefore + 1);
+      // The server applied the start just before the removal, and relays it
+      // to the connection that sent it also after its subscription ended.
+      h.ack(start);
+      await settle();
+      h.advance(10 * 60_000);
+      expect(h.claude.calls, label).toEqual([]);
+      expect(h.sendAsCalls, label).toBe(calls);
+      expect(h.walk(), label).toEqual(["1 queued>running"]);
+      expect(h.violations, label).toEqual([]);
+    }
+  }
+});
+
+/**
+ * What the agent activity does in `index.ts` at the end of the membership of
+ * the open project's workspace: it follows the workspace service, which
+ * hears the frame first and selects another workspace, before the grant
+ * store does, so the supervisor evaluates before its own listener hears the
+ * frame.
+ */
+function activityFollows(h: Harness): void {
+  h.listenFirst((message) => {
+    if (
+      message.kind === "frame" &&
+      message.frame.type === "workspace.unsubscribed" &&
+      message.frame.workspaceId === h.workspaceId
+    ) {
+      h.openProject(null);
+    }
+  });
+}
+
+test("the end of the membership drops a report that waits for the pace, also when the agent activity's change reaches the supervisor first", async () => {
+  const h = await started();
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  // The report waits for the pace.
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  // As in `index.ts`: the agent activity, the grant store, and then the
+  // supervisor's own listener.
+  grantStoreFollows(h, true);
+  activityFollows(h);
+  // The frame is handled before the timer of the pace runs, though its time
+  // has come.
+  h.time += STEP;
+  const calls = h.sendAsCalls;
+  h.endMembership(WS_A);
+  expect(h.sendAsCalls).toBe(calls);
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(h.logs).not.toContain(GRANT_CHECK_STOP_LOG);
+  expect(h.violations).toEqual([]);
+});
+
+/**
+ * Run 1 of workspace A executes; then the person opens a project of
+ * workspace B, whose run 2 executes too.
+ */
+async function runsInTwoWorkspaces(): Promise<Harness> {
+  const h = await started([
+    run(1, "queued"),
+    run(2, "queued", { agent: AGENT_OTHER_PROJECT, project: PROJECT_2 }),
+  ]);
+  h.workspaceId = WS_B;
+  h.openProject(PROJECT_2);
+  await h.answerProviders();
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", "2 queued>running"]);
+  expect(h.last.workspaceId).toBe(WS_B);
+  h.ack();
+  expect(h.claude.calls).toHaveLength(2);
+  h.advance(STEP);
+  return h;
+}
+
+test("the end of the membership of a workspace that is not open stops only its runs, and the other workspace's runs report as before", async () => {
+  const h = await runsInTwoWorkspaces();
+  const [first, second] = h.claude.calls;
+  const calls = h.sendAsCalls;
+  // This device is subscribed to workspace B only, so neither the grant
+  // store nor the subscription changes: only the account's frame comes.
+  h.endMembership(WS_A, false);
+  expect(first?.execution.signal.aborted).toBe(true);
+  expect(second?.execution.signal.aborted).toBe(false);
+  first?.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sendAsCalls).toBe(calls);
+
+  second?.resolve({ outcome: "completed" });
+  await settle();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    "2 queued>running",
+    "2 running>completed",
+  ]);
+  expect(h.last.workspaceId).toBe(WS_B);
+  expect(h.violations).toEqual([]);
+});
+
+test("a transition of the workspace on its way at the end of the membership is abandoned without a resend, and the next one goes at once", async () => {
+  const h = await runsInTwoWorkspaces();
+  const [first, second] = h.claude.calls;
+  first?.resolve({ outcome: "completed" });
+  await settle();
+  expect(h.walk().at(-1)).toBe("1 running>completed");
+  // Run 2's end waits behind run 1's, whose acknowledgement does not come.
+  second?.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe("1 running>completed");
+
+  h.endMembership(WS_A, false);
+  expect(h.walk().at(-1)).toBe("2 running>completed");
+  h.ack();
+  h.advance(10 * HOST_RUN_ACK_TIMEOUT_MS);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    "2 queued>running",
+    "1 running>completed",
+    "2 running>completed",
+  ]);
+  expect(h.violations).toEqual([]);
+});
+
+test("after the end of the membership nothing of the workspace is adopted until it is subscribed again", async () => {
+  const h = await started();
+  h.endMembership(WS_A);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  // The activity still shows the workspace: a new run there waits.
+  h.runs.push(run(2, "queued", { agent: AGENT_B }));
+  h.reload();
+  h.advance(60_000);
+  expect(h.providerReads).toEqual([]);
+  expect(h.supervisor.stop(runId(2))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+  });
+
+  // The person was added again: the next subscription and its reload.
+  h.receive(
+    serverFrame({
+      type: "workspace.subscribed",
+      workspaceId: WS_A,
+      onlineMemberIds: [],
+    }),
+  );
+  // Its reload brings the server's cancellation of run 1.
+  h.setRun(runId(1), "cancelled");
+  h.reload();
+  await h.answerProviders();
+  expect(h.walk()).toEqual(["1 queued>running", "2 queued>running"]);
+  h.ack();
+  expect(h.claude.calls).toHaveLength(2);
+  expect(h.violations).toEqual([]);
+});
+
 // The production wiring: the real enforcement point, the memory recorder,
 // and the check of `provider.use` before a start (D13 of 2026-11-25).
 
@@ -2687,6 +3043,37 @@ test("wired: the end of the sign-in still stops the run, reported cancelled with
   h.reload();
   h.advance(60_000);
   expect(h.providerReads).toEqual([]);
+  expect(h.violations).toEqual([]);
+});
+
+test("wired: the end of the membership that the grant store hears first aborts a run with a held action without a check of it, a report, or a recorded denial", async () => {
+  const { h, store, recorder } = wiredHarness({
+    runs: [run(1, "queued")],
+    records: [providerUseGrant(AGENT_A)],
+  });
+  await h.answerProviders();
+  h.ack();
+  const { execution } = h.claude.last;
+  expect(
+    execution.check(
+      {
+        capability: "provider.use",
+        agentId: AGENT_A,
+        providerConnectionId: CLAUDE_CONNECTION,
+      },
+      undefined,
+    ).allowed,
+  ).toBe(true);
+  h.advance(STEP);
+  grantStoreFollows(h, true, () => {
+    store.usable = false;
+  });
+  h.endMembership(WS_A);
+  expect(execution.signal.aborted).toBe(true);
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(recorder.records()).toEqual([]);
+  expect(h.logs).not.toContain(GRANT_CHECK_STOP_LOG);
   expect(h.violations).toEqual([]);
 });
 
@@ -3332,6 +3719,7 @@ test("close aborts every execution, sends nothing more, and stops listening", as
   expect(h.agentListeners.size).toBe(0);
   expect(h.grantListeners.size).toBe(0);
   expect(h.accountListeners.size).toBe(0);
+  expect(h.messageListeners.size).toBe(0);
 });
 
 const moduleFolder = path.dirname(fileURLToPath(import.meta.url));

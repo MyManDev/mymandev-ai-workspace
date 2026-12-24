@@ -544,6 +544,7 @@ test("a run without a repository asks Claude once with the model of the credenti
       runId: RUN_ID,
       agentId: AGENT_ID,
       body: "The build fails because of a typo.",
+      signal: h.controller.signal,
     },
   ]);
 });
@@ -2442,7 +2443,7 @@ test("an abort after the final answer arrived and before it is posted posts noth
   expect(h.posts).toEqual([]);
 });
 
-test("an abort while the answer is posted does not cancel the post, which takes no signal: the run fails with aborted at once, and the post that settles later changes nothing", async () => {
+test("an abort while the answer is posted does not cancel a post that was sent: the run fails with aborted at once, and the post that settles later changes nothing", async () => {
   let settle: (result: RunAnswerPostResult) => void = () => undefined;
   const h = harness({
     post: () =>
@@ -2454,13 +2455,9 @@ test("an abort while the answer is posted does not cancel the post, which takes 
   await vi.waitFor(() => {
     expect(h.posts).toHaveLength(1);
   });
-  // The poster gets the run, its agent, and the body, and no signal.
-  expect(Object.keys(h.posts[0] ?? {}).sort()).toEqual([
-    "agentId",
-    "body",
-    "projectId",
-    "runId",
-  ]);
+  // The poster gets the run's own signal, which ends the wait of an answer
+  // that was held back.
+  expect(h.posts[0]?.signal).toBe(h.controller.signal);
   h.controller.abort();
   await expect(outcome).resolves.toEqual({
     outcome: "failed",

@@ -2043,6 +2043,77 @@ test("messages reach the listeners only after auth.ok, and a failing listener st
   expect(received).toHaveLength(1);
 });
 
+/** `account.removed_from_workspace` for `workspaceId`. */
+function removedFrom(workspaceId: WorkspaceId) {
+  return {
+    protocolVersion: 0,
+    type: "account.removed_from_workspace",
+    workspaceId,
+    removedAt: new Date(WALL_START).toISOString(),
+  };
+}
+
+test("the end of a membership is recorded before any listener hears its frame, and kept until the workspace is subscribed again", async () => {
+  const h = harness();
+  const seen: [string, boolean, boolean][] = [];
+  // The first listener, as the workspace service is in the application.
+  h.client.onMessage((message) => {
+    if (message.kind === "frame") {
+      seen.push([
+        message.frame.type,
+        h.client.membershipEnded(WORKSPACE_ID),
+        h.client.membershipEnded(OTHER_WORKSPACE_ID),
+      ]);
+    }
+  });
+  await h.authenticate();
+  const unsubscribed = (reason: string) => ({
+    protocolVersion: 0,
+    type: "workspace.unsubscribed",
+    workspaceId: WORKSPACE_ID,
+    reason,
+  });
+  // The end of a subscription that the device asked for ends no membership.
+  h.last().receiveJson(unsubscribed("requested"));
+  h.last().receiveJson(unsubscribed("membership_ended"));
+  h.last().receiveJson(removedFrom(OTHER_WORKSPACE_ID));
+  // Another socket of the same device keeps them.
+  h.last().closed(1006);
+  h.advance(backoffDelayMs(0));
+  await h.authenticate();
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  // Only an active member is subscribed: the person was added again.
+  h.last().receiveJson({
+    protocolVersion: 0,
+    type: "workspace.subscribed",
+    workspaceId: WORKSPACE_ID,
+    onlineMemberIds: [],
+  });
+  expect(seen).toEqual([
+    ["workspace.unsubscribed", false, false],
+    ["workspace.unsubscribed", true, false],
+    ["account.removed_from_workspace", true, true],
+    ["workspace.subscribed", false, true],
+  ]);
+  expect(h.client.membershipEnded(OTHER_WORKSPACE_ID)).toBe(true);
+});
+
+test("a change of the device, a sign-out included, forgets the ended memberships", async () => {
+  const h = harness();
+  await h.authenticate();
+  h.last().receiveJson(removedFrom(WORKSPACE_ID));
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  await switchToOtherAccount(h, 2);
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(false);
+
+  h.last().receiveJson(removedFrom(WORKSPACE_ID));
+  // Another status of the same device keeps them.
+  h.emit(accountStatus({ revision: 3 }, OTHER_DEVICE_ID));
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  h.emit(SIGNED_OUT);
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(false);
+});
+
 test("after auth.ok, 45 seconds without a message close the socket with 1000 and connect again, as any lost connection", async () => {
   expect(CONNECTION_LIVENESS_BOUND_MS).toBe(45_000);
   const h = harness();

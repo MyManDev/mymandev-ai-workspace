@@ -17,6 +17,7 @@ import type {
   AgentActivityState,
   AgentActivityStatus,
 } from "./agents/service.ts";
+import { pausedDevice } from "./held-device.ts";
 import {
   createEventPublisher,
   createInvokeHandler,
@@ -205,12 +206,14 @@ export function registerAgentIpc(
 
   function view(): AgentActivityView {
     const state = agents.state();
-    return agentActivityView(
-      state,
-      revision,
-      workspaces.memberName,
-      grantViewer(account.status(), state, workspaces.ownMemberId),
-    );
+    const status = account.status();
+    const viewer = grantViewer(status, state, workspaces.ownMemberId);
+    return agentActivityView(state, revision, workspaces.memberName, {
+      ...viewer,
+      // The activity stays while the device is paused, so its agents are
+      // hosted where they were.
+      deviceId: viewer.deviceId ?? pausedDevice(status),
+    });
   }
 
   function publish(): void {

@@ -1,4 +1,10 @@
-import { useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FocusEvent,
+} from "react";
 import type { AgentBridge, ShellBridge } from "../shared/desktop-bridge.ts";
 import type { AgentView } from "../shared/ipc-contract.ts";
 import {
@@ -20,6 +26,7 @@ import {
   type RunRow,
   type RunStopControls,
 } from "./agent-view.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import {
   announceRunningCommands,
   describeMoreRunningCommands,
@@ -36,6 +43,16 @@ import {
   type RunningCommandsControls,
   type RunningCommandsView,
 } from "./shell-activity-view.ts";
+
+/** The IDs of the titles that take the focus once a stop button has left. */
+const UNFINISHED_RUNS_TITLE_ID = "unfinished-runs-heading";
+const RUNNING_COMMANDS_TITLE_ID = "running-commands-title";
+
+/**
+ * Gets the stop button, or the title of the running commands, that takes the
+ * focus, and undefined once it loses it.
+ */
+type StopFocusReport = (element: Element | undefined) => void;
 
 /**
  * The agents of the side panel: the open project's agents with their
@@ -58,12 +75,14 @@ export function AgentPanel({
   const view = useAgentPanel(agents);
   const create = useAgentCreate(agents, projectId, onOpenPermissions);
   const stop = useRunStop(agents, projectId);
+  const onStopFocus = useFocusAfterStop(view, runsInProgressHeading);
   return (
     <AgentPanelContent
       view={view}
       projectId={projectId}
       create={create}
       stop={stop}
+      onStopFocus={onStopFocus}
     />
   );
 }
@@ -89,6 +108,8 @@ export interface AgentPanelContentProps {
    * the bridge. Its status paragraph follows the runs in progress.
    */
   readonly stop?: RunStopControls | undefined;
+  /** Follows the focus of the stop buttons (`useFocusAfterStop`). */
+  readonly onStopFocus?: StopFocusReport | undefined;
 }
 
 /**
@@ -100,9 +121,11 @@ export interface AgentPanelContentProps {
  * A run in progress that this device hosts has a "Stop run" button, named
  * by its text and described by the run's agent and state; while its stop
  * waits for the answer, it stays focusable and does nothing
- * (`aria-disabled`). The answer goes to the stop's status paragraph, which
- * is always rendered with the bridge, so that a screen reader announces a
- * new text.
+ * (`aria-disabled`). It leaves the page with its run, so the heading of the
+ * runs in progress takes the focus without a tab stop (`tabIndex={-1}`,
+ * `useFocusAfterStop`). The answer goes to the stop's status paragraph,
+ * which is always rendered with the bridge, so that a screen reader
+ * announces a new text.
  */
 export function AgentPanelContent({
   view,
@@ -110,6 +133,7 @@ export function AgentPanelContent({
   timeFormat,
   create,
   stop,
+  onStopFocus,
 }: AgentPanelContentProps) {
   const { status, lists } = describeAgentPanel(view, projectId);
   const format = timeFormat ?? agentTimeFormat();
@@ -130,15 +154,20 @@ export function AgentPanelContent({
               onOpenPermissions={create.onOpenPermissions}
             />
           )}
-          <h3 className="agent-runs-heading" id="unfinished-runs-heading">
+          <h3
+            className="agent-runs-heading"
+            id={UNFINISHED_RUNS_TITLE_ID}
+            tabIndex={-1}
+          >
             Runs in progress
           </h3>
           <RunList
             runs={lists.unfinishedRuns}
-            labelledBy="unfinished-runs-heading"
+            labelledBy={UNFINISHED_RUNS_TITLE_ID}
             empty={AGENT_MESSAGES.noUnfinishedRuns}
             format={format}
             stop={stop}
+            onStopFocus={onStopFocus}
           />
           {stop === undefined ? null : (
             <p className="agent-note" id="run-stop-status" role="status">
@@ -180,11 +209,16 @@ export function RunningCommandsIndicator({
   readonly shell: ShellBridge | undefined;
 }) {
   const { controls, announcement } = useRunningCommands(shell);
+  const onStopFocus = useFocusAfterStop(
+    controls?.view,
+    focusAfterStoppedCommand,
+  );
   return (
     <RunningCommands
       controls={controls}
       announcement={announcement}
       format={agentTimeFormat()}
+      onStopFocus={onStopFocus}
     />
   );
 }
@@ -210,22 +244,27 @@ export function RunningCommandsIndicator({
  * without reading a kibibyte of command for each one.
  *
  * After it was pressed, the button says so and stays focusable and does
- * nothing (`aria-disabled`): the command leaving the list is the answer. A
- * press for a command that ended a moment earlier is harmless whatever this
- * component does, because the handle it sends names no running command in
- * the main process and is never given to a later one
- * (`shell-activity-view.ts`).
+ * nothing (`aria-disabled`): the command leaving the list is the answer.
+ * The button leaves with it, so the title takes the focus without a tab
+ * stop (`tabIndex={-1}`, `focusAfterStoppedCommand`). The title leaves with
+ * the last command, so it reports its focus as the buttons do. A press for
+ * a command that ended a moment earlier is harmless whatever this component
+ * does, because the handle it sends names no running command in the main
+ * process and is never given to a later one (`shell-activity-view.ts`).
  */
 export function RunningCommands({
   controls,
   announcement,
   format,
+  onStopFocus,
 }: {
   /** The running commands; none without the bridge. */
   readonly controls: RunningCommandsControls | undefined;
   /** What the live region says (`announceRunningCommands`). */
   readonly announcement: RunningCommandsAnnouncement;
   readonly format: Intl.DateTimeFormat;
+  /** Follows the focus of the stop buttons (`useFocusAfterStop`). */
+  readonly onStopFocus?: StopFocusReport | undefined;
 }) {
   if (controls === undefined) {
     return null;
@@ -239,9 +278,14 @@ export function RunningCommands({
       {list === null ? null : (
         <section
           className="agent-commands"
-          aria-labelledby="running-commands-title"
+          aria-labelledby={RUNNING_COMMANDS_TITLE_ID}
         >
-          <h3 className="agent-runs-heading" id="running-commands-title">
+          <h3
+            className="agent-runs-heading"
+            id={RUNNING_COMMANDS_TITLE_ID}
+            tabIndex={-1}
+            {...stopFocusHandlers(onStopFocus)}
+          >
             {RUNNING_COMMAND_MESSAGES.title}
           </h3>
           <p className="agent-note" id="running-commands-hint">
@@ -249,7 +293,7 @@ export function RunningCommands({
           </p>
           <ul
             className="agent-run-list"
-            aria-labelledby="running-commands-title"
+            aria-labelledby={RUNNING_COMMANDS_TITLE_ID}
           >
             {list.rows.map((row) => (
               <RunningCommandItem
@@ -257,6 +301,7 @@ export function RunningCommands({
                 row={row}
                 format={format}
                 onStop={controls.onStop}
+                onStopFocus={onStopFocus}
               />
             ))}
           </ul>
@@ -275,10 +320,12 @@ function RunningCommandItem({
   row,
   format,
   onStop,
+  onStopFocus,
 }: {
   readonly row: RunningCommandRow;
   readonly format: Intl.DateTimeFormat;
   readonly onStop: (id: string) => void;
+  readonly onStopFocus: StopFocusReport | undefined;
 }) {
   const { command } = row;
   const textId = `running-command-${row.id}`;
@@ -306,6 +353,7 @@ function RunningCommandItem({
           aria-disabled={row.stopping ? "true" : undefined}
           aria-describedby={textId}
           onClick={() => onStop(row.id)}
+          {...stopFocusHandlers(onStopFocus)}
         >
           {row.stopping
             ? RUNNING_COMMAND_MESSAGES.stopping
@@ -442,6 +490,7 @@ function RunList({
   empty,
   format,
   stop,
+  onStopFocus,
 }: {
   readonly runs: readonly RunRow[];
   readonly labelledBy: string;
@@ -450,6 +499,7 @@ function RunList({
   readonly format: Intl.DateTimeFormat;
   /** The stop of the runs that this device hosts; none for finished runs. */
   readonly stop?: RunStopControls | undefined;
+  readonly onStopFocus?: StopFocusReport | undefined;
 }) {
   if (runs.length === 0) {
     return <p>{empty}</p>;
@@ -463,6 +513,7 @@ function RunList({
           index={index}
           format={format}
           stop={stop}
+          onStopFocus={onStopFocus}
         />
       ))}
     </ul>
@@ -474,12 +525,14 @@ function RunItem({
   index,
   format,
   stop,
+  onStopFocus,
 }: {
   readonly run: RunRow;
   /** The run's place in its list, for the ids of its stop button. */
   readonly index: number;
   readonly format: Intl.DateTimeFormat;
   readonly stop?: RunStopControls | undefined;
+  readonly onStopFocus?: StopFocusReport | undefined;
 }) {
   const { reason } = run;
   const stoppable = stop !== undefined && run.stoppable;
@@ -534,6 +587,7 @@ function RunItem({
                 stop.onStop(run.id);
               }
             }}
+            {...stopFocusHandlers(onStopFocus)}
           >
             {RUN_STOP_MESSAGES.stop}
           </button>
@@ -573,6 +627,78 @@ function useAgentCreate(
         setForms,
         onOpenPermissions,
       );
+}
+
+/**
+ * The handlers that report the focus of a stop button or of the title of
+ * the running commands. As for the header's buttons
+ * (`ConnectionStatusIndicator`), a blur of an element that left the page is
+ * not the person's, and neither is one while the window has no focus.
+ */
+function stopFocusHandlers(onStopFocus: StopFocusReport | undefined): {
+  readonly onFocus: (event: FocusEvent<HTMLElement>) => void;
+  readonly onBlur: (event: FocusEvent<HTMLElement>) => void;
+} {
+  return {
+    onFocus: (event) => onStopFocus?.(event.currentTarget),
+    onBlur: ({ currentTarget: element }) => {
+      if (element.isConnected && element.ownerDocument.hasFocus()) {
+        onStopFocus?.(undefined);
+      }
+    },
+  };
+}
+
+/**
+ * Keeps the focus when a stop button that has it leaves the page with its
+ * run or its command, with a new `state`: the focus moves to the title that
+ * `titleOf` names, while it is on the page (`decideFocusAfterLeave`, #274).
+ * It moves without scrolling, because the person can have scrolled on since
+ * the press. A button that lost the focus to another place is forgotten, so
+ * its leaving moves nothing. The title of the running commands counts as a
+ * button here. Returns the function that notes the element with the focus.
+ */
+function useFocusAfterStop(
+  state: unknown,
+  titleOf: (page: Document) => HTMLElement | null,
+): StopFocusReport {
+  const focused = useRef<Element | null>(null);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        focused,
+        false,
+        false,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      titleOf(document)?.focus({ preventScroll: true });
+    }
+  }, [state, titleOf]);
+  return useCallback((element: Element | undefined) => {
+    focused.current = element ?? null;
+  }, []);
+}
+
+/** The heading that takes the focus once a "Stop run" has left. */
+function runsInProgressHeading(page: Document): HTMLElement | null {
+  return page.getElementById(UNFINISHED_RUNS_TITLE_ID);
+}
+
+/**
+ * The title that takes the focus once the "Stop" of a running command has
+ * left: the indicator's own while other commands run, and after the last
+ * one, with which the whole section leaves, the title of the shown screen,
+ * the first `h2` of the main area.
+ */
+export function focusAfterStoppedCommand(
+  page: Pick<Document, "getElementById" | "querySelector">,
+): HTMLElement | null {
+  return (
+    page.getElementById(RUNNING_COMMANDS_TITLE_ID) ??
+    page.querySelector<HTMLElement>("main h2")
+  );
 }
 
 /** The view of the running commands and what the live region says of it. */

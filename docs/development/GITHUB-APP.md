@@ -33,12 +33,18 @@ The steps below match GitHub's settings pages as of October 2026. GitHub renames
 
 ## Keep the secrets outside the repository
 
-The client secret and the webhook secret never enter the repository, an issue, a pull request, or a chat. Until the API reads them from its own ignored `.env` file, keep them in `~/.mymandev/github-dev-app.env` (on Windows, `%USERPROFILE%\.mymandev\github-dev-app.env`), readable only by you:
+The client secret and the webhook secret never enter the repository, an issue, a pull request, or a chat. Put them into `apps/api/.env`, your copy of [`.env.example`](../../apps/api/.env.example), and keep it readable only by you. Git ignores the file, and `npm run dev -w @mymandev/api` reads it:
 
 ```sh
+API_PUBLIC_ORIGIN=http://127.0.0.1:3000
 API_GITHUB_CLIENT_ID=...
 API_GITHUB_CLIENT_SECRET=...
 API_GITHUB_WEBHOOK_SECRET=...
+```
+
+The API does not use the URL of the webhook's relay. Keep it in `~/.mymandev/github-dev-app.env` (on Windows, `%USERPROFILE%\.mymandev\github-dev-app.env`), also readable only by you:
+
+```sh
 GITHUB_DEV_APP_SMEE_URL=https://smee.io/...
 ```
 

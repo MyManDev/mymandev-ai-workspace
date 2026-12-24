@@ -183,7 +183,7 @@ test("with Electron's listener order, the runtime holds back the first quit, the
         return runtime.stop();
       },
     },
-    defer,
+    { defer },
   );
   const closables = closeOnQuit(host, () => undefined);
   const names = Array.from({ length: 30 }, (_, index) => `closable ${index}`);
@@ -348,7 +348,7 @@ test("the entry point registers no will-quit listener of its own and adds every 
   expect(ENTRY.match(/\bstopRuntimeOnQuit\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcloseOnQuit\(/g)).toHaveLength(1);
   expect(ENTRY).toMatch(
-    /stopRuntimeOnQuit\(app, runtime\);\s*const closables = closeOnQuit\(app, \(message, error\) =>\s*console\.error\(message, error\),?\s*\);/,
+    /stopRuntimeOnQuit\(app, runtime, \{ endOfKills: endOfRunningKills \}\);\s*const closables = closeOnQuit\(app, \(message, error\) =>\s*console\.error\(message, error\),?\s*\);/,
   );
 
   const created = [
