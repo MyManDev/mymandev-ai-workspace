@@ -1100,6 +1100,19 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
   );
 });
 
+test("the sentence after a request stays true when the run has gone on, because it can show until the next request and on a later visit", () => {
+  for (const result of [
+    { outcome: "ok", runId: RUN },
+    // The outcome that the main process kept, possibly for hours.
+    { outcome: "ok" },
+  ] as const) {
+    // It names no state of the run, which only the agent activity follows.
+    expect(describeRunResult(result)).toBe(
+      "The run was requested. Its state shows in the agent activity.",
+    );
+  }
+});
+
 /** A bridge whose answers the test gives. */
 function fakeAgents() {
   const calls: RunRequestView[] = [];
