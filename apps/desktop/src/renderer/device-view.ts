@@ -260,7 +260,9 @@ const REVOKED_AS_LOST_BEFORE =
  * and undefined when the shell does not know. Another account always comes
  * with another device.
  */
-function signedInDevice(account: AccountView): string | null | undefined {
+export function signedInDevice(
+  account: AccountView,
+): string | null | undefined {
   if (account.kind !== "known") {
     return undefined;
   }

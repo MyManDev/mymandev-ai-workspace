@@ -97,6 +97,10 @@ import {
 } from "./PeopleScreen.tsx";
 import { watchClockReads } from "./people-actions-view.ts";
 import { ProjectPanel } from "./ProjectPanel.tsx";
+import {
+  useHeldProviderConnectionActions,
+  type HeldProviderConnectionActions,
+} from "./ProviderConnectionsSection.tsx";
 import { useClaimsScreen } from "./RecentClaims.tsx";
 import {
   DecisionsScreen,
@@ -308,6 +312,11 @@ export function App({
     state.view.screen === "account",
     accountView,
   );
+  const heldProviderConnectionActions = useHeldProviderConnectionActions(
+    providerConnections,
+    state.view.screen === "account",
+    accountView,
+  );
   // The shell follows the claims for the sidebar's marker; the people
   // screen follows them on its own while it is shown.
   const claimsView = useClaimsScreen(claims, initialClaimsState);
@@ -388,6 +397,7 @@ export function App({
           devices={devices}
           heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
@@ -441,6 +451,7 @@ function ScreenContent({
   devices,
   heldDeviceActions,
   providerConnections,
+  heldProviderConnectionActions,
   agents,
   projectRepositories,
   grants,
@@ -476,6 +487,8 @@ function ScreenContent({
   /** The devices section's actions that outlive the account screen. */
   readonly heldDeviceActions: HeldDeviceActions;
   readonly providerConnections: ProviderConnectionsBridge | undefined;
+  /** The AI providers section's actions that outlive the account screen. */
+  readonly heldProviderConnectionActions: HeldProviderConnectionActions;
   /** For the permission screen (#342) and the chat's run request (#35). */
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
@@ -509,6 +522,7 @@ function ScreenContent({
           devices={devices}
           heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
         />
       );
     case "people":
