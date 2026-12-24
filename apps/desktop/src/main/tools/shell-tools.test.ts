@@ -1473,6 +1473,50 @@ test("about 220 KiB of output full of U+FFFD and `?` after the folder's parents 
   expect(performance.now() - started).toBeLessThan(2_000);
 });
 
+test("a run of 64 Ki separators is answered in under a second, for a folder that begins with a separator and for one under a drive, and the folder after a run is still replaced, also where a name's character comes right before the run", async () => {
+  // A spelling that begins with a separator can start a match at one place
+  // of a run only: its first separator, or its second where a name's
+  // character comes right before the run. Tried at every place of the run,
+  // 64 Ki slashes held the main process for tens of seconds.
+  const share: Repository = {
+    folder: "\\\\server\\share\\shell-link",
+    real: "\\\\server\\share\\shell-tool",
+    platform: "win32",
+  };
+  for (const where of [LINK, WINDOWS, share]) {
+    for (const separator of ["/", "\\"]) {
+      for (const before of ["", "x"]) {
+        const text = before + separator.repeat(64 * 1024);
+        const started = performance.now();
+        expect(await hidden(where, text)).toBe(text);
+        expect(
+          performance.now() - started,
+          `${where.real} ${JSON.stringify(before + separator)}`,
+        ).toBeLessThan(1_000);
+      }
+    }
+  }
+  expect(await hidden(LINK, `${"/".repeat(1_000)}${REAL_FOLDER}/a.ts`)).toBe(
+    `${SHELL_FOLDER_PLACEHOLDER}/a.ts`,
+  );
+  expect(
+    await hidden(share, `x ${"\\".repeat(1_000)}server\\share\\shell-tool`),
+  ).toBe(`x ${SHELL_FOLDER_PLACEHOLDER}`);
+  // Where a name's character comes right before the run (a flag glued to
+  // the share, `-I\\server\share`), the look-behind before the folder
+  // refuses the run's first separator, and the folder is replaced from its
+  // second.
+  expect(await hidden(share, "-I\\\\server\\share\\shell-tool")).toBe(
+    `-I\\${SHELL_FOLDER_PLACEHOLDER}`,
+  );
+  expect(
+    await hidden(share, `-I${"\\".repeat(1_000)}server\\share\\shell-tool`),
+  ).toBe(`-I\\${SHELL_FOLDER_PLACEHOLDER}`);
+  expect(await hidden(LINK, `x${"/".repeat(999)}${REAL_FOLDER}/a.ts`)).toBe(
+    `x/${SHELL_FOLDER_PLACEHOLDER}/a.ts`,
+  );
+});
+
 test("the folder is replaced in its prefixed forms, the drive's and the network share's", async () => {
   expect(await hidden(WINDOWS, `\\\\?\\${WINDOWS.real}\\out`)).toBe(
     `${SHELL_FOLDER_PLACEHOLDER}\\out`,

@@ -293,6 +293,19 @@ function segmentPattern(segment: string, shortNames: boolean): string {
  * that a path which a command wrote with the other separator, or doubled for
  * its own quoting (`C:\\repo`, which a program that prints JSON writes), is
  * the same path here.
+ *
+ * A spelling that begins with a separator (`/home/me/repo`, `\\server\share`,
+ * and the `\\?\` forms) can start a match at one place of a run of
+ * separators only: its first separator, or, where a name's character comes
+ * right before the run (`-I\\server\share`, `x//repo`), its second, because
+ * the look-behind before the folder (`SEGMENT_END`) refuses the first. That
+ * is the place where a try from anywhere in the run would first match,
+ * because what follows the run decides alone whether it matches, and a
+ * match never ends inside a run (no spelling ends with a separator); so
+ * the matches are the same as where every place was tried. Tried at every
+ * place, each try read to the run's end before it failed, which took time
+ * that grew with the square of the run: 64 Ki slashes in a command's
+ * output held the main process for 20 seconds or more.
  */
 function spellingPattern(spelling: string, shortNames: boolean): string | null {
   if (spelling === "" || /[\\/]$/.test(spelling)) {
@@ -305,7 +318,10 @@ function spellingPattern(spelling: string, shortNames: boolean): string | null {
       continue;
     }
     if (/^[\\/]+$/.test(part)) {
-      pattern += "[\\\\/]+";
+      pattern +=
+        pattern === ""
+          ? `(?:(?<![\\\\/])|(?<=${SEGMENT_END}[\\\\/]))[\\\\/]+`
+          : "[\\\\/]+";
       continue;
     }
     pattern += segmentPattern(part, shortNames);
