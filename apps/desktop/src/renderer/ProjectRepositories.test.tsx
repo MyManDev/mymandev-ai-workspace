@@ -530,7 +530,7 @@ test("without a question, the dialog stays in the page, empty", () => {
 
 test("a removal asks first: its title, the repository's name as text that describes the dialog, what follows, Cancel first", () => {
   expect(dialogHtml(REMOVE)).toBe(
-    `<dialog class="people-dialog" aria-labelledby="project-repository-dialog-title" aria-describedby="project-repository-dialog-name project-repository-dialog-text"><form><h2 id="project-repository-dialog-title">Remove this repository from the project?</h2><p class="people-dialog-name" id="project-repository-dialog-name" dir="auto" translate="no">app</p><p id="project-repository-dialog-text">${PROJECT_REPOSITORY_QUESTION_MESSAGES.removeText.replaceAll("'", "&#x27;")}</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Remove from the project</button></div></form></dialog>`,
+    `<dialog class="people-dialog" aria-labelledby="project-repository-dialog-title" aria-describedby="project-repository-dialog-name project-repository-dialog-text"><form><h2 id="project-repository-dialog-title">Remove this repository from the project?</h2><p class="people-dialog-name" id="project-repository-dialog-name" dir="auto" translate="no">app</p><p id="project-repository-dialog-text">${PROJECT_REPOSITORY_QUESTION_MESSAGES.removeText.replaceAll("'", "&#x27;")}</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action button-danger">Remove from the project</button></div></form></dialog>`,
   );
 });
 

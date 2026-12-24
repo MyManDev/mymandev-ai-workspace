@@ -444,6 +444,7 @@ test("every destructive action, every role change except a promotion, and a rena
     title: "Remove this person?",
     text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
     confirm: "Remove",
+    danger: true,
     name: "<i>Linus</i>",
     login: "octocat",
   });
@@ -452,12 +453,14 @@ test("every destructive action, every role change except a promotion, and a rena
   ).toMatchObject({
     title: "Remove this unclaimed person?",
     confirm: "Remove",
+    danger: true,
   });
   expect(
     describePeopleActionQuestion({ kind: "demote", ...target }),
   ).toMatchObject({
     title: "Make this admin a member?",
     confirm: "Make member",
+    danger: true,
     name: "<i>Linus</i>",
   });
   expect(
@@ -478,6 +481,7 @@ test("every destructive action, every role change except a promotion, and a rena
     title: "Leave this workspace?",
     text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
     confirm: "Leave",
+    danger: true,
     name: "<b>Team</b>",
     login: null,
   });

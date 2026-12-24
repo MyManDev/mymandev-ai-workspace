@@ -205,6 +205,11 @@ export interface JoinRequestQuestion {
   readonly text: string;
   /** The confirming button. */
   readonly confirm: string;
+  /**
+   * Whether the action ends or removes something, so that the confirming
+   * button has the danger color.
+   */
+  readonly danger?: true;
 }
 
 /** The fixed texts of the questions' fields. */
@@ -242,18 +247,21 @@ export function describeJoinRequestQuestion(
         title: "Deny this request?",
         text: "The request ends. The account can ask to join this workspace again later.",
         confirm: "Deny",
+        danger: true,
       };
     case "denyAll":
       return {
         title: "Deny all pending requests?",
         text: "Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.",
         confirm: "Deny all",
+        danger: true,
       };
     case "block":
       return {
         title: "Block this account?",
         text: "The request ends, and this account cannot ask to join this workspace again until it is unblocked.",
         confirm: "Block",
+        danger: true,
       };
     case "unblock":
       return {

@@ -420,6 +420,9 @@ test("the question names the connection as text, puts Cancel first, and confirms
   expect(html.indexOf(">Cancel<")).toBeLessThan(
     html.indexOf(`>${REMOVE_QUESTION_MESSAGES.confirm}<`),
   );
+  expect(html).toContain(
+    `<button type="submit" class="panel-action button-danger">${REMOVE_QUESTION_MESSAGES.confirm}</button>`,
+  );
   expect(html).not.toContain(ID_1);
   const elements = elementsOf(question);
   const dialog = elements.find((element) => element.type === "dialog");
@@ -810,7 +813,9 @@ test("a ready connection offers to replace and remove its key, and the key quest
   );
   expect(question).toContain(htmlText(REMOVE_KEY_QUESTION_MESSAGES.title));
   expect(question).toContain(htmlText(REMOVE_KEY_QUESTION_MESSAGES.text));
-  expect(question).toContain(`>${REMOVE_KEY_QUESTION_MESSAGES.confirm}<`);
+  expect(question).toContain(
+    `<button type="submit" class="panel-action button-danger">${REMOVE_KEY_QUESTION_MESSAGES.confirm}</button>`,
+  );
   expect(question).not.toContain(REMOVE_QUESTION_MESSAGES.title);
 });
 

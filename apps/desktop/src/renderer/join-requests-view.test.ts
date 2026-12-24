@@ -428,6 +428,14 @@ test("deny, deny all, block, the approval, Deny and invite instead, and an unblo
   expect(describeJoinRequestQuestion(BLOCK_REQUEST)?.text).toBe(
     "The request ends, and this account cannot ask to join this workspace again until it is unblocked.",
   );
+  // Deny, deny all, and block have the danger color. Deny and invite instead
+  // has not, because it mainly creates an invitation.
+  for (const request of [DENY, DENY_ALL, BLOCK_REQUEST]) {
+    expect(describeJoinRequestQuestion(request)?.danger).toBe(true);
+  }
+  for (const request of [INVITE, APPROVE]) {
+    expect(describeJoinRequestQuestion(request)?.danger).toBeUndefined();
+  }
   // An unblock asks as a block does (the decision of 2026-11-13).
   expect(describeJoinRequestQuestion(UNBLOCK)).toEqual({
     title: "Unblock this account?",

@@ -549,14 +549,14 @@ test("the questions of deny, deny all, block, and unblock are dialogs with the n
   expect(
     renderToString(question(dialogOf({ kind: "deny", ...ON_REQUEST })).content),
   ).toBe(
-    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-name join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny this request?</h2><p class="people-dialog-name" id="join-request-dialog-name"><span dir="auto">Katherine</span> <span class="person-login" translate="no">kjohnson</span></p><p id="join-request-dialog-text">The request ends. The account can ask to join this workspace again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Deny</button></div></form></dialog>',
+    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-name join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny this request?</h2><p class="people-dialog-name" id="join-request-dialog-name"><span dir="auto">Katherine</span> <span class="person-login" translate="no">kjohnson</span></p><p id="join-request-dialog-text">The request ends. The account can ask to join this workspace again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action button-danger">Deny</button></div></form></dialog>',
   );
   expect(
     renderToString(
       question(dialogOf({ kind: "denyAll", workspaceId: WORKSPACE })).content,
     ),
   ).toBe(
-    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny all pending requests?</h2><p id="join-request-dialog-text">Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Deny all</button></div></form></dialog>',
+    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny all pending requests?</h2><p id="join-request-dialog-text">Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action button-danger">Deny all</button></div></form></dialog>',
   );
   expect(
     renderToString(
