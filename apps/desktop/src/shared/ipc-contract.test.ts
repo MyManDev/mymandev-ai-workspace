@@ -396,7 +396,7 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.createAgent &&
       channel !== INVOKE_CHANNELS.stopShellCommand,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 55);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 56);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [

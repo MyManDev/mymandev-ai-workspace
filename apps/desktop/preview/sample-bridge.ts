@@ -1,5 +1,6 @@
 import type { DesktopBridge } from "../src/shared/desktop-bridge.ts";
 import { accountParts } from "./bridge-account.ts";
+import { decisionParts } from "./bridge-decisions.ts";
 import { peopleParts } from "./bridge-people.ts";
 import { projectParts } from "./bridge-project.ts";
 import { workspaceParts } from "./bridge-workspaces.ts";
@@ -18,5 +19,6 @@ export function createSampleBridge(start: World): DesktopBridge {
     ...workspaceParts(store),
     ...peopleParts(store),
     ...projectParts(store),
+    ...decisionParts(store),
   };
 }

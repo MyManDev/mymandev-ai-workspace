@@ -70,6 +70,8 @@ import {
 import { registerConnectionIpc } from "./connection-ipc.ts";
 import { registerCreationIpc } from "./creation-ipc.ts";
 import { claimDataFolder } from "./data-folder.ts";
+import { registerDecisionIpc } from "./decision-ipc.ts";
+import { createDecisionService } from "./decisions/service.ts";
 import { registerDeviceIpc } from "./device-ipc.ts";
 import { createDeviceListService } from "./devices/service.ts";
 import {
@@ -445,6 +447,21 @@ function start(): void {
     log: (message) => console.info(message),
   });
   closables.add(agents);
+
+  // The questions that agent runs ask, and their answers (#43): the open
+  // project's decisions, read over HTTP and kept current through their own
+  // resync gate, a person's answer, and `runQuestions`, with which the host
+  // run supervisor below asks and waits. It is created before the
+  // supervisor, so that it closes after it. The logs are fixed text with a
+  // failure code at most, never a name, an ID, a question, or an answer.
+  const decisions = createDecisionService({
+    account,
+    connection,
+    workspaces,
+    agents,
+    log: (message) => console.info(message),
+  });
+  closables.add(decisions);
 
   // The grant store of the permission enforcement point (#55): the last
   // answer of `GET /grant-records`, usable only while the selected
@@ -1060,6 +1077,21 @@ function start(): void {
     agents,
   });
   closables.add(chatIpc);
+
+  // The open project's decisions reach the renderer with the names, the
+  // repository, and the message that the other services hold, and one strict
+  // channel answers a decision (#43): only the agent's owner, on the agent's
+  // host device, which the service checks before anything is sent. Its
+  // waiting publish is cancelled at quit.
+  const decisionIpc = registerDecisionIpc(ipcMain, rendererUrl, {
+    decisions,
+    agents,
+    workspaces,
+    chat,
+    repositories: projectRepositories,
+    account,
+  });
+  closables.add(decisionIpc);
 
   // Requesting a run from the project chat (#35): one strict channel, and
   // one write of the allowlist, sent once and never again on its own. Only
