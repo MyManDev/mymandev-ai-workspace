@@ -38,9 +38,9 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 ## Layout
 
 - **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, the notices of ownership transfers, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
-- **The screen** is in the middle. The page itself scrolls, not the middle column, because the check that counts a claim as seen (#276) needs it.
-- **A project** has a bar with its name and its screens, and a side panel with its agents and repositories. The chat's form stands at the foot of the window.
-- Below 64rem the side panel moves under the screen, and below 44rem, which is also a zoom of 200% in a common window, everything stands in one column.
+- **The screen** is in the middle. In a wide window it scrolls by itself, with its scrollbar at its own right edge, and the page does not scroll. So a scrollbar always stands beside what it moves, and every part that scrolls has the same thin one. On a screen of the workspace the middle column is as tall as the window, which the check that counts a claim as seen (#276) needs.
+- **A project** has a bar with its name and its screens, and a side panel with its agents and repositories. The bar stays above the screen, and the side panel scrolls inside itself. The chat's form stands at the foot of the middle column.
+- Below 64rem the side panel moves under the screen, and the page scrolls both with one scrollbar. Below 44rem, which is also a zoom of 200% in a common window, everything stands in one column.
 
 ## Base components
 
@@ -61,7 +61,7 @@ The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute 
 
 - Text has a contrast of at least 4.5:1 against its ground in both themes, and a field's border, a dot, a project's square, and the focus outline at least 3:1. The accepted drawing had a fainter border on fields; it is stronger here for this reason.
 - A color is never the only sign: a status, a risk, and an expiry are always text too.
-- Every control shows an outline when the keyboard gives it the focus. It scrolls clear of the parts that stay in view over the page, the bar, the running commands, and the chat's form.
+- Every control shows an outline when the keyboard gives it the focus. It scrolls clear of the parts that stay in view over the screen: the running commands, the chat's form, and, where the page scrolls, the bar. The upper edge of the middle column does not cut its outline off.
 - The only movement is the change of a button's ground under the pointer, and it stays away for a person who asked for less movement (`prefers-reduced-motion`).
 - With forced colors, for example a Windows contrast theme, the selected item is underlined, because its ground goes away.
 

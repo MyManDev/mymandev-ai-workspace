@@ -67,6 +67,21 @@ function rulesWith(selector: string): string[] {
     .map(([, , declarations]) => declarations ?? "");
 }
 
+/** The media query of the windows whose columns scroll by themselves. */
+const WIDE = "@media (width > 64rem)";
+
+/** The declarations of the rule with exactly this selector in an at-rule. */
+function ruleIn(atRule: string, selector: string): string {
+  const start = CSS.indexOf(`${atRule} {`);
+  expect(start, atRule).toBeGreaterThanOrEqual(0);
+  const block = CSS.slice(start, CSS.indexOf("\n}", start));
+  const opening = `\n  ${selector} {`;
+  const found = block.indexOf(opening);
+  expect(found, selector).toBeGreaterThanOrEqual(0);
+  const declarations = found + opening.length;
+  return block.slice(declarations, block.indexOf("}", declarations));
+}
+
 test("the check finds references to other origins and schemes", () => {
   expect(
     externalReferences(
@@ -443,10 +458,10 @@ test("no style rule of the stylesheet holds a nested rule, which the checks of t
   expect(nestedRules(CSS)).toEqual([]);
 });
 
-test("no element around a recent claim's row scrolls, clips, or is fixed or sticky, so that the viewport is the visible area that counts a tall row as seen (#276)", () => {
+test("around a recent claim's row only the middle column scrolls, which is as tall as the window there, and nothing else scrolls, clips, or is fixed or sticky, so that the viewport is the visible area that counts a tall row as seen (#276)", () => {
   // isRowInView compares a row's visible part with the observer's
-  // rootBounds, the viewport; a scrolling, clipping, or fixed ancestor would
-  // make the visible area smaller than that.
+  // rootBounds, the viewport; a scrolling, clipping, or fixed ancestor that
+  // is lower than the window would make the visible area smaller than that.
   const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .map(([, selectors, declarations]) => ({
       selectors: withoutArguments(selectors ?? "")
@@ -485,11 +500,62 @@ test("no element around a recent claim's row scrolls, clips, or is fixed or stic
     expect(mayMatchClaimRowAncestor(selector), selector).toBe(true);
   }
   expect(mayMatchClaimRowAncestor(".person > .avatar:not(.shell)")).toBe(false);
-  for (const { selectors, declarations } of rules) {
-    for (const pattern of CLIPPING_DECLARATIONS) {
-      expect(declarations, selectors.join(", ")).not.toMatch(pattern);
-    }
-  }
+  const clipping = rules.flatMap(({ selectors, declarations }) =>
+    declarations
+      .split(";")
+      .map((declaration) => `${declaration.trim()};`)
+      .filter((declaration) =>
+        CLIPPING_DECLARATIONS.some((pattern) => pattern.test(declaration)),
+      )
+      .map((declaration) => `${selectors.join(", ")} { ${declaration} }`),
+  );
+  expect(clipping).toEqual([".shell-main { overflow-y: auto; }"]);
+  // The column has the only row of a grid as tall as the window. The bar of
+  // a project takes a part of it, and the People screen is none of a project.
+  expect(ruleIn(WIDE, ".shell").trim()).toBe(
+    "grid-template-rows: minmax(0, 1fr);\n    height: 100vh;",
+  );
+});
+
+test("in a wide window the screen scrolls by itself between the sidebar and the side panel, and the page does not scroll", () => {
+  expect(ruleIn(WIDE, ".shell-main")).toContain("overflow-y: auto;");
+  // The bar keeps its height, and the screen has the rest of the window.
+  expect(ruleIn(WIDE, ".shell-project")).toContain(
+    "grid-template-rows: auto minmax(0, 1fr);",
+  );
+  // Nowhere else, so that a narrower window has one scrollbar for the screen
+  // and the side panel below it.
+  expect(
+    rulesWith(".shell-main").filter((found) => found.includes("overflow")),
+  ).toHaveLength(1);
+  expect(ruleIn("@media (max-width: 64rem)", ".project-panel")).not.toContain(
+    "overflow",
+  );
+  // The commands would shrink in a column that is lower than its content.
+  expect(rule(".agent-commands")).toContain("flex: none;");
+});
+
+test("every part that scrolls has the same thin scrollbar", () => {
+  // The width is not inherited, and a part can stand beside another one.
+  expect(CSS.match(/[^{}]+\{[^{}]*scrollbar-width[^{}]*\}/g)).toEqual([
+    expect.stringMatching(/^\s*\* \{\s*scrollbar-width: thin;\s*\}$/),
+  ]);
+});
+
+test("a control that gets the focus scrolls clear of the project's bar where the bar lies over the page, and in a wide window leaves room for its outline at the column's edge", () => {
+  const start = "--covered-start: calc(var(--size-bar)";
+  const between = "@media (44rem < width <= 64rem)";
+  expect(ruleIn(between, ".shell-project .shell-main")).toContain(start);
+  expect(
+    ruleIn(between, ".shell-project .shell-main:has(> .agent-commands)"),
+  ).toContain(`${start} + 33vh`);
+  expect(ruleIn(between, ".shell-project .agent-commands")).toContain(
+    "inset-block-start: var(--size-bar);",
+  );
+  expect(CSS.split(start)).toHaveLength(3);
+  expect(ruleIn(WIDE, ".shell-main")).toContain(
+    "--covered-start: var(--space-4);",
+  );
 });
 
 test("an invitation's code, a pairing code, and a sign-in address are monospace, also in a field", () => {
@@ -518,10 +584,10 @@ test("an invitation's code, a pairing code, and a sign-in address are monospace,
   }
 });
 
-test("the browser moves the page with its content, except while a screen holds its start", () => {
+test("the browser moves the page or the column with its content, except while a screen holds its start", () => {
   expect(CSS.match(/[^{}]+\{[^{}]*overflow-anchor[^{}]*\}/g)).toEqual([
     expect.stringMatching(
-      /:root\[data-screen-start\] \{\s*overflow-anchor: none;\s*\}$/,
+      /:root\[data-screen-start\],\s*:root\[data-screen-start\] \.shell-main \{\s*overflow-anchor: none;\s*\}$/,
     ),
   ]);
 });

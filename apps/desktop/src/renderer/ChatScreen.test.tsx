@@ -600,13 +600,16 @@ test("the screen reads the page before a new state of the chat is rendered, and 
     "const formShown = formMessageId != null && describeChatScreen(view, projectId).lists?.messages.some( ({ id }) => id === formMessageId, ) === true;",
     "useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);",
     "sizes.observe(document.body);",
+    "sizes.observe(section.current);",
     'window.addEventListener("resize", scroll.resized);',
-    'window.addEventListener("scroll", scroll.scrolled, { passive: true });',
+    "const stop = followScreenScroll(document, scroll.scrolled);",
+    "scroller: () => screenScroller(document),",
+    "scrollTo: (top) => scrollScreen(document, top),",
   ]) {
     expect(code).toContain(part);
   }
-  // Nothing scrolls with an animation.
-  expect(code.match(/behavior: "\w+"/g)).toEqual(['behavior: "instant"']);
+  // `scrollScreen` scrolls, without an animation, and nothing else does.
+  expect(code).not.toMatch(/behavior:|window\.scroll/);
 });
 
 test("New messages shows only while there are some, goes to them, and is announced by no live region", () => {
