@@ -63,6 +63,7 @@ import {
   type ConnectionView,
   type DeviceRemovalView,
 } from "./connection-status.ts";
+import { projectTint } from "./name-mark.ts";
 import { WorkspaceNav } from "./Navigation.tsx";
 import { AgentPanel } from "./AgentPanel.tsx";
 import { ProjectPanelContent } from "./ProjectPanel.tsx";
@@ -269,11 +270,11 @@ test("the sidebar lists the workspace screens, every workspace with the selected
     '<h2 class="nav-heading" id="projects-heading" tabindex="-1">',
   );
   expect(html).toContain(
-    '<ul class="nav-list" aria-labelledby="projects-heading">',
+    '<ul class="nav-list nav-projects" aria-labelledby="projects-heading">',
   );
   for (const project of PROJECTS) {
     expect(html).toContain(
-      `<button type="button" class="nav-item" dir="auto">${project.name}</button>`,
+      `<li data-tint="${String(projectTint(project.id))}"><button type="button" class="nav-item" dir="auto">${project.name}</button>`,
     );
   }
 });
@@ -1081,9 +1082,9 @@ test("the shell renders the project panel once, in one place, and without a key,
   );
 });
 
-test("the header says that a new sign-in cannot start yet instead of asking for one, while the shell says that it must wait", () => {
+test("the connection status says that a new sign-in cannot start yet instead of asking for one, while the shell says that it must wait", () => {
   const end = "2026-11-03T10:09:30.000Z";
-  const header = (signInWaits: boolean) =>
+  const status = (signInWaits: boolean) =>
     renderToString(
       <ConnectionStatusIndicator
         view={{
@@ -1099,10 +1100,10 @@ test("the header says that a new sign-in cannot start yet instead of asking for 
         signInWaits={signInWaits}
       />,
     );
-  expect(header(true)).toContain(SIGN_IN_WAIT_DETAIL);
-  expect(header(true)).not.toContain("Sign in with GitHub");
-  expect(header(false)).toContain("Sign in with GitHub again.");
-  expect(header(false)).not.toContain(SIGN_IN_WAIT_DETAIL);
+  expect(status(true)).toContain(SIGN_IN_WAIT_DETAIL);
+  expect(status(true)).not.toContain("Sign in with GitHub");
+  expect(status(false)).toContain("Sign in with GitHub again.");
+  expect(status(false)).not.toContain(SIGN_IN_WAIT_DETAIL);
 });
 
 test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {
@@ -1497,7 +1498,7 @@ test("the about screen shows the Electron version from the preload script", () =
   );
 });
 
-test("the header shows the runtime status indicator until the first status arrives", () => {
+test("the sidebar shows the runtime status indicator until the first status arrives", () => {
   expect(render({ runtime })).toContain(
     '<p class="runtime-status" role="status" data-state="unknown"><span class="runtime-status-dot" aria-hidden="true"></span>Local runtime: Checking</p>',
   );
@@ -1527,7 +1528,7 @@ test("the indicator shows the state of the runtime", () => {
 const CONNECTION_STATUS_TEXT =
   '<p class="connection-status-text" id="connection-status-text" role="status" tabindex="-1">';
 
-test("the header shows the connection status until the first status arrives", () => {
+test("the sidebar shows the connection status until the first status arrives", () => {
   const connection: ConnectionBridge = {
     getStatus: () => new Promise(() => undefined),
     subscribeStatus: () => () => undefined,
@@ -1740,7 +1741,7 @@ async function settle(): Promise<void> {
  * waits until the test answers it. Each call passes the account status on,
  * as the shell's effect does, and renders the indicator. The indicator gets
  * the removal's `reconnecting`, as in the shell, so a reconnect from the
- * header ends the removal's message only when the indicator calls it.
+ * sidebar ends the removal's message only when the indicator calls it.
  */
 function removalSequence() {
   const answers: ((result: RemoveDeviceResult) => void)[] = [];
@@ -1993,7 +1994,7 @@ interface TestProps {
   readonly onBlur?: (event: TestBlurEvent) => void;
 }
 
-/** What a header button's blur handler reads of its event. */
+/** What a status button's blur handler reads of its event. */
 interface TestBlurEvent {
   readonly currentTarget: {
     readonly isConnected: boolean;
@@ -2002,7 +2003,7 @@ interface TestBlurEvent {
 }
 
 /**
- * A blur of a header button that is still in the page or not, while the
+ * A blur of a status button that is still in the page or not, while the
  * window has the focus or not.
  */
 function blurEvent(isConnected: boolean, windowFocused = true): TestBlurEvent {
@@ -2025,7 +2026,7 @@ function elementsOf(node: ReactNode): ReactElement<TestProps>[] {
   return [node, ...elementsOf(node.props.children)];
 }
 
-test("each header button reports when it takes the focus, and when it loses it while it is still in the page and the window has the focus", () => {
+test("each status button reports when it takes the focus, and when it loses it while it is still in the page and the window has the focus", () => {
   const reports: (string | undefined)[] = [];
   const indicator = (view: ConnectionView) =>
     ConnectionStatusIndicator({
@@ -2269,7 +2270,7 @@ function goToAccount(sentence: string): string {
 }
 
 const HOME_SIGN_IN_BUTTON =
-  '<button type="button" class="panel-action">Sign in with GitHub</button>';
+  '<button type="button" class="panel-action button-primary">Sign in with GitHub</button>';
 
 function renderHome(
   signIn: HomeSignIn,
@@ -2306,7 +2307,7 @@ test("the home screen's Sign in with GitHub stays focusable and inert while its 
     HOME_HINT +
       homeEnd(HOME_SIGN_IN_MESSAGES.sign_in, {
         signIn:
-          '<button type="button" class="panel-action" aria-disabled="true">Sign in with GitHub</button>',
+          '<button type="button" class="panel-action button-primary" aria-disabled="true">Sign in with GitHub</button>',
       }),
   );
   const alert = `<p class="panel-message" role="alert">${escaped(START_REFUSAL_MESSAGES.too_soon)}</p>`;

@@ -760,7 +760,7 @@ test("when a button leaves its place while the focus fell to the page, the focus
     `<h2 class="nav-heading" id="${PROJECTS_HEADING_ID}" tabindex="-1">Projects</h2>`,
   );
   expect(sidebar).toContain(
-    `<ul class="nav-list" aria-labelledby="${PROJECTS_HEADING_ID}">`,
+    `<ul class="nav-list nav-projects" aria-labelledby="${PROJECTS_HEADING_ID}">`,
   );
   expect(homeWith(controls().value)).toContain(
     `<h2 id="${HOME_TITLE_ID}" tabindex="-1">`,

@@ -179,7 +179,7 @@ test("signed out, the panel offers to sign in with GitHub, in the default browse
 
   expect(html).toContain("<p>Not signed in.</p>");
   expect(html).toContain(
-    '<div class="account-actions"><button type="button" class="panel-action">Sign in with GitHub</button><button type="button" class="panel-action">Use another browser</button></div>',
+    '<div class="account-actions"><button type="button" class="panel-action button-primary">Sign in with GitHub</button><button type="button" class="panel-action">Use another browser</button></div>',
   );
   expect(html).not.toContain('role="alert"');
   expect(clickEveryButton({})).toEqual([
@@ -190,7 +190,7 @@ test("signed out, the panel offers to sign in with GitHub, in the default browse
 
 test("the sign-in buttons are disabled while the key is not ready and without a server address", () => {
   expect(render({ view: known({ deviceKey: "corrupt" }) })).toContain(
-    '<button type="button" class="panel-action" disabled="">Sign in with GitHub</button><button type="button" class="panel-action" disabled="">Use another browser</button>',
+    '<button type="button" class="panel-action button-primary" disabled="">Sign in with GitHub</button><button type="button" class="panel-action" disabled="">Use another browser</button>',
   );
   for (const [apiOrigin, code] of [
     ["unset", "api_origin_unset"],
@@ -198,7 +198,7 @@ test("the sign-in buttons are disabled while the key is not ready and without a 
   ] as const) {
     const html = render({ view: known({ apiOrigin }) });
     expect(html).toContain(
-      '<button type="button" class="panel-action" disabled="" aria-describedby="sign-in-unavailable">Sign in with GitHub</button><button type="button" class="panel-action" disabled="" aria-describedby="sign-in-unavailable">Use another browser</button>',
+      '<button type="button" class="panel-action button-primary" disabled="" aria-describedby="sign-in-unavailable">Sign in with GitHub</button><button type="button" class="panel-action" disabled="" aria-describedby="sign-in-unavailable">Use another browser</button>',
     );
     expect(html).toContain(
       `<p class="placeholder-note" id="sign-in-unavailable">${SIGN_IN_OUTCOME_MESSAGES[code]}</p>`,
@@ -305,7 +305,7 @@ test("another browser is offered for a waiting sign-in only once the main proces
   );
   // Without a waiting sign-in, nothing is cancelled, and it is offered at once.
   expect(render({ anotherBrowserReady: false })).toContain(
-    '<div class="account-actions"><button type="button" class="panel-action">Sign in with GitHub</button><button type="button" class="panel-action">Use another browser</button></div>',
+    '<div class="account-actions"><button type="button" class="panel-action button-primary">Sign in with GitHub</button><button type="button" class="panel-action">Use another browser</button></div>',
   );
 });
 
@@ -563,7 +563,7 @@ test("a key that needs its passphrase shows a labelled password field and an unl
     '<form class="account-form" aria-labelledby="unlock-title"><p id="unlock-title">The device key is protected by a passphrase. Enter it to use this device.</p><label class="account-label" for="account-passphrase">Passphrase</label><input id="account-passphrase" class="account-input" type="password" autoComplete="off" spellCheck="false" value=""/><div class="account-actions"><button type="submit" class="panel-action" disabled="">Unlock</button></div></form>',
   );
   expect(html).toContain(
-    '<button type="button" class="panel-action" disabled="">Sign in with GitHub</button>',
+    '<button type="button" class="panel-action button-primary" disabled="">Sign in with GitHub</button>',
   );
   // A signed-in account can still be removed, also without its passphrase.
   const status: AccountStatus = {

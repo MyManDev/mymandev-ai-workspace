@@ -1,0 +1,64 @@
+# Visual design
+
+The look of the desktop application (#122): the colors, the type, the spacing, the base components, and the rules that a screen follows. All of it lives in [`src/renderer/styles.css`](../src/renderer/styles.css), because the Content Security Policy allows no inline styles.
+
+## Direction
+
+The Project Manager chose the direction "dark and minimal" on 2026-11-02 and accepted the main screen in its dark and its light theme:
+
+- a near-black, slightly blue-grey ground, and a light theme with the same structure;
+- one accent color, for the main action, the agent's mark, and the focus;
+- thin dividers instead of boxes: a box is only for one thing that waits for the person's answer, such as a form or a confirmation;
+- a status is a small colored dot beside a text that says it.
+
+## Themes and colors
+
+The theme follows the system (`prefers-color-scheme`). A `data-theme` attribute of `light` or `dark` on the root element overrides it, so that a later setting can switch it by hand. Every color is a token on `:root`, and no rule writes a color itself; [`config/renderer-stylesheet.test.ts`](../config/renderer-stylesheet.test.ts) checks this, that the two dark blocks are equal, and that each theme sets every token.
+
+| Tokens                                                                | Use                                                                                                   |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `--color-background`, `--color-sidebar`, `--color-panel`              | The grounds of the screen, the sidebar, and a project's side panel.                                   |
+| `--color-raised`                                                      | A field, a box, and a dialog.                                                                         |
+| `--color-hover`, `--color-selected`                                   | A control under the pointer, and the selected item.                                                   |
+| `--color-divider`, `--color-border`, `--color-border-field`           | The line between parts, the border of a button or a box, and the border of a field.                   |
+| `--color-text`, `--color-text-secondary`, `--color-text-muted`        | The text, an item that is not selected, and a note, a time, or a heading of a list.                   |
+| `--color-accent`, `--color-accent-hover`, `--color-on-accent`         | The main action, a link, and the text on the accent color.                                            |
+| `--color-danger`, `--color-danger-hover`, `--color-on-danger`         | An action that takes something away.                                                                  |
+| `--color-status-neutral`, `-ok`, `-running`, `-transition`, `-failed` | The dots: at rest, connected or online, a run that works, something that waits, and something failed. |
+| `--color-avatar`, `--color-tint-1` to `--color-tint-5`                | The circle of a person's first letters, and the square before a project's name.                       |
+| `--color-focus`, `--color-backdrop`, `--color-shadow`                 | The focus outline, the page behind a dialog, and the dialog's shadow.                                 |
+
+## Type, spacing, and shape
+
+- The font is the system's own (`system-ui`), and for a login, an ID, a path, and a command the system's monospace font, so that similar characters stay apart. No font file is bundled.
+- The sizes are in `rem`, so they follow the browser's text size: 14px for text, 13px for controls and facts, 12px for times and hints, 11px in spaced capitals for the heading of a list, 15px for a dialog's title and the project's name, and 20px for a screen's title.
+- The spacing has steps of 4px (`--space-1` to `--space-8`), and one of 2px (`--space-half`) for lines that belong together.
+- A control has a radius of 6px, a box and a dialog 10px, and an agent's mark 8px. A dot and a person's mark are round, and a project's square has 2px.
+
+## Layout
+
+- **The sidebar** holds the product's name, the screens of the workspace, the workspaces, the projects, and at its foot the status of the connection and the local runtime. It stays in view and scrolls inside itself.
+- **The screen** is in the middle. The page itself scrolls, not the middle column, because the check that counts a claim as seen (#276) needs it.
+- **A project** has a bar with its name and its screens, and a side panel with its agents and repositories. The chat's form stands at the foot of the window.
+- Below 64rem the side panel moves under the screen, and below 44rem, which is also a zoom of 200% in a common window, everything stands in one column.
+
+## Base components
+
+| Component     | Rule                                                                                                                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Button        | Every `button` is a secondary one: text on a thin border. The button that submits a form, and `button-primary`, has the accent color. `button-danger` takes something away, and `button-quiet` repeats in every row. |
+| Field         | `input`, `select`, and `textarea` look the same everywhere, with a label above them.                                                                                                                                 |
+| List          | Rows between thin dividers, without boxes.                                                                                                                                                                           |
+| Part          | A heading in small capitals, and a divider above it.                                                                                                                                                                 |
+| Box           | One thing that waits for an answer: a run request, a permission's confirmation, an offer.                                                                                                                            |
+| Dialog        | A native `dialog` with its actions at the end, the main one last.                                                                                                                                                    |
+| Status dot    | A dot and its text. The dot never stands alone.                                                                                                                                                                      |
+| First letters | [`Avatar`](../src/renderer/Avatar.tsx): a circle for a person and a square in the accent color for an agent, beside the name and hidden from a screen reader.                                                        |
+
+## Accessibility
+
+- Text has a contrast of at least 4.5:1 against its ground in both themes, and a field's border, a dot, a project's square, and the focus outline at least 3:1. The accepted drawing had a fainter border on fields; it is stronger here for this reason.
+- A color is never the only sign: a status, a risk, and an expiry are always text too.
+- Every control shows an outline when the keyboard gives it the focus. It scrolls clear of the parts that stay in view over the page, the bar, the running commands, and the chat's form.
+- The only movement is the change of a button's ground under the pointer, and it stays away for a person who asked for less movement (`prefers-reduced-motion`).
+- With forced colors, for example a Windows contrast theme, the selected item is underlined, because its ground goes away.

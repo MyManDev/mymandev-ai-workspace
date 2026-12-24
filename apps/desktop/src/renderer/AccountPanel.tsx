@@ -402,7 +402,7 @@ function SignInActions(
           <>
             <button
               type="button"
-              className="panel-action"
+              className="panel-action button-primary"
               disabled={signInDisabled}
               aria-disabled={busy ? "true" : undefined}
               aria-describedby={signInDescription}
@@ -435,7 +435,7 @@ function SignInActions(
         {usable || (signedIn && status.device === "removal_pending") ? (
           <button
             type="button"
-            className="panel-action"
+            className="panel-action button-danger"
             aria-disabled={busy ? "true" : undefined}
             onClick={busy ? undefined : props.onRemoveDevice}
           >

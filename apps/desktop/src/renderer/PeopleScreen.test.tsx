@@ -195,16 +195,19 @@ test("a ready state lists each person with the name, the role, and the login wit
       HINT +
       '<ul class="people-list" aria-labelledby="people-title">' +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">A</span>' +
       '<p class="person-name"><span dir="auto">Ada</span><span class="person-you"> (you)</span></p>' +
       '<p class="person-meta">Owner</p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">ada-l</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">L</span>' +
       '<p class="person-name"><span dir="auto">Linus</span></p>' +
       '<p class="person-meta">Member</p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">octocat</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">M</span>' +
       '<p class="person-name"><span dir="auto">Margaret</span></p>' +
       '<p class="person-meta">Member</p>' +
       '<p class="person-meta">Not claimed yet</p>' +
@@ -213,10 +216,12 @@ test("a ready state lists each person with the name, the role, and the login wit
       '<h3 class="people-heading" id="former-people-heading">Former members</h3>' +
       '<ul class="people-list" aria-labelledby="former-people-heading">' +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">A</span>' +
       '<p class="person-name"><span dir="auto">Alan</span></p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">alan-t</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">B</span>' +
       '<p class="person-name"><span dir="auto">Barbara</span></p>' +
       '<p class="person-meta">Never claimed</p>' +
       "</li>" +

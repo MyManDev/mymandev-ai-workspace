@@ -18,6 +18,7 @@ import type {
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
 import { stopFocusHandlers } from "./AgentPanel.tsx";
+import { Avatar } from "./Avatar.tsx";
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
@@ -413,6 +414,7 @@ function MessageItem({
     offered && runs.form?.messageId === message.id ? runs.form : null;
   return (
     <li className="message" data-author-kind={message.authorKind}>
+      <Avatar name={message.authorName} kind={message.authorKind} />
       <p className="message-meta">
         <span className="message-author" dir="auto">
           {message.authorName}
@@ -430,7 +432,7 @@ function MessageItem({
       {offered ? (
         <button
           type="button"
-          className="message-action"
+          className="button-quiet message-action"
           aria-describedby={bodyId}
           aria-expanded={form !== null}
           aria-controls={form === null ? undefined : runFormId(message.id)}
@@ -538,21 +540,24 @@ function RunForm({
         {form.sending ? (
           <p className="run-sending">{RUN_REQUEST_MESSAGES.sending}</p>
         ) : null}
-        <button
-          type="button"
-          ref={runs.focus?.first}
-          disabled={form.sending}
-          onClick={() => runs.actions.cancel(form)}
-        >
-          {RUN_REQUEST_MESSAGES.cancel}
-        </button>{" "}
-        <button
-          type="button"
-          disabled={form.sending}
-          onClick={() => runs.actions.confirm(form)}
-        >
-          {RUN_REQUEST_MESSAGES.confirm}
-        </button>
+        <div className="run-form-actions">
+          <button
+            type="button"
+            ref={runs.focus?.first}
+            disabled={form.sending}
+            onClick={() => runs.actions.cancel(form)}
+          >
+            {RUN_REQUEST_MESSAGES.cancel}
+          </button>
+          <button
+            type="button"
+            className="button-primary"
+            disabled={form.sending}
+            onClick={() => runs.actions.confirm(form)}
+          >
+            {RUN_REQUEST_MESSAGES.confirm}
+          </button>
+        </div>
       </div>
     );
   }
@@ -648,16 +653,18 @@ function RunForm({
       <p className="run-note" id={noteId}>
         {RUN_REQUEST_MESSAGES.note}
       </p>
-      <button type="submit" disabled={!form.canContinue}>
-        {RUN_REQUEST_MESSAGES.continue}
-      </button>{" "}
-      <button
-        type="button"
-        ref={form.problem === undefined ? undefined : runs.focus?.first}
-        onClick={() => runs.actions.cancel(form)}
-      >
-        {RUN_REQUEST_MESSAGES.cancel}
-      </button>
+      <div className="run-form-actions">
+        <button type="submit" disabled={!form.canContinue}>
+          {RUN_REQUEST_MESSAGES.continue}
+        </button>
+        <button
+          type="button"
+          ref={form.problem === undefined ? undefined : runs.focus?.first}
+          onClick={() => runs.actions.cancel(form)}
+        >
+          {RUN_REQUEST_MESSAGES.cancel}
+        </button>
+      </div>
     </form>
   );
 }

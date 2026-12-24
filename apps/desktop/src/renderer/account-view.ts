@@ -264,8 +264,8 @@ export function signInRetryNote(
 
 /**
  * Whether a new sign-in cannot start yet at `now` (milliseconds), so that
- * the panel shows the time of `signInRetryNote`: the header then asks for
- * none either. False without a known account status.
+ * the panel shows the time of `signInRetryNote`: the connection status then
+ * asks for none either. False without a known account status.
  */
 export function signInMustWait(view: AccountView, now: number): boolean {
   const at = view.kind === "known" ? signInRetryAt(view.status) : undefined;

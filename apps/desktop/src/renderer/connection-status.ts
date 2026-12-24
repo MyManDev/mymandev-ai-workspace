@@ -59,7 +59,7 @@ export const OFFLINE_SIGN_IN_DETAIL =
   "Sign in with GitHub on the Account screen to connect.";
 
 /**
- * What the header says in place of a request for a GitHub sign-in while a
+ * What the status says in place of a request for a GitHub sign-in while a
  * new one cannot start yet (`signInMustWait`, #303). The account panel on
  * the Account screen shows the time.
  */
@@ -213,9 +213,9 @@ export function describeConnectionView(
 
 /**
  * The sentence of `offline`: the sign-in only while the account panel
- * offers one that can start now (`canStartSignIn`), so the header never
+ * offers one that can start now (`canStartSignIn`), so the status never
  * asks for a sign-in that the panel does not offer, and not while another
- * sentence of the header asks for it already (`signInNamed`). The panel
+ * sentence of the status asks for it already (`signInNamed`). The panel
  * also offers one that must wait (`signInWaits`); the sentence then says so.
  */
 function offlineDetail(
@@ -316,7 +316,7 @@ export const REGISTER_AGAIN_MESSAGE =
   "This device was removed from its account, and its key was deleted. Sign in with GitHub on the Account screen to register this computer again as a new device.";
 
 /**
- * While the removal waits for the server. The header hides its buttons
+ * While the removal waits for the server. The status hides its buttons
  * then, so the sentence names the place of the next removal.
  */
 export const REMOVAL_PENDING_MESSAGE =
@@ -324,7 +324,7 @@ export const REMOVAL_PENDING_MESSAGE =
 
 /**
  * The start of the indicator's message after a refused or failed removal,
- * before the account panel's sentence about why: the header shows it next
+ * before the account panel's sentence about why: the status shows it next
  * to the connection's state, which says nothing about the removal.
  */
 export const REMOVAL_NOT_DONE = "This device could not be removed.";
@@ -373,13 +373,13 @@ export interface DeviceRemoval {
    * example after "Remove this device" on the Account screen, it becomes
    * the way to register again when the device is `removed`, or `revoked`
    * because the server had revoked it already and the session deleted its
-   * key, as after `device_revoked` from the header's own removal, and goes
+   * key, as after `device_revoked` from the status's own removal, and goes
    * otherwise. A connection changes nothing, so a refused removal stays
    * shown also when the device connects again.
    */
   readonly accountChanged: (view: AccountView) => void;
   /**
-   * The person chose "Reconnect here once" or "Retry now" in the header:
+   * The person chose "Reconnect here once" or "Retry now" beside the status:
    * the message of the last removal goes, unless a removal runs. The
    * indicator calls it from both buttons, before the reconnect.
    */

@@ -10,6 +10,7 @@ import {
   WORKSPACES_HEADING_ID,
   type CreationControls,
 } from "./Creation.tsx";
+import { projectTint } from "./name-mark.ts";
 import {
   isProjectView,
   PROJECT_SCREENS,
@@ -296,9 +297,12 @@ function ProjectList({
           </p>
         )
       ) : (
-        <ul className="nav-list" aria-labelledby={PROJECTS_HEADING_ID}>
+        <ul
+          className="nav-list nav-projects"
+          aria-labelledby={PROJECTS_HEADING_ID}
+        >
           {state.projects.map((project) => (
-            <li key={project.id}>
+            <li key={project.id} data-tint={projectTint(project.id)}>
               <button
                 type="button"
                 className="nav-item"

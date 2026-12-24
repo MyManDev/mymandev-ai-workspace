@@ -85,7 +85,7 @@ export function HomeScreen({
             {signIn === "sign_in" ? (
               <button
                 type="button"
-                className="panel-action"
+                className="panel-action button-primary"
                 aria-disabled={start.running ? "true" : undefined}
                 onClick={start.running ? undefined : onStartSignIn}
               >

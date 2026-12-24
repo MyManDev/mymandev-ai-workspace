@@ -1,15 +1,17 @@
 /*
- * Placeholder styling for the product UI skeleton, which the visual design
- * (#122) replaces. Colors, fonts, font sizes and weights, spacing, radii,
- * borders, and the column widths are custom properties on :root; the rules
- * below use no other color or size, apart from layout values such as 0, 1fr,
- * and 100vh, and the narrow-window breakpoint, because a media query cannot
- * read a custom property.
+ * The visual design of the desktop application (#122): dark and minimal,
+ * with a light theme, thin dividers instead of boxes, one accent color, and
+ * small colored dots for a status. docs/visual-design.md explains it.
+ *
+ * Colors, fonts, font sizes and weights, spacing, radii, borders, and the
+ * column widths are custom properties on :root; the rules below use no other
+ * color or size, apart from layout values such as 0, 1fr, and 100vh, and the
+ * breakpoints, because a media query cannot read a custom property.
  *
  * The theme follows the system (prefers-color-scheme). A data-theme attribute
  * of "light" or "dark" on the root element overrides it, so that a later
  * setting can switch the theme by hand. The two dark blocks hold the same
- * values (styles.test.ts checks this).
+ * values (config/renderer-stylesheet.test.ts checks this).
  *
  * The Content Security Policy allows no inline styles, so all styling lives
  * in this file.
@@ -18,43 +20,85 @@
   color-scheme: light dark;
 
   --color-background: #ffffff;
-  --color-surface: #f6f7f9;
-  --color-hover: #eceef1;
-  --color-selected: #dfe3e8;
-  --color-accent: #0a5fd0;
-  --color-border: #d0d5dc;
-  --color-text: #1c1f24;
-  --color-text-muted: #59616b;
-  --color-focus: #0a5fd0;
-  --color-status-neutral: #6b737d;
-  --color-status-running: #2da44e;
-  --color-status-transition: #9a6700;
-  --color-status-failed: #cf222e;
-  --color-backdrop: #1c1f2466;
+  --color-sidebar: #eef0f4;
+  --color-panel: #f7f8fa;
+  --color-raised: #f7f8fa;
+  --color-hover: #e6e9ef;
+  --color-selected: #e3e6f3;
+  --color-divider: #e1e4ea;
+  --color-border: #cfd4de;
+  --color-border-field: #858c9e;
+  --color-text: #1b1f2a;
+  --color-text-secondary: #3d4352;
+  --color-text-muted: #5d6475;
+  --color-accent: #4f5bd5;
+  --color-accent-hover: #3b46b8;
+  --color-on-accent: #ffffff;
+  --color-focus: #4f5bd5;
+  --color-danger: #c0262d;
+  --color-danger-hover: #a01d24;
+  --color-on-danger: #ffffff;
+  --color-avatar: #d5d9e3;
+  --color-status-neutral: #7b8294;
+  --color-status-ok: #0f7a54;
+  --color-status-running: #2f74e8;
+  --color-status-transition: #a15c07;
+  --color-status-failed: #c0262d;
+  --color-tint-1: #4f5bd5;
+  --color-tint-2: #0b8a5f;
+  --color-tint-3: #b06600;
+  --color-tint-4: #c026d3;
+  --color-tint-5: #0284c7;
+  --color-backdrop: #1b1f2a66;
+  --color-shadow: #1b1f2a29;
 
   --font-family: system-ui, sans-serif;
-  --font-family-mono: ui-monospace, monospace;
-  --font-size-small: 0.875rem;
-  --font-size-base: 1rem;
-  --font-size-heading: 1.125rem;
+  --font-family-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --font-size-label: 0.6875rem;
+  --font-size-small: 0.75rem;
+  --font-size-control: 0.8125rem;
+  --font-size-base: 0.875rem;
+  --font-size-title: 0.9375rem;
+  --font-size-heading: 1.25rem;
   --font-size-display: 1.5rem;
   --font-weight-strong: 600;
+  --line-height: 1.5;
+  --letter-spacing-label: 0.06em;
 
+  --space-half: 0.125rem;
   --space-1: 0.25rem;
   --space-2: 0.5rem;
   --space-3: 0.75rem;
   --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
 
-  --radius: 0.25rem;
+  --radius-mark: 0.125rem;
+  --radius: 0.375rem;
+  --radius-large: 0.5rem;
+  --radius-dialog: 0.625rem;
   --radius-round: 50%;
   --border-width: 1px;
   --focus-width: 2px;
   --mark-width: 3px;
-  --size-sidebar: 14rem;
-  --size-panel: 18rem;
+  --size-dot: 0.5rem;
+  --size-avatar: 2rem;
+  --size-bar: 3.25rem;
+  --size-sidebar: 15.5rem;
+  --size-panel: 18.75rem;
   --size-dialog: 28rem;
+  --size-content: 46rem;
+  --size-text: 72ch;
+  --size-composer: 12rem;
+  --shadow-dialog: 0 1rem 3rem var(--color-shadow);
+  --duration-hover: 120ms;
 
   font-family: var(--font-family);
+  font-size: 100%;
+  line-height: var(--line-height);
+  scrollbar-color: var(--color-border-field) transparent;
+  scrollbar-width: thin;
 }
 
 :root[data-theme="light"] {
@@ -63,46 +107,91 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --color-background: #16181c;
-    --color-surface: #1d2025;
-    --color-hover: #262a30;
-    --color-selected: #30353c;
-    --color-accent: #6ea8ff;
-    --color-border: #3b4149;
-    --color-text: #e6e8eb;
-    --color-text-muted: #a3abb5;
-    --color-focus: #6ea8ff;
-    --color-status-neutral: #8b939d;
-    --color-status-running: #3fb950;
-    --color-status-transition: #d29922;
-    --color-status-failed: #f85149;
+    --color-background: #0d0f14;
+    --color-sidebar: #111319;
+    --color-panel: #0f1218;
+    --color-raised: #121622;
+    --color-hover: #171b26;
+    --color-selected: #1b1f2b;
+    --color-divider: #1f2330;
+    --color-border: #2a3042;
+    --color-border-field: #626a82;
+    --color-text: #e4e7ee;
+    --color-text-secondary: #b7bdcc;
+    --color-text-muted: #8b92a5;
+    --color-accent: #8b9cfb;
+    --color-accent-hover: #a5b4fc;
+    --color-on-accent: #0d0f14;
+    --color-focus: #a5b4fc;
+    --color-danger: #f87171;
+    --color-danger-hover: #fca5a5;
+    --color-on-danger: #0d0f14;
+    --color-avatar: #3b4256;
+    --color-status-neutral: #6b7389;
+    --color-status-ok: #34d399;
+    --color-status-running: #60a5fa;
+    --color-status-transition: #fbbf24;
+    --color-status-failed: #f87171;
+    --color-tint-1: #8b9cfb;
+    --color-tint-2: #34d399;
+    --color-tint-3: #f59e0b;
+    --color-tint-4: #f0abfc;
+    --color-tint-5: #38bdf8;
     --color-backdrop: #000000a6;
+    --color-shadow: #00000080;
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --color-background: #16181c;
-  --color-surface: #1d2025;
-  --color-hover: #262a30;
-  --color-selected: #30353c;
-  --color-accent: #6ea8ff;
-  --color-border: #3b4149;
-  --color-text: #e6e8eb;
-  --color-text-muted: #a3abb5;
-  --color-focus: #6ea8ff;
-  --color-status-neutral: #8b939d;
-  --color-status-running: #3fb950;
-  --color-status-transition: #d29922;
-  --color-status-failed: #f85149;
+  --color-background: #0d0f14;
+  --color-sidebar: #111319;
+  --color-panel: #0f1218;
+  --color-raised: #121622;
+  --color-hover: #171b26;
+  --color-selected: #1b1f2b;
+  --color-divider: #1f2330;
+  --color-border: #2a3042;
+  --color-border-field: #626a82;
+  --color-text: #e4e7ee;
+  --color-text-secondary: #b7bdcc;
+  --color-text-muted: #8b92a5;
+  --color-accent: #8b9cfb;
+  --color-accent-hover: #a5b4fc;
+  --color-on-accent: #0d0f14;
+  --color-focus: #a5b4fc;
+  --color-danger: #f87171;
+  --color-danger-hover: #fca5a5;
+  --color-on-danger: #0d0f14;
+  --color-avatar: #3b4256;
+  --color-status-neutral: #6b7389;
+  --color-status-ok: #34d399;
+  --color-status-running: #60a5fa;
+  --color-status-transition: #fbbf24;
+  --color-status-failed: #f87171;
+  --color-tint-1: #8b9cfb;
+  --color-tint-2: #34d399;
+  --color-tint-3: #f59e0b;
+  --color-tint-4: #f0abfc;
+  --color-tint-5: #38bdf8;
   --color-backdrop: #000000a6;
+  --color-shadow: #00000080;
+}
+
+/* Base */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 body {
   margin: 0;
   background: var(--color-background);
   color: var(--color-text);
+  font-size: var(--font-size-base);
 }
 
 :focus-visible {
@@ -110,150 +199,358 @@ body {
   outline-offset: var(--focus-width);
 }
 
+p {
+  margin: 0 0 var(--space-2);
+}
+
+a {
+  color: var(--color-accent);
+}
+
+a:hover {
+  color: var(--color-accent-hover);
+}
+
 code {
   font-family: var(--font-family-mono);
+  font-size: var(--font-size-control);
+}
+
+input[type="radio"],
+input[type="checkbox"] {
+  accent-color: var(--color-accent);
 }
 
 .placeholder-note {
   color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+}
+
+/*
+ * Buttons. Every button is a secondary one: its text on a thin border. The
+ * button that submits a form, and one with the class button-primary, is the
+ * main action of its part of the screen and has the accent color; a screen
+ * shows few of them. button-danger marks an action that takes something
+ * away, and button-quiet one that repeats in every row.
+ */
+button {
+  padding: var(--space-1) var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-control);
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--color-hover);
+}
+
+button[type="submit"],
+.button-primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-weight: var(--font-weight-strong);
+}
+
+button[type="submit"]:hover,
+.button-primary:hover {
+  border-color: var(--color-accent-hover);
+  background: var(--color-accent-hover);
+}
+
+.button-danger {
+  color: var(--color-danger);
+}
+
+/* Filled in a dialog, where it confirms, instead of the accent color. */
+dialog .button-danger:not(:disabled, [aria-disabled="true"]) {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-on-danger);
+}
+
+dialog .button-danger:not(:disabled, [aria-disabled="true"]):hover {
+  border-color: var(--color-danger-hover);
+  background: var(--color-danger-hover);
+}
+
+.button-quiet {
+  padding-inline: var(--space-2);
+  border-color: transparent;
+  color: var(--color-text-muted);
   font-size: var(--font-size-small);
 }
 
-/* Shell layout */
+.button-quiet:hover,
+.button-quiet[aria-expanded="true"] {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.button-quiet:disabled,
+.button-quiet:disabled:hover,
+.button-quiet[aria-expanded="true"]:disabled {
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-text-muted);
+}
+
+/*
+ * A button that cannot be used now, and one whose action runs: focusable,
+ * and inert.
+ */
+button:disabled,
+button:disabled:hover,
+button[aria-disabled="true"],
+button[aria-disabled="true"]:hover {
+  border-color: var(--color-border);
+  background: var(--color-raised);
+  color: var(--color-text-muted);
+  font-weight: inherit;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+button[aria-disabled="true"] {
+  cursor: progress;
+}
+
+/*
+ * Fields: the border has the contrast of a control, 3:1 against the ground.
+ * :where() keeps the rule weaker than any class, such as one that sets a
+ * monospace font.
+ */
+input:where(:not([type="radio"], [type="checkbox"])),
+select,
+textarea {
+  max-width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--color-border-field);
+  border-radius: var(--radius);
+  background: var(--color-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-base);
+}
+
+::placeholder {
+  color: var(--color-text-muted);
+  opacity: 1;
+}
+
+select[aria-disabled="true"],
+input:disabled,
+select:disabled,
+textarea:disabled {
+  border-color: var(--color-border);
+  color: var(--color-text-muted);
+}
+
+select[aria-disabled="true"] {
+  cursor: progress;
+}
+
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed;
+}
+
+/*
+ * The heading of a part of the sidebar, of the side panel, or of a screen:
+ * small, spaced capital letters.
+ */
+.nav-heading,
+.repository-section-title,
+.agent-runs-heading,
+.people-heading,
+.account-panel h3,
+.permission-section h3,
+.grant-section h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-strong);
+  letter-spacing: var(--letter-spacing-label);
+  text-transform: uppercase;
+}
+
+/*
+ * The status dots. A dot only repeats the text beside it, so the color is
+ * never the only sign.
+ */
+.runtime-status-dot,
+.connection-status-dot,
+.person-presence-dot,
+.agent-run-dot {
+  flex: none;
+  width: var(--size-dot);
+  height: var(--size-dot);
+  border-radius: var(--radius-round);
+  background: var(--color-status-neutral);
+}
+
+/*
+ * The first letters of a name: a circle for a person, a square in the accent
+ * color for an agent. The name stands beside it, so it is hidden from a
+ * screen reader. The transparent border shows in forced colors.
+ */
+.avatar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-avatar);
+  height: var(--size-avatar);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-round);
+  background: var(--color-avatar);
+  color: var(--color-text);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-strong);
+}
+
+.avatar[data-kind="agent"] {
+  border-radius: var(--radius-large);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+/* Shell layout: the sidebar, the screen, and the side panel of a project. */
 
 .shell {
   display: grid;
-  grid-template-areas:
-    "header header"
-    "nav main";
+  grid-template-areas: "side main";
   grid-template-columns: var(--size-sidebar) minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
   min-height: 100vh;
 }
 
 .shell-project {
   grid-template-areas:
-    "header header header"
-    "nav project-nav project-nav"
-    "nav main panel";
+    "side project-nav panel"
+    "side main panel";
   grid-template-columns: var(--size-sidebar) minmax(0, 1fr) var(--size-panel);
-  grid-template-rows: auto auto 1fr;
+  grid-template-rows: auto 1fr;
+}
+
+/* The sidebar stays in view while the page scrolls; its lists scroll inside. */
+.shell-side {
+  position: sticky;
+  inset-block-start: 0;
+  grid-area: side;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border-inline-end: var(--border-width) solid var(--color-divider);
+  background: var(--color-sidebar);
 }
 
 .shell-header {
-  grid-area: header;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border-block-end: var(--border-width) solid var(--color-border);
+  gap: var(--space-2);
+  min-height: var(--size-bar);
+  padding: var(--space-2) var(--space-4);
 }
 
 .shell-header h1 {
   margin: 0;
   font-size: var(--font-size-base);
+  font-weight: var(--font-weight-strong);
+}
+
+/* The mark of the product, until it has a logo. */
+.shell-header::before {
+  flex: none;
+  width: var(--space-3);
+  height: var(--space-3);
+  border-radius: var(--radius-mark);
+  background: var(--color-accent);
+  content: "";
 }
 
 .shell-main {
   grid-area: main;
-  padding: var(--space-4);
+  padding: var(--space-6);
+}
+
+.shell-main > section:not(.agent-commands) {
+  max-width: var(--size-content);
 }
 
 .shell-main h2 {
-  margin-block-start: 0;
+  margin: 0 0 var(--space-4);
   font-size: var(--font-size-heading);
+  font-weight: var(--font-weight-strong);
 }
 
-/* Runtime status */
+/* The status of the connection and the runtime, at the foot of the sidebar. */
 
-.runtime-status {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0;
-  font-size: var(--font-size-small);
-}
-
-.runtime-status-dot {
-  width: var(--space-2);
-  height: var(--space-2);
-  border-radius: var(--radius-round);
-  background: var(--color-status-neutral);
-}
-
-.runtime-status[data-state="running"] .runtime-status-dot {
-  background: var(--color-status-running);
-}
-
-.runtime-status[data-state="starting"] .runtime-status-dot,
-.runtime-status[data-state="stopping"] .runtime-status-dot {
-  background: var(--color-status-transition);
-}
-
-.runtime-status[data-state="failed"] .runtime-status-dot {
-  background: var(--color-status-failed);
-}
-
+/* With long sentences in a low window it scrolls, and leaves room above it. */
 .shell-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-4);
+  display: grid;
+  flex: none;
+  gap: var(--space-2);
+  max-height: 40vh;
+  padding: var(--space-3) var(--space-4);
+  overflow-y: auto;
+  border-block-start: var(--border-width) solid var(--color-divider);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-small);
 }
 
 .connection-status {
-  display: flex;
-  align-items: center;
+  display: grid;
   gap: var(--space-2);
-  font-size: var(--font-size-small);
+  justify-items: start;
 }
 
-.connection-status-text {
-  display: flex;
+/* The dot stands in its own column, so a sentence below the state aligns. */
+.connection-status-text,
+.runtime-status {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-2);
   align-items: center;
-  gap: var(--space-2);
   margin: 0;
 }
 
 .connection-status-detail {
+  grid-column: 2;
   color: var(--color-text-muted);
 }
 
-.connection-status-dot {
-  width: var(--space-2);
-  height: var(--space-2);
-  border-radius: var(--radius-round);
-  background: var(--color-status-neutral);
-}
-
+.runtime-status[data-state="running"] .runtime-status-dot,
 .connection-status[data-state="connected"] .connection-status-dot {
-  background: var(--color-status-running);
+  background: var(--color-status-ok);
 }
 
+.runtime-status[data-state="starting"] .runtime-status-dot,
+.runtime-status[data-state="stopping"] .runtime-status-dot,
 .connection-status[data-state="connecting"] .connection-status-dot,
 .connection-status[data-state="authenticating"] .connection-status-dot,
 .connection-status[data-state="waiting"] .connection-status-dot {
   background: var(--color-status-transition);
 }
 
+.runtime-status[data-state="failed"] .runtime-status-dot,
 .connection-status[data-state="stopped"] .connection-status-dot {
   background: var(--color-status-failed);
-}
-
-.connection-status button[aria-disabled="true"] {
-  color: var(--color-text-muted);
-  cursor: progress;
 }
 
 /* Navigation and tabs */
 
 .shell-nav {
-  grid-area: nav;
+  flex: 1;
+  min-height: 0;
   padding: var(--space-2);
-  border-inline-end: var(--border-width) solid var(--color-border);
-  background: var(--color-surface);
+  overflow-y: auto;
 }
 
 .nav-list,
@@ -263,10 +560,13 @@ code {
   list-style: none;
 }
 
+.nav-list {
+  display: grid;
+  gap: var(--space-half);
+}
+
 .nav-heading {
-  margin: var(--space-4) var(--space-2) var(--space-1);
-  color: var(--color-text-muted);
-  font-size: var(--font-size-small);
+  margin: var(--space-5) var(--space-2) var(--space-1);
 }
 
 .nav-empty {
@@ -285,48 +585,72 @@ code {
  * workspace" and "Open this project" after their sentences.
  */
 .nav-create {
-  margin: var(--space-1) var(--space-2);
+  margin: var(--space-1) 0;
+}
+
+.nav-create button {
+  padding-inline: var(--space-2);
+  border-color: transparent;
+  color: var(--color-text-muted);
+}
+
+.nav-create button:not([aria-disabled="true"]):hover {
+  color: var(--color-text);
 }
 
 .nav-item,
 .panel-tab {
   padding: var(--space-1) var(--space-2);
-  border: none;
-  border-radius: var(--radius);
-  background: none;
-  color: inherit;
-  font: inherit;
+  border-color: transparent;
+  color: var(--color-text-secondary);
   text-align: start;
 }
 
 /* A long workspace or project name wraps instead of widening the sidebar. */
 .shell-nav .nav-item {
   width: 100%;
+  font-size: var(--font-size-base);
   overflow-wrap: anywhere;
 }
 
-.nav-item:hover,
-.panel-tab:hover {
-  background: var(--color-hover);
-}
-
-/*
- * The selected item has a background, a bold label, and a bar in the accent
- * color: at the start of a sidebar item, below a project screen or a tab.
- */
+/* The selected item has a ground of its own and the full text color. */
 .nav-item[aria-current],
 .panel-tab[aria-selected="true"] {
   background: var(--color-selected);
+  color: var(--color-text);
   font-weight: var(--font-weight-strong);
 }
 
-.shell-nav .nav-item[aria-current] {
-  box-shadow: inset var(--mark-width) 0 0 var(--color-accent);
+/* The square before a project's name, in one of five colors by its ID. */
+.nav-projects .nav-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: baseline;
 }
 
-.project-nav .nav-item[aria-current],
-.panel-tab[aria-selected="true"] {
-  box-shadow: inset 0 calc(-1 * var(--mark-width)) 0 var(--color-accent);
+.nav-projects .nav-item::before {
+  width: var(--size-dot);
+  height: var(--size-dot);
+  border-radius: var(--radius-mark);
+  background: var(--color-tint-1);
+  content: "";
+}
+
+.nav-projects [data-tint="2"] .nav-item::before {
+  background: var(--color-tint-2);
+}
+
+.nav-projects [data-tint="3"] .nav-item::before {
+  background: var(--color-tint-3);
+}
+
+.nav-projects [data-tint="4"] .nav-item::before {
+  background: var(--color-tint-4);
+}
+
+.nav-projects [data-tint="5"] .nav-item::before {
+  background: var(--color-tint-5);
 }
 
 /*
@@ -336,206 +660,143 @@ code {
  */
 .nav-marker {
   display: inline-block;
-  width: var(--space-2);
-  height: var(--space-2);
+  width: var(--size-dot);
+  height: var(--size-dot);
   margin-inline-start: var(--space-2);
   border-radius: var(--radius-round);
   background: var(--color-accent);
   vertical-align: middle;
 }
 
-.project-nav {
-  grid-area: project-nav;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-2) var(--space-4);
-  border-block-end: var(--border-width) solid var(--color-border);
+/*
+ * A control of a screen that gets the focus scrolls clear of what stays in
+ * view over the page: the bar of a project, the commands that run, which take
+ * at most a third of the window, and the chat's form at the foot. The space
+ * is on these controls and not on the page (`scroll-padding`): a control that
+ * is always in view, such as the chat's text area, could never leave the
+ * space of the page, so the page would scroll at each key.
+ */
+.shell-main {
+  --covered-start: 0px;
+  --covered-end: 0px;
 }
 
+.shell-project .shell-main {
+  --covered-start: calc(var(--size-bar) + var(--space-4));
+}
+
+.shell-main:has(> .agent-commands) {
+  --covered-start: calc(33vh + var(--space-4));
+}
+
+.shell-project .shell-main:has(> .agent-commands) {
+  --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
+}
+
+.shell-main:has(.composer) {
+  --covered-end: calc(min(var(--size-composer), 25vh) + 3 * var(--space-8));
+}
+
+.shell-main
+  :is(a, button, input, select, textarea, [tabindex]):not(
+    .composer,
+    .composer *,
+    .agent-commands *
+  ) {
+  scroll-margin-block: var(--covered-start) var(--covered-end);
+}
+
+/* The bar above a project's screens: its name and the screens. */
+.project-nav {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  grid-area: project-nav;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--size-bar);
+  padding: var(--space-2) var(--space-6);
+  border-block-end: var(--border-width) solid var(--color-divider);
+  background: var(--color-background);
+}
+
+/* One line, so that the bar keeps its height; the sidebar has the whole name. */
 .project-nav-name {
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
+  font-size: var(--font-size-title);
   font-weight: var(--font-weight-strong);
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .project-nav-list {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   gap: var(--space-1);
 }
 
-/* Project side panel */
+/* Project side panel: it stays in view and scrolls inside. */
 
 .project-panel {
+  position: sticky;
+  inset-block-start: 0;
   grid-area: panel;
-  padding: var(--space-4);
-  border-inline-start: var(--border-width) solid var(--color-border);
-  background: var(--color-surface);
+  height: 100vh;
+  padding: var(--space-2) var(--space-5) var(--space-5);
+  overflow-y: auto;
+  border-inline-start: var(--border-width) solid var(--color-divider);
+  background: var(--color-panel);
 }
 
 .panel-tabs {
   display: flex;
+  align-items: center;
   gap: var(--space-1);
+  min-height: calc(var(--size-bar) - var(--space-4));
+  margin-inline: calc(-1 * var(--space-2));
 }
 
-.project-panel h2 {
-  margin-block: var(--space-4) var(--space-2);
-  font-size: var(--font-size-heading);
+.panel-content {
+  padding-block-start: var(--space-3);
 }
 
-/* Repositories */
-
-.panel-action,
-.repository-remove {
-  padding: var(--space-1) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  font: inherit;
-}
-
-.panel-action:hover,
-.repository-remove:hover {
-  background: var(--color-hover);
-}
-
-.panel-action:disabled {
-  color: var(--color-text-muted);
-  cursor: not-allowed;
-}
+/* Forms, facts, and messages that several screens share */
 
 .panel-message {
   color: var(--color-status-failed);
-  font-size: var(--font-size-small);
+  font-size: var(--font-size-control);
 }
 
-.repository-list,
-.remote-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* The live region of a field's problem takes no room while empty. */
+.panel-message:empty {
+  margin-block: calc(-1 * var(--space-1));
 }
 
-.repository {
-  padding-block: var(--space-3);
-  border-block-end: var(--border-width) solid var(--color-border);
-}
-
-.repository-name {
-  margin: 0;
-  font-size: var(--font-size-base);
-}
-
-.repository-path,
-.repository-state {
-  margin: var(--space-1) 0;
-  font-size: var(--font-size-small);
-  overflow-wrap: anywhere;
-}
-
-.repository-path {
-  color: var(--color-text-muted);
-}
-
-.repository-facts,
-.account-facts {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--space-1) var(--space-3);
-  margin: var(--space-2) 0;
-  font-size: var(--font-size-small);
-}
-
-.repository-facts dt,
-.account-facts dt {
-  color: var(--color-text-muted);
-}
-
-.repository-facts dd,
-.account-facts dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.remote-name {
-  font-weight: var(--font-weight-strong);
-}
-
-.remote-url {
-  display: block;
-}
-
-/* The two parts of the repository panel: the project's and this device's. */
-.repository-section {
-  margin-block-end: var(--space-4);
-}
-
-.repository-section-title {
-  margin: var(--space-3) 0 var(--space-2);
-  font-size: var(--font-size-base);
-}
-
-/* The live regions of the project's repositories take no room while empty. */
-.repository-status:empty {
-  margin: 0;
-}
-
+.account-message,
+.account-warning,
+.composer-hint,
+.chat-note,
+.chat-empty,
+.chat-older-status,
+.run-note,
+.run-hint,
+.run-sending,
 .repository-status,
-.repository-note {
+.repository-note,
+.people-status,
+.people-note,
+.grant-note,
+.agent-status,
+.agent-note {
   color: var(--color-text-muted);
-  font-size: var(--font-size-small);
+  font-size: var(--font-size-control);
 }
 
-.repository-register {
-  display: grid;
-  gap: var(--space-2);
-  margin-block: var(--space-3);
-}
-
-.repository-register h4 {
-  margin: 0;
-  font-size: var(--font-size-base);
-}
-
-.repository-register p {
-  margin: 0;
-}
-
-/* The folders that a repository may be linked to, one choice per line. */
-.repository-choice {
-  display: grid;
-  gap: var(--space-1);
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.repository-option {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-}
-
-.repository-option-path {
-  display: block;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-small);
-}
-
-/* Account */
-
-.account-panel {
-  margin-block-start: var(--space-4);
-  padding-block-start: var(--space-3);
-  border-block-start: var(--border-width) solid var(--color-border);
-}
-
-.account-panel h3 {
-  margin: 0 0 var(--space-2);
-  font-size: var(--font-size-base);
+.account-warning {
+  color: var(--color-status-transition);
 }
 
 .account-actions {
@@ -545,33 +806,52 @@ code {
   margin-block: var(--space-2);
 }
 
-.account-message {
-  font-size: var(--font-size-small);
-}
-
 .account-form,
-.account-url {
+.account-url,
+.agent-create,
+.people-form,
+.grant-form,
+.grant-agent,
+.repository-register {
   display: grid;
   gap: var(--space-2);
-  margin-block: var(--space-2);
+  justify-items: start;
+  max-width: var(--size-dialog);
+  margin-block: var(--space-3);
 }
 
 .account-form p,
-.account-url p {
+.account-url p,
+.agent-create h3,
+.agent-create p,
+.people-form h3,
+.people-form p,
+.repository-register h4,
+.repository-register p {
   margin: 0;
 }
 
-.account-label {
-  font-weight: var(--font-weight-strong);
+.account-form > input,
+.agent-create > input,
+.account-form > select,
+.people-form > input,
+.people-form > select,
+.repository-register > input,
+.repository-register > select,
+.grant-form > input,
+.grant-form > select,
+.grant-agent > select,
+.account-url-text {
+  width: 100%;
 }
 
-.account-input {
-  padding: var(--space-2);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  font: inherit;
+.account-label,
+.account-form label,
+.grant-form label,
+.grant-agent label,
+.run-form label {
+  font-size: var(--font-size-control);
+  font-weight: var(--font-weight-strong);
 }
 
 .account-url-text {
@@ -581,27 +861,229 @@ code {
   overflow-wrap: anywhere;
 }
 
-.account-warning {
-  color: var(--color-status-transition);
-  font-size: var(--font-size-small);
-}
-
-.account-panel h4 {
-  margin: var(--space-3) 0 0;
-  font-size: var(--font-size-small);
-}
-
-.device-list {
+.account-facts,
+.repository-facts,
+.run-confirmation-summary,
+.grant-confirmation-grant {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
   margin: var(--space-2) 0;
+  font-size: var(--font-size-control);
+}
+
+.account-facts dt,
+.repository-facts dt,
+.run-confirmation-summary dt,
+.grant-confirmation-grant dt {
+  color: var(--color-text-muted);
+}
+
+.account-facts dd,
+.repository-facts dd,
+.run-confirmation-summary dd,
+.grant-confirmation-grant dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A part of a screen, below a thin divider. */
+.account-panel,
+.permission-section,
+.grant-section,
+.recent-claims,
+.invitations,
+.join-requests,
+.people-leave {
+  margin-block-start: var(--space-6);
+  padding-block-start: var(--space-5);
+  border-block-start: var(--border-width) solid var(--color-divider);
+}
+
+.recent-claims {
+  margin-block-end: var(--space-4);
+  padding-block-end: var(--space-5);
+  border-block-end: var(--border-width) solid var(--color-divider);
+}
+
+/* A box for one thing that waits for the person's answer. */
+.people-hint,
+.people-offer,
+.run-form,
+.grant-capability,
+.grant-confirmation {
+  max-width: var(--size-text);
+  margin-block: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-dialog);
+  background: var(--color-raised);
+}
+
+/* Dialogs */
+
+.people-dialog,
+.switch-question {
+  width: 100%;
+  max-width: var(--size-dialog);
+  padding: var(--space-5);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-dialog);
+  background: var(--color-raised);
+  box-shadow: var(--shadow-dialog);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.people-dialog::backdrop,
+.switch-question::backdrop {
+  background: var(--color-backdrop);
+}
+
+.people-dialog form,
+.invitation-code-content {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.people-dialog h2,
+.switch-question h2 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--font-size-title);
+}
+
+.people-dialog p {
+  margin: 0;
+}
+
+.switch-question p {
+  margin: 0 0 var(--space-4);
+}
+
+.people-dialog-name {
+  font-weight: var(--font-weight-strong);
+}
+
+.people-dialog-actions,
+.switch-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+}
+
+.switch-question-discard {
+  color: var(--color-danger);
+}
+
+/* Repositories */
+
+.repository-list,
+.remote-list,
+.device-list,
+.message-list,
+.pending-list,
+.capability-list,
+.grant-list,
+.people-list,
+.agent-list,
+.agent-run-list {
+  margin: 0;
   padding: 0;
   list-style: none;
-  font-size: var(--font-size-small);
 }
 
-.device-list li {
-  padding-block: var(--space-1);
-  border-block-end: var(--border-width) solid var(--color-border);
+/* The rows of a list, between thin dividers; a long name or reason wraps. */
+.repository,
+.device-list li,
+.capability,
+.grant-item,
+.agent,
+.agent-run {
+  padding-block: var(--space-3);
+  border-block-end: var(--border-width) solid var(--color-divider);
   overflow-wrap: anywhere;
+}
+
+.repository:last-child,
+.device-list li:last-child,
+.capability:last-child,
+.grant-item:last-child,
+.agent:last-child,
+.agent-run:last-child {
+  border-block-end: none;
+}
+
+.repository-name {
+  margin: 0;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-strong);
+}
+
+.repository-path,
+.repository-state,
+.repository-option-path {
+  margin: var(--space-half) 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+  overflow-wrap: anywhere;
+}
+
+.repository-path,
+.repository-option-path {
+  font-family: var(--font-family-mono);
+}
+
+.remote-name {
+  font-weight: var(--font-weight-strong);
+}
+
+.remote-url,
+.repository-option-path {
+  display: block;
+}
+
+/* The two parts of the repository panel: the project's and this device's. */
+.repository-section {
+  margin-block-end: var(--space-6);
+}
+
+.repository-section-title {
+  margin-block-start: var(--space-4);
+}
+
+/* The live regions of the project's repositories take no room while empty. */
+.repository-status:empty {
+  margin: 0;
+}
+
+.repository-register h4 {
+  font-size: var(--font-size-base);
+}
+
+/* The choices of a form, one per line. */
+.repository-choice,
+.join-request-choice {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.repository-option,
+.join-request-option {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+/* Account and devices */
+
+.account-panel h4 {
+  margin: var(--space-4) 0 0;
+  font-size: var(--font-size-control);
 }
 
 .device-name {
@@ -613,11 +1095,14 @@ code {
   font-weight: var(--font-weight-strong);
 }
 
-.device-mark {
+/* A word about a row, in a thin frame. */
+.device-mark,
+.claim-new {
   padding-inline: var(--space-1);
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius);
   color: var(--color-text-muted);
+  font-size: var(--font-size-small);
 }
 
 /* The log region of the notices is always rendered, also empty. */
@@ -634,19 +1119,9 @@ code {
   margin-block-end: var(--space-2);
 }
 
-/*
- * A device action's button, or the model select of an AI provider
- * connection, while an action runs: focusable, and inert.
- */
-.panel-action[aria-disabled="true"],
-.account-input[aria-disabled="true"] {
-  color: var(--color-text-muted);
-  cursor: progress;
-}
-
 .device-advice {
   margin-block: var(--space-2);
-  font-size: var(--font-size-small);
+  font-size: var(--font-size-control);
 }
 
 .device-advice ul {
@@ -656,7 +1131,7 @@ code {
 }
 
 .pairing-code {
-  margin: var(--space-2) 0;
+  margin: var(--space-3) 0;
   font-family: var(--font-family-mono);
   font-size: var(--font-size-display);
   font-weight: var(--font-weight-strong);
@@ -665,78 +1140,81 @@ code {
 
 /* Chat */
 
-.chat {
+/* The chat fills the column, so that its form stands at the foot. */
+.shell-main:has(> .chat) {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  padding-block-end: 0;
 }
 
-.chat h2 {
-  margin-block-end: 0;
+.shell-main > section.chat {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: none;
+}
+
+/*
+ * The chat's title shows while it has the focus, in the space above the chat,
+ * so that nothing moves when the focus leaves it, and no text is covered.
+ */
+.chat h2:focus {
+  position: absolute;
+  margin: calc(-1 * var(--space-5)) 0 0;
+  padding-inline: var(--space-2);
+  font-size: var(--font-size-base);
+  line-height: var(--space-5);
+  outline-offset: calc(-1 * var(--focus-width));
 }
 
 /* The live regions of the chat stay in place and take no room while empty. */
 .chat-status,
 .chat-older-status,
-.composer-status {
+.composer-status,
+.run-request-status {
   margin: 0;
+}
+
+.chat-status:empty,
+.run-request-status:empty {
+  margin-block-end: calc(-1 * var(--space-5));
 }
 
 .chat-older {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--space-2);
 }
 
 .chat-note,
-.chat-empty,
-.chat-older-status {
+.chat-empty {
   margin: 0;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-small);
-}
-
-.chat-load-older,
-.pending-action {
-  padding: var(--space-1) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  font: inherit;
-}
-
-.chat-load-older:hover,
-.pending-action:hover {
-  background: var(--color-hover);
-}
-
-.chat-load-older[aria-disabled="true"] {
-  color: var(--color-text-muted);
-  cursor: progress;
 }
 
 .message-list,
 .pending-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  gap: var(--space-5);
 }
 
-.message,
-.pending {
-  padding: var(--space-3);
-  border-radius: var(--radius);
-  background: var(--color-surface);
+.message {
+  display: grid;
+  grid-template-columns: var(--size-avatar) minmax(0, 1fr);
+  column-gap: var(--space-3);
+  justify-items: start;
 }
 
-/* An agent's message has a bar in the accent color. */
-.message[data-author-kind="agent"] {
-  box-shadow: inset var(--mark-width) 0 0 var(--color-accent);
+.message > * {
+  grid-column: 2;
+}
+
+.message > .avatar {
+  grid-row: 1 / span 2;
+  grid-column: 1;
 }
 
 .message-meta {
@@ -744,7 +1222,8 @@ code {
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-2);
-  margin: 0 0 var(--space-1);
+  margin: 0;
+  font-size: var(--font-size-control);
 }
 
 .message-author {
@@ -755,23 +1234,33 @@ code {
 .message-kind,
 .message-time {
   color: var(--color-text-muted);
-  font-size: var(--font-size-small);
 }
 
 /* A body is text: its line breaks and spaces stay, and a long word wraps. */
 .message-body {
-  margin: 0;
+  max-width: var(--size-text);
+  margin: var(--space-half) 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.pending {
-  border: var(--border-width) dashed var(--color-border);
-}
-
+/* A message that waits to be sent, aligned with the bodies above it. */
 .pending-heading {
   margin: 0;
-  font-size: var(--font-size-base);
+  margin-inline-start: calc(var(--size-avatar) + var(--space-3));
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+  font-weight: var(--font-weight-strong);
+}
+
+.pending {
+  margin-inline-start: calc(var(--size-avatar) + var(--space-3));
+  padding-inline-start: var(--space-3);
+  border-inline-start: var(--focus-width) solid var(--color-status-transition);
+}
+
+.pending[data-status="not_sent"] {
+  border-inline-start-color: var(--color-status-failed);
 }
 
 .pending-status {
@@ -780,7 +1269,7 @@ code {
   gap: var(--space-2);
   margin: var(--space-1) 0 0;
   color: var(--color-text-muted);
-  font-size: var(--font-size-small);
+  font-size: var(--font-size-control);
 }
 
 .pending[data-status="not_sent"] .pending-status {
@@ -795,28 +1284,15 @@ code {
 
 /* "Run with agent" on the person's own messages, and its form (#35). */
 .message-action {
-  margin-block-start: var(--space-2);
-  padding: var(--space-1) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  font: inherit;
-}
-
-.message-action:hover {
-  background: var(--color-hover);
+  margin-block-start: var(--space-1);
+  margin-inline-start: calc(-1 * var(--space-2));
 }
 
 .run-form {
   display: grid;
-  gap: var(--space-1);
+  gap: var(--space-2);
   justify-items: start;
-  max-width: 60ch;
-  margin-block-start: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
+  width: 100%;
 }
 
 .run-form h3 {
@@ -824,286 +1300,148 @@ code {
   font-size: var(--font-size-base);
 }
 
-.run-form p {
+.run-form p,
+.run-confirmation-summary {
   margin: 0;
 }
 
-.run-note,
-.run-hint,
-.run-sending {
+.run-form select {
+  width: 100%;
+}
+
+.run-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* The form of a new message stays at the foot of the window. */
+.composer {
+  position: sticky;
+  inset-block-end: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-2);
+  align-items: end;
+  margin-block-start: auto;
+  margin-inline: calc(-1 * var(--space-6));
+  padding: var(--space-4) var(--space-6);
+  border-block-start: var(--border-width) solid var(--color-divider);
+  background: var(--color-background);
+}
+
+.composer-label {
+  grid-row: 1;
+  grid-column: 1 / -1;
   color: var(--color-text-muted);
   font-size: var(--font-size-small);
 }
 
-.run-confirmation-summary {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: var(--space-1) var(--space-2);
+.composer-hint,
+.composer-status {
+  grid-column: 1 / -1;
   margin: 0;
-}
-
-.run-confirmation-summary dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-/* Always rendered, also when empty, so that a new sentence is announced. */
-.run-request-status {
-  margin: 0;
-}
-
-.composer {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.composer-hint {
-  margin: 0;
-  color: var(--color-text-muted);
   font-size: var(--font-size-small);
 }
 
 .composer-status {
   color: var(--color-status-failed);
-  font-size: var(--font-size-small);
 }
 
+/* It grows with its text, up to a height of its own. */
 .composer-text {
-  padding: var(--space-2);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  font: inherit;
-  resize: vertical;
+  grid-row: 2;
+  grid-column: 1;
+  field-sizing: content;
+  width: 100%;
+  min-height: var(--space-8);
+  max-height: min(var(--size-composer), 25vh);
+  resize: none;
 }
 
 .composer-send {
-  justify-self: end;
-  padding: var(--space-1) var(--space-4);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font: inherit;
-}
-
-.composer-text:disabled,
-.composer-send:disabled {
-  background: var(--color-surface);
-  color: var(--color-text-muted);
-  cursor: not-allowed;
-}
-
-/* The question before a switch while chat messages wait to be sent. */
-
-.switch-question {
-  max-width: var(--size-dialog);
-  padding: var(--space-4);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-}
-
-.switch-question::backdrop {
-  background: var(--color-backdrop);
-}
-
-.switch-question h2 {
-  margin: 0 0 var(--space-2);
-  font-size: var(--font-size-heading);
-}
-
-.switch-question p {
-  margin: 0 0 var(--space-4);
-}
-
-.switch-question-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--space-2);
-}
-
-.switch-question-keep,
-.switch-question-discard {
-  padding: var(--space-1) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font: inherit;
-}
-
-.switch-question-keep:hover,
-.switch-question-discard:hover {
-  background: var(--color-hover);
-}
-
-.switch-question-discard {
-  color: var(--color-status-failed);
+  grid-row: 2;
+  grid-column: 2;
+  padding: var(--space-2) var(--space-4);
 }
 
 /* Permissions */
 
-.permission-section {
-  padding-block: var(--space-3);
-  border-block-start: var(--border-width) solid var(--color-border);
-}
-
-.permission-section h3 {
-  margin: 0 0 var(--space-2);
-  font-size: var(--font-size-base);
-}
-
-.permission-section p {
-  margin: 0 0 var(--space-2);
+.permission-section p,
+.grant-section p {
+  max-width: var(--size-text);
 }
 
 .permission-statements {
-  margin: 0 0 var(--space-3);
+  max-width: var(--size-text);
+  margin: var(--space-6) 0 0;
   padding-inline-start: var(--space-4);
-}
-
-.capability-list {
-  display: grid;
-  gap: var(--space-2);
-  margin: 0 0 var(--space-2);
-  padding: 0;
-  list-style: none;
-}
-
-.capability {
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
+  color: var(--color-text-secondary);
 }
 
 /* The risk is always text; the mark only repeats it. */
-.capability[data-risk="highest"] {
+.capability[data-risk="highest"],
+.grant-capability[data-risk="highest"],
+.grant-confirmation[data-risk="highest"] {
+  padding-inline-start: var(--space-3);
   border-inline-start: var(--mark-width) solid var(--color-status-failed);
 }
 
 .capability-name {
-  margin: 0 0 var(--space-1);
+  margin: 0;
   font-size: var(--font-size-base);
 }
 
-.permission-section .capability-risk {
+.capability-risk {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+}
+
+.capability[data-risk="highest"] .capability-risk,
+.grant-capability[data-risk="highest"] .capability-risk {
+  color: var(--color-status-failed);
   font-weight: var(--font-weight-strong);
 }
 
-.capability[data-risk="highest"] .capability-risk {
-  color: var(--color-status-failed);
-}
-
-.permission-section .capability p:last-child {
-  margin-block-end: 0;
+.permission-section .capability p,
+.grant-capability p,
+.grant-confirmation p {
+  margin: var(--space-1) 0 0;
 }
 
 /* Granting and revoking (#342): one label above each list. */
-.grant-section {
-  padding-block: var(--space-3);
-  border-block-start: var(--border-width) solid var(--color-border);
-}
-
-.grant-section h3,
 .grant-section h4 {
-  margin: 0 0 var(--space-2);
+  margin: var(--space-4) 0 var(--space-1);
   font-size: var(--font-size-base);
-}
-
-.grant-form {
-  display: grid;
-  gap: var(--space-1);
-  justify-items: start;
-  margin-block-end: var(--space-2);
-}
-
-/* The agents of the section stand outside the form (#345), laid out as it. */
-.grant-agent {
-  display: grid;
-  gap: var(--space-1);
-  justify-items: start;
-  margin-block-end: var(--space-1);
 }
 
 .grant-form button {
   margin-block-start: var(--space-2);
 }
 
-/* "Grant" and "Revoke" while an action runs: focusable, and inert. */
-.grant-section button[aria-disabled="true"] {
-  color: var(--color-text-muted);
-  cursor: progress;
-}
-
-.grant-note {
-  margin: 0 0 var(--space-2);
-}
-
-/* The chosen capability and the confirmation of the shell (#77). The risk
-   and the warnings are always text; the mark only repeats them. */
-.grant-capability,
-.grant-confirmation {
-  max-width: 60ch;
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-}
-
-.grant-capability p,
-.grant-confirmation p {
-  margin: 0 0 var(--space-1);
-}
-
-.grant-capability .capability-risk {
-  font-weight: var(--font-weight-strong);
-}
-
-.grant-capability[data-risk="highest"],
-.grant-confirmation[data-risk="highest"] {
-  border-inline-start: var(--mark-width) solid var(--color-status-failed);
-}
-
-.grant-capability[data-risk="highest"] .capability-risk {
-  color: var(--color-status-failed);
-}
-
-.grant-confirmation {
-  margin-block-end: var(--space-2);
-}
-
-.grant-confirmation-grant {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: var(--space-1) var(--space-2);
-  margin: 0 0 var(--space-2);
-}
-
-.grant-confirmation-grant dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
 .grant-warning {
-  margin: var(--space-1) 0 0;
   font-weight: var(--font-weight-strong);
 }
 
-.grant-list {
-  display: grid;
-  gap: var(--space-2);
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* A grant is one row, with "Revoke" at its end and its warnings below. */
+.grant-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  align-items: baseline;
 }
 
-.grant-item {
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
+.grant-item button {
+  margin-inline-start: auto;
+}
+
+.grant-item .grant-warning {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.grant-expiry {
+  color: var(--color-text-muted);
 }
 
 /* The expiry is always text; the color only repeats it. */
@@ -1115,7 +1453,7 @@ code {
 
 /* A long workspace name wraps instead of widening the screen. */
 .people-workspace {
-  margin-block: 0 var(--space-2);
+  color: var(--color-text-secondary);
   overflow-wrap: anywhere;
 }
 
@@ -1124,30 +1462,48 @@ code {
   margin: 0;
 }
 
-.people-status,
-.people-note {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-small);
-}
-
-.people-hint {
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-surface);
-}
-
-.people-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
 /* Long names wrap instead of widening the screen. */
 .person {
-  padding-block: var(--space-2);
-  border-block-end: var(--border-width) solid var(--color-border);
+  padding-block: var(--space-3);
+  border-block-end: var(--border-width) solid var(--color-divider);
   overflow-wrap: anywhere;
+}
+
+.person:last-child {
+  border-block-end: none;
+}
+
+/*
+ * A row has the first letters of a person's name at its start, when it is
+ * about a member, and its buttons at its end.
+ */
+.person {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+  align-items: center;
+}
+
+.person:has(> .avatar) {
+  grid-template-columns: var(--size-avatar) minmax(0, 1fr) auto;
+}
+
+.person > * {
+  grid-column: -3;
+}
+
+.person > .avatar {
+  grid-row: 1 / span 2;
+  grid-column: 1;
+  align-self: start;
+}
+
+.person > .account-actions {
+  grid-row: 1 / span 4;
+  grid-column: -2;
+  justify-content: flex-end;
+  max-width: var(--size-dialog);
+  margin: 0;
 }
 
 .person-name {
@@ -1160,9 +1516,13 @@ code {
   color: var(--color-text-muted);
 }
 
+.person-you {
+  font-weight: normal;
+}
+
 .person-meta {
-  margin: var(--space-1) 0 0;
-  font-size: var(--font-size-small);
+  margin: var(--space-half) 0 0;
+  font-size: var(--font-size-control);
 }
 
 /*
@@ -1175,20 +1535,13 @@ code {
   gap: var(--space-2);
 }
 
-.person-presence-dot {
-  width: var(--space-2);
-  height: var(--space-2);
-  border-radius: var(--radius-round);
-  background: var(--color-status-neutral);
-}
-
 .person-presence[data-presence="online"] .person-presence-dot {
-  background: var(--color-status-running);
+  background: var(--color-status-ok);
 }
 
 /* A login is shown in a monospace font, so that a display name cannot pass for it. */
 .person-login {
-  color: var(--color-text);
+  color: var(--color-text-secondary);
   font-family: var(--font-family-mono);
 }
 
@@ -1199,17 +1552,11 @@ code {
 }
 
 .people-heading {
-  margin-block: var(--space-4) var(--space-1);
-  font-size: var(--font-size-base);
+  margin-block-start: var(--space-5);
 }
 
 /* The live ownership offer; a long name wraps. */
 .people-offer {
-  margin-block: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-surface);
   overflow-wrap: anywhere;
 }
 
@@ -1217,110 +1564,15 @@ code {
   margin: 0;
 }
 
-.people-form {
-  display: grid;
-  gap: var(--space-2);
-  max-width: var(--size-dialog);
-  margin-block-start: var(--space-4);
-}
-
-.people-form h3,
-.people-form p {
-  margin: 0;
-}
-
-.people-leave {
-  margin-block-start: var(--space-4);
-}
-
-/* The question before a people action; a long name wraps. */
-.people-dialog {
-  max-width: var(--size-dialog);
-  padding: var(--space-4);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-background);
-  color: var(--color-text);
-  overflow-wrap: anywhere;
-}
-
-.people-dialog::backdrop {
-  background: var(--color-backdrop);
-}
-
-.people-dialog form {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.people-dialog h2 {
-  margin: 0;
-  font-size: var(--font-size-heading);
-}
-
-.people-dialog p {
-  margin: 0;
-}
-
-.people-dialog-name {
-  font-weight: var(--font-weight-strong);
-}
-
-.people-dialog-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  margin-block-start: var(--space-2);
-}
-
-/* The recent claims, above the people. */
-.recent-claims {
-  margin-block-end: var(--space-4);
-}
-
 /* "New" on a claim: a word in a frame, not only a color. */
 .claim-new {
-  padding-inline: var(--space-1);
-  border: var(--border-width) solid var(--color-accent);
-  border-radius: var(--radius);
+  border-color: var(--color-accent);
   color: var(--color-accent);
-  font-size: var(--font-size-small);
-}
-
-/* The open invitations, below the people. */
-.invitations {
-  margin-block-start: var(--space-4);
-}
-
-/* The join requests, below the open invitations. */
-.join-requests {
-  margin-block-start: var(--space-4);
-}
-
-/* The people that "Deny and invite instead" may invite, one choice per line. */
-.join-request-choice {
-  display: grid;
-  gap: var(--space-1);
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.join-request-option {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-}
-
-/* The dialog with a new invitation's code. */
-.invitation-code-content {
-  display: grid;
-  gap: var(--space-2);
 }
 
 /* The code: monospace, so that similar characters stay apart; the field spans the dialog. */
 .invitation-code {
+  width: 100%;
   font-family: var(--font-family-mono);
   font-size: var(--font-size-small);
 }
@@ -1330,27 +1582,6 @@ code {
 /* The live region of the agent panel stays in place and takes no room while empty. */
 .agent-status:empty {
   margin: 0;
-}
-
-.agent-status,
-.agent-note {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-small);
-}
-
-.agent-list,
-.agent-run-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-/* Long names and reasons wrap instead of widening the panel. */
-.agent,
-.agent-run {
-  padding-block: var(--space-2);
-  border-block-end: var(--border-width) solid var(--color-border);
-  overflow-wrap: anywhere;
 }
 
 .agent-name,
@@ -1367,7 +1598,7 @@ code {
 .agent-run-state,
 .agent-run-reason,
 .agent-run-time {
-  margin: var(--space-1) 0 0;
+  margin: var(--space-half) 0 0;
   font-size: var(--font-size-small);
 }
 
@@ -1377,8 +1608,7 @@ code {
 }
 
 .agent-runs-heading {
-  margin-block: var(--space-4) var(--space-1);
-  font-size: var(--font-size-base);
+  margin-block-start: var(--space-6);
 }
 
 /*
@@ -1394,23 +1624,53 @@ code {
   inset-block-start: 0;
   z-index: 1;
   max-block-size: 33vh;
+  margin-block: calc(-1 * var(--space-3)) var(--space-5);
+  margin-inline: calc(-1 * var(--space-2));
+  padding: var(--space-3) var(--space-2) var(--space-2);
   overflow-y: auto;
-  margin-block-end: var(--space-4);
-  padding-block-end: var(--space-2);
+  border-block-end: var(--border-width) solid var(--color-divider);
   background: var(--color-background);
-  border-block-end: var(--border-width) solid var(--color-border);
+}
+
+/* In a project it stops below the bar with the project's screens. */
+.shell-project .agent-commands {
+  inset-block-start: var(--size-bar);
 }
 
 .agent-commands .agent-runs-heading {
   margin-block-start: 0;
 }
 
+.agent-commands > .agent-note {
+  font-size: var(--font-size-small);
+}
+
+/* A command, with its stop button at the end of the row. */
+.agent-commands .agent-run {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-4);
+}
+
+.agent-commands .agent-run > * {
+  grid-column: 1;
+}
+
+.agent-commands .agent-run > .account-actions {
+  grid-row: 1 / span 3;
+  grid-column: 2;
+  align-self: center;
+  margin: 0;
+}
+
 /*
- * The live region of the running commands: read by a screen reader, not
- * shown, since the list itself shows what runs. It stays in the page and
- * takes no room.
+ * Read by a screen reader, and not shown: the live region of the running
+ * commands, since the list itself shows what runs, and the titles of the
+ * chat and of the side panel, since the bar and the tab above name them.
  */
-.agent-commands-announcement {
+.agent-commands-announcement,
+.chat h2:not(:focus),
+.project-panel h2 {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1431,15 +1691,9 @@ code {
 .agent-command {
   margin: 0;
   font-family: var(--font-family-mono);
-  font-size: var(--font-size-small);
+  font-size: var(--font-size-control);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.agent-run-state {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
 }
 
 /*
@@ -1447,12 +1701,10 @@ code {
  * running, waiting (queued or awaiting input), failed, or neutral (finished
  * or cancelled).
  */
-.agent-run-dot {
-  flex: none;
-  width: var(--space-2);
-  height: var(--space-2);
-  border-radius: var(--radius-round);
-  background: var(--color-status-neutral);
+.agent-run-state {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .agent-run[data-state="running"] .agent-run-dot {
@@ -1473,21 +1725,104 @@ code {
   background: var(--color-status-neutral);
 }
 
-/* Narrow windows: the side panel moves below the screen. */
+/* The only movement of the design, for a person who has not asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+  button {
+    transition: background-color var(--duration-hover);
+  }
+}
+
+/* Narrower windows: the side panel moves below the screen. */
 @media (max-width: 64rem) {
   .shell-project {
     grid-template-areas:
-      "header header"
-      "nav project-nav"
-      "nav main"
-      "nav panel";
+      "side project-nav"
+      "side main"
+      "side panel";
     grid-template-columns: var(--size-sidebar) minmax(0, 1fr);
-    grid-template-rows: auto auto 1fr auto;
+    grid-template-rows: auto 1fr auto;
   }
 
   .project-panel {
+    position: static;
+    height: auto;
+    border-block-start: var(--border-width) solid var(--color-divider);
     border-inline-start: none;
-    border-block-start: var(--border-width) solid var(--color-border);
+  }
+
+  /* The panel scrolls with the page here, below the project's bar. */
+  .project-panel :is(a, button, input, select, textarea, [tabindex]) {
+    scroll-margin-block-start: calc(var(--size-bar) + var(--space-4));
+  }
+
+  /* A row's buttons stand below its text, which keeps the whole width. */
+  .person > :not(.avatar) {
+    grid-row: auto;
+    grid-column: -3 / -1;
+  }
+
+  .person > .account-actions {
+    justify-content: flex-start;
+    margin-block-start: var(--space-2);
+  }
+}
+
+/* Very narrow windows, and a large zoom: one column. */
+@media (max-width: 44rem) {
+  .shell,
+  .shell-project {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  .shell {
+    grid-template-areas:
+      "side"
+      "main";
+  }
+
+  .shell-project {
+    grid-template-areas:
+      "side"
+      "project-nav"
+      "main"
+      "panel";
+  }
+
+  .shell-side,
+  .project-nav {
+    position: static;
+    height: auto;
+  }
+
+  .shell-side {
+    border-block-end: var(--border-width) solid var(--color-divider);
+    border-inline-end: none;
+  }
+
+  .project-nav,
+  .project-nav-list {
+    flex-wrap: wrap;
+  }
+
+  .shell-project .agent-commands {
+    inset-block-start: 0;
+  }
+
+  .shell-project .shell-main {
+    --covered-start: 0px;
+  }
+
+  .shell-project .shell-main:has(> .agent-commands) {
+    --covered-start: calc(33vh + var(--space-4));
+  }
+
+  .project-panel :is(a, button, input, select, textarea, [tabindex]) {
+    scroll-margin-block-start: 0;
+  }
+
+  .shell-status {
+    max-height: none;
   }
 }
 

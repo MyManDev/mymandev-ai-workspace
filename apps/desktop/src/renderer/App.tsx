@@ -340,9 +340,19 @@ export function App({
 
   return (
     <div className={open === undefined ? "shell" : "shell shell-project"}>
-      <header className="shell-header">
-        <h1>{PRODUCT_NAME}</h1>
-        <div className="shell-status">
+      <div className="shell-side">
+        <header className="shell-header">
+          <h1>{PRODUCT_NAME}</h1>
+        </header>
+        <WorkspaceNav
+          state={state}
+          dispatch={dispatch}
+          workspaces={workspaceSidebar}
+          creation={creation}
+          unseenClaims={unseenClaims}
+          markedWorkspaces={marked}
+        />
+        <footer className="shell-status">
           <ConnectionStatusIndicator
             view={connectionView}
             account={accountView}
@@ -361,16 +371,8 @@ export function App({
             removal={removal.view}
           />
           <RuntimeStatusIndicator view={runtimeView} />
-        </div>
-      </header>
-      <WorkspaceNav
-        state={state}
-        dispatch={dispatch}
-        workspaces={workspaceSidebar}
-        creation={creation}
-        unseenClaims={unseenClaims}
-        markedWorkspaces={marked}
-      />
+        </footer>
+      </div>
       {open === undefined ? null : (
         <ProjectNav
           project={open.project}
@@ -857,7 +859,7 @@ function useConnectionView(
  * "Remove this device and register again" for the connection indicator,
  * through the account bridge, while the shell is mounted. The logic is in
  * `createDeviceRemoval`; the account status and a reconnect from the
- * header end the message of the last removal.
+ * sidebar end the message of the last removal.
  */
 function useDeviceRemoval(
   account: AccountBridge | undefined,
@@ -883,7 +885,7 @@ function useDeviceRemoval(
 
 /**
  * Moves the focus to the connection indicator's status paragraph, without
- * scrolling, when the header button that had the focus went away with its
+ * scrolling, when the status button that had the focus went away with its
  * action (`focusesStatus`), for example once a removal is confirmed and
  * the status becomes `offline`, so that the focus does not drop to the
  * page. The returned function notes which button has the focus. Chromium
@@ -924,7 +926,7 @@ function useConnectionStatusFocus(
 }
 
 /**
- * The connection status in the header: the state, a fixed sentence about
+ * The connection status in the sidebar: the state, a fixed sentence about
  * the reason, and "Retry now", or "Reconnect here once" and "Remove this
  * device and register again", where the person can act. An action shows
  * only with its handler. The main process confirms a removal in a native
