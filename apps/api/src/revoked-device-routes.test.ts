@@ -2,6 +2,7 @@ import * as databasePackage from "@mymandev/database";
 import {
   agentRuns,
   createAgent,
+  createDecision,
   createInvitation,
   createJoinRequest,
   createProject,
@@ -320,6 +321,16 @@ async function adaAndHerWork(t: TestContext, githubId: number) {
     state: "running",
     startedAt: now,
   });
+  const asked = await createDecision(database(), {
+    ...ada,
+    projectId,
+    runId,
+    clientEventId: newId<EventId>(),
+    question: "Which port?",
+    choices: [],
+    now,
+  });
+  assert.ok(asked.created, JSON.stringify(asked));
 
   return {
     app,
@@ -348,6 +359,7 @@ async function adaAndHerWork(t: TestContext, githubId: number) {
     grantId: granted.grant.id,
     messageId: message.message.id,
     runId,
+    decisionId: asked.decision.id,
   };
 }
 
@@ -510,6 +522,14 @@ const CHANGE_REQUESTS: Readonly<Record<string, (ada: Work) => ChangeRequest>> =
     "RUN_ROUTES.postRunAnswer": ({ projectId, runId }) => ({
       params: { projectId, runId },
       payload: { body: "Done" },
+    }),
+    "DECISION_ROUTES.createDecision": ({ projectId, runId }) => ({
+      params: { projectId, runId },
+      payload: { clientEventId: newId<EventId>(), question: "Which host?" },
+    }),
+    "DECISION_ROUTES.answerDecision": ({ projectId, decisionId }) => ({
+      params: { projectId, decisionId },
+      payload: { clientEventId: newId<EventId>(), answer: "8080" },
     }),
     // The last one, because it ends the access token.
     "AUTH_ROUTES.signOut": () => ({}),
