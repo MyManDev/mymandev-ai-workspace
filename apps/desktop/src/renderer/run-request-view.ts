@@ -292,8 +292,8 @@ export function repositoriesUnreadable(
  * null while the repositories or the links are not known for that project.
  *
  * Names that repeat are numbered by `repositoryLabels` over all of the
- * project's registered repositories, as on the permission screen, so
- * "web (2)" can be offered alone.
+ * project's registered repositories, as on the permission screen (the
+ * decision of 2026-12-24), so "web (2)" can be offered alone.
  */
 export function runRepositories(
   source: RunRepositoriesSource,

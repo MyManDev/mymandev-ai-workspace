@@ -43,7 +43,8 @@ export function numberedNames(
  * What to call each of a project's repositories, by its ID. The run form
  * and the permission screen both take their labels from here, over every
  * registered repository of the project and not only those that they offer,
- * so that one label means the same repository on both.
+ * so that one label means the same repository on both (the Project
+ * Manager's decision of 2026-12-24).
  */
 export function repositoryLabels(
   repositories: readonly ProjectRepositoryView[],
