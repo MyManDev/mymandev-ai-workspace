@@ -36,7 +36,7 @@ npm run check
 | `npm run lint`         | `eslint .`                                                  | Lint JavaScript and TypeScript files.                                         |
 | `npm run lint:fix`     | `eslint . --fix`                                            | Lint and apply automatic fixes.                                               |
 | `npm run typecheck`    | `tsc -p tsconfig.json`, then `typecheck` in every workspace | Type-check the root tooling files and every workspace.                        |
-| `npm test`             | `test` in every workspace                                   | Run the tests of every workspace.                                             |
+| `npm test`             | `node --test` in `scripts/`, then `test` in every workspace | Run the tests of the root scripts and of every workspace.                     |
 | `npm run check`        | `format:check`, `text:check`, `lint`, `typecheck`, `test`   | Run all five in order; stop at the first failure.                             |
 
 npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root scripts portable: chain commands with `&&`, quote arguments with double quotes, and do not use single quotes, `VAR=value` prefixes, `rm`, or `cp`.
@@ -45,7 +45,7 @@ npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root 
 
 `npm run lint` lints the whole repository, including every workspace. Files inside a workspace that has its own `eslint.config.mjs` are linted with that config. Do not add workspace lint delegation to the root scripts; it would lint workspaces twice.
 
-`npm run typecheck` first checks the root tooling files (`tsconfig.json` includes the root-level `*.mjs` files) and then runs the `typecheck` script of every workspace; see [Root typecheck delegation](#root-typecheck-delegation). `npm test` runs the `test` script of every workspace; see [Root test delegation](#root-test-delegation).
+`npm run typecheck` first checks the root tooling files (`tsconfig.json` includes the root-level `*.mjs` files) and then runs the `typecheck` script of every workspace; see [Root typecheck delegation](#root-typecheck-delegation). `npm test` runs the tests in `scripts/` and then the `test` script of every workspace; see [Root test delegation](#root-test-delegation).
 
 ## Continuous integration
 
@@ -53,7 +53,9 @@ npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root 
 
 `.github/workflows/database.yml` runs when a pull request or a push changes `apps/api`, `packages/database`, `packages/protocol`, or the lockfile. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
 
-The workflows also run for pull requests whose base is another task branch (stacked pull requests), and so does `.github/workflows/identity-guard.yml`. Changing the base branch of an open pull request does not start them again; push a commit, for example a merge of `origin/develop`, to get checks for the new base.
+The workflows also run for pull requests whose base is another task branch (stacked pull requests), and so does `.github/workflows/identity-guard.yml`. Changing the base branch of an open pull request does not start `check.yml` and `database.yml` again; push a commit, for example a merge of `origin/develop`, to get checks for the new base.
+
+`identity-guard.yml` also runs when the title, the description, or the base branch of a pull request is edited. It checks the title and the description that the pull request has at that moment, also when an old job runs again.
 
 A ruleset on `develop` requires the three `check` jobs and `identity-guard` to pass before a pull request is merged.
 
@@ -195,7 +197,7 @@ Node-side workspaces use the built-in Node.js test runner, `node:test`; see [ADR
 - Tests use dependency injection instead of module mocks.
 - `node --test` exits with 0 when its pattern matches no file. When you add or remove tests, check the `tests` count in the summary.
 - A workspace `test` script runs once and exits. A bundled workspace, such as `apps/desktop`, may use Vitest in its own `devDependencies`, matched to its Vite version. With Vitest, use `"test": "vitest run"`: plain `vitest` starts watch mode in an interactive terminal and would block `npm run check`.
-- Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root.
+- Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root without a path: it would also run the Vitest files. The root `test` script names `scripts/*.test.mjs`.
 - Coverage (`--experimental-test-coverage`) is optional and not a gate.
 
 ## Adding a workspace
@@ -225,12 +227,12 @@ It could not exist earlier, because `npm run <script> --workspaces` fails with `
 
 ### Root test delegation
 
-The root `test` script runs the `test` script of every workspace, and `npm run check` runs the tests last:
+The root `test` script runs the tests of the root scripts (`scripts/*.test.mjs`) and then the `test` script of every workspace, and `npm run check` runs the tests last:
 
 ```json
 {
   "scripts": {
-    "test": "npm run test --workspaces --if-present",
+    "test": "node --test --test-timeout=120000 \"scripts/*.test.mjs\" && npm run test --workspaces --if-present",
     "check": "npm run format:check && npm run text:check && npm run lint && npm run typecheck && npm test"
   }
 }

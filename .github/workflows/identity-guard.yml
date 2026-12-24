@@ -2,6 +2,12 @@ name: Identity Guard
 
 on:
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      # A new title, description, or base branch.
+      - edited
   push:
     branches:
       - develop
@@ -21,65 +27,44 @@ jobs:
           fetch-depth: 0
 
       - name: Reject AI commit authors and attribution
+        env:
+          # Both are empty on a push.
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             RANGE="${BASE}..${HEAD}"
+          elif [[ "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+            RANGE="$AFTER"
           else
-            BEFORE="${{ github.event.before }}"
-            AFTER="${{ github.sha }}"
-
-            if [[ "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
-              RANGE="$AFTER"
-            else
-              RANGE="${BEFORE}..${AFTER}"
-            fi
+            RANGE="${BEFORE}..${AFTER}"
           fi
 
           echo "Checking commits in: $RANGE"
-
-          git log "$RANGE" --format="%H%x09%an%x09%ae%x09%cn%x09%ce" |
-          while IFS=$'\t' read -r sha author_name author_email committer_name committer_email; do
-            identity="$author_name $author_email $committer_name $committer_email"
-
-            if echo "$identity" | grep -Eiq "(claude|anthropic|chatgpt|openai|codex)"; then
-              echo "::error::AI identity detected in commit $sha"
-              echo "$identity"
-              exit 1
-            fi
-          done
-
-          if git log "$RANGE" --format="%B" | grep -Eiq "Co-Authored-By:.*(Claude|Anthropic|ChatGPT|OpenAI|Codex)"; then
-            echo "::error::AI Co-Authored-By trailer detected."
-            exit 1
-          fi
-
-          if git log "$RANGE" --format="%B" | grep -Eiq "Generated (with|by) (Claude|Anthropic|ChatGPT|OpenAI|Codex|AI)"; then
-            echo "::error::AI generation attribution detected."
-            exit 1
-          fi
+          sh scripts/check-attribution.sh commits "$RANGE"
 
       - name: Check PR attribution
         if: github.event_name == 'pull_request'
         env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         shell: bash
         run: |
           set -euo pipefail
 
-          text="$PR_TITLE"$'\n'"$PR_BODY"
-
-          if echo "$text" | grep -Eiq "Co-Authored-By:.*(Claude|Anthropic|ChatGPT|OpenAI|Codex)"; then
-            echo "::error::AI Co-Authored-By attribution detected in PR text."
-            exit 1
+          # A job that runs again gets the event of its first run, so ask for the
+          # text that the pull request has now. The repository is public, so this
+          # needs no permission for pull requests.
+          if ! text="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.title, .body')"; then
+            echo "::warning::Could not read the pull request, so its text at the time of the event is checked."
+            text="$PR_TITLE"$'\n'"$PR_BODY"
           fi
 
-          if echo "$text" | grep -Eiq "Generated (with|by) (Claude|Anthropic|ChatGPT|OpenAI|Codex|AI)"; then
-            echo "::error::AI generation attribution detected in PR text."
-            exit 1
-          fi
+          printf '%s\n' "$text" | sh scripts/check-attribution.sh text
