@@ -35,14 +35,26 @@
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
 //   `pre-push` for a push, and nothing else, so `prepare-commit-msg` and
 //   `post-commit` would still run; `core.hooksPath` pointed at a folder that
-//   does not exist turns off every hook, whatever its name. The folder is
+//   does not exist turns off every hook, whatever its name. `core.hooksPath`
+//   is passed to every command that writes the index or a ref (`hooksOff`),
+//   because Git runs `post-index-change` whenever it writes the index and
+//   `reference-transaction` whenever it changes a ref: a diff of the working
+//   tree, the `git add --intent-to-add` and the `git reset` of a commit as
+//   well as the commit itself, and the push; a staged diff, which writes no
+//   index, gets it as well. `--no-verify` is passed to the commit and the
+//   push, the two commands that take it. The folder is
 //   `<repository>/.git/<NO_HOOKS_FOLDER>`, which the read, write, and Git
 //   tools of an agent cannot create: `.git` is refused for reading and for
 //   writing at every depth. A terminal command can, under
 //   `terminal.execute`, so an agent that creates it holds that capability
 //   already, and a hook placed there would then run in a later command of
 //   these tools, such as the `prepare-commit-msg` or `post-commit` of a
-//   commit, which needs `git.commit` alone.
+//   commit, which needs `git.commit` alone. Neither switch reaches the
+//   receiving side of a push to a remote that is a local path or a
+//   `file://` URL: Git starts `git-receive-pack` for that repository on this
+//   machine without the push's `-c` options, so its `pre-receive`, `update`,
+//   `post-receive`, `post-update`, and `reference-transaction` hooks run
+//   here, and whether such a push is refused is open (Project Manager, #450).
 // - A push goes only to the branch's configured upstream, with the person's
 //   existing Git credentials, never a force, and no credential is stored.
 //   The remote and the ref come from `branch.<name>.remote` and
@@ -123,22 +135,35 @@
 //   `buildGitPushEnvironment`: the protocol policy `user` with `ext` still
 //   refused, which is the only difference.
 // - With every configured program that a command would otherwise run turned
-//   off: the file system monitor (`git-process.ts`), the filter drivers of
-//   the repository (`filterOverrideArgs`, as the inspection does), for every
-//   command of every tool, the commit included, because `git commit --only`
-//   re-stages the working-tree content and runs a driver's `clean` or
-//   `process` program for it, and `.gitattributes`, which chooses the
-//   driver, is a file an agent may write; an external diff driver
-//   (`--no-ext-diff`) and a textconv filter (`--no-textconv`), submodules
-//   (`--ignore-submodules=all`, so no second Git runs with another
-//   repository's configuration), and the hooks.
+//   off: the file system monitor (`git-process.ts`), for every command; the
+//   filter drivers of the repository (`filterOverrideArgs`, as the
+//   inspection does), for every command that reads the working tree, which
+//   is the status, the diff, and every command of a commit that writes the
+//   index: the commit itself, because `git commit --only` re-stages the
+//   working-tree content and runs a driver's `clean` or `process` program
+//   for it, and the intent-to-add before it and the reset that puts the
+//   index back after it, because whenever Git writes the index, whatever its
+//   version, it reads again each tracked file whose timestamp is not older
+//   than the index (a racily clean entry) and runs a `clean` program for it,
+//   and a reset of Git 2.36 or later also refreshes the index first, which
+//   does the same for a tracked file whose timestamp changed;
+//   `.gitattributes`, which chooses the driver, is a file an agent may
+//   write. An external diff driver (`--no-ext-diff`) and a textconv filter
+//   (`--no-textconv`), for the diff, the one command that writes a patch;
+//   submodules (`--ignore-submodules=all`, so no second Git runs with
+//   another repository's configuration); and the hooks. The other commands
+//   (`rev-parse`, `config`, `var`, `ls-files --cached`, and `symbolic-ref`)
+//   read no file of the working tree and run none of these.
 // - A push is the one command that trusts the repository's configuration.
 //   It needs a transport, so the programs that Git starts for it are the
 //   ones that repository's configuration names: `core.sshCommand` or
-//   `remote.<remote>.sshCommand` as the transport, `core.askpass` and
-//   `credential.helper` for a credential, and `remote.<remote>.pushurl` or
-//   `url.<base>.pushInsteadOf` as the destination, which may be a
-//   configuration that came with a clone rather than one the person wrote.
+//   `remote.<remote>.sshCommand` as the transport, `core.gitProxy` for a
+//   `git://` URL, `core.askpass` and `credential.helper` for a credential,
+//   and `remote.<remote>.pushurl` or `url.<base>.pushInsteadOf` as the
+//   destination, which may be a configuration that came with a clone rather
+//   than one the person wrote; a destination that is a local path or a
+//   `file://` URL also runs `remote.<remote>.receivepack` (by default
+//   `git-receive-pack`) and the receiving repository's hooks on this machine.
 //   The three read commands trust none of it: they allow no transport at
 //   all. The read, write, and Git tools of an agent cannot write
 //   `.git/config`: the path rules and the write deny list refuse `.git` at
@@ -680,6 +705,29 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       : { ok: true, args: overrides };
   }
 
+  /**
+   * The option that turns every hook off for one command: `core.hooksPath`
+   * pointed at `NO_HOOKS_FOLDER`, where Git finds no hook of any name. Every
+   * command of these tools that writes the index or a ref is passed it,
+   * because Git runs `post-index-change` whenever it writes the index and
+   * `reference-transaction` whenever it changes a ref: both commands of a
+   * diff of the working tree, which write the index when they find a file
+   * whose timestamp changed while its content did not
+   * (`diff.autoRefreshIndex`), the `git add --intent-to-add` of a commit,
+   * the commit, the `git reset` that puts the index back after a commit that
+   * was not made, and the push, which updates the remote-tracking ref. A
+   * staged diff writes no index and is passed it all the same, which changes
+   * nothing for it. The status writes no index (`GIT_OPTIONAL_LOCKS=0` of
+   * `git-process.ts`), and the other commands (`rev-parse`, `config`, `var`,
+   * `ls-files --cached`, `symbolic-ref`) write neither.
+   */
+  function hooksOff(root: string): readonly string[] {
+    return [
+      "-c",
+      `core.hooksPath=${pathApi.join(root, ".git", NO_HOOKS_FOLDER)}`,
+    ];
+  }
+
   /** Reads the porcelain status of the repository. */
   async function readStatus(
     cwd: string,
@@ -937,10 +985,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return overrides;
     }
     const selection = staged ? ["--staged"] : [];
+    // Both commands run with the hooks off: a diff of the working tree writes
+    // the index when it finds a file whose timestamp changed while its
+    // content did not, and Git runs `post-index-change` for that. A staged
+    // diff writes no index, and the option changes nothing for it.
     const names = await git(
       folder.root,
       [
         "--literal-pathspecs",
+        ...hooksOff(folder.root),
         ...overrides.args,
         "diff",
         "--name-only",
@@ -969,6 +1022,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         folder.root,
         [
           "--literal-pathspecs",
+          ...hooksOff(folder.root),
           ...overrides.args,
           "diff",
           ...DIFF_ARGS,
@@ -1014,14 +1068,6 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     "-c",
     "user.useConfigOnly=true",
   ]);
-
-  /** The options that turn every hook off for one command. */
-  function hooksOff(root: string): readonly string[] {
-    return [
-      "-c",
-      `core.hooksPath=${pathApi.join(root, ".git", NO_HOOKS_FOLDER)}`,
-    ];
-  }
 
   /**
    * Whether a named path that Git does not track yet may go into a commit,
@@ -1173,6 +1219,16 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * killed Git cannot remove the lock, and a reset that starts before the
    * kill has ended meets the lock of the commit that still runs.
    *
+   * It runs with the hooks and the filter drivers off, as the intent-to-add
+   * and the commit do, with the filter options that the commit read
+   * (`overrides`): Git runs `post-index-change` when it writes the index,
+   * and whenever it writes the index, whatever its version, it reads again
+   * each tracked file whose timestamp is not older than the index (a racily
+   * clean entry) and runs a filter driver's `clean` program for it, with or
+   * without a refresh, which `-q` skipped before Git 2.36. Git 2.36 and
+   * later also refresh the index first, which reads a tracked file whose
+   * timestamp changed and runs the program for it as well.
+   *
    * It runs no command for an empty list of paths, which is the one form of
    * this command that would not be harmless: `reset` with no pathspec sets
    * the whole index back to `HEAD`, so a commit of what a person staged that
@@ -1182,6 +1238,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   async function putIndexBack(
     root: string,
     fresh: readonly RepositoryPath[],
+    overrides: readonly string[],
     context: ToolRunContext,
   ): Promise<void> {
     if (fresh.length === 0) {
@@ -1191,6 +1248,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       root,
       [
         "--literal-pathspecs",
+        ...hooksOff(root),
+        ...overrides,
         "reset",
         "-q",
         "HEAD",
@@ -1358,8 +1417,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // `git commit --only` re-stages the working-tree content of the named
     // paths, which runs a filter driver's `clean` or `process` program, and
     // `.gitattributes`, which chooses the driver, is a file an agent may
-    // write. Every command of these tools turns the drivers off, this one
-    // included.
+    // write. Every command of these tools that reads the working tree turns
+    // the drivers off, this one included, and so do the intent-to-add before
+    // it and the reset that puts the index back after it, with these same
+    // options.
     const overrides = await filterOverrides(root, context);
     if (!overrides.ok) {
       return overrides;
@@ -1388,11 +1449,17 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // under, whose entries Git replaces with the file's. What the commit
     // covers is still decided by `--only` with the same paths, so a change
     // that another window stages or writes in that instant cannot reach it.
+    // It runs with the hooks and the filter drivers off, as the commit does:
+    // Git runs `post-index-change` when it writes the index, and whenever it
+    // writes the index it reads again each tracked file whose timestamp is
+    // not older than the index (a racily clean entry) and runs a filter
+    // driver's `clean` program for it.
     if (fresh.length > 0) {
       const added = await git(
         root,
         [
           "--literal-pathspecs",
+          ...hooksOff(root),
           ...overrides.args,
           "add",
           "--intent-to-add",
@@ -1405,7 +1472,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       if (!added.ok) {
         // Git writes the index before it refuses an ignored path, so an entry
         // of this call can be there even now.
-        await putIndexBack(root, fresh, context);
+        await putIndexBack(root, fresh, overrides.args, context);
         return outcomeFailure(added);
       }
     }
@@ -1452,11 +1519,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // here; the index is put back all the same, because that asks `HEAD`
       // itself and is right whether or not the commit landed. What the call
       // answers is this failure.
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
       return after;
     }
     if (after === null || (!outcome.ok && after === before)) {
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
       return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
     const id = after;
@@ -1467,7 +1534,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // put back to what `HEAD` holds either way, which leaves nothing staged
     // for the named paths in both states.
     if (!outcome.ok) {
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
     }
     const branch = await currentBranch(root, context);
     if (typeof branch === "object" && branch !== null) {
