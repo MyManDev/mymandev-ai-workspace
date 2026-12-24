@@ -360,7 +360,7 @@ test("only a known cancellation code of a cancelled run is replaced by its own t
 
   expect(attributeValues(html, "data-cancel-code")).toEqual(["member_removed"]);
   expect(html).toContain(
-    '<p class="agent-run-reason" data-cancel-code="member_removed">Cancelled because a person was removed from the workspace.</p>',
+    '<p class="agent-run-reason" data-cancel-code="member_removed">Cancelled because a person left the workspace or was removed from it.</p>',
   );
   expect(html).toContain(
     '<p class="agent-run-reason" dir="auto">member_removed</p>',
