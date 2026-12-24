@@ -10,6 +10,7 @@ import {
   focusesTitleAfterAction,
   formatDeviceTime,
 } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   createJoinInvitation,
   describeJoined,
@@ -686,6 +687,7 @@ export function JoinQuestionContent({
       onClose={onBack}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();

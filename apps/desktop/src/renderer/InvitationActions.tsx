@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { InvitationsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   describeInvitationQuestion,
   followInvitations,
@@ -311,6 +312,7 @@ export function InvitationQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
@@ -492,6 +494,7 @@ export function InvitationCodeContent({
           ? "invitation-code-name invitation-code-revoked"
           : "invitation-code-name invitation-code-text"
       }
+      onKeyDown={keepHeldEnter}
       onCancel={(event) => {
         // Escape closes; the dialog closes with the code.
         event.preventDefault();

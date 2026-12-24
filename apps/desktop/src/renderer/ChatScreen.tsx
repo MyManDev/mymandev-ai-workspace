@@ -48,6 +48,7 @@ import {
   type ChatTimeFormats,
   type PendingRow,
 } from "./chat-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   canRunWith,
   createRunFormFocus,
@@ -589,6 +590,7 @@ function RunForm({
         role="group"
         aria-labelledby={titleId}
         aria-describedby={describedBy}
+        onKeyDown={keepHeldEnter}
         {...stopFocusHandlers(runs.focus?.noted)}
       >
         <h3 id={titleId}>{RUN_REQUEST_MESSAGES.confirmTitle}</h3>

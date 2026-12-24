@@ -32,7 +32,7 @@ import {
   type RunStopControls,
 } from "./agent-view.ts";
 import { Avatar } from "./Avatar.tsx";
-import { keepHeldEnter } from "./Creation.tsx";
+import { keepHeldEnter } from "./held-enter.ts";
 import { decideFocusAfterLeave, syncModal } from "./JoinRequests.tsx";
 import { focusesTitleAfterClose } from "./people-actions-view.ts";
 import {

@@ -43,6 +43,7 @@ import {
   type GrantFormView,
   type GrantSectionView,
 } from "./grant-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import type { PermissionCapability } from "./permission-view.ts";
 import {
@@ -376,6 +377,7 @@ function GrantConfirmation({
       aria-labelledby="grant-confirm-title"
       aria-describedby={described}
       data-risk={form.risk}
+      onKeyDown={keepHeldEnter}
     >
       <h4 id="grant-confirm-title">{GRANT_MESSAGES.confirmTitle}</h4>
       <p id={GRANT_CONFIRM_TEXT_ID}>{confirmation.text}</p>

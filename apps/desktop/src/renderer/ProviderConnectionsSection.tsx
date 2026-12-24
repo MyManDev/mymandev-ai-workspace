@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
 import type { AccountView } from "./account-view.ts";
 import { deviceTimeFormat, formatDeviceTime } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   decideFocusAfterLeave,
   focusOnButtonOrPage,
@@ -689,6 +690,7 @@ export function ProviderConnectionQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();

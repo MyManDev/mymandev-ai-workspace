@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type RefObject,
 } from "react";
 import type { WorkspaceBridge } from "../shared/desktop-bridge.ts";
@@ -23,6 +22,7 @@ import {
   type CreationView,
 } from "./creation-view.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import { focusesTitleAfterLeave } from "./join-invitation-view.ts";
 import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import { focusesTitleAfterClose } from "./people-actions-view.ts";
@@ -306,20 +306,6 @@ export function HomeCreateWorkspace({
       </div>
     </form>
   );
-}
-
-/**
- * Keeps an Enter that is still held from sending a form. A button opens the
- * dialog with the name that was typed before, and the focus moves to its
- * field, so the repeated key of the same press would create at once. A new
- * press sends the form.
- */
-export function keepHeldEnter(
-  event: Pick<KeyboardEvent, "key" | "repeat" | "preventDefault">,
-): void {
-  if (event.key === "Enter" && event.repeat) {
-    event.preventDefault();
-  }
 }
 
 export interface CreateDialogProps {
