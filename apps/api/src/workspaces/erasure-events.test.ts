@@ -519,6 +519,147 @@ test("an erasure of an account that had left tells every subscriber of each work
   );
 });
 
+test("an erasure tells the subscribers of a workspace whose block list shows a request of the account, once also when the account had been a person there, and the list then holds neither the name nor the login; a lifted block and a denied request tell nobody, also when a forged notification names them", async (t) => {
+  assert.ok(testDatabase);
+  const logLines: string[] = [];
+  const { observed, account } = await instance(t, { logLines });
+  const ada = await account(34161);
+  const cleo = await account(34162);
+  const erin = await account(34163);
+  const gus = await account(34164);
+  const cleoIsMember = [[cleo.device, "member"]] as const;
+  const decide = async (
+    who: Account,
+    workspaceId: WorkspaceId,
+    ...actions: ("block" | "unblock" | "deny")[]
+  ) => {
+    const request = await pendingRequest(who.device, workspaceId);
+    for (const action of actions) {
+      const decided = await post(
+        ada,
+        `/workspaces/${workspaceId}/join-requests/${request}/${action}`,
+      );
+      assert.equal(decided.statusCode, 204, decided.body);
+    }
+    return request;
+  };
+  // Erin never was a person in the first; she left the second.
+  const blocked = await workspaceOf(ada.device, cleoIsMember);
+  const erinsBlock = await decide(erin, blocked.workspaceId, "block");
+  const left = await workspaceOf(ada.device, [[erin.device, "member"]]);
+  const [erinInLeft] = left.memberIds;
+  assert.ok(erinInLeft !== undefined);
+  const removed = await post(
+    ada,
+    `/workspaces/${left.workspaceId}/members/${erinInLeft}/remove`,
+  );
+  assert.equal(removed.statusCode, 204, removed.body);
+  await decide(erin, left.workspaceId, "block");
+  const lifted = await workspaceOf(ada.device);
+  await decide(erin, lifted.workspaceId, "block", "unblock");
+  const denied = await workspaceOf(ada.device);
+  await decide(erin, denied.workspaceId, "deny");
+  // Gus is blocked here, and he is not erased.
+  const others = await workspaceOf(ada.device);
+  await decide(gus, others.workspaceId, "block");
+
+  const blockList = async () => {
+    const answer = await ada.app.inject({
+      method: "GET",
+      url: `/workspaces/${blocked.workspaceId}/join-requests`,
+      headers: { authorization: `Bearer ${ada.token}` },
+    });
+    assert.equal(answer.statusCode, 200, answer.body);
+    return answer.json<{
+      joinRequests: {
+        id: string;
+        requestedDisplayName: string;
+        requester: { login: string } | null;
+      }[];
+    }>().joinRequests;
+  };
+  const [shown] = await blockList();
+  assert.equal(shown?.requestedDisplayName, "Requester");
+  assert.ok(shown.requester?.login);
+
+  const adaClient = (await connected(t, ada.app, ada.device)).client;
+  const cleoClient = (await connected(t, cleo.app, cleo.device)).client;
+  for (const { workspaceId } of [blocked, left, lifted, denied, others]) {
+    await subscribe(adaClient, workspaceId);
+  }
+  await subscribe(cleoClient, blocked.workspaceId);
+  // Ada sees Cleo come online.
+  await messages(adaClient, 1);
+  await quiet(adaClient, cleoClient);
+  observed.workspace.length = 0;
+  observed.approver.length = 0;
+
+  const erased = await eraseAccount(database(), {
+    userId: erin.device.userId,
+    now: new Date(),
+  });
+  assert.ok(erased.erased);
+  const told = (sent: readonly unknown[]) =>
+    sent.map((message) => {
+      const event = message as Record<string, unknown>;
+      return [event["type"], event["workspaceId"], event["payload"]];
+    });
+  const erasedIn = (workspaceId: WorkspaceId) => [
+    "workspace.member.erased",
+    workspaceId,
+    {},
+  ];
+  await until(() => observed.workspace.length === 2, "both events");
+  assert.deepEqual(
+    told(await messages(adaClient, 2)),
+    [blocked.workspaceId, left.workspaceId].sort().map(erasedIn),
+  );
+  assert.deepEqual(told(await messages(cleoClient, 1)), [
+    erasedIn(blocked.workspaceId),
+  ]);
+  await quiet(adaClient, cleoClient);
+  assert.equal(observed.workspace.length, 2);
+  assert.deepEqual(observed.approver, []);
+  // What the owner's desktop reads on the event: the block without its names.
+  assert.deepEqual(
+    (await blockList()).map((request) => [
+      request.id,
+      request.requestedDisplayName,
+      request.requester,
+    ]),
+    [[erinsBlock, "Former user", null]],
+  );
+
+  // Forged: Erin is erased, but no block of hers shows in these; Gus's block
+  // shows, but he is not erased.
+  const forged = [
+    [erin, lifted],
+    [erin, denied],
+    [erin, others],
+    [gus, others],
+  ] as const;
+  for (const [who, { workspaceId }] of forged) {
+    await testDatabase.client.query("select pg_notify($1, $2)", [
+      ERASURE_NOTIFICATION_CHANNEL,
+      JSON.stringify({
+        v: 1,
+        kind: "member_erased",
+        at: new Date().toISOString(),
+        userId: who.device.userId,
+        workspaceId,
+      }),
+    ]);
+  }
+  await until(
+    () =>
+      logLines.filter((line) => line.includes("not_confirmed")).length ===
+      forged.length,
+    "the forged notifications to be refused",
+  );
+  await quiet(adaClient, cleoClient);
+  assert.equal(observed.workspace.length, 2);
+});
+
 test("approvers get workspace.join_request.resolved for each request that an erasure withdrew, exactly as after a withdrawal through the route; a member gets nothing, also when a resent notification names her", async (t) => {
   assert.ok(testDatabase);
   const logLines: string[] = [];

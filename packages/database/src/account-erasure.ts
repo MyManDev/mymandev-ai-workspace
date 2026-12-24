@@ -388,7 +388,8 @@ function idsIn<Id extends string>(
  *   carries too, the owner and admins of each workspace with a withdrawn
  *   request (`joinRequestApprovers`), after every removal, and the
  *   workspaces that are not archived and have a person of the account,
- *   active or former, whose desktops then read them again (#545).
+ *   active or former, or a block of the account in force, whose desktops
+ *   then read them again (#545).
  *
  * Every audit record of an erasure has no actor, as an operator's has none
  * (the Project Manager's decision of 2026-11-01). Nothing is deleted:
@@ -441,6 +442,7 @@ export async function eraseAccount(
           workspaceId: workspaceJoinRequests.workspaceId,
           decision: workspaceJoinRequests.decision,
           expiresAt: workspaceJoinRequests.expiresAt,
+          unblockedAt: workspaceJoinRequests.unblockedAt,
         })
         .from(workspaceJoinRequests)
         .where(eq(workspaceJoinRequests.requesterUserId, userId))
@@ -900,18 +902,31 @@ export async function eraseAccount(
           approvers: ofWorkspace,
         });
       }
-      // Every workspace whose people or agents bore a name that the erasure
-      // replaced (#545), except the archived ones: those of this erasure,
-      // written above, and those of earlier ones. No lock is needed, as only
-      // an erasure archives a workspace, and erasures run one after another.
-      const personWorkspaces = await tx
+      // Every workspace where an open desktop can still show a name that the
+      // erasure replaced, or the login (#545): where the account has a
+      // person, for its people and agents, and where a block of the account
+      // is in force, which the owner's and admins' block list shows
+      // (`listJoinRequests`). No other request needs it: an approved one has
+      // its person, a pending one leaves with its withdrawal above, one past
+      // its expiry leaves each desktop at that time by the desktop's clock,
+      // and one that was denied, withdrawn, or unblocked left with its own
+      // event. The requests were read above under their locks, so a block
+      // and its end that committed first count. The archived workspaces are
+      // left out: those of this erasure, written above, and those of earlier
+      // ones. No lock is needed for them, as only an erasure archives a
+      // workspace, and erasures run one after another.
+      const blocks = requests.filter(
+        (request) =>
+          request.decision === "blocked" && request.unblockedAt === null,
+      );
+      const erasedNameWorkspaces = await tx
         .select({ id: workspaces.id })
         .from(workspaces)
         .where(
           and(
             idIn(
               workspaces.id,
-              people.map((person) => person.workspaceId),
+              [...people, ...blocks].map((row) => row.workspaceId),
             ),
             isNull(workspaces.archivedAt),
           ),
@@ -926,7 +941,9 @@ export async function eraseAccount(
           revokedDevices,
           withdrawnJoinRequests,
           archivedWorkspaceIds: ownedWorkspaceIds,
-          personWorkspaceIds: personWorkspaces.map((workspace) => workspace.id),
+          erasedNameWorkspaceIds: erasedNameWorkspaces.map(
+            (workspace) => workspace.id,
+          ),
         }),
       );
       return Object.freeze({

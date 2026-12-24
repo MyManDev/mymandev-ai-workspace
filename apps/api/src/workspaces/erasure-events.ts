@@ -192,9 +192,10 @@ export type ErasureReplayTargets = Readonly<{
  *   and that are still an owner or admin (`check.approvers`), if any
  *   (`sendJoinRequestResolved`);
  * - `member_erased` sends `workspace.member.erased` (#545) to every
- *   connection subscribed to the workspace: the open desktops read it again,
- *   so that no name of the account stays on their screens. It carries no
- *   name and does not say whose names they were;
+ *   connection subscribed to the workspace, which has a person of the
+ *   account or a block of the account in force: the open desktops read it
+ *   again, so that no name of the account stays on their screens. It carries
+ *   no name and does not say whose names they were;
  * - a disable's `account_disabled` closes the open connections of the
  *   account's devices that the database confirms, those that are not
  *   revoked (`check.disabledAccountDeviceIds`), at once, with

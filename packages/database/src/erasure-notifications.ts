@@ -38,9 +38,10 @@ import type { DisableNotification } from "./disable-notifications.ts";
 // revoked grants, and cancelled runs, as a device revocation sends them;
 // then each withdrawn join request with the workspace's owner and admins;
 // last, each workspace with a person of the account, active or former, also
-// one who left long ago (#545), so that every desktop reads the workspace
-// again without the names that the erasure replaced, once it heard of
-// everything else.
+// one who left long ago, or with a block of the account in force, which the
+// owner's and admins' block list shows (#545), so that every desktop reads
+// the workspace again without the names that the erasure replaced, once it
+// heard of everything else.
 // A notification carries IDs, times, and codes only: no display name, no
 // agent name (the API fills in `ERASED_AGENT_NAME`, which every agent of an
 // erased account has), no label, and no message body. Nothing about an
@@ -152,8 +153,9 @@ export type JoinRequestWithdrawnNotification =
     }>;
 
 /**
- * A workspace with a person of the account, active or former, whose names
- * the erasure replaced (#545): `workspace.member.erased`, which names nobody.
+ * A workspace with a person of the account, active or former, or with a
+ * block of the account in force, whose names the erasure replaced (#545):
+ * `workspace.member.erased`, which names nobody.
  */
 export type MemberErasedNotification = NotificationHeader<"member_erased"> &
   Readonly<{ workspaceId: WorkspaceId }>;
@@ -206,10 +208,10 @@ export type ErasureNotificationsInput = Readonly<{
   archivedWorkspaceIds: readonly WorkspaceId[];
   /**
    * The workspaces that are not archived and that have a person of the
-   * account, active until the erasure or former, each once and in the order
-   * of their IDs.
+   * account, active until the erasure or former, or a block of the account
+   * in force, each once and in the order of their IDs.
    */
-  personWorkspaceIds: readonly WorkspaceId[];
+  erasedNameWorkspaceIds: readonly WorkspaceId[];
 }>;
 
 /**
@@ -297,7 +299,7 @@ export function erasureNotifications(
       });
     }
   }
-  for (const workspaceId of input.personWorkspaceIds) {
+  for (const workspaceId of input.erasedNameWorkspaceIds) {
     notifications.push({ ...header("member_erased"), workspaceId });
   }
   return Object.freeze(notifications);

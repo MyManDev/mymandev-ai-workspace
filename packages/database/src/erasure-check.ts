@@ -30,7 +30,9 @@ import type { OperatorNotification } from "./erasure-notifications.ts";
 //   withdrawn; and of the named approvers, the ones that are still an
 //   active owner or admin of the workspace (`joinRequestApprovers`);
 // - `member_erased`: a person of the account in the workspace, active or
-//   former, and the workspace, not archived. The account's names are gone
+//   former, or a join request of the account there that is blocked and not
+//   unblocked, and the workspace, not archived: the condition with which
+//   `eraseAccount` selects the workspaces. The account's names are gone
 //   there, whenever the person left, so there is nothing else to check.
 //
 // The times, the previous state, and the reason of a notification are not
@@ -128,7 +130,7 @@ function statementOf(notification: OperatorNotification): SQL {
     case "join_request_withdrawn":
       return sql`select ${erased(userId)} and exists (select 1 from workspace_join_requests j where j.id = ${notification.joinRequestId}::uuid and j.workspace_id = ${notification.workspaceId}::uuid and j.requester_user_id = ${userId}::uuid and j.decision = 'withdrawn') as confirmed, array(select m.id::text from workspace_members m where m.id = any(${sql.param(notification.approvers)}::uuid[]) and m.workspace_id = ${notification.workspaceId}::uuid and m.removed_at is null and m.role in ('owner', 'admin') order by m.id) as ids`;
     case "member_erased":
-      return sql`select ${erased(userId)} and exists (select 1 from workspace_members m join workspaces w on w.id = m.workspace_id where m.workspace_id = ${notification.workspaceId}::uuid and m.user_id = ${userId}::uuid and w.archived_at is null) as confirmed`;
+      return sql`select ${erased(userId)} and exists (select 1 from workspaces w where w.id = ${notification.workspaceId}::uuid and w.archived_at is null) and (exists (select 1 from workspace_members m where m.workspace_id = ${notification.workspaceId}::uuid and m.user_id = ${userId}::uuid) or exists (select 1 from workspace_join_requests j where j.workspace_id = ${notification.workspaceId}::uuid and j.requester_user_id = ${userId}::uuid and j.decision = 'blocked' and j.unblocked_at is null)) as confirmed`;
     case "account_disabled":
       return sql`select ${disabled(userId)} as confirmed, array(select d.id::text from devices d where d.user_id = ${userId}::uuid and d.revoked_at is null order by d.id) as ids`;
     case "disable_grant_revoked":
