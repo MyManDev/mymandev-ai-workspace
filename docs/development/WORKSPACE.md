@@ -107,6 +107,8 @@ docs/       project documentation
 
 The root `package.json` declares the workspace globs `apps/*` and `packages/*`. A directory becomes a workspace when it contains a `package.json`. The first workspace is `packages/protocol` (`@mymandev/protocol`); each further workspace is created by the task that needs it.
 
+[`apps/website`](../../apps/website/README.md) holds the pages of the website and is not a workspace. The pages are plain HTML and CSS, without a dependency or a build, so the folder has no `package.json` and no entry in the lockfile.
+
 The repository has a single `package-lock.json`, at the root. Shared tooling configuration also lives at the root:
 
 - `tsconfig.base.json`: compiler options shared by every workspace. It does not set `module`, `moduleResolution`, `target`, `lib`, `jsx`, `types`, or `include`; each workspace `tsconfig.json` sets those for its own runtime.
@@ -197,6 +199,7 @@ Node-side workspaces use the built-in Node.js test runner, `node:test`; see [ADR
 - Tests use dependency injection instead of module mocks.
 - `node --test` exits with 0 when its pattern matches no file. When you add or remove tests, check the `tests` count in the summary.
 - A workspace `test` script runs once and exits. A bundled workspace, such as `apps/desktop`, may use Vitest in its own `devDependencies`, matched to its Vite version. With Vitest, use `"test": "vitest run"`: plain `vitest` starts watch mode in an interactive terminal and would block `npm run check`.
+- The pages of the website are checked by `scripts/website.test.mjs`, because `apps/website` is not a workspace and has no `test` script.
 - Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root without a path: it would also run the Vitest files. The root `test` script names `scripts/*.test.mjs`.
 - Coverage (`--experimental-test-coverage`) is optional and not a gate.
 
