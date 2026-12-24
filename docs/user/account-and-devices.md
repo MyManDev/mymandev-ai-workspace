@@ -98,8 +98,10 @@ An agent that runs on this computer works with an AI provider, Claude or Codex, 
 2. At the new connection, choose "Enter an API key", choose a model, enter the key, and choose "Store the key".
 3. Choose "Check the connection". The application then asks the provider whether it accepts the key and the model, and shows the answer as the status of the connection.
 
-The key is encrypted and stays on this computer. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
+An agent can use the connection only with a permission that you grant on the project's "Permissions" screen.
 
-- "Replace the API key" and "Change the model" change what this computer uses. Check the connection again afterwards.
+The key is stored encrypted, on this computer only, and the application sends it only to the provider. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
+
+- "Replace the API key" and "Change the model" change what this computer uses. The second button is called "Choose the model" while no model is chosen, or when the provider refused the chosen one. Check the connection again afterwards.
 - "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again.
 - "Remove" removes the connection. Every permission that lets an agent use it is revoked, and its key is deleted from this computer. Nothing changes at the provider: to make a key useless, revoke it there.
