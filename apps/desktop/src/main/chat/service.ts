@@ -702,7 +702,8 @@ export function createChatService(options: ChatServiceOptions): ChatService {
         if (
           timeline !== null &&
           timeline.key.projectId === projectId &&
-          (state === "failed" || state === "overflowed")
+          // `inactive`: the page failed without a subscription.
+          (state === "failed" || state === "overflowed" || state === "inactive")
         ) {
           startReload(gate.begin("all").generation);
         }
@@ -1134,7 +1135,16 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       // A lost connection ends the subscription, and a message that was
       // sent waits again: its answer may never come.
       gate.end();
-      stopReloadRetry();
+      if (timeline === null || (timeline.loaded && problem === null)) {
+        stopReloadRetry();
+      } else if (cancelReloadRetry === null) {
+        // The gate dropped the answer of a newest page on its way that the
+        // chat still needs. It is asked for again, as for a project opened
+        // while offline: a connection that the server ended for good brings
+        // no `workspace.subscribed` that would load it. A retry that waits
+        // stays for the same reason.
+        startReload(gate.begin("all").generation);
+      }
       stopPump();
       if (timeline !== null) {
         let next = timeline;
