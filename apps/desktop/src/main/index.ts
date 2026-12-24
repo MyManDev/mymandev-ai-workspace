@@ -946,17 +946,6 @@ function start(): void {
     workspaces,
   });
   closables.add(invitationIpc);
-  // The invitation actions (#95, D1 and D2) have one strict channel each,
-  // and each is sent once. The code of a new invitation goes to the
-  // renderer once, in the answer of the create, and a pasted code goes on
-  // in the body of a preview or an accept only: the main process never
-  // keeps, logs, or publishes either. An accept loads the workspace list
-  // again, as does an answer that the account is a member already.
-  registerInvitationActionsIpc(ipcMain, rendererUrl, {
-    account,
-    workspaces,
-    invitations,
-  });
 
   // The selected workspace's join requests (#95, D3), for its owner and
   // admins only: the pending requests and the blocks in force, read over
@@ -990,9 +979,11 @@ function start(): void {
   // them: each with the ID of the workspace that it asks to join, the
   // requested name, its times, and how it ended, read over HTTP once the
   // screen asked and again after a sign-in, a reconnect,
-  // `account.join_request_decided`, and an action. A pending request becomes
-  // `expired` at its expiry and stays. They reach the renderer at most once
-  // every 50 ms. The logs are fixed text with a failure code at most.
+  // `account.join_request_decided`, an action, and a preview or an accept of
+  // an invitation code that answers `already_member`. A pending request
+  // becomes `expired` at its expiry and stays. They reach the renderer at
+  // most once every 50 ms. The logs are fixed text with a failure code at
+  // most.
   const ownJoinRequests = createOwnJoinRequestService({
     account,
     connection,
@@ -1011,6 +1002,20 @@ function start(): void {
     account,
     ownJoinRequests,
     workspaces,
+  });
+
+  // The invitation actions (#95, D1 and D2) have one strict channel each,
+  // and each is sent once. The code of a new invitation goes to the
+  // renderer once, in the answer of the create, and a pasted code goes on
+  // in the body of a preview or an accept only: the main process never
+  // keeps, logs, or publishes either. An accept loads the workspace list
+  // again, as does an answer that the account is a member already, which
+  // loads the own join requests again too.
+  registerInvitationActionsIpc(ipcMain, rendererUrl, {
+    account,
+    workspaces,
+    invitations,
+    ownJoinRequests,
   });
 
   // The selected workspace's recent claims (#95, D8), for its owner and

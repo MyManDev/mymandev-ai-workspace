@@ -686,7 +686,8 @@ export interface OwnJoinRequestsBridge {
    * Asks the main process to load the own join requests, when the screen
    * opens and on the person's refresh. From then on the main process loads
    * them again on its own after a sign-in, a reconnect, a decision on one of
-   * them (`account.join_request_decided`), and an action. Resolves to
+   * them (`account.join_request_decided`), an action, and a preview or an
+   * accept of an invitation code that answers `already_member`. Resolves to
    * `refused` without a signed-in device, and with `too_soon` within a few
    * seconds of the last request. It passes nothing from the renderer on.
    */
