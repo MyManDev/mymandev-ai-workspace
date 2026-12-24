@@ -47,7 +47,9 @@ export type ApproverEvent = Extract<ProtocolEvent, { type: ApproverEventType }>;
  * A membership event: a change of the people that every member of the
  * workspace must see (`workspace.member.*` and
  * `workspace.ownership.transferred`). Only the server originates it, with a
- * `system` actor and `deviceId: null` (ADR 0014, "Protocol"). The project
+ * `system` actor and `deviceId: null` (ADR 0014, "Protocol").
+ * `workspace.member.erased` (#545) comes only from the replay of an
+ * operator's erasure (`src/workspaces/erasure-events.ts`). The project
  * events `workspace.project.created` and `workspace.project.renamed` (#155),
  * the repository events `workspace.repository.registered` and
  * `workspace.repository.removed` (#286), and the agent events

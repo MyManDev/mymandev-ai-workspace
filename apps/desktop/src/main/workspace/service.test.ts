@@ -27,6 +27,7 @@ import type { ServerMessage } from "../connection/client.ts";
 import { MAX_BUFFERED_EVENTS } from "./resync.ts";
 import {
   createWorkspaceService,
+  ERASED_RELOAD_DELAY_MS,
   MAX_ONLINE_MEMBERS,
   RATE_LIMITED_RETRY_MS,
   UNKNOWN_MEMBER_NAME,
@@ -276,6 +277,8 @@ class Harness {
   readonly states: WorkspaceState[] = [];
   /** How often the `onPresenceChange` listeners were called. */
   presenceChanges = 0;
+  /** What the service's `random` answers. */
+  random = 0;
   readonly service: WorkspaceService;
 
   constructor(
@@ -337,6 +340,7 @@ class Harness {
           timer.cancelled = true;
         };
       },
+      random: () => this.random,
       log: (message) => this.logs.push(message),
     });
     this.service.onChange((state) => this.states.push(state));
@@ -1657,6 +1661,142 @@ test("a removal of the offer's target that waited during a reload keeps a newer 
   await h.answerReload(ok(newer));
   expect(h.service.ownershipOffer()?.memberId).toBe(NEW_MEMBER);
   expect(h.service.people().find((p) => p.id === MEMBER)?.removedAt).toBe(AT);
+});
+
+/** An account with a person in `workspaceId` was erased (#545). */
+const erasedIn = (workspaceId: WorkspaceId = WS_A) =>
+  event("workspace.member.erased", {}, workspaceId);
+
+/** The view after the account of the former member Grace was erased. */
+const viewAfterErasure = () =>
+  WorkspaceViewResponseSchema.parse({
+    ...workspaceView(),
+    members: [
+      memberOf(WS_A, OWNER, "Ada Owner", "owner", USER_ID),
+      {
+        ...memberOf(WS_A, MEMBER, "Former user", "member"),
+        userId: ERASED_USER_ID,
+        identity: null,
+        removedAt: AT,
+      },
+    ],
+  });
+
+test("workspace.member.erased reads the selected workspace again, after a random wait and once for several events, and no old name or login stays; the open project, the subscription, and the status stay (#545)", async () => {
+  const h = await withLiveWorkspace();
+  h.receive(
+    event("workspace.member.removed", { memberId: MEMBER, removedAt: AT }),
+  );
+  expect(h.service.openProject(PROJECT_1)).toBe(true);
+  expect(h.service.memberName(MEMBER)).toBe("Grace Member");
+  const { frames } = h;
+  const sent = [...frames];
+  const before = h.states.length;
+
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  // Nothing is read yet, and the workspace is live meanwhile.
+  expect(h.reads).toEqual([]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  h.fire(ERASED_RELOAD_DELAY_MS / 2);
+  expect(h.reads.map((read) => [read.name, read.params])).toEqual([
+    ["getWorkspace", { workspaceId: WS_A }],
+    ["listProjects", { workspaceId: WS_A }],
+  ]);
+  await h.answerReload(ok(viewAfterErasure()));
+  await settle();
+
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  expect(h.service.people()).toEqual([
+    person(OWNER, "Ada Owner", { role: "owner" }),
+    person(MEMBER, "Former user", { identity: null, removedAt: AT }),
+  ]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  expect(h.state.openProjectId).toBe(PROJECT_1);
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+  // The connection sent nothing, and no state on the way was another one.
+  expect(frames).toEqual(sent);
+  for (const state of h.states.slice(before)) {
+    expect(state).toMatchObject({
+      status: "ready",
+      selectedWorkspaceId: WS_A,
+      openProjectId: PROJECT_1,
+    });
+  }
+});
+
+test("the wait before the reload of workspace.member.erased is between half and all of ERASED_RELOAD_DELAY_MS (#545)", async () => {
+  for (const [random, delayMs] of [
+    [0, ERASED_RELOAD_DELAY_MS / 2],
+    [0.5, ERASED_RELOAD_DELAY_MS * 0.75],
+    [0.999_999, ERASED_RELOAD_DELAY_MS],
+  ] as const) {
+    const h = await withLiveWorkspace();
+    h.random = random;
+    h.receive(erasedIn());
+    h.fire(delayMs);
+    expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+  }
+});
+
+test("a workspace.member.erased during a reload, whose answer may be older than the erasure, reads the workspace once more after it (#545)", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  h.receive(erasedIn());
+  expect(h.openTimers()).toEqual([]);
+  await h.answerReload();
+  expect(h.service.memberName(MEMBER)).toBe("Grace Member");
+  expect(h.reads).toEqual([]);
+
+  h.fire(ERASED_RELOAD_DELAY_MS / 2);
+  await h.answerReload(ok(viewAfterErasure()));
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("any other reload that begins during the wait of workspace.member.erased takes its place, and one that fails is retried (#545)", async () => {
+  const h = await withLiveWorkspace();
+  h.receive(erasedIn());
+  expect(h.openTimers()).toHaveLength(1);
+  // The wait holds back no reload that something else asks for.
+  expect(h.service.reload(WS_A)).toBe(true);
+  expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+  expect(h.openTimers()).toEqual([]);
+
+  await h.answerReload(failure("unavailable"), ok(projectList([PROJECT_1])));
+  h.fire(WORKSPACE_RETRY_BASE_MS);
+  await h.answerReload(ok(viewAfterErasure()));
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("workspace.member.erased of another workspace reads nothing, and a switch, a lost connection, a sign-out, and close end the wait of one (#545)", async () => {
+  const other = await withLiveWorkspace();
+  other.receive(erasedIn(WS_B));
+  expect(other.reads).toEqual([]);
+  expect(other.openTimers()).toEqual([]);
+
+  const ends: readonly ((h: Harness) => void)[] = [
+    (h) => h.service.select(WS_B),
+    (h) => h.setConnection("offline"),
+    (h) => h.setAccount(SIGNED_OUT),
+    (h) => h.service.close(),
+  ];
+  for (const end of ends) {
+    const h = await withLiveWorkspace();
+    h.receive(erasedIn());
+    expect(h.openTimers()).toHaveLength(1);
+    end(h);
+    // The next `workspace.subscribed` loads the workspace that is open then.
+    expect(h.openTimers()).toEqual([]);
+    expect(h.readNames()).not.toContain("getWorkspace");
+  }
 });
 
 test("the people are dropped on a workspace switch, the end of the membership, a sign-out, and another device, and kept while offline", async () => {

@@ -331,6 +331,11 @@ function removed(
   );
 }
 
+/** An account with a person in `workspaceId` was erased (#545). */
+function erasedIn(workspaceId: WorkspaceId = WORKSPACE): ServerMessage {
+  return workspaceEvent("workspace.member.erased", {}, workspaceId);
+}
+
 function roleChanged(memberId: MemberId, role: "admin" | "member") {
   return workspaceEvent("workspace.member.role_changed", { memberId, role });
 }
@@ -739,6 +744,27 @@ test("workspace.subscribed and a claim of the selected workspace load again; the
     await settle();
   }
   expect(live.ids()).toEqual([THIRD, FIRST]);
+});
+
+test("workspace.member.erased of the selected workspace loads the claims again, so that no claim keeps the login of an erased account; a member's device and another workspace read nothing (#545)", async () => {
+  const live = await loadedWith(claim(THIRD, T3), claim(FIRST, T1));
+  expect(JSON.stringify(live.service.state())).toContain("linus");
+  live.connection.receive(erasedIn(OTHER_WORKSPACE));
+  expect(live.account.reads).toHaveLength(1);
+
+  live.connection.receive(erasedIn());
+  expect(live.account.reads).toHaveLength(2);
+  // The list goes on showing what it held until the answer.
+  expect(live.ids()).toEqual([THIRD, FIRST]);
+  live.account.reads[1]?.resolve(list(claim(FIRST, T1, { claimer: null })));
+  await settle();
+  expect(live.ids()).toEqual([FIRST]);
+  expect(JSON.stringify(live.service.state())).not.toContain("linus");
+
+  live.workspaces.set({ people: [person(OWN, "member")] });
+  live.connection.receive(erasedIn());
+  await settle();
+  expect(live.account.reads).toHaveLength(2);
 });
 
 test("the screen's request loads at once, is refused without a device, a workspace, or the role, and within the cooldown is too_soon", async () => {

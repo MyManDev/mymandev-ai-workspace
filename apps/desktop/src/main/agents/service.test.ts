@@ -859,6 +859,40 @@ test("workspace.member.removed reloads the agent list alone, also when it waited
   expect(h.state.agents[1]?.disabledAt).toBe(LATER);
 });
 
+test("workspace.member.erased reloads the agent list alone, once for several and also when it waited for a reload, so that no agent keeps a name from before the erasure (#545)", async () => {
+  const erasedIn = (workspaceId: WorkspaceId = WS_A) =>
+    event("workspace.member.erased", {}, { kind: "system" }, workspaceId);
+  // An agent of a person who had left long ago: no other event names it.
+  const listed = (name: string) =>
+    AgentListResponseSchema.parse({
+      agents: agentList([AGENT_1, AGENT_2], PROJECT_1, [AGENT_2]).agents.map(
+        (agent) => (agent.id === AGENT_2 ? { ...agent, name } : agent),
+      ),
+    });
+  const h = await liveHarness();
+  h.receive(erasedIn(WS_B));
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(memberRemoved());
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  expect(h.readNames()).toEqual(["listAgents"]);
+  await h.answer("listAgents", ok(listed("Former agent")));
+  expect(h.state.agents[1]?.name).toBe("Former agent");
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(subscribed());
+  await h.answer("listRuns", ok(runList([run(1, "running")])));
+  h.receive(erasedIn());
+  await h.answer("listAgents", ok(listed("Agent Beta")));
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  await h.answer("listAgents", ok(listed("Former agent")));
+  expect(h.state.agents[1]?.name).toBe("Former agent");
+  expect(h.reads).toEqual([]);
+});
+
 function agentEvent(
   type: "workspace.agent.created" | "workspace.agent.disabled",
   projectId: ProjectId = PROJECT_1,

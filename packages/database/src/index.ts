@@ -39,6 +39,7 @@ export {
   type GrantRevokedNotification,
   type JoinRequestWithdrawnNotification,
   MAX_NOTIFICATION_PAYLOAD_BYTES,
+  type MemberErasedNotification,
   type MembershipEndedNotification,
   type NotificationHeader,
   type OperatorNotification,

@@ -324,6 +324,7 @@ function membershipEvents(): Json[] {
       previousOwnerMemberId: MEMBER_ID,
       ownerMemberId: OTHER_MEMBER_ID,
     }),
+    membershipEvent("workspace.member.erased", {}),
   ];
 }
 
@@ -1013,6 +1014,28 @@ test("membership events come only from the server, with a system actor and no de
       ])
       .sort(),
   );
+});
+
+test("workspace.member.erased goes to every member and says nothing about whose names were erased", () => {
+  const erased = membershipEvent("workspace.member.erased", {});
+  assert.equal(SERVER_EVENT_AUDIENCES["workspace.member.erased"], "members");
+  assert.deepEqual(decodeServerMessage(erased), {
+    ok: true,
+    kind: "event",
+    event: erased,
+  });
+  // Whatever a payload held about the person, no receiver sees it.
+  assert.deepEqual(
+    decodeServerMessage({
+      ...erased,
+      payload: { memberId: MEMBER_ID, displayName: "Ada", userId: USER_ID },
+    }),
+    { ok: true, kind: "event", event: erased },
+  );
+  assert.deepEqual(decodeServerMessage({ ...erased, payload: undefined }), {
+    ok: false,
+    code: "invalid_payload",
+  });
 });
 
 test("membership events check the person and the roles", () => {

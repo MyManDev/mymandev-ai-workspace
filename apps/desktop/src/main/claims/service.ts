@@ -20,9 +20,11 @@
 //   because the sidebar marks unseen claims while the people screen is
 //   closed: once the role allows it, again after each `workspace.subscribed`
 //   of the selected workspace, which also catches up on the claims missed
-//   while offline, and on each `workspace.member.claimed` of it. The event
-//   carries no `via` and no creation date of the GitHub account, so it loads
-//   the list again rather than adding to it. The screen may ask for a load as
+//   while offline, on each `workspace.member.claimed` of it, and on each
+//   `workspace.member.erased` of it (#545), after which the list no longer
+//   holds the login of the erased account. The first event carries no `via`
+//   and no creation date of the GitHub account, and the second carries
+//   nothing, so both load the list again. The screen may ask for a load as
 //   well (`load`), which is refused within `CLAIM_LOAD_COOLDOWN_MS` of the
 //   last one that it asked for, so that a renderer that misbehaves cannot
 //   read the API in a loop.
@@ -816,12 +818,14 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     }
     if (
       event.workspaceId === selected &&
-      event.type === "workspace.member.claimed"
+      (event.type === "workspace.member.claimed" ||
+        event.type === "workspace.member.erased")
     ) {
-      // The role filter: a member's device ignores it, and so does a
-      // device whose role is not known yet (`live`). The event carries no
-      // `via` and no creation date of the GitHub account, so the list
-      // loads again.
+      // The role filter: a member's device ignores them, and so does a
+      // device whose role is not known yet (`live`). The claimed event
+      // carries no `via` and no creation date of the GitHub account, and
+      // the erased one does not say whose login is gone, so the list loads
+      // again.
       reloadSelected();
     }
   }

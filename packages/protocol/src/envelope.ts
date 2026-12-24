@@ -280,6 +280,23 @@ export const WorkspaceOwnershipTransferredEventSchema = z
     }
   });
 
+/**
+ * The account of a person of the workspace, active or former, was erased
+ * (#545, Project Manager decision of 2026-12-24), and fixed placeholders
+ * replaced the names that it had there: its people's display names and its
+ * agents' names; its GitHub login is gone too. A device that receives it
+ * reads the workspace again and keeps no name from before. The payload is
+ * empty: it holds no name, and it does not say whose names they were,
+ * because a device needs neither to read the workspace again. The server
+ * sends one event for each workspace, also when the account had several
+ * people there, and last of the events of the same erasure.
+ */
+export const WorkspaceMemberErasedEventSchema = z.object({
+  ...envelopeHeaderShape,
+  type: z.literal("workspace.member.erased"),
+  payload: z.object({}),
+});
+
 // Project events (#155): the projects of a workspace, which every member
 // sees. Only the server originates them, after the commit, with a `system`
 // actor and `deviceId: null`, like the membership events (see `actorAllowed`).
@@ -586,6 +603,7 @@ export const ProtocolEventSchema = z.discriminatedUnion("type", [
   WorkspaceMemberRemovedEventSchema,
   WorkspaceMemberRoleChangedEventSchema,
   WorkspaceOwnershipTransferredEventSchema,
+  WorkspaceMemberErasedEventSchema,
   WorkspaceProjectCreatedEventSchema,
   WorkspaceProjectRenamedEventSchema,
   WorkspaceRepositoryRegisteredEventSchema,
@@ -612,6 +630,7 @@ export const SERVER_ONLY_EVENT_TYPES = Object.freeze([
   "workspace.member.removed",
   "workspace.member.role_changed",
   "workspace.ownership.transferred",
+  "workspace.member.erased",
   "workspace.project.created",
   "workspace.project.renamed",
   "workspace.repository.registered",
@@ -675,6 +694,7 @@ export const SERVER_EVENT_AUDIENCES = Object.freeze({
   "workspace.member.removed": "members",
   "workspace.member.role_changed": "members",
   "workspace.ownership.transferred": "members",
+  "workspace.member.erased": "members",
   "workspace.project.created": "members",
   "workspace.project.renamed": "members",
   "workspace.repository.registered": "members",
@@ -728,6 +748,7 @@ export function actorAllowed(event: ProtocolEvent): boolean {
     case "workspace.member.removed":
     case "workspace.member.role_changed":
     case "workspace.ownership.transferred":
+    case "workspace.member.erased":
     case "workspace.project.created":
     case "workspace.project.renamed":
     case "workspace.repository.registered":
