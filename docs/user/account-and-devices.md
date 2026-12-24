@@ -45,7 +45,7 @@ A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
 ## Sign out and remove this device
 
-- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account.
+- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out.
 - "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device.
 
 This computer holds one account at a time. To sign in here with another GitHub account, first remove this device, or choose "This is not me".
