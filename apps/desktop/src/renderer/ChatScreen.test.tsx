@@ -127,6 +127,7 @@ function props(
   return {
     view: known(),
     projectId: PROJECT,
+    connected: false,
     composer: EMPTY_COMPOSER,
     olderNotice: undefined,
     actions: recorder().actions,
@@ -417,6 +418,16 @@ test("a waiting message that may have been sent already says so, and can still b
     '<p class="pending-status">Waiting for the connection, may have been sent already</p>' +
       `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
   );
+});
+
+test("while the device is connected, a waiting message does not claim to wait for the connection, and can still be discarded", () => {
+  const html = render({ view: known({ pending: PENDING }), connected: true });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting to be sent</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
+  expect(html).not.toContain("Waiting for the connection");
 });
 
 test("Retry and Discard act on their own message only", () => {
@@ -717,7 +728,12 @@ test("a chat screen that opens shows the text and the sentence kept for its proj
   };
   const screen = (projectId: string) =>
     renderToString(
-      <ChatScreen chat={chat} projectId={projectId} drafts={drafts} />,
+      <ChatScreen
+        chat={chat}
+        projectId={projectId}
+        connected={false}
+        drafts={drafts}
+      />,
     );
 
   const html = screen(PROJECT);

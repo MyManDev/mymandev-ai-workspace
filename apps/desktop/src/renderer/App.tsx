@@ -83,6 +83,7 @@ import {
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
   initialConnectionView,
+  isConnected,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
@@ -460,6 +461,7 @@ export function App({
           projectRepositories={projectRepositories}
           grants={grants}
           connection={connection}
+          connected={isConnected(connectionView)}
           heldGrantActions={heldGrantActions}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
@@ -518,6 +520,7 @@ function ScreenContent({
   projectRepositories,
   grants,
   connection,
+  connected,
   heldGrantActions,
   homeSignIn,
   homeStart,
@@ -560,6 +563,8 @@ function ScreenContent({
   readonly grants: GrantBridge | undefined;
   /** For the permission screen's reads after a failed one (#559). */
   readonly connection: ConnectionBridge | undefined;
+  /** Whether the device is known to be connected, for the chat. */
+  readonly connected: boolean;
   /** The permission screen's actions that outlive it. */
   readonly heldGrantActions: HeldGrantActions | undefined;
   /** What the home screen says about the sign-in. */
@@ -626,6 +631,7 @@ function ScreenContent({
           key={view.projectId}
           chat={chat}
           projectId={view.projectId}
+          connected={connected}
           drafts={chatDrafts}
           agents={agents}
           providerConnections={providerConnections}

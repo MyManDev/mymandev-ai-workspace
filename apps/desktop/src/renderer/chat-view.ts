@@ -134,6 +134,16 @@ export const MAY_BE_STORED_STATUS_LABELS: typeof PENDING_STATUS_LABELS =
     not_sent: "May have been sent already",
   });
 
+/**
+ * The text of `waiting` while the device is connected. The server asked to
+ * wait, an earlier message goes out first, or the workspace is not back yet;
+ * the state does not say which. Only a message that may be stored is known
+ * to have been sent before.
+ */
+export const CONNECTED_WAITING_LABEL = "Waiting to be sent";
+export const CONNECTED_MAY_BE_STORED_LABEL =
+  "Waiting to be sent again, may have been sent already";
+
 /** Why a message shows as not sent. */
 export const NOT_SENT_REASON_MESSAGES: Readonly<
   Record<ChatNotSentReasonView, string>
@@ -188,14 +198,30 @@ export interface ChatScreenModel {
   readonly canWrite: boolean;
 }
 
-export function pendingRow(pending: ChatPendingView): PendingRow {
+function pendingStatusLabel(
+  { status, mayBeStored }: ChatPendingView,
+  connected: boolean,
+): string {
+  if (status === "waiting" && connected) {
+    return mayBeStored
+      ? CONNECTED_MAY_BE_STORED_LABEL
+      : CONNECTED_WAITING_LABEL;
+  }
+  return (mayBeStored ? MAY_BE_STORED_STATUS_LABELS : PENDING_STATUS_LABELS)[
+    status
+  ];
+}
+
+/** `connected`: whether the device is known to be connected (`isConnected`). */
+export function pendingRow(
+  pending: ChatPendingView,
+  connected = false,
+): PendingRow {
   return {
     eventId: pending.eventId,
     body: pending.body,
     status: pending.status,
-    statusLabel: (pending.mayBeStored
-      ? MAY_BE_STORED_STATUS_LABELS
-      : PENDING_STATUS_LABELS)[pending.status],
+    statusLabel: pendingStatusLabel(pending, connected),
     reason:
       pending.status === "not_sent"
         ? NOT_SENT_REASON_MESSAGES[pending.reason]
@@ -205,7 +231,7 @@ export function pendingRow(pending: ChatPendingView): PendingRow {
   };
 }
 
-function listsOf(state: ChatView): ChatLists {
+function listsOf(state: ChatView, connected: boolean): ChatLists {
   return {
     messages: state.messages,
     moreMessages: state.moreMessages,
@@ -214,7 +240,7 @@ function listsOf(state: ChatView): ChatLists {
       state.olderProblem === undefined
         ? undefined
         : OLDER_PROBLEM_MESSAGES[state.olderProblem],
-    pending: state.pending.map(pendingRow),
+    pending: state.pending.map((pending) => pendingRow(pending, connected)),
     morePending: state.morePending,
   };
 }
@@ -242,10 +268,13 @@ function isEmpty(state: ChatView): boolean {
  * - when `unavailable`, the problem as a fixed text, with what was loaded
  *   before. Without any of it, only the problem shows, because "No
  *   messages yet." would claim what was never loaded.
+ *
+ * `connected` changes only the text of a message that waits (`pendingRow`).
  */
 export function describeChatScreen(
   view: ChatScreenView,
   projectId: string,
+  connected = false,
 ): ChatScreenModel {
   switch (view.kind) {
     case "unavailable":
@@ -266,7 +295,7 @@ export function describeChatScreen(
   if (state.projectId !== projectId) {
     return { status: CHAT_MESSAGES.loading, lists: null, canWrite: false };
   }
-  const lists = isEmpty(state) ? null : listsOf(state);
+  const lists = isEmpty(state) ? null : listsOf(state, connected);
   switch (state.status) {
     case "loading":
       return { status: CHAT_MESSAGES.loading, lists, canWrite: true };
@@ -277,7 +306,7 @@ export function describeChatScreen(
         canWrite: true,
       };
     case "ready":
-      return { status: "", lists: listsOf(state), canWrite: true };
+      return { status: "", lists: listsOf(state, connected), canWrite: true };
   }
 }
 

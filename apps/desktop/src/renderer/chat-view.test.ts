@@ -252,6 +252,47 @@ test("a message that may have been sent says so while it waits and once its retr
   });
 });
 
+test("while the device is connected, a waiting message does not say that it waits for the connection, and says that it is sent again only when it was sent before", () => {
+  // It waits after the server asked to wait, or behind a message that does.
+  const pending = [
+    { eventId: EVENT_A, body: "a", status: "waiting", mayBeStored: false },
+    { eventId: EVENT_B, body: "b", status: "waiting", mayBeStored: true },
+  ] as const;
+  const labels = (connected: boolean) =>
+    describeChatScreen(
+      known({ pending, mayBeStoredCount: 1 }),
+      PROJECT,
+      connected,
+    ).lists?.pending.map((row) => row.statusLabel);
+
+  expect(labels(true)).toEqual([
+    "Waiting to be sent",
+    "Waiting to be sent again, may have been sent already",
+  ]);
+  expect(labels(false)).toEqual([
+    "Waiting for the connection",
+    "Waiting for the connection, may have been sent already",
+  ]);
+});
+
+test("the connection changes nothing about a message that is being sent or was not sent", () => {
+  for (const pending of [
+    { eventId: EVENT_A, body: "a", status: "sending", mayBeStored: true },
+    ...[true, false].map(
+      (mayBeStored) =>
+        ({
+          eventId: EVENT_B,
+          body: "b",
+          status: "not_sent",
+          reason: "rate_limited",
+          mayBeStored,
+        }) as const,
+    ),
+  ] as const) {
+    expect(pendingRow(pending, true)).toEqual(pendingRow(pending, false));
+  }
+});
+
 test("every closed list of the contract has its text", () => {
   expect(Object.keys(CHAT_PROBLEM_MESSAGES).sort()).toEqual(
     [...CHAT_PROBLEMS].sort(),

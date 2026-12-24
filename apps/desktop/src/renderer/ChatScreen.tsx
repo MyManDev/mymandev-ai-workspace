@@ -79,6 +79,7 @@ const PENDING_HEADING_ID = "pending-heading";
 export function ChatScreen({
   chat,
   projectId,
+  connected,
   drafts,
   agents,
   providerConnections,
@@ -88,6 +89,8 @@ export function ChatScreen({
   readonly chat: ChatBridge | undefined;
   /** The project that the shell shows. */
   readonly projectId: string;
+  /** Whether the device is known to be connected, for the waiting messages. */
+  readonly connected: boolean;
   /** The composer of each project, which the shell keeps. */
   readonly drafts: ChatDrafts;
   /**
@@ -130,6 +133,7 @@ export function ChatScreen({
       keepFocus={keepFocus}
       run={run}
       projectId={projectId}
+      connected={connected}
     />
   );
 }
@@ -141,6 +145,8 @@ export interface ChatScreenContentProps {
   readonly view: ChatScreenView;
   /** The project that the shell shows; another project's chat is not shown. */
   readonly projectId: string;
+  /** Whether the device is known to be connected, for the waiting messages. */
+  readonly connected: boolean;
   readonly composer: ChatComposer;
   /** The text of the last answer to loading older messages, or undefined. */
   readonly olderNotice: string | undefined;
@@ -258,6 +264,7 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
 export function ChatScreenContent({
   view,
   projectId,
+  connected,
   composer,
   olderNotice,
   actions,
@@ -265,7 +272,11 @@ export function ChatScreenContent({
   end,
   keepFocus,
 }: ChatScreenContentProps) {
-  const { status, lists, canWrite } = describeChatScreen(view, projectId);
+  const { status, lists, canWrite } = describeChatScreen(
+    view,
+    projectId,
+    connected,
+  );
   // A run is requested only in the project that the main process has open,
   // as a message is sent there.
   const runs =
@@ -1052,7 +1063,7 @@ function useChatScreen(
   projectId: string,
   drafts: ChatDrafts,
   beforeChange: () => void,
-): Omit<ChatScreenContentProps, "projectId"> {
+): Omit<ChatScreenContentProps, "projectId" | "connected"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
   );

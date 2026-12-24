@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   CONNECTION_OFFLINE_REASONS,
+  CONNECTION_STATES,
   CONNECTION_STOP_REASONS,
   CONNECTION_WAITING_REASONS,
   DEVICE_STATES,
@@ -24,6 +25,7 @@ import {
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
   initialConnectionView,
+  isConnected,
   OFFLINE_SIGN_IN_DETAIL,
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
@@ -141,6 +143,32 @@ test("the states without a reason have their own label and no action", () => {
     detail: null,
     actions: [],
   });
+});
+
+test("the device counts as connected only in the state connected, and never while the state is not known", () => {
+  const states: readonly ConnectionStatus[] = [
+    { state: "offline", revision: 1 },
+    { state: "connecting", revision: 1 },
+    { state: "authenticating", revision: 1 },
+    { state: "connected", revision: 1 },
+    {
+      state: "waiting",
+      reason: "connection_lost",
+      retryAt: RETRY_AT,
+      revision: 1,
+    },
+    { state: "stopped", reason: "device_revoked", revision: 1 },
+  ];
+  expect(states.map(({ state }) => state).sort()).toEqual(
+    [...CONNECTION_STATES].sort(),
+  );
+  expect(
+    states
+      .filter((status) => isConnected({ kind: "known", status }))
+      .map(({ state }) => state),
+  ).toEqual(["connected"]);
+  expect(isConnected({ kind: "pending" })).toBe(false);
+  expect(isConnected({ kind: "unavailable" })).toBe(false);
 });
 
 test("every reason has its own fixed sentence", () => {
