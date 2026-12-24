@@ -22,6 +22,7 @@ import {
   describeMorePending,
   describeOlder,
   EMPTY_COMPOSER,
+  dayBefore,
   formatChatTime,
   initialChatScreenView,
   isOverSendLimit,
@@ -261,6 +262,33 @@ test("a time is shown in the given format, and a value that is not a date stays 
     format.format(new Date(MESSAGE.createdAt)),
   );
   expect(formatChatTime("not a date", format)).toBe("not a date");
+});
+
+test("a day stands above its first message, in the time zone of the format, and never for a value that is not a date", () => {
+  const at = (createdAt: string) => ({ createdAt });
+  const utc = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "full",
+    timeZone: "UTC",
+  });
+  const tokyo = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "full",
+    timeZone: "Asia/Tokyo",
+  });
+  const evening = at("2026-11-06T14:30:00.000Z");
+  const night = at("2026-11-06T23:59:59.999Z");
+  const nextDay = at("2026-11-07T00:00:00.000Z");
+  const broken = at("not a date");
+
+  expect(dayBefore(evening, undefined, utc)).toBe("Friday, November 6, 2026");
+  expect(dayBefore(night, evening, utc)).toBeUndefined();
+  expect(dayBefore(nextDay, night, utc)).toBe("Saturday, November 7, 2026");
+  // The same two messages: another day here, and one day there.
+  expect(dayBefore(night, evening, tokyo)).toBe("Saturday, November 7, 2026");
+  expect(dayBefore(nextDay, night, tokyo)).toBeUndefined();
+  // The day comes again after a message without one.
+  expect(dayBefore(broken, evening, utc)).toBeUndefined();
+  expect(dayBefore(broken, undefined, utc)).toBeUndefined();
+  expect(dayBefore(night, broken, utc)).toBe("Friday, November 6, 2026");
 });
 
 test("Enter sends; Shift+Enter, Enter during a composition, and other keys do not", () => {

@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -30,9 +31,10 @@ import {
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
-  chatTimeFormat,
+  chatTimeFormats,
   composerKeyAction,
   createChatScreen,
+  dayBefore,
   describeChatScreen,
   describeMorePending,
   describeOlder,
@@ -43,6 +45,7 @@ import {
   type ChatLists,
   type ChatScreenController,
   type ChatScreenView,
+  type ChatTimeFormats,
   type PendingRow,
 } from "./chat-view.ts";
 import {
@@ -342,7 +345,7 @@ function Timeline({
   readonly keepFocus: ChatFocusHandlers | undefined;
 }) {
   const olderNote = describeOlder(lists);
-  const format = chatTimeFormat();
+  const formats = chatTimeFormats();
   const olderStatus = [lists.olderProblem, olderNotice].filter(
     (text) => text !== undefined,
   );
@@ -372,14 +375,23 @@ function Timeline({
       </div>
       {lists.messages.length > 0 ? (
         <ol className="message-list" aria-label="Messages">
-          {lists.messages.map((message) => (
-            <MessageItem
-              key={message.id}
-              message={message}
-              format={format}
-              runs={runs}
-            />
-          ))}
+          {lists.messages.map((message, index) => {
+            const day = dayBefore(
+              message,
+              lists.messages[index - 1],
+              formats.day,
+            );
+            return (
+              <Fragment key={message.id}>
+                {day === undefined ? null : (
+                  <li className="message-day" dir="auto">
+                    {day}
+                  </li>
+                )}
+                <MessageItem message={message} formats={formats} runs={runs} />
+              </Fragment>
+            );
+          })}
         </ol>
       ) : lists.pending.length === 0 && lists.morePending === 0 ? (
         <p className="chat-empty">{CHAT_MESSAGES.empty}</p>
@@ -451,11 +463,11 @@ export function runFormId(messageId: string): string {
 
 function MessageItem({
   message,
-  format,
+  formats,
   runs,
 }: {
   readonly message: ChatMessageView;
-  readonly format: Intl.DateTimeFormat;
+  readonly formats: ChatTimeFormats;
   readonly runs: TimelineRuns | undefined;
 }) {
   const bodyId = messageBodyId(message.id);
@@ -472,8 +484,12 @@ function MessageItem({
         <span className="message-kind">
           {AUTHOR_KIND_LABELS[message.authorKind]}
         </span>
-        <time className="message-time" dateTime={message.createdAt}>
-          {formatChatTime(message.createdAt, format)}
+        <time
+          className="message-time"
+          dateTime={message.createdAt}
+          title={formatChatTime(message.createdAt, formats.full)}
+        >
+          {formatChatTime(message.createdAt, formats.time)}
         </time>
       </p>
       <p className="message-body" id={bodyId} dir="auto">
