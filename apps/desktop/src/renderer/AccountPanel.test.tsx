@@ -13,8 +13,11 @@ import {
 import {
   AUTH_FAILED_WAIT_MESSAGE,
   DEVICE_KEY_PROBLEM_MESSAGES,
+  DEVICE_NOTES_MESSAGES,
+  DEVICE_NOTES_PENDING_MESSAGE,
   DEVICE_STATE_MESSAGES,
   REPLACEMENT_PENDING_ENDED_MESSAGE,
+  SIGN_IN_BLOCKED_BY_NOTES_MESSAGE,
   SIGN_IN_OUTCOME_MESSAGES,
   SIGN_IN_RENEWAL_MESSAGES,
   signInEndFormat,
@@ -991,6 +994,77 @@ test("each state of the device offers its actions", () => {
   });
   expect(busy).not.toContain("Show devices");
   expect(busy).not.toContain("devices-title");
+});
+
+test("while the device's notes cannot be read, the panel names them and offers the sign-in that ends them", () => {
+  const unread = {
+    ...SIGNED_IN,
+    device: "unavailable",
+    deviceNotes: "unreadable",
+  } as const satisfies AccountStatus;
+  const shown = (status: AccountStatus) => {
+    const view = { kind: "known", status } as const;
+    return {
+      html: render({ view }),
+      buttons: clickEveryButton({ view }).map(([label]) => label),
+    };
+  };
+  const alert = (text: string) =>
+    `<p class="panel-message" role="alert">${text.replaceAll("'", "&#x27;")}</p>`;
+
+  const offered = shown(unread);
+  expect(offered.html).toContain(alert(DEVICE_NOTES_MESSAGES.unreadable));
+  expect(offered.html).not.toContain(DEVICE_STATE_MESSAGES.unavailable);
+  expect(offered.buttons).toEqual([
+    "Sign in with GitHub",
+    "Use another browser",
+    "This is not me",
+  ]);
+
+  // A pending replacement refuses a sign-in, so no sentence asks for one.
+  const pending = shown({ ...unread, replacementPending: true });
+  expect(pending.html).toContain(alert(DEVICE_NOTES_PENDING_MESSAGE));
+  expect(pending.html).not.toContain("Sign in with GitHub");
+  expect(pending.buttons).toEqual(["This is not me"]);
+
+  // Also when the offered sign-in itself ended without an answer.
+  const unanswered = shown({
+    ...unread,
+    replacementPending: true,
+    lastOutcome: { code: "no_answer" },
+  });
+  expect(unanswered.html).toContain(alert(DEVICE_NOTES_PENDING_MESSAGE));
+  expect(unanswered.html).toContain(alert(SIGN_IN_BLOCKED_BY_NOTES_MESSAGE));
+  expect(unanswered.html).not.toContain("start the sign-in again");
+  expect(unanswered.buttons).toEqual(["This is not me"]);
+
+  // After a record that could not be saved, a new sign-in can start: it
+  // writes that record first.
+  const notSaved = shown({
+    ...unread,
+    replacementPending: true,
+    lastOutcome: { code: "record_not_saved" },
+  });
+  expect(notSaved.html).toContain(alert(DEVICE_NOTES_MESSAGES.unreadable));
+  expect(notSaved.html).toContain(
+    alert(SIGN_IN_OUTCOME_MESSAGES.record_not_saved),
+  );
+  expect(notSaved.buttons).toEqual([
+    "Sign in with GitHub",
+    "Use another browser",
+    "This is not me",
+  ]);
+
+  // The API took the sign-in, but the earlier notes still lie there: the
+  // person learns that the device waits, and that a removal can come back.
+  const waiting = shown({
+    ...unread,
+    deviceNotes: "not_replaced",
+    lastOutcome: { code: "signed_in" },
+  });
+  expect(waiting.html).toContain(alert(DEVICE_NOTES_MESSAGES.not_replaced));
+  expect(waiting.html).not.toContain("now signed in to GitHub");
+  expect(waiting.buttons).toEqual(["This is not me"]);
 });
 
 type SignedInAccount = Extract<AccountStatus["account"], { kind: "signed_in" }>;

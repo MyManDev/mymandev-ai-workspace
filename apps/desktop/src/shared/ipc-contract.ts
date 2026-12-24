@@ -420,7 +420,8 @@ export type ApiOriginState = (typeof API_ORIGIN_STATES)[number];
  * - `key_lost`: the device has no usable key on this installation; the next
  *   sign-in registers a new device that replaces it.
  * - `key_not_loaded`: the key waits for its passphrase.
- * - `unavailable`: the device record or the key store cannot be read.
+ * - `unavailable`: the device record or the key store cannot be read, or the
+ *   device waits for its notes (`deviceNotes` of the status).
  * - `removal_pending`: the person removed this device, and the API has not
  *   confirmed it yet.
  * - `removed`: the API confirmed the removal; the key is deleted.
@@ -443,6 +444,22 @@ export const DEVICE_STATES = Object.freeze([
   "revoked",
 ] as const);
 export type DeviceState = (typeof DEVICE_STATES)[number];
+
+/**
+ * Why a device that is `unavailable` waits for its notes, the small file
+ * beside the device record in which a removal of this device may wait:
+ *
+ * - `unreadable`: the notes cannot be read. A GitHub sign-in ends them.
+ * - `not_replaced`: the API accepted such a sign-in, but the file still holds
+ *   the earlier notes. The device goes on once it is replaced, which the main
+ *   process tries again on its own; if that does not happen before the
+ *   application quits, a removal in them removes the device at the next start.
+ */
+export const DEVICE_NOTES_PROBLEMS = Object.freeze([
+  "unreadable",
+  "not_replaced",
+] as const);
+export type DeviceNotesProblem = (typeof DEVICE_NOTES_PROBLEMS)[number];
 
 /** What the renderer may know about the sign-in of this installation. */
 export const AccountStatusSchema = z.object({
@@ -477,6 +494,11 @@ export const AccountStatusSchema = z.object({
   apiOrigin: z.enum(API_ORIGIN_STATES),
   /** The state of the device in the device session. */
   device: z.enum(DEVICE_STATES),
+  /**
+   * With `unavailable`, when the device's notes are the reason and not its
+   * record or its key. Absent otherwise.
+   */
+  deviceNotes: z.enum(DEVICE_NOTES_PROBLEMS).optional(),
 });
 export type AccountStatus = z.infer<typeof AccountStatusSchema>;
 

@@ -222,6 +222,18 @@ export interface SessionAccount {
 }
 
 /**
+ * Why a device waits for its session notes:
+ *
+ * - `unreadable`: they cannot be read. A GitHub sign-in ends every note.
+ * - `not_replaced`: a sign-in that started then has succeeded, but the file
+ *   still holds the earlier notes. A removal in them would remove the device
+ *   at the next start, so the device is not used before the file is
+ *   replaced, and the person learns why (Project Manager decision of
+ *   2026-12-24).
+ */
+export type SessionNotesProblem = "unreadable" | "not_replaced";
+
+/**
  * The state of the device, for the account service and the screens:
  *
  * - `starting`: before the first `refresh`.
@@ -233,7 +245,8 @@ export interface SessionAccount {
  * - `unavailable`: the record or the session notes cannot be read, or the
  *   key store failed. Without the notes, a removal that waits for the API is
  *   not known. A file that could not be read is read again after a wait
- *   (`RECORD_RETRY_BASE_MS`); a corrupt one is not.
+ *   (`RECORD_RETRY_BASE_MS`); a corrupt one is not. `notes` is set when the
+ *   notes are the reason (`SessionNotesProblem`).
  * - `key_not_loaded`: the key needs its passphrase.
  * - `signed_in`: a record and a loaded key; the API is asked as needed.
  * - `signed_out`: the person signed out (P-65); `reportPending` while the
@@ -267,6 +280,7 @@ export type DeviceSessionState =
   | {
       readonly kind: "unavailable";
       readonly reason: "record_unreadable" | "key_store_failed";
+      readonly notes?: SessionNotesProblem;
       readonly signedOut?: true;
     }
   | {
@@ -408,7 +422,9 @@ export interface DeviceSession {
   readonly signInStarted: () => void;
   /**
    * Call with every outcome of the sign-in flow, also one that did not
-   * start. `signed_in` ends a sign-out; `refused` with
+   * start. `signed_in` ends a sign-out and every note; after a sign-in that
+   * started while the notes could not be read, the device waits as
+   * `unavailable` until the earlier notes are replaced; `refused` with
    * `device_account_mismatch` moves to `account_mismatch`, unless the
    * device was signed in when the sign-in started (a renewal in a browser
    * that holds another GitHub account, D4 on #95), which stays signed in;
@@ -580,6 +596,8 @@ type Facts =
        * failed, so a later one may find a device.
        */
       readonly recordUnread?: true;
+      /** With `record_unreadable`: the notes are the reason, not the record. */
+      readonly notes?: SessionNotesProblem;
     }
   | {
       readonly kind: "key_not_loaded";
@@ -803,6 +821,13 @@ export function createDeviceSession(
   let failedNotesWrites = 0;
   let cancelNotesRetry: (() => void) | null = null;
   /**
+   * Whether the notes were not known when the running sign-in started
+   * (`signInStarted`), or an earlier sign-in still waits for their end.
+   */
+  let notesUnknownAtSignIn = false;
+  /** Whether the device waits as `not_replaced` (`SessionNotesProblem`). */
+  let earlierNotesStay = false;
+  /**
    * For each note time, the monotonic clock and the note's wall-clock age
    * when this process first saw it.
    */
@@ -920,6 +945,14 @@ export function createDeviceSession(
       failedNotesWrites = 0;
       if (notes === next) {
         notesUnsaved = false;
+      }
+      if (earlierNotesStay) {
+        earlierNotesStay = false;
+        void exclusive(async () => {
+          if (!closed) {
+            await settle();
+          }
+        });
       }
     });
     notesWrite = write;
@@ -1047,6 +1080,8 @@ export function createDeviceSession(
   async function tidyNotes(facts: Facts): Promise<void> {
     if (facts.kind === "missing" || facts.kind === "key_lost") {
       if (facts.kind === "key_lost" || facts.reason === "no_device") {
+        // The next sign-in registers a new device, which no earlier note names.
+        earlierNotesStay = false;
         await endNotes();
       }
       return;
@@ -1118,6 +1153,7 @@ export function createDeviceSession(
           : {
               kind: "unavailable",
               reason: facts.reason,
+              ...(facts.notes === undefined ? {} : { notes: facts.notes }),
               ...signedOutFlag(facts.signedOut),
             };
       case "key_not_loaded":
@@ -1328,10 +1364,20 @@ export function createDeviceSession(
           reason: "record_unreadable",
           signedOut: facts.marker !== null,
           recordUnread: true,
+          notes: "unreadable",
         };
       }
       // A key that is not loaded is not used either way, and the notes are
       // read again with the next facts.
+    }
+    if (facts.kind === "ready" && earlierNotesStay) {
+      // The next write of the notes that succeeds reads the facts again.
+      return {
+        kind: "missing",
+        reason: "record_unreadable",
+        signedOut: facts.marker !== null,
+        notes: "not_replaced",
+      };
     }
     return facts;
   }
@@ -2788,6 +2834,7 @@ export function createDeviceSession(
   function signInStarted(): void {
     signInsRunning += 1;
     signedInAtSignIn = current.kind === "signed_in";
+    notesUnknownAtSignIn = notes === null || earlierNotesStay;
     void readRecordAgain();
   }
 
@@ -2797,7 +2844,9 @@ export function createDeviceSession(
     const since = signOuts;
     signInsRunning = Math.max(0, signInsRunning - 1);
     const wasSignedIn = signedInAtSignIn;
+    const notesUnknown = notesUnknownAtSignIn;
     signedInAtSignIn = false;
+    notesUnknownAtSignIn = false;
     forgetTokens();
     if (outcome.kind === "signed_in") {
       // A GitHub sign-in ends a refusal, a pending removal, and a removed or
@@ -2808,8 +2857,11 @@ export function createDeviceSession(
       refusal = null;
       accountMismatch = false;
       // The record names the new key, so no note about a pending replacement
-      // applies either.
+      // applies either. The notes in memory end before the file does, so the
+      // device waits from here on, not only after a write that failed.
+      earlierNotesStay = notesUnknown;
       await endNotes();
+      earlierNotesStay &&= notesUnsaved;
       try {
         if ((await deps.signOutMarkers.read()).kind === "corrupt") {
           await dropMarker(since);

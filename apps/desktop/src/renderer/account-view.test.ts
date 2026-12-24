@@ -41,6 +41,7 @@ import {
   offersSignIn,
   removeDeviceMessage,
   REPLACEMENT_PENDING_ENDED_MESSAGE,
+  SIGN_IN_BLOCKED_BY_NOTES_MESSAGE,
   SIGN_IN_OUTCOME_MESSAGES,
   signInLimitedMessage,
   signInReadingTime,
@@ -383,6 +384,51 @@ test("a start refused with a time says that it cannot start until then, and that
   expect(
     describeLastOutcome({ ...refused, signIn: { kind: "starting" } }, now),
   ).toBeUndefined();
+});
+
+test("no outcome asks for a new sign-in while unreadable notes and a pending replacement let none start", () => {
+  const now = Date.parse("2026-11-06T10:00:00.000Z");
+  const known: AccountStatus = {
+    ...IDLE,
+    account: { kind: "hidden" },
+    device: "unavailable",
+    replacementPending: true,
+  };
+  const pending: AccountStatus = { ...known, deviceNotes: "unreadable" };
+  const asksForStart = /start(ing)? (it|the sign-in) again/i;
+
+  expect(SIGN_IN_BLOCKED_BY_NOTES_MESSAGE).toBe(
+    "The last sign-in did not finish, and a new one cannot start before the notes about this device can be read.",
+  );
+  for (const code of SIGN_IN_OUTCOME_CODES) {
+    const outcome = { code };
+    const status = { ...pending, lastOutcome: outcome };
+    const usual = describeOutcome(outcome, now);
+    if (code === "signed_in") {
+      // Shown only while the device is signed in, see below.
+      continue;
+    }
+    expect(describeLastOutcome(status, now), code).toEqual(
+      asksForStart.test(usual.text) && !offersSignIn(status)
+        ? { role: "alert", text: SIGN_IN_BLOCKED_BY_NOTES_MESSAGE }
+        : usual,
+    );
+    // While the notes are not the reason, the outcome says what happened.
+    expect(
+      describeLastOutcome({ ...known, lastOutcome: outcome }, now),
+      code,
+    ).toEqual(usual);
+  }
+
+  // Neither does the wait of a limit.
+  const limited = {
+    code: "uncertain_refusal",
+    retryAfter: "2026-11-06T10:09:30.000Z",
+  } as const;
+  expect(describeOutcome(limited, now).text).toMatch(asksForStart);
+  expect(
+    describeLastOutcome({ ...pending, lastOutcome: limited }, now),
+  ).toEqual({ role: "alert", text: SIGN_IN_BLOCKED_BY_NOTES_MESSAGE });
 });
 
 test("the outcome of a sign-in that succeeded is shown only while the device is signed in", () => {
@@ -1308,6 +1354,24 @@ test("the sign-in is offered without an account and in every state that needs on
       offersSignIn({ ...status(device), account: { kind: "hidden" } }),
     ).toBe(true);
   }
+  // Notes that cannot be read end with a sign-in; a record or a key that
+  // cannot be read does not, and neither do notes that a sign-in has ended
+  // already. A pending replacement refuses a sign-in, except when the next
+  // start first writes the record that the last sign-in could not save.
+  const unread = {
+    ...status("unavailable"),
+    deviceNotes: "unreadable",
+  } as const;
+  expect(offersSignIn(unread)).toBe(true);
+  expect(offersSignIn({ ...unread, account: { kind: "hidden" } })).toBe(true);
+  expect(offersSignIn({ ...unread, deviceNotes: "not_replaced" })).toBe(false);
+  const pending = { ...unread, replacementPending: true };
+  expect(offersSignIn(pending)).toBe(false);
+  expect(
+    SIGN_IN_OUTCOME_CODES.filter((code) =>
+      offersSignIn({ ...pending, lastOutcome: { code } }),
+    ),
+  ).toEqual(["record_not_saved"]);
 });
 
 test("a sign-in can start now only while it is offered and idle, with a ready key and a server address", () => {

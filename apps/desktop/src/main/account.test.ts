@@ -118,10 +118,10 @@ const SESSION_SIGNED_IN: DeviceSessionState = Object.freeze({
 });
 
 /** The device record could not be read, so nothing is known of the device. */
-const UNREAD_RECORD: DeviceSessionState = Object.freeze({
+const UNREAD_RECORD = Object.freeze({
   kind: "unavailable",
   reason: "record_unreadable",
-});
+} as const satisfies DeviceSessionState);
 
 const DEVICE_ITEM = Object.freeze({
   id: DEVICE_ID,
@@ -2307,6 +2307,58 @@ test("every state of the session reaches the status as its code, without the ses
   expect(sent).not.toContain(sessionAccount.signInExpiresAt);
   expect(sent).toContain(RECORD.signInExpiresAt);
   expect(sent).not.toContain(PUBLIC_KEY);
+});
+
+test("the status names the device's notes while the device waits for them, and a sign-in can start then", async () => {
+  const h = harness();
+  h.sessionState = { ...UNREAD_RECORD, notes: "unreadable" };
+  await h.service.initialize();
+  const { account } = h.service.status();
+  expect(account.kind).toBe("signed_in");
+  expect(h.service.status()).toMatchObject({
+    device: "unavailable",
+    deviceNotes: "unreadable",
+  });
+
+  const attempt = startedSignIn();
+  h.start = async () => attempt.start;
+  await expect(h.service.startSignIn()).resolves.toEqual({
+    outcome: "started",
+  });
+  // The API took the sign-in, but the earlier notes still lie there.
+  h.sessionState = { ...UNREAD_RECORD, notes: "not_replaced" };
+  attempt.settle(SIGNED_IN_OUTCOME);
+  await settle();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_in", login: "hubot" },
+    lastOutcome: { code: "signed_in" },
+    device: "unavailable",
+    deviceNotes: "not_replaced",
+  });
+  expect(AccountStatusSchema.parse(h.service.status())).toEqual(
+    h.service.status(),
+  );
+
+  h.emit(SESSION_SIGNED_IN);
+  expect(h.service.status().device).toBe("signed_in");
+  expect(h.service.status()).not.toHaveProperty("deviceNotes");
+});
+
+test("a device that stays unavailable for another reason publishes the change", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.emit(UNREAD_RECORD);
+  expect(h.statuses.at(-1)).not.toHaveProperty("deviceNotes");
+
+  h.emit({ ...UNREAD_RECORD, notes: "unreadable" });
+  expect(h.statuses.at(-1)).toMatchObject({
+    device: "unavailable",
+    deviceNotes: "unreadable",
+  });
+
+  h.emit(UNREAD_RECORD);
+  expect(h.statuses.at(-1)?.device).toBe("unavailable");
+  expect(h.statuses.at(-1)).not.toHaveProperty("deviceNotes");
 });
 
 test("a revoked device stops local execution once, resets the flow, and reads the account again", async () => {

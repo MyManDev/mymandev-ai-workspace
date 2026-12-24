@@ -641,6 +641,8 @@ interface Harness {
   /** Reads the notes for the session; a test may let it reject. */
   readNotes: () => Promise<SessionNotesRead>;
   failNotesWrites: boolean;
+  /** A test may let the writes of the notes wait for it. */
+  notesWriteHeld: Promise<void> | null;
 }
 
 function harness(
@@ -697,6 +699,7 @@ function harness(
     readRecord: () => records.read(),
     readNotes: () => notes.read(),
     failNotesWrites: false,
+    notesWriteHeld: null,
     session: undefined as unknown as DeviceSession,
   };
   const loggedKeyStore: SessionKeyStore = {
@@ -737,6 +740,9 @@ function harness(
     sessionNotes: {
       read: () => h.readNotes(),
       write: async (next) => {
+        if (h.notesWriteHeld !== null) {
+          await h.notesWriteHeld;
+        }
         if (h.failNotesWrites) {
           throw fileError("EBUSY", "unlink", SESSION_NOTES_FILE);
         }
@@ -2977,6 +2983,7 @@ describe("session notes that cannot be read or saved for a moment", () => {
     expect(h.session.state()).toEqual({
       kind: "unavailable",
       reason: "record_unreadable",
+      notes: "unreadable",
     });
     expect(await h.session.authenticate()).toEqual(UNREAD);
     expect(await h.session.listDevices()).toEqual(UNREAD);
@@ -3017,6 +3024,157 @@ describe("session notes that cannot be read or saved for a moment", () => {
     expect(await notesFile()).toBeNull();
     expect((await restart(h)).session.state().kind).toBe("signed_in");
     expect(count(h, "POST", REVOKE_PATH)).toBe(sent);
+  });
+
+  /**
+   * A device that signed in again while its notes could not be read, and
+   * whose earlier notes cannot be replaced, with the removal in them.
+   */
+  async function signedInWithOldNotes(): Promise<Harness> {
+    const h = await restartUnread(await removalWaits());
+    h.failNotesWrites = true;
+    h.session.signInStarted();
+    await h.session.signInFinished({ kind: "signed_in" });
+    return h;
+  }
+
+  const NOT_REPLACED = {
+    kind: "unavailable",
+    reason: "record_unreadable",
+    notes: "not_replaced",
+  };
+
+  test("after a sign-in that started while the notes could not be read, the device is used only once the earlier notes are replaced", async () => {
+    const h = await signedInWithOldNotes();
+    const sent = h.api.requests.length;
+
+    // The removal still lies there, and the next start would read it.
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+    expect(h.session.state()).toEqual(NOT_REPLACED);
+    expect(await h.session.authenticate()).toEqual(UNREAD);
+    expect(await h.session.signWebSocketChallenge(challengeFrame())).toEqual(
+      UNREAD,
+    );
+    expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+    expect(h.session.state()).toEqual(NOT_REPLACED);
+    // A file that can be read again meanwhile brings no removal back.
+    h.readNotes = () => h.notes.read();
+    await h.session.refresh();
+    expect(h.session.state()).toEqual(NOT_REPLACED);
+
+    h.failNotesWrites = false;
+    expect(await nextTry(h)).toBe(2 * RECORD_RETRY_BASE_MS);
+
+    expect(h.session.state().kind).toBe("signed_in");
+    expect(h.timers).toEqual([]);
+    expect(await notesFile()).toBeNull();
+    expect(h.api.requests).toHaveLength(sent);
+    expect((await restart(h)).session.state().kind).toBe("signed_in");
+    expect(count(h, "POST", REVOKE_PATH)).toBe(1);
+  });
+
+  test("nothing uses the device either while the end of the earlier notes is still being written", async () => {
+    for (const fails of [true, false]) {
+      nextFolder();
+      const h = await restartUnread(await removalWaits());
+      const sent = h.api.requests.length;
+      h.session.signInStarted();
+      await idle();
+      let endWrite: () => void = () => undefined;
+      h.notesWriteHeld = new Promise((resolve) => {
+        endWrite = resolve;
+      });
+      h.failNotesWrites = fails;
+      const published = h.states.length;
+
+      const finished = h.session.signInFinished({ kind: "signed_in" });
+      // The read that still waits runs during the write, and finds the
+      // removal that the file still holds.
+      await nextTry(h);
+
+      expect(h.session.state().kind).toBe("unavailable");
+      expect(await h.session.signWebSocketChallenge(challengeFrame())).toEqual(
+        UNREAD,
+      );
+      expect(await h.session.authenticate()).toEqual(UNREAD);
+      expect(h.api.requests).toHaveLength(sent);
+
+      endWrite();
+      const state = await finished;
+      await idle();
+      const kinds = h.states.slice(published).map(({ kind }) => kind);
+      if (fails) {
+        expect(state).toEqual(NOT_REPLACED);
+        expect(kinds).not.toContain("signed_in");
+      } else {
+        expect(state.kind).toBe("signed_in");
+        expect(h.session.state().kind).toBe("signed_in");
+        expect(await notesFile()).toBeNull();
+      }
+    }
+  });
+
+  test("the same holds when the notes were read only after that sign-in started", async () => {
+    const h = await restartUnread(await removalWaits());
+    h.failNotesWrites = true;
+    h.readNotes = () => h.notes.read();
+    h.session.signInStarted();
+    await idle();
+    expect(h.session.state().kind).toBe("removal_pending");
+
+    await h.session.signInFinished({ kind: "signed_in" });
+
+    expect(h.session.state()).toEqual(NOT_REPLACED);
+    h.failNotesWrites = false;
+    await nextTry(h);
+    expect(h.session.state().kind).toBe("signed_in");
+  });
+
+  test("another sign-in, cancelled or not, does not end the wait for the earlier notes", async () => {
+    const h = await signedInWithOldNotes();
+
+    for (const kind of ["cancelled", "signed_in"]) {
+      h.session.signInStarted();
+      await h.session.signInFinished({ kind });
+      expect(h.session.state(), kind).toEqual(NOT_REPLACED);
+    }
+
+    h.failNotesWrites = false;
+    await nextTry(h);
+    expect(h.session.state().kind).toBe("signed_in");
+  });
+
+  test("the quit replaces the earlier notes once more at once, and the device goes on at the next start", async () => {
+    const h = await signedInWithOldNotes();
+    h.failNotesWrites = false;
+
+    h.session.close();
+    await idle();
+
+    expect(h.timers).toEqual([]);
+    expect(await notesFile()).toBeNull();
+    // The application ends: nothing connects any more.
+    expect(h.session.state()).toEqual(NOT_REPLACED);
+    expect((await restart(h)).session.state().kind).toBe("signed_in");
+  });
+
+  test("a device that is registered after This is not me does not wait for the notes of the earlier one", async () => {
+    const h = await signedInWithOldNotes();
+    await h.records.delete();
+    await h.keyStore.delete();
+    expect((await h.session.refresh()).kind).toBe("no_device");
+
+    h.session.signInStarted();
+    const key = await h.keyStore.create({ kind: "system" });
+    await h.records.write({
+      ...deviceRecord(key.publicKey),
+      deviceId: OTHER_DEVICE_ID,
+    });
+    const state = await h.session.signInFinished({ kind: "signed_in" });
+
+    expect(state.kind).toBe("signed_in");
   });
 
   test("a removal that a sign-in ended does not come back at a later start when the first writes of the notes fail", async () => {
@@ -3120,6 +3278,7 @@ describe("session notes that cannot be read or saved for a moment", () => {
     expect(next.session.state()).toEqual({
       kind: "unavailable",
       reason: "record_unreadable",
+      notes: "unreadable",
       signedOut: true,
     });
 

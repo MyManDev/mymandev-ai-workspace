@@ -32,6 +32,7 @@ import type {
   AccountStatus,
   ApiOriginState,
   DeviceKeyState,
+  DeviceNotesProblem,
   DeviceState,
   ForgetResult,
   LiftRegistrationLockResult,
@@ -49,6 +50,7 @@ import type {
 import {
   deviceActionFailure,
   deviceListActionFailure,
+  deviceNotesOf,
   deviceStateOf,
   type OtherDevice,
   signedOutOf,
@@ -902,6 +904,8 @@ export function createAccountService(
    * that waits for its passphrase or a refused sign-in with another account.
    */
   let deviceSignedOut = false;
+  /** Why the device waits for its notes, or null. */
+  let deviceNotes: DeviceNotesProblem | null = null;
   /**
    * Counts the reads of the account that may publish it, so that a read
    * that a later one overtook changes nothing.
@@ -947,6 +951,7 @@ export function createAccountService(
       ...(lostKeyWaitEnd === null ? {} : { lostKeyWaitEnd }),
       apiOrigin,
       device,
+      ...(deviceNotes === null ? {} : { deviceNotes }),
     });
   }
 
@@ -1177,7 +1182,12 @@ export function createAccountService(
   function sessionChanged(state: DeviceSessionState): void {
     const next = deviceStateOf(state);
     const nextSignedOut = signedOutOf(state);
-    if (next === device && nextSignedOut === deviceSignedOut) {
+    const nextNotes = deviceNotesOf(state);
+    if (
+      next === device &&
+      nextSignedOut === deviceSignedOut &&
+      nextNotes === deviceNotes
+    ) {
       return;
     }
     if (nextSignedOut && !deviceSignedOut) {
@@ -1188,6 +1198,7 @@ export function createAccountService(
     }
     const changed = next !== device;
     deviceSignedOut = nextSignedOut;
+    deviceNotes = nextNotes;
     device = next;
     if (changed && next === "revoked") {
       // ADR 0014: a revoked device stops local execution. The session
@@ -1350,6 +1361,7 @@ export function createAccountService(
       const state = created.state();
       device = deviceStateOf(state);
       deviceSignedOut = signedOutOf(state);
+      deviceNotes = deviceNotesOf(state);
     } catch {
       device = "unavailable";
       report("The device session could not be created.");

@@ -10,6 +10,7 @@ import {
 } from "../shared/ipc-contract.ts";
 import {
   deviceActionFailure,
+  deviceNotesOf,
   deviceStateOf,
   REMOVE_DEVICE_CONFIRMATION,
   removeDeviceConfirmationMessage,
@@ -68,6 +69,22 @@ test("every state of the session has its own device state code, and an unknown o
   ]);
   expect([...codes].sort()).toEqual([...DEVICE_STATES].sort());
   expect(deviceStateOf({ kind: "paused" } as never)).toBe("unavailable");
+});
+
+test("only a device that waits for its notes names what is wrong with them", () => {
+  const unread = { kind: "unavailable", reason: "record_unreadable" } as const;
+  expect(deviceNotesOf({ ...unread, notes: "unreadable" })).toBe("unreadable");
+  expect(deviceNotesOf({ ...unread, notes: "not_replaced" })).toBe(
+    "not_replaced",
+  );
+  for (const state of [
+    unread,
+    { kind: "unavailable", reason: "key_store_failed" },
+    { kind: "signed_in", account: ACCOUNT },
+    { kind: "removal_pending", account: ACCOUNT },
+  ] as const) {
+    expect(deviceNotesOf(state)).toBeNull();
+  }
 });
 
 test("the person signed out in signed_out and in every state that says so before it (#195)", () => {
