@@ -2,14 +2,15 @@
 
 ## Scripts
 
-| Script      | Runs                                                        |
-| ----------- | ----------------------------------------------------------- |
-| `dev`       | `install-electron && electron-vite dev`                     |
-| `build`     | `electron-vite build`                                       |
-| `typecheck` | `tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json` |
-| `test`      | `vitest run`                                                |
+| Script           | Runs                                                                                        |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| `dev`            | `install-electron && electron-vite dev`                                                     |
+| `build`          | `electron-vite build`                                                                       |
+| `typecheck`      | `tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json && tsc -p preview/tsconfig.json` |
+| `preview:design` | `vite --config preview/vite.config.ts --configLoader native`                                |
+| `test`           | `vitest run`                                                                                |
 
-Run them from the repository root with `-w @mymandev/desktop`, or from `apps/desktop`. `build` writes the bundles to `out/`: `out/main/index.js` (an ES module), `out/preload/index.cjs`, and `out/renderer/`. The type check, the tests, and the build do not need the Electron binary. `npx --no-install electron-vite preview` builds the application and starts it from `out/` the way a build runs: the renderer loads from `app://renderer/`.
+Run them from the repository root with `-w @mymandev/desktop`, or from `apps/desktop`. `preview:design` shows the screens in a browser with sample data ([design preview](../preview/README.md)). `build` writes the bundles to `out/`: `out/main/index.js` (an ES module), `out/preload/index.cjs`, and `out/renderer/`. The type check, the tests, and the build do not need the Electron binary. `npx --no-install electron-vite preview` builds the application and starts it from `out/` the way a build runs: the renderer loads from `app://renderer/`.
 
 ## Development agent switch
 
