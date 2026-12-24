@@ -2255,16 +2255,90 @@ describe("device states", () => {
     expect(h.session.state().kind).toBe("signed_in");
   });
 
-  test("auth_failed keeps the key", async () => {
+  test("auth_failed in two rounds keeps the key and asks nothing more", async () => {
     const h = harness();
     await existingDevice(h);
     h.api.deviceState = "disabled";
 
-    expect(await h.session.authenticate()).toMatchObject({
-      code: "auth_failed",
-    });
+    expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
     expect(h.session.state().kind).toBe("auth_failed");
     expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+    // Each round has its own challenge, and no third one follows.
+    expect(h.api.requests.map((r) => r.path)).toEqual([
+      "/auth/challenge",
+      "/auth/access-token",
+      "/auth/challenge",
+      "/auth/access-token",
+    ]);
+
+    expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+    expect(h.api.requests).toHaveLength(4);
+  });
+
+  // The API answers `auth_failed` for both, although it holds the key.
+  test.each([
+    [
+      "for a challenge that the API lost",
+      (api: FakeApi) => {
+        api.nonces.clear();
+      },
+    ],
+    [
+      "to a repeated copy of a request that the API already answered",
+      (api: FakeApi, request: ApiRequest) => {
+        expect(answerApi(api, request).status).toBe(200);
+      },
+    ],
+  ])(
+    "one auth_failed %s leaves the device signed in",
+    async (_when, before) => {
+      const h = harness();
+      const key = await existingDevice(h);
+      h.api.intercept = (request) => {
+        if (request.path === "/auth/access-token" && mints(h) === 1) {
+          before(h.api, request);
+          const answer = answerApi(h.api, request);
+          expect(answer.status).toBe(API_ERROR_STATUS.auth_failed);
+          return Promise.resolve(answer);
+        }
+        return undefined;
+      };
+      h.states.length = 0;
+
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(mints(h)).toBe(2);
+      expect(signerOf(h.api, tokenRequests(h.api)[1], [key])).toBe(key);
+      expect(
+        (await h.session.signWebSocketChallenge(challengeFrame())).ok,
+      ).toBe(true);
+    },
+  );
+
+  test("an answer to the second round that is not certain changes nothing, and the next request asks again", async () => {
+    const h = harness();
+    await existingDevice(h);
+    h.api.intercept = (request) => {
+      if (request.path !== "/auth/access-token") {
+        return undefined;
+      }
+      return mints(h) === 1
+        ? Promise.resolve(errorAnswer("auth_failed"))
+        : Promise.reject(new TypeError("offline"));
+    };
+    h.states.length = 0;
+
+    expect(await h.session.listDevices()).toEqual({
+      ok: false,
+      reason: "no_answer",
+    });
+    expect(h.states).toEqual([]);
+    expect(mints(h)).toBe(2);
+
+    h.api.intercept = null;
+    expect((await h.session.listDevices()).ok).toBe(true);
   });
 
   test("device_account_mismatch after a sign-in reports the login that the installation holds", async () => {
