@@ -247,6 +247,11 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
     "}),",
     "]),",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
+    // The real path of a call's folder, read with the same `realpath` that
+    // the tools check the folder with, so that the check of an answer
+    // (`answer_has_path`) knows it as well as the folder the resolution
+    // named: a dispatcher without it would check the named folder only.
+    "realpath: (folder) => readToolFiles.realpath(folder),",
     "recorder: enforcementRecorder,",
     "now: () => new Date(),",
   ]);

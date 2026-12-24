@@ -522,6 +522,8 @@ function dispatched(
     readonly refuseAction?: boolean;
     /** The dispatcher's source of call IDs; its own by default. */
     readonly newCallId?: () => string;
+    /** The dispatcher's `realpath`; without it, it checks the named folder. */
+    readonly realpath?: (folder: string) => Promise<string>;
   } = {},
 ) {
   const records: EnforcementRecord[] = [];
@@ -550,6 +552,7 @@ function dispatched(
     ...(options.newCallId === undefined
       ? {}
       : { newCallId: options.newCallId }),
+    ...(options.realpath === undefined ? {} : { realpath: options.realpath }),
   });
   const checks: string[] = [];
   const context: ToolCallContext = {
@@ -890,10 +893,12 @@ test("on Windows, a command in a repository on a network share is refused throug
 test("an answer that holds the repository's folder carries it as a placeholder, and the dispatcher's rule does not refuse it", async () => {
   // Defect 2 of the security review of 2026-12-18, and the shape of the
   // reproduction it made: the command runs in the **real** path, which is
-  // what `pwd` prints, and the dispatcher's rule is of the folder that the
-  // resolution named, so such an answer left the device with the path in it.
+  // what `pwd` prints, and the dispatcher's rule was then of the folder that
+  // the resolution named only, so such an answer left the device with the
+  // path in it. Here the dispatcher reads the real path, as the entry point
+  // wires it, and the placeholder passes its rule.
   const harness = setup({ outcome: ended({ stdout: `${REAL_FOLDER}\n` }) });
-  const run = dispatched(harness);
+  const run = dispatched(harness, { realpath: async () => REAL_FOLDER });
   expect(
     await run.dispatcher.call(run.context, "run_command", { command: "pwd" }),
   ).toEqual({
@@ -998,8 +1003,7 @@ async function hidden(where: Repository, stdout: string): Promise<string> {
 }
 
 test("the folder is replaced in both of its spellings: the one the resolution named and the real path the command runs in", async () => {
-  // The real path, which `pwd` prints and which the dispatcher's own rule
-  // never looked at.
+  // The real path, which `pwd` prints.
   expect(await hidden(LINK, `${REAL_FOLDER}\n`)).toBe(
     `${SHELL_FOLDER_PLACEHOLDER}\n`,
   );
@@ -1201,7 +1205,8 @@ test("the folder is replaced with either separator, and where a command escaped 
     .toBe(`${SHELL_FOLDER_PLACEHOLDER}/src`);
   // A command that wrote the path as JSON, or for its own quoting, doubles
   // every separator. The replacement reads the raw text, before this answer
-  // is JSON, so it sees such a path where the dispatcher's rule cannot.
+  // is JSON, so it replaces such a path, where the dispatcher's rule could
+  // only refuse the whole answer.
   expect(await hidden(WINDOWS, `"${WINDOWS.real.replaceAll("\\", "\\\\")}"`)) //
     .toBe(`"${SHELL_FOLDER_PLACEHOLDER}"`);
 });

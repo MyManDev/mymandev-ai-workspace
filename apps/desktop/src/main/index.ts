@@ -750,6 +750,7 @@ function start(): void {
       }),
     ]),
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
+    realpath: (folder) => readToolFiles.realpath(folder),
     recorder: enforcementRecorder,
     now: () => new Date(),
   });
