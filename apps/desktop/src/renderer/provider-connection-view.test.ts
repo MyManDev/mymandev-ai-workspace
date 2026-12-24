@@ -1255,6 +1255,87 @@ test("the model form closes when its connection leaves the list, loses its key, 
   expect(fake.calls).toEqual([]);
 });
 
+test("the model form stays open with the chosen model while the status is unknown, and the model can be stored then", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const listed = (status: "not_checked" | "unknown" | "credential_missing") =>
+    describeProviderConnections(
+      known({
+        connections: [item(ID_1, "Work", { status, model: "claude-opus-5-5" })],
+      }),
+    );
+  const ready = listed("not_checked");
+  actions.follow(ready);
+  actions.askModel(ready.rows![0]!);
+  actions.editModel("claude-sonnet-5-5");
+  const open = views.at(-1);
+  expect(open).toMatchObject({
+    modelFor: { id: ID_1 },
+    draftModel: "claude-sonnet-5-5",
+  });
+
+  // The device goes offline, comes back, and goes offline again.
+  for (const next of [listed("unknown"), ready, listed("unknown")]) {
+    actions.follow(next);
+    expect(views.at(-1)).toEqual(open);
+  }
+  const saved = actions.saveModel();
+  expect(fake.calls).toEqual([`setModel ${ID_1} claude-sonnet-5-5`]);
+  fake.pending[0]?.resolve({ outcome: "ok" });
+  await saved;
+  expect(views.at(-1)?.modelFor).toBeUndefined();
+
+  // Without a stored key, the form ends, also after the status was unknown.
+  actions.follow(ready);
+  actions.askModel(ready.rows![0]!);
+  actions.follow(listed("unknown"));
+  actions.follow(listed("credential_missing"));
+  expect(views.at(-1)).toMatchObject({ modelFor: undefined, draftModel: "" });
+});
+
+test("the model form closes once its connection's key was removed while the status is unknown, and stays when the removal is refused or is another connection's", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const listed = (status: "not_checked" | "unknown") =>
+    describeProviderConnections(
+      known({
+        connections: [ID_1, ID_2].map((id) =>
+          item(id, "Work", { status, model: "claude-opus-5-5" }),
+        ),
+      }),
+    );
+  actions.follow(listed("not_checked"));
+  actions.askModel(listed("not_checked").rows![0]!);
+  const offline = listed("unknown");
+  actions.follow(offline);
+
+  const [own, other] = offline.rows!;
+  const removals = [
+    [own, { outcome: "refused", reason: "busy" }, ID_1],
+    [other, { outcome: "ok" }, ID_1],
+    // No state follows: the status stays unknown while the device is offline.
+    [own, { outcome: "ok" }, undefined],
+  ] as const;
+  for (const [index, [row, answer, open]] of removals.entries()) {
+    actions.askRemoveKey(row!);
+    const removed = actions.confirm();
+    fake.pending[index]?.resolve(answer);
+    await removed;
+    expect(views.at(-1)?.modelFor?.id).toBe(open);
+  }
+  expect(fake.calls).toEqual([ID_1, ID_2, ID_1].map((id) => `removeKey ${id}`));
+  expect(views.at(-1)).toMatchObject({
+    draftModel: "",
+    message: describeRemoveProviderKey({ outcome: "ok" }),
+  });
+});
+
 // ---- The check of a key against its provider (#32) -------------------------
 
 const CHECKED_AT = "2026-12-22T10:00:00.000Z";
