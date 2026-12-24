@@ -1179,6 +1179,13 @@ test("a preview shows the workspace, the person, the inviter's person with the G
     role: "admin",
     displayName: "Grace",
   });
+  // The inviter is a newer person, with another name, in another workspace,
+  // which somebody who holds only the code must not see.
+  const elsewhere = await workspaceOf(owner);
+  await addPerson(elsewhere.workspaceId, owner, {
+    claimedBy: admin,
+    displayName: "Name in another workspace",
+  });
   const linus = await addPerson(workspaceId, owner, { displayName: "Linus" });
   const tokenHash = hash();
   const { invitation } = await created({

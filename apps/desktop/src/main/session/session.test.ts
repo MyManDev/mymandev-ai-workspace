@@ -3310,6 +3310,31 @@ describe("sign-out", () => {
     );
   });
 
+  test("a marker that cannot be read keeps the device signed out", async () => {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    api.intercept = () => Promise.reject(new TypeError("offline"));
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "pending" });
+    api.intercept = null;
+
+    // The next start, while another program holds the file of the marker.
+    const next = harness(api, {
+      signOutMarkers: {
+        ...h.markers,
+        read: () => Promise.reject(new Error("EBUSY")),
+      },
+    });
+    await next.keyStore.load();
+
+    expect((await next.session.refresh()).kind).toBe("signed_out");
+    expect(await next.session.listDevices()).toEqual({
+      ok: false,
+      reason: "signed_out",
+    });
+    expect(count(next, "GET", "/devices")).toBe(0);
+  });
+
   test("a marker that cannot be written still holds until the application quits", async () => {
     const api = fakeApi();
     const h = harness(api);
