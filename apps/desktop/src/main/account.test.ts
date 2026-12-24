@@ -15,7 +15,7 @@ import {
   type UserId,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   ACCOUNT_LIMITS,
   AccountStatusSchema,
@@ -326,7 +326,7 @@ function harness(
   overrides: Partial<
     Pick<
       AccountServiceOptions,
-      "apiOrigin" | "openSystem" | "stopLocalExecution"
+      "apiOrigin" | "openSystem" | "scheduleTimer" | "stopLocalExecution"
     >
   > = {},
 ): Harness {
@@ -4834,6 +4834,328 @@ test("a sign-in between the key's load and the startup refresh waits for the ref
   expect(h.log.indexOf("start")).toBeGreaterThan(
     h.log.indexOf("session refresh"),
   );
+});
+
+describe("a sign-out that the API has not learned yet", () => {
+  const SIGNED_OUT_REPORTED: DeviceSessionState = {
+    ...SIGNED_OUT_PENDING,
+    reportPending: false,
+  };
+  const NO_ANSWER = { ok: false, reason: "no_answer" } as const;
+  const MINUTE_MS = 60_000;
+  const reports = (h: Harness) =>
+    h.log.filter((step) => step === "session reportSignOut").length;
+  /** Ends the one wait that runs, and returns how long it was. */
+  const endWait = async (h: Harness): Promise<number> => {
+    expect(h.timers).toHaveLength(1);
+    const [timer] = h.timers.splice(0);
+    timer?.callback();
+    await settle();
+    return timer?.delayMs ?? 0;
+  };
+  /** The report reaches the API from now on. */
+  const goOnline = (h: Harness) => {
+    h.reportSignOut = async () => {
+      h.emit(SIGNED_OUT_REPORTED);
+      return { ok: true, value: "reported" };
+    };
+  };
+  /** A signed-in device whose person signs out without a connection. */
+  const signedOutOffline = async (): Promise<Harness> => {
+    const h = harness();
+    await h.service.initialize();
+    h.signOut = async () => {
+      h.emit(SIGNED_OUT_PENDING);
+      return { ok: true, value: "pending" };
+    };
+    h.reportSignOut = async () => NO_ANSWER;
+    await expect(h.service.signOut()).resolves.toEqual({ outcome: "pending" });
+    expect(reports(h)).toBe(0);
+    return h;
+  };
+
+  test("is reported again after a growing wait of at most 5 minutes, until the API learns it", async () => {
+    const h = await signedOutOffline();
+
+    const waits: number[] = [];
+    for (let tries = 1; tries <= 6; tries += 1) {
+      waits.push(await endWait(h));
+      expect(reports(h)).toBe(tries);
+      expect(h.service.status().device).toBe("sign_out_report_pending");
+    }
+    expect(waits).toEqual([
+      30_000,
+      1 * MINUTE_MS,
+      2 * MINUTE_MS,
+      4 * MINUTE_MS,
+      5 * MINUTE_MS,
+      5 * MINUTE_MS,
+    ]);
+
+    goOnline(h);
+    await endWait(h);
+    expect(reports(h)).toBe(7);
+    expect(h.service.status().device).toBe("signed_out");
+    expect(h.timers).toEqual([]);
+    expect(h.errors).toEqual([]);
+  });
+
+  test("is reported again after a start without a connection, and after a start that could not read the device record", async () => {
+    const offline = harness();
+    offline.sessionState = { kind: "starting" };
+    offline.refreshTo = SIGNED_OUT_PENDING;
+    offline.reportSignOut = async () => NO_ANSWER;
+    await offline.service.initialize();
+    expect(reports(offline)).toBe(1);
+
+    const unread = harness();
+    unread.sessionState = UNREAD_RECORD;
+    await unread.service.initialize();
+    expect(unread.timers).toEqual([]);
+    // The session reads the record again by itself, without a request.
+    unread.emit(SIGNED_OUT_PENDING);
+    await settle();
+    expect(reports(unread)).toBe(0);
+
+    for (const h of [offline, unread]) {
+      goOnline(h);
+      expect(await endWait(h)).toBe(30_000);
+      expect(h.service.status().device).toBe("signed_out");
+      expect(h.timers).toEqual([]);
+    }
+  });
+
+  test("is reported at once when the system resumes, and the wait starts from its first length again", async () => {
+    const h = await signedOutOffline();
+    await endWait(h);
+    await endWait(h);
+    expect(reports(h)).toBe(2);
+
+    h.service.systemResumed();
+    await settle();
+    expect(reports(h)).toBe(3);
+    expect(await endWait(h)).toBe(30_000);
+    expect(await endWait(h)).toBe(1 * MINUTE_MS);
+
+    goOnline(h);
+    h.service.systemResumed();
+    await settle();
+    expect(reports(h)).toBe(6);
+    expect(h.service.status().device).toBe("signed_out");
+    expect(h.timers).toEqual([]);
+
+    // The API knows it: another resume reports nothing.
+    h.service.systemResumed();
+    await settle();
+    expect(reports(h)).toBe(6);
+  });
+
+  test("is never reported twice at the same time, and an action of the person waits for the report", async () => {
+    const h = await signedOutOffline();
+    const release = holdReport(h);
+    await endWait(h);
+    expect(reports(h)).toBe(1);
+
+    // Neither a resume nor the end of the next wait starts a second one.
+    h.service.systemResumed();
+    await settle();
+    await endWait(h);
+    expect(reports(h)).toBe(1);
+
+    const starting = h.service.startSignIn();
+    await settle();
+    expect(h.log).not.toContain("session signInStarted");
+    release();
+    await expect(starting).resolves.toEqual({ outcome: "started" });
+    expect(h.log).toContain("session signInStarted");
+  });
+
+  test("is not reported while a sign-in is open, and is reported again after one that was cancelled", async () => {
+    const h = await signedOutOffline();
+    const attempt = startedSignIn();
+    h.start = async () => attempt.start;
+    await h.service.startSignIn();
+
+    await endWait(h);
+    h.service.systemResumed();
+    await settle();
+    expect(reports(h)).toBe(0);
+
+    expect(h.service.cancelSignIn()).toBe(true);
+    await settle();
+    expect(h.service.status().signIn).toEqual({ kind: "idle" });
+    goOnline(h);
+    // The waits of the open sign-in were no tries.
+    expect(await endWait(h)).toBe(30_000);
+    expect(reports(h)).toBe(1);
+    expect(h.service.status().device).toBe("signed_out");
+  });
+
+  test("is not reported while This is not me asks the person, and is reported again after a no", async () => {
+    const h = await signedOutOffline();
+    let answer: (yes: boolean) => void = () => undefined;
+    h.confirm = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const forgetting = h.service.forgetAccount();
+    await settle();
+    await endWait(h);
+    h.service.systemResumed();
+    await settle();
+    expect(reports(h)).toBe(0);
+
+    answer(false);
+    await expect(forgetting).resolves.toMatchObject({ outcome: "cancelled" });
+    goOnline(h);
+    await endWait(h);
+    expect(reports(h)).toBe(1);
+    expect(h.service.status().device).toBe("signed_out");
+  });
+
+  test("is not reported any more after a sign-in, a removal, This is not me, or the quit", async () => {
+    const ends: [string, (h: Harness) => Promise<unknown>][] = [
+      [
+        "a sign-in",
+        async (h) => {
+          const attempt = startedSignIn();
+          h.start = async () => attempt.start;
+          await h.service.startSignIn();
+          h.sessionState = SESSION_SIGNED_IN;
+          attempt.settle(SIGNED_IN_OUTCOME);
+          await settle();
+          expect(h.service.status().device).toBe("signed_in");
+        },
+      ],
+      [
+        "a removal",
+        async (h) => {
+          h.emit({ kind: "removed" });
+        },
+      ],
+      [
+        "This is not me",
+        async (h) => {
+          h.refreshTo = { kind: "no_device" };
+          await expect(h.service.forgetAccount()).resolves.toMatchObject({
+            outcome: "forgotten",
+          });
+        },
+      ],
+      [
+        "the quit",
+        async (h) => {
+          h.service.close();
+        },
+      ],
+    ];
+    for (const [name, end] of ends) {
+      const h = await signedOutOffline();
+      expect(h.timers, name).toHaveLength(1);
+      await end(h);
+      await settle();
+      expect(h.timers, name).toEqual([]);
+      h.service.systemResumed();
+      await settle();
+      expect(h.timers, name).toEqual([]);
+      expect(reports(h), name).toBe(0);
+    }
+
+    // A quit while a report runs: its failure starts no other wait.
+    const h = await signedOutOffline();
+    let fail: () => void = () => undefined;
+    h.reportSignOut = () =>
+      new Promise((resolve) => {
+        fail = () => resolve(NO_ANSWER);
+      });
+    await endWait(h);
+    h.service.close();
+    fail();
+    await settle();
+    expect(h.timers).toEqual([]);
+    expect(reports(h)).toBe(1);
+  });
+
+  test("is not reported again after a refusal that stays, until the next start", async () => {
+    const answers: [SessionResult<"reported" | "pending">, boolean][] = [
+      [{ ok: false, reason: "refused", code: "auth_failed" }, false],
+      [{ ok: false, reason: "refused", code: "bad_request" }, false],
+      [{ ok: false, reason: "refused", code: "not_found" }, false],
+      [{ ok: false, reason: "api_origin_unset" }, false],
+      [{ ok: false, reason: "api_origin_invalid" }, false],
+      [{ ok: false, reason: "refused", code: "rate_limited" }, true],
+      [{ ok: false, reason: "refused", code: "unauthorized" }, true],
+      [{ ok: false, reason: "no_answer" }, true],
+      [{ ok: false, reason: "server_error" }, true],
+      [{ ok: false, reason: "unexpected_response" }, true],
+      [{ ok: false, reason: "key_store_failed" }, true],
+    ];
+    for (const [answer, again] of answers) {
+      const name = JSON.stringify(answer);
+      const h = await signedOutOffline();
+      h.reportSignOut = async () => answer;
+      await endWait(h);
+      expect(reports(h), name).toBe(1);
+      expect(h.timers, name).toHaveLength(again ? 1 : 0);
+      h.service.systemResumed();
+      await settle();
+      expect(reports(h), name).toBe(again ? 2 : 1);
+
+      // The report of the start counts as well.
+      const started = harness();
+      started.sessionState = SIGNED_OUT_PENDING;
+      started.reportSignOut = async () => answer;
+      await started.service.initialize();
+      expect(reports(started), name).toBe(1);
+      expect(started.timers, name).toHaveLength(again ? 1 : 0);
+    }
+
+    // A later sign-out is reported again.
+    const h = await signedOutOffline();
+    h.reportSignOut = async () => ({
+      ok: false,
+      reason: "refused",
+      code: "auth_failed",
+    });
+    await endWait(h);
+    expect(h.timers).toEqual([]);
+    h.emit(SESSION_SIGNED_IN);
+    await h.service.signOut();
+    expect(await endWait(h)).toBe(30_000);
+    expect(reports(h)).toBe(2);
+  });
+
+  test("a report that throws is written to the log and tried again", async () => {
+    const h = await signedOutOffline();
+    h.reportSignOut = () => Promise.reject(new Error("broken"));
+    await endWait(h);
+    expect(h.errors).toEqual(["The sign-out could not be reported."]);
+    goOnline(h);
+    expect(await endWait(h)).toBe(1 * MINUTE_MS);
+    expect(h.service.status().device).toBe("signed_out");
+  });
+
+  test("does not keep the process alive while it waits", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const started = vi.spyOn(globalThis, "setTimeout");
+      const h = harness({ scheduleTimer: undefined });
+      h.sessionState = SIGNED_OUT_PENDING;
+      h.reportSignOut = async () => NO_ANSWER;
+      await h.service.initialize();
+
+      expect(started.mock.calls.map(([, delayMs]) => delayMs)).toEqual([
+        30_000,
+      ]);
+      const timer = started.mock.results[0]?.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      h.service.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ---- Connection (#26) --------------------------------------------------
