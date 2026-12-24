@@ -6,7 +6,7 @@ This project coordinates developers, repositories, AI agents, permissions, tasks
 
 ## User guide
 
-The [user guide](docs/user/README.md) explains how to use the desktop application: signing in, devices, workspaces, people, invitations, and join requests.
+The [user guide](docs/user/README.md) explains how to use the desktop application: signing in, devices, workspaces, people, invitations, join requests, chat, agents, repositories, and permissions.
 
 ## Branches
 

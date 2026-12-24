@@ -1,6 +1,6 @@
 # MyManDev user guide
 
-This guide is for people who use the MyManDev desktop application. It describes what the application does today. The application is still in development, so some screens are placeholders, and this guide grows with it.
+This guide is for people who use the MyManDev desktop application. It describes what the application does today. The application is still in development, so the "Tasks" screen is a placeholder, and this guide grows with the application.
 
 ## Pages
 
@@ -9,6 +9,10 @@ This guide is for people who use the MyManDev desktop application. It describes 
 - [People and roles](people-and-roles.md): the owner, the admins, and the members, what each may do, handing over the ownership, removing a person, and leaving.
 - [Inviting people and answering join requests](inviting-people.md): invitation codes, approving, denying, or blocking a request to join, and checking who joined recently.
 - [Joining a workspace](joining-a-workspace.md): joining with an invitation code, and asking to join with a workspace ID.
+- [Chat](chat.md): writing messages, and what happens to them without a connection.
+- [Agents and runs](agents-and-runs.md): creating an agent, asking it for a run, what the states and reasons of a run mean, and stopping it.
+- [Repositories](repositories.md): adding a repository on this computer, registering it in the project, linking the two, and what the others see.
+- [Permissions](permissions.md): what you allow an agent, the risks, revoking a permission, and what is sent to the AI provider.
 
 ## The screens
 
@@ -19,9 +23,9 @@ The sidebar on the left lists the screens of the selected workspace: "Home", "Ac
 - "People" shows the people of the selected workspace, and for the owner and the admins also the recent claims, the open invitations, and the join requests.
 - "Join" lets you join a workspace with an invitation code, or ask to join one with its ID.
 
-When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". "Tasks" has no content today. "Decisions" shows the questions that agents ask, and the number beside its name says how many wait for an answer from this computer. Only the agent's owner can answer, on the computer that hosts the agent.
+When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". "Tasks" has no content today. "Decisions" is the place for the questions that agents ask, and a number beside its name says how many of them wait for an answer from this computer. No agent can ask one today (see [Questions of an agent](agents-and-runs.md#questions-of-an-agent)).
 
-A project also has a side panel with two tabs. "Agents" lists the runs in progress, the project's agents with what each one does now, and the finished runs: "New agent" creates an agent that runs on this computer, and "Stop run" stops one of its runs. "Repositories" lists Git repositories on this computer: "Add a repository" adds one, and the panel shows its branch and its changes. The panel only reads repositories. An agent changes files in a repository only with a permission that you grant on the "Permissions" screen. The list of repositories on this computer is not kept after the application restarts.
+A project also has a side panel with two tabs. "Agents" shows the runs in progress, the project's agents with what each one does now, and the finished runs (see [Agents and runs](agents-and-runs.md)). "Repositories" shows the project's repositories, and the Git repositories that you added on this computer (see [Repositories](repositories.md)).
 
 ## Keep your GitHub account safe
 
@@ -30,5 +34,6 @@ You sign in to MyManDev with your GitHub account. MyManDev has no password of it
 ## Not available yet
 
 - The content of "Tasks".
+- Questions from agents on the "Decisions" screen.
 - Renaming or archiving a workspace or a project, and removing a project.
 - Choosing how long an invitation lasts: every invitation lasts 7 days.
