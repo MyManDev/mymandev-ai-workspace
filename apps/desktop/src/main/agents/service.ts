@@ -814,10 +814,24 @@ export function createAgentActivityService(
       return;
     }
     connected = now;
-    if (!now) {
+    if (now) {
+      return;
+    }
+    if (projectId === null || (activity !== null && problem === null)) {
       // A lost connection ends the subscription; the next
       // `workspace.subscribed` reloads.
       endSubscription();
+      return;
+    }
+    // The panel still needs an activity, and a connection that the server
+    // ended for good brings no `workspace.subscribed` that would load it. So
+    // a retry that waits stays, and a reload on its way, whose answer the
+    // gate drops, begins again, as for a project opened while offline.
+    gate.end();
+    wanted = null;
+    stopFollowUp();
+    if (cancelRetry === null) {
+      reload("all");
     }
   }
 

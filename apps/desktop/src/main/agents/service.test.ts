@@ -1072,7 +1072,7 @@ test("a reload that the account service held back is no failure: the events keep
   expect(h.reads).toEqual([]);
 });
 
-test("a reload that was held back goes only for the project that is still open, and not after a lost connection or a sign-out", async () => {
+test("a reload that was held back goes only for the project that is still open, and not after a sign-out or, for an activity that is ready, a lost connection", async () => {
   const h = subscribedHarness();
   h.setWorkspace(WS_A, PROJECT_1);
   await h.answer("listRuns", workspaceReadHeldBack());
@@ -1082,6 +1082,16 @@ test("a reload that was held back goes only for the project that is still open, 
     { projectId: PROJECT_2 },
   ]);
 
+  // Its activity is missing, so it is asked for again, once.
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setConnection("offline");
+  await h.resumeReads();
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answerReload(ok(runList([])), ok(agentList([], PROJECT_2)));
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
   await h.answer("listRuns", workspaceReadHeldBack());
   h.setConnection("offline");
   await h.resumeReads();
@@ -1132,15 +1142,76 @@ test("a lost connection ends the gate until the next workspace.subscribed", asyn
   await h.answerReload(ok(runList([], [run(1, "completed")])));
   expect(runStates(h.state)).toEqual(["01 completed"]);
 
-  // A lost connection also cancels a retry and a waiting reload of the agents.
+  // A lost connection also cancels a waiting reload of the agents, and the
+  // retry after an overflow, while the activity is ready.
   h.receive(memberRemoved());
   h.setConnection("offline");
   expect(h.openTimers()).toEqual([]);
   h.setConnection("connected");
   h.receive(subscribed());
-  await h.answer("listRuns", failure("unavailable"));
+  for (let n = 0; n <= MAX_BUFFERED_EVENTS; n += 1) {
+    h.receive(runEvent(7, null, "queued", { agentId: OTHER_AGENT }));
+  }
   expect(h.openTimers()).toHaveLength(1);
   h.setConnection("offline");
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a first reload on its way when the connection ends for good is read again, as for a project opened while offline", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  h.setConnection("offline");
+  // One reload at a time: the next one waits for the answer that is dropped.
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.state.status).toBe("loading");
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+
+  // The same when the connection ends between the runs and the agents.
+  const g = subscribedHarness();
+  g.setWorkspace(WS_A, PROJECT_1);
+  await g.answer("listRuns", ok(runList([run(9, "running")])));
+  g.setConnection("offline");
+  await g.answer("listAgents", ok(agentList([AGENT_1, AGENT_2])));
+  expect(g.state.status).toBe("loading");
+  await g.answerReload();
+  expect(g.state.status).toBe("ready");
+  expect(runStates(g.state)).toEqual(["01 running"]);
+  expect(g.reads).toEqual([]);
+});
+
+test("after a lost connection, an activity that shows a failure still tries again, and one that is ready waits for the next subscription", async () => {
+  const h = await liveHarness();
+  h.receive(subscribed());
+  h.setConnection("offline");
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.reads).toEqual([]);
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer("listRuns", failure("unavailable"));
+  h.setConnection("offline");
+  expect(h.reads).toEqual([]);
+  h.fire(2_000);
+  expect(h.readNames()).toEqual(["listRuns"]);
+  // The retry's own read is dropped with the next connection, and goes again.
+  h.setConnection("connected");
+  h.setConnection("offline");
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.state.status).toBe("unavailable");
+  // Without a connection, the backoff goes on.
+  await h.answer("listRuns", failure("unavailable"));
+  h.fire(4_000);
+  await h.answerReload(ok(runList([], [run(1, "completed")])));
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["01 completed"]);
+  expect(h.reads).toEqual([]);
   expect(h.openTimers()).toEqual([]);
 });
 
