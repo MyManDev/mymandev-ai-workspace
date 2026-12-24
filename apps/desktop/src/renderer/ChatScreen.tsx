@@ -17,6 +17,7 @@ import type {
   ChatMessageView,
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
+import { stopFocusHandlers } from "./AgentPanel.tsx";
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
@@ -37,12 +38,14 @@ import {
 } from "./chat-view.ts";
 import {
   canRunWith,
+  createRunFormFocus,
   createRunRequestController,
   describeRunForm,
   followRunRepositories,
   IDLE_RUN_REQUEST,
   NO_REPOSITORY,
   RUN_REQUEST_MESSAGES,
+  type RunFormFocus,
   type RunFormModel,
   type RunRequestController,
   type RunRepositoriesSource,
@@ -127,15 +130,16 @@ export interface ChatRunProps {
    */
   readonly repositories: RunRepositoriesSource;
   readonly actions: RunRequestController;
-  /** Where the hook puts the focus after a cancel and after an answer. */
+  /** Where the hook puts the focus after the person's steps and an answer. */
   readonly focus?: RunFocus;
 }
 
 /**
  * The elements that take the focus: the "Run with agent" of the message
- * whose form closed, and the sentence after an answer.
+ * whose form closed, the sentence after an answer, and the first control of
+ * the open form, whose box reports the focus in it (`createRunFormFocus`).
  */
-export interface RunFocus {
+export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
   readonly trigger: Ref<HTMLButtonElement>;
   readonly notice: Ref<HTMLParagraphElement>;
 }
@@ -420,6 +424,7 @@ function RunForm({
         role="group"
         aria-labelledby={titleId}
         aria-describedby={describedBy}
+        {...stopFocusHandlers(runs.focus?.noted)}
       >
         <h3 id={titleId}>{RUN_REQUEST_MESSAGES.confirmTitle}</h3>
         <p id={textId}>{RUN_REQUEST_MESSAGES.confirmText}</p>
@@ -444,7 +449,7 @@ function RunForm({
         ) : null}
         <button
           type="button"
-          autoFocus
+          ref={runs.focus?.first}
           disabled={form.sending}
           onClick={() => runs.actions.cancel(form)}
         >
@@ -470,6 +475,7 @@ function RunForm({
         event.preventDefault();
         runs.actions.continue(form);
       }}
+      {...stopFocusHandlers(runs.focus?.noted)}
     >
       <h3 id={titleId}>{RUN_REQUEST_MESSAGES.formTitle}</h3>
       {form.problem === undefined ? (
@@ -477,7 +483,7 @@ function RunForm({
           <label htmlFor={agentId}>{RUN_REQUEST_MESSAGES.agentLabel}</label>
           <select
             id={agentId}
-            autoFocus
+            ref={runs.focus?.first}
             value={form.agentId ?? ""}
             onChange={(event) => runs.actions.chooseAgent(event.target.value)}
           >
@@ -547,7 +553,7 @@ function RunForm({
       </button>{" "}
       <button
         type="button"
-        autoFocus={form.problem !== undefined}
+        ref={form.problem === undefined ? undefined : runs.focus?.first}
         onClick={() => runs.actions.cancel(form)}
       >
         {RUN_REQUEST_MESSAGES.cancel}
@@ -679,8 +685,11 @@ function Composer({
 /**
  * Follows the agent activity, this device's provider connections, and the
  * open project's repositories with this device's links (#362) while the
- * screen is shown, and carries out the run request (#35) of the project. The focus goes back to a message's "Run with agent" after a
- * cancel, and to the sentence after an answer. The controller starts with
+ * screen is shown, and carries out the run request (#35) of the project.
+ * The focus goes to the form as the person opens it and goes on in it, back
+ * to a message's "Run with agent" after a cancel, and to the sentence after
+ * an answer; a form that changes on its own never takes it from another
+ * place (`createRunFormFocus`). The controller starts with
  * the effect and stops with its cleanup, so that it applies answers again
  * when React's development mode runs the effect a second time. Undefined
  * without the agent bridge.
@@ -728,13 +737,21 @@ function useRunRequest(
   );
   const trigger = useRef<HTMLButtonElement>(null);
   const notice = useRef<HTMLParagraphElement>(null);
+  const [formFocus] = useState(createRunFormFocus);
   useEffect(() => {
-    if (state.focus === "trigger") {
+    if (state.focus === "form") {
+      formFocus.move();
+    } else if (state.focus === "trigger") {
       trigger.current?.focus();
     } else if (state.focus === "notice") {
       notice.current?.focus();
     }
-  }, [state]);
+  }, [state, formFocus]);
+  // After every render, because the form also changes with the chat, the
+  // agents, the connections, and the repositories.
+  useEffect(() => {
+    formFocus.changed(document.activeElement, document.body);
+  });
   return controller === undefined
     ? undefined
     : {
@@ -743,7 +760,12 @@ function useRunRequest(
         connections,
         repositories,
         actions: controller,
-        focus: { trigger, notice },
+        focus: {
+          trigger,
+          notice,
+          first: formFocus.first,
+          noted: formFocus.noted,
+        },
       };
 }
 
