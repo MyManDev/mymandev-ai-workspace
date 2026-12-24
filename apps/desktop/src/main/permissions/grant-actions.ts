@@ -53,6 +53,16 @@
 //   check meanwhile denies.
 // - One grant at a time: a second one while the first waits is refused as
 //   `busy` and never sent.
+// - A paused device (`pausedDevice` of `../held-device.ts`, #536). While the
+//   signed-in device is held back, for example because its record cannot be
+//   read, the viewer knows no device, so nothing is granted, and no grant of
+//   an agent that another device hosts is read. A grant that this device
+//   could make once the pause ends, and a read of such an agent, answer
+//   `unavailable` meanwhile, as another wait does, also where a grant would
+//   otherwise be `busy`. The other refusals name the reason that they would
+//   name with the device: a grant of an agent that another device hosts is
+//   still `not_grantable`, and a read of one that this device hosts is still
+//   `hosted_here`.
 //
 // The logs are fixed text, never an ID, a name, or a label.
 import {
@@ -93,6 +103,7 @@ import type {
   AgentActivityService,
   AgentActivityState,
 } from "../agents/service.ts";
+import { pausedDevice } from "../held-device.ts";
 import type { WorkspaceService } from "../workspace/service.ts";
 import { type GrantStoreService, signedInDevice } from "./grant-store.ts";
 
@@ -416,6 +427,23 @@ export function createGrantActions(
     return { agent, viewer, access: agentAccess(agent, viewer) };
   }
 
+  /**
+   * What the account could do with an agent once a paused device goes on,
+   * or null while no device is paused. Only the reason of a refusal comes
+   * from it: nothing is granted or read for a paused device.
+   */
+  function onceResumed(found: {
+    readonly agent: AgentListItem;
+    readonly viewer: GrantViewer;
+  }): { readonly viewer: GrantViewer; readonly access: AgentAccess } | null {
+    const deviceId = pausedDevice(account.status());
+    if (deviceId === null) {
+      return null;
+    }
+    const viewer: GrantViewer = Object.freeze({ ...found.viewer, deviceId });
+    return { viewer, access: agentAccess(found.agent, viewer) };
+  }
+
   function state(): GrantsState {
     const { projectId } = agents.state();
     const read = grants.read();
@@ -507,7 +535,11 @@ export function createGrantActions(
     // the grant records of this device hold the grants of its own agents,
     // and an agent whose host is not known may be one of them.
     if (!found.access.hostedElsewhere) {
-      const host = agentHost(found.agent, found.viewer);
+      const resumed = onceResumed(found);
+      if (resumed?.access.hostedElsewhere === true) {
+        return refuse("unavailable");
+      }
+      const host = agentHost(found.agent, resumed?.viewer ?? found.viewer);
       return refuse(
         host === "unknown"
           ? "host_unknown"
@@ -582,7 +614,11 @@ export function createGrantActions(
       return refused("not_open");
     }
     if (!found.access.grantableHere) {
-      return refused("not_grantable");
+      return refused(
+        onceResumed(found)?.access.grantableHere === true
+          ? "unavailable"
+          : "not_grantable",
+      );
     }
     // One at a time: a second press while the first waits is refused, never
     // queued, because a queued one would still reach the server.
