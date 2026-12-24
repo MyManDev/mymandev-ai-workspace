@@ -54,7 +54,7 @@ import {
   watchSignInRetry,
   type AccountView,
 } from "./account-view.ts";
-import { ChatScreen } from "./ChatScreen.tsx";
+import { CHAT_TITLE_ID, ChatScreen } from "./ChatScreen.tsx";
 import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
   type ClaimMarksScreenView,
@@ -65,6 +65,7 @@ import {
 import { hasUnseenClaims, isShellDialogOpen } from "./claims-view.ts";
 import {
   CreateDialogBox,
+  HOME_TITLE_ID,
   useCreation,
   type CreationControls,
 } from "./Creation.tsx";
@@ -92,6 +93,7 @@ import {
   useHeldDeviceActions,
   type HeldDeviceActions,
 } from "./DevicesSection.tsx";
+import { describeHome, type HomeView } from "./home-view.ts";
 import {
   JoinScreen,
   useHeldJoinActions,
@@ -161,6 +163,7 @@ import {
   AboutScreen,
   HomeScreen,
   showAccountScreen,
+  type FocusAfterShow,
 } from "./WorkspaceScreens.tsx";
 
 export interface AppProps {
@@ -331,6 +334,7 @@ export function App({
     describeConnectionView(connectionView, accountView).actions,
   );
   const focusAfterShow = useFocusAfterShow(state.view);
+  const onKeep = useFocusAfterKeep(question.question, question.onKeep);
   const homeCase = homeSignIn(workspaceSidebar.view, accountView, signInWaits);
   const homeStart = useHomeSignInStart(
     account,
@@ -471,6 +475,8 @@ export function App({
           connection={connection}
           connected={isConnected(connectionView)}
           heldGrantActions={heldGrantActions}
+          home={describeHome(workspaceSidebar.view, state.projects)}
+          unseenClaims={unseenClaims}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
           onStartSignIn={homeStart.onStart}
@@ -490,7 +496,7 @@ export function App({
           projectRepositories={projectRepositories}
         />
       )}
-      <SwitchQuestionDialog {...question} />
+      <SwitchQuestionDialog {...question} onKeep={onKeep} />
       {creation === undefined ? null : (
         <CreateDialogBox
           dialog={creation.view.dialog}
@@ -530,6 +536,8 @@ function ScreenContent({
   connection,
   connected,
   heldGrantActions,
+  home,
+  unseenClaims,
   homeSignIn,
   homeStart,
   onStartSignIn,
@@ -575,14 +583,18 @@ function ScreenContent({
   readonly connected: boolean;
   /** The permission screen's actions that outlive it. */
   readonly heldGrantActions: HeldGrantActions | undefined;
+  /** What the home screen shows of the workspaces and the projects. */
+  readonly home: HomeView;
+  /** Whether the selected workspace has a claim that the account has not seen. */
+  readonly unseenClaims: boolean;
   /** What the home screen says about the sign-in. */
   readonly homeSignIn: HomeSignIn;
   /** The sign-in that the home screen started. */
   readonly homeStart: HomeSignInStartView;
   readonly onStartSignIn: () => void;
   readonly dispatch: Dispatch<ShellAction>;
-  readonly focusAfterShow: (id: string) => void;
-  /** The creates, for the home screen's form; undefined without the bridge. */
+  readonly focusAfterShow: FocusAfterShow;
+  /** The creates, for the home screen; undefined without the bridge. */
   readonly creation: CreationControls | undefined;
 }) {
   useEffect(() => followScreenKeys(document), []);
@@ -591,6 +603,8 @@ function ScreenContent({
     case "home":
       return (
         <HomeScreen
+          home={home}
+          unseenClaims={unseenClaims}
           signIn={homeSignIn}
           start={homeStart}
           onStartSignIn={onStartSignIn}
@@ -777,20 +791,51 @@ function useWorkspaces(
  * for a button that leaves the page with its own screen, where the focus
  * would drop to the page. The returned function names the element by its
  * ID before the button changes the view; each change of the view takes the
- * request, also when the element is not there.
+ * request, also when the element is not there. A screen that scrolls on its
+ * own is not scrolled by the focus (`preventScroll`).
  */
-function useFocusAfterShow(view: ShellView): (id: string) => void {
-  const pending = useRef<string | undefined>(undefined);
+function useFocusAfterShow(view: ShellView): FocusAfterShow {
+  const pending = useRef<Parameters<FocusAfterShow> | undefined>(undefined);
   useEffect(() => {
-    const id = pending.current;
+    const request = pending.current;
     pending.current = undefined;
-    if (id !== undefined) {
-      document.getElementById(id)?.focus();
+    if (request !== undefined) {
+      const [id, options] = request;
+      document.getElementById(id)?.focus(options);
     }
   }, [view]);
-  return useCallback((id: string) => {
-    pending.current = id;
+  return useCallback((...request: Parameters<FocusAfterShow>) => {
+    pending.current = request;
   }, []);
+}
+
+/**
+ * `keep`, the answer "Keep" to the question before a switch, with the focus
+ * after it. The dialog gives the focus back as it closes, but a row of the
+ * home screen had moved it to the chat's title, and that chat leaves the page
+ * as the shell goes back. So a focus that fell to the page goes to the title
+ * of the chat or the home screen that the shell then shows. The effect of the
+ * dialog runs before this one.
+ */
+function useFocusAfterKeep(
+  question: SwitchQuestion | undefined,
+  keep: () => void,
+): () => void {
+  const kept = useRef(false);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (kept.current && (active === null || active === document.body)) {
+      const title =
+        document.getElementById(CHAT_TITLE_ID) ??
+        document.getElementById(HOME_TITLE_ID);
+      title?.focus({ preventScroll: true });
+    }
+    kept.current = false;
+  }, [question]);
+  return useCallback(() => {
+    kept.current = true;
+    keep();
+  }, [keep]);
 }
 
 /**
@@ -806,7 +851,7 @@ function useHomeSignInStart(
   accountView: AccountView,
   home: HomeSignIn | undefined,
   dispatch: Dispatch<ShellAction>,
-  focusAfterShow: (id: string) => void,
+  focusAfterShow: FocusAfterShow,
 ): {
   readonly view: HomeSignInStartView;
   readonly onStart: () => void;

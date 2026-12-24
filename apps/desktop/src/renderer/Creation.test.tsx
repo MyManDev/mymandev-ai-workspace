@@ -10,6 +10,7 @@ import {
   CreateButton,
   CreateDialogContent,
   CreatedOpenButton,
+  CreateStatus,
   focusAfterOpenLeaves,
   HOME_TITLE_ID,
   HomeCreateWorkspace,
@@ -21,12 +22,15 @@ import {
   CREATE_DONE_MESSAGES,
   CREATE_DONE_SHORT_MESSAGES,
   CREATE_MESSAGES,
+  CREATE_UNKNOWN_MESSAGES,
   describeCreatedOffer,
   describeCreation,
   IDLE_CREATION,
   type CreateDialog,
+  type CreateMessage,
   type CreationView,
 } from "./creation-view.ts";
+import { describeHome } from "./home-view.ts";
 import { WorkspaceNav } from "./Navigation.tsx";
 import { createShellState } from "./screens.ts";
 import { HomeScreen } from "./WorkspaceScreens.tsx";
@@ -260,7 +264,7 @@ test("the home screen's form has a name field with its hint and problem, no maxL
     />,
   );
   expect(html).toBe(
-    `<form id="home-create" class="people-form" aria-labelledby="home-create-title"><h3 id="home-create-title">Create a workspace</h3><p>${CREATE_MESSAGES.homeIntro}</p><p class="person-meta" id="home-create-hint">${CREATE_MESSAGES.workspaceHint.replaceAll("'", "&#x27;")}</p><label class="account-label" for="home-create-name">Name</label><input id="home-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-invalid="true" aria-describedby="home-create-hint home-create-problem" value="${ESCAPED_MARKUP_NAME}"/><p class="panel-message" id="home-create-problem" role="alert">Enter a name.</p><div class="account-actions"><button type="submit" class="panel-action">Create</button></div></form>`,
+    `<form id="home-create" class="people-form" aria-labelledby="home-create-title"><h3 id="home-create-title">Create a workspace</h3><p class="person-meta" id="home-create-hint">${CREATE_MESSAGES.workspaceHint.replaceAll("'", "&#x27;")}</p><label class="account-label" for="home-create-name">Name</label><input id="home-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-invalid="true" aria-describedby="home-create-hint home-create-problem" value="${ESCAPED_MARKUP_NAME}"/><p class="panel-message" id="home-create-problem" role="alert">Enter a name.</p><div class="account-actions"><button type="submit" class="panel-action">Create</button></div></form>`,
   );
   expect(html.toLowerCase()).not.toContain("maxlength");
   for (const running of [false, true]) {
@@ -296,6 +300,8 @@ test("the home screen shows the form only while the account has no workspace, an
   const home = (state: WorkspaceView, view: CreationView = IDLE_CREATION) =>
     renderToString(
       <HomeScreen
+        home={describeHome({ kind: "known", state }, state.projects)}
+        unseenClaims={false}
         signIn="none"
         start={{ running: false, message: undefined }}
         onStartSignIn={() => undefined}
@@ -311,18 +317,16 @@ test("the home screen shows the form only while the account has no workspace, an
   });
   expect(home(empty)).toContain('<form id="home-create"');
   expect(home(empty)).toContain('<h2 id="home-title" tabindex="-1">Home</h2>');
-  expect(home(empty)).toMatch(
-    /<\/form><p class="account-message" id="create-status-home" role="status"><\/p><\/section>$/,
+  expect(home(empty)).toContain(
+    '</form><p class="account-message" id="create-status-home" role="status"></p>',
   );
   const listed = home(workspaceState(), {
     ...IDLE_CREATION,
     message: { place: "home", text: CREATE_DONE_MESSAGES.workspaceSelected },
   });
   expect(listed).not.toContain("<form");
-  expect(listed).toMatch(
-    new RegExp(
-      `<p class="account-message" id="create-status-home" role="status">${CREATE_DONE_MESSAGES.workspaceSelected}</p></section>$`,
-    ),
+  expect(listed).toContain(
+    `<p class="account-message" id="create-status-home" role="status">${CREATE_DONE_MESSAGES.workspaceSelected}</p>`,
   );
   // Another place's sentence does not show here.
   expect(
@@ -524,9 +528,14 @@ const NEW_PROJECT_SENTENCE: CreationView = {
   },
 };
 
-function homeWith(creation: CreationControls): string {
+function homeWith(
+  creation: CreationControls,
+  state: WorkspaceView = workspaceState(),
+): string {
   return renderToString(
     <HomeScreen
+      home={describeHome({ kind: "known", state }, state.projects)}
+      unseenClaims={false}
       signIn="none"
       start={{ running: false, message: undefined }}
       onStartSignIn={() => undefined}
@@ -557,10 +566,8 @@ test("Open this workspace follows the sentence of a new workspace that was not s
   const home = homeWith(
     controls(notSelected("home"), WITH_NEW_WORKSPACE).value,
   );
-  expect(home).toMatch(
-    new RegExp(
-      `<p class="account-message" id="create-status-home" role="status">${CREATE_DONE_SHORT_MESSAGES.workspace}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="create-status-home">${CREATE_MESSAGES.openWorkspace}</button></div></section>$`,
-    ),
+  expect(home).toContain(
+    `<p class="account-message" id="create-status-home" role="status">${CREATE_DONE_SHORT_MESSAGES.workspace}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="create-status-home">${CREATE_MESSAGES.openWorkspace}</button></div>`,
   );
   expect(home).not.toContain(NEW_WORKSPACE);
   // Each place shows only its own sentence's button.
@@ -575,6 +582,120 @@ test("Open this workspace follows the sentence of a new workspace that was not s
   expect(
     homeWith(controls(notSelected("workspaces"), WITH_NEW_WORKSPACE).value),
   ).not.toContain(CREATE_MESSAGES.openWorkspace);
+});
+
+test("a project created from the home screen has its sentence there, after New project, without a button, because its row opens it; the sidebar's sentence and the home screen's never show at the other place", () => {
+  const status = (id: string, text: string) =>
+    `id="${id}" role="status">${text}</p>`;
+  const from = (place: "projects" | "home-projects"): CreationView => ({
+    ...IDLE_CREATION,
+    message: { ...NEW_PROJECT_SENTENCE.message, place } as CreateMessage,
+  });
+  const home = (view: CreationView, state: WorkspaceView) =>
+    homeWith(controls(view, state).value, state);
+  const sidebar = (view: CreationView, state: WorkspaceView) =>
+    renderToString(nav(controls(view, state).value, state));
+
+  // Before and after the list holds the new project.
+  const fromHome = from("home-projects");
+  expect(home(fromHome, workspaceState())).toContain(
+    `>New project</button></div><p class="account-message" ${status("create-status-home-projects", CREATE_DONE_MESSAGES.project.replace(". It", ".<!-- --> It"))}`,
+  );
+  const listed = home(fromHome, WITH_NEW_PROJECT);
+  expect(listed).toContain(
+    status("create-status-home-projects", CREATE_DONE_SHORT_MESSAGES.project),
+  );
+  expect(listed).toContain(">Roadmap</button>");
+  expect(listed).not.toContain(CREATE_MESSAGES.openProject);
+  expect(sidebar(fromHome, WITH_NEW_PROJECT)).toContain(
+    status("create-status-projects", ""),
+  );
+  expect(sidebar(fromHome, WITH_NEW_PROJECT)).not.toContain(
+    CREATE_MESSAGES.openProject,
+  );
+
+  expect(home(from("projects"), WITH_NEW_PROJECT)).toContain(
+    status("create-status-home-projects", ""),
+  );
+  // No focus follows a button that was never there.
+  expect(
+    focusAfterOpenLeaves("home-projects", undefined, true, true),
+  ).toBeUndefined();
+});
+
+/**
+ * Where the elements of `type` stand in `node`: at each level the position
+ * among the children, the type, and the key. React keeps an element of the
+ * page, and with it the focus, between two renders with the same place.
+ */
+function placesOf(node: ReactNode, type: unknown, path = "root"): string[] {
+  if (Array.isArray(node)) {
+    return node.flatMap((child: ReactNode, index) =>
+      placesOf(child, type, `${path} ${String(index)}`),
+    );
+  }
+  if (!isValidElement<HostProps>(node)) {
+    return [];
+  }
+  const name =
+    typeof node.type === "function" ? node.type.name : String(node.type);
+  const here = `${path} ${name}(${node.key ?? ""})`;
+  if (node.type === type) {
+    return [here];
+  }
+  return typeof node.type === "function"
+    ? placesOf(
+        (node.type as (props: HostProps) => ReactNode)(node.props),
+        type,
+        here,
+      )
+    : placesOf(node.props.children, type, here);
+}
+
+test("New project on the home screen and its status paragraph keep their places when a load fails and when the first project is listed, and a result that comes while the projects cannot be loaded shows there", () => {
+  const empty = workspaceState({ projects: [] });
+  const lost = workspaceState({
+    projects: [],
+    status: "unavailable",
+    problem: "unavailable",
+  });
+  const states = [
+    empty,
+    lost,
+    workspaceState({ projects: [], status: "loading" }),
+    workspaceState(),
+  ];
+  const places = states.map((state) => {
+    const home = HomeScreen({
+      home: describeHome({ kind: "known", state }, state.projects),
+      unseenClaims: false,
+      signIn: "none",
+      start: { running: false, message: undefined },
+      onStartSignIn: () => undefined,
+      dispatch: () => undefined,
+      focusAfterShow: () => undefined,
+      creation: controls(IDLE_CREATION, state).value,
+    });
+    return {
+      button: placesOf(home, CreateButton),
+      // The form's paragraph comes first.
+      status: placesOf(home, CreateStatus)[1],
+    };
+  });
+  expect(places[0]?.button).toHaveLength(1);
+  expect(places[0]?.status).toBeDefined();
+  expect(places).toEqual(states.map(() => places[0]));
+
+  const text = CREATE_UNKNOWN_MESSAGES.project;
+  const answered: CreationView = {
+    ...IDLE_CREATION,
+    message: { place: "home-projects", text },
+  };
+  const html = homeWith(controls(answered, lost).value, lost);
+  expect(html).toContain(
+    `>New project</button></div><p class="account-message" id="create-status-home-projects" role="status">${text}</p>`,
+  );
+  expect(html).not.toContain("No projects yet.");
 });
 
 test("no Open this workspace before the list holds it, once it is selected, or after a create that selected it", () => {

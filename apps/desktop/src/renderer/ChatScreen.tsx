@@ -72,8 +72,12 @@ import {
 } from "./screen-scroll.ts";
 import { useFocusAfterLeave, type FocusHandlers } from "./AgentPanel.tsx";
 
-/** The IDs of the elements that take the focus once a button has left. */
-const CHAT_TITLE_ID = "chat-title";
+/**
+ * The ID of the chat's title, which takes the focus once a button has left,
+ * also one of the home screen or of the question before a switch.
+ */
+export const CHAT_TITLE_ID = "chat-title";
+/** The IDs of the other elements that take the focus once a button has left. */
 const COMPOSER_ID = "composer";
 const OLDER_NOTE_ID = "chat-older-note";
 const PENDING_HEADING_ID = "pending-heading";
