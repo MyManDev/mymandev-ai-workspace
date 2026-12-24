@@ -552,6 +552,20 @@ test("the two checks of the use of a provider connection have sentences that a p
   }
 });
 
+test("the reasons that a selection of another workspace causes name it, and say to keep the workspace selected before a restart", () => {
+  // The device can check the grants of the selected workspace only, so
+  // selecting another one ends the runs at work in it (#606).
+  const unchecked = RUN_HOST_MESSAGES.grant_check_unavailable ?? "";
+  expect(unchecked).toContain("another workspace was selected there");
+  expect(unchecked).toContain("keep this workspace selected on that device");
+  expect(unchecked.indexOf("keep this workspace")).toBeLessThan(
+    unchecked.indexOf("restart the app"),
+  );
+  // A run that had no check yet at the moment of the switch ends so.
+  const refused = RUN_HOST_MESSAGES.provider_use_refused ?? "";
+  expect(refused).toContain("another workspace was selected");
+});
+
 test("the note about older runs in progress counts them, with the digits grouped in the locale", () => {
   const english = new Intl.NumberFormat("en-US");
 
