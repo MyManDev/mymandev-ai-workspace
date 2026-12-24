@@ -34,6 +34,7 @@ import {
   grantSectionHandlers,
   type GrantSectionHandlers,
   type HeldGrantActionsView,
+  type SectionGrantActions,
   sectionGrantActions,
 } from "./PermissionGrants.tsx";
 import { PermissionsScreen } from "./ProjectScreens.tsx";
@@ -47,6 +48,7 @@ import {
   AGENT_GRANTS_PROBLEM_MESSAGES,
   focusAfterConfirmation,
   GRANT_MESSAGES,
+  GRANT_REFUSAL_MESSAGES,
   GRANT_RESULT_MESSAGES,
   IDLE_GRANT_ACTIONS,
   INITIAL_GRANT_FORM,
@@ -59,6 +61,7 @@ import {
   type GrantFormState,
   type GrantFormView,
   type GrantSectionView,
+  selectActionAgent,
 } from "./grant-view.ts";
 import {
   describeCapability,
@@ -334,13 +337,14 @@ test("the form cannot be sent without a scope, and its lists wait while an actio
   expect(confirming).toContain(
     `<button type="submit" disabled="">${GRANT_MESSAGES.submitConfirmation}</button>`,
   );
-  const running = render(VIEW, { running: true, message: undefined });
+  const running = render(VIEW, { ...IDLE_GRANT_ACTIONS, running: true });
   expect(running.match(/<select [^>]*disabled=""/g)).toHaveLength(4);
   expect(running).toContain(
     `<p id="${GRANT_RESULT_ID}" role="status" tabindex="-1">${GRANT_MESSAGES.running}</p>`,
   );
   const done = render(VIEW, {
     running: false,
+    agentId: HERE,
     message: "The permission was granted.",
   });
   expect(done).toContain(
@@ -362,7 +366,7 @@ test("while an action runs, Grant and Revoke stay focusable and do nothing, so t
       const elements = elementsOf(
         GrantSectionContent({
           view,
-          actions: { running, message: undefined },
+          actions: { ...IDLE_GRANT_ACTIONS, running },
           handlers,
         }),
       );
@@ -527,7 +531,10 @@ test("for the owner's agent that another device hosts, the section offers the ag
     ["revoke", ELSEWHERE, GRANT_1, "the button"],
   ]);
   // While an action waits, the agents wait too.
-  const running = render(ELSEWHERE_VIEW, { running: true, message: undefined });
+  const running = render(ELSEWHERE_VIEW, {
+    ...IDLE_GRANT_ACTIONS,
+    running: true,
+  });
   expect(running.match(/<select [^>]*disabled=""/g)).toHaveLength(1);
 });
 
@@ -676,7 +683,7 @@ test("the confirmation shows its text, the grant as the form shows it, and the w
   expect(
     render(
       { ...VIEW, form: CONFIRMING_FORM },
-      { running: true, message: undefined },
+      { ...IDLE_GRANT_ACTIONS, running: true },
     ),
   ).toContain(
     '<button type="button" autofocus="" disabled="">Cancel</button> <button type="button" disabled="">Confirm and grant</button>',
@@ -752,51 +759,61 @@ const AGENTS: AgentActivityView = {
   finishedRuns: [],
 };
 
+/** The section that the form state gives, with the agents `agents`. */
+function sectionOf(
+  form: GrantFormState,
+  agents: AgentActivityView["agents"] = AGENTS.agents,
+): GrantSectionView {
+  return describeGrantSection({
+    agents: { kind: "known", state: { ...AGENTS, agents } },
+    repositories: {
+      kind: "known",
+      state: {
+        status: "ready",
+        revision: 1,
+        workspaceId: AGENTS.workspaceId,
+        projectId: AGENTS.projectId,
+        links: "ready",
+        repositories: [
+          {
+            repositoryId: WEB,
+            name: "web",
+            linked: false,
+            mountId: null,
+            removable: true,
+          },
+        ],
+      },
+    },
+    grants: { kind: "pending" },
+    agentGrants: NO_AGENT_GRANTS,
+    connections: { kind: "pending" },
+    form,
+    now: Date.parse("2026-11-24T12:00:00.000Z"),
+    timeFormat: agentTimeFormat({ locale: "en-US", timeZone: "UTC" }),
+  });
+}
+
 /**
  * The hook's loop without the hook: a form state, the view that it gives,
  * the handlers for it, and the grants that reached the actions.
  */
 function wiring(
-  actions: Pick<GrantActions, "grant" | "revoke"> | undefined = undefined,
+  sending: Pick<GrantActions, "grant" | "revoke"> | undefined = undefined,
 ) {
   let state: GrantFormState = INITIAL_GRANT_FORM;
   const granted: unknown[][] = [];
   const ends: ConfirmationEnd[] = [];
-  actions ??= {
-    grant: async (agentId, request) => {
-      granted.push([agentId, request]);
-    },
-    revoke: async () => {},
-  };
-  const section = () =>
-    describeGrantSection({
-      agents: { kind: "known", state: AGENTS },
-      repositories: {
-        kind: "known",
-        state: {
-          status: "ready",
-          revision: 1,
-          workspaceId: AGENTS.workspaceId,
-          projectId: AGENTS.projectId,
-          links: "ready",
-          repositories: [
-            {
-              repositoryId: WEB,
-              name: "web",
-              linked: false,
-              mountId: null,
-              removable: true,
-            },
-          ],
-        },
+  const actions: SectionGrantActions = {
+    ...(sending ?? {
+      grant: async (agentId, request) => {
+        granted.push([agentId, request]);
       },
-      grants: { kind: "pending" },
-      agentGrants: NO_AGENT_GRANTS,
-      connections: { kind: "pending" },
-      form: state,
-      now: Date.parse("2026-11-24T12:00:00.000Z"),
-      timeFormat: agentTimeFormat({ locale: "en-US", timeZone: "UTC" }),
-    });
+      revoke: async () => {},
+    }),
+    agentChosen: () => {},
+  };
+  const section = () => sectionOf(state);
   const form = () => {
     const view = section();
     if (view.kind !== "form" || view.form === null) {
@@ -906,8 +923,8 @@ test("once the person ends the confirmation, the focus goes back to Grant after 
   // "Grant" does nothing while the request waits.
   expect(
     focusAfterConfirmation("sent", sent.section(), {
+      ...IDLE_GRANT_ACTIONS,
       running: true,
-      message: undefined,
     }),
   ).toBe("result");
 
@@ -939,6 +956,7 @@ test("once the person ends the confirmation, the focus goes back to Grant after 
   // Every other change ends nothing that moves the focus.
   const changed = asking();
   changed.handlers().onScope(WEB);
+  changed.handlers().onAgent(SECOND);
   expect(changed.ends).toEqual([]);
 
   // The two places take the hook's refs, and the sentence can take the
@@ -986,9 +1004,7 @@ function wiringOf(source: string): string {
 
 test("a revocation tells its button before it is sent, and once the grant's row left the page and the focus fell to the page, the hook moves the focus to the sentence after an action", () => {
   const calls: unknown[][] = [];
-  const revoke = (
-    actions: Pick<GrantActions, "grant" | "revoke"> | undefined,
-  ) =>
+  const revoke = (actions: SectionGrantActions | undefined) =>
     grantSectionHandlers(
       INITIAL_GRANT_FORM,
       () => {},
@@ -1001,6 +1017,7 @@ test("a revocation tells its button before it is sent, and once the grant's row 
     revoke: async (agentId, grantId) => {
       calls.push(["revoke", agentId, grantId]);
     },
+    agentChosen: () => {},
   });
   expect(calls).toEqual([
     ["button", null],
@@ -1058,6 +1075,7 @@ test("confirming twice with the same handlers sends the grant once", async () =>
   expect(sent).toHaveLength(1);
   expect(views.at(-1)).toEqual({
     running: false,
+    agentId: HERE,
     message: GRANT_RESULT_MESSAGES.granted,
   });
 });
@@ -1310,4 +1328,291 @@ test("the wait that a refusal names counts from its answer when the person comes
   } finally {
     vi.useRealTimers();
   }
+});
+
+/**
+ * The project's permission screen as the hook runs it, over the actions of
+ * `harness`: a form state that starts new with each opening, the section
+ * that is drawn from it, and its handlers. `draw` gives the selected agent
+ * and the sentence of the section, and tells the actions once an answer is
+ * drawn.
+ */
+function openScreen(
+  harness: ReturnType<typeof heldHarness>,
+  offered: AgentActivityView["agents"] = AGENTS.agents,
+) {
+  let chosen: GrantFormState = INITIAL_GRANT_FORM;
+  let agents = offered;
+  let actions: HeldGrantActionsView = { ...IDLE_GRANT_ACTIONS, revocations: 0 };
+  const leave = harness.held.show(PROJECT, (next) => {
+    actions = next;
+  });
+  const form = () => selectActionAgent(chosen, actions);
+  const section = () => sectionOf(form(), agents);
+  const handlers = () =>
+    grantSectionHandlers(
+      form(),
+      (change) => {
+        chosen = change(chosen);
+      },
+      harness.held.actions(PROJECT),
+    );
+  return {
+    form,
+    handlers,
+    /** "Grant" of the form as it is drawn. */
+    grant: () => {
+      const view = section();
+      if (view.kind !== "form" || view.form === null) {
+        throw new Error("no form");
+      }
+      handlers().onGrant(view.form.agentId, view.form);
+    },
+    /** The confirmation as it is drawn. */
+    confirm: () => {
+      const view = section();
+      if (view.kind !== "form" || view.form?.confirmation === undefined) {
+        throw new Error("no confirmation");
+      }
+      handlers().onConfirm(view.form);
+    },
+    offer: (next: AgentActivityView["agents"]) => {
+      agents = next;
+    },
+    draw: () => {
+      const view = section();
+      const sentence = elementsOf(
+        GrantSectionContent({ view, actions, handlers: handlers() }),
+      ).find((element) => element.props.id === GRANT_RESULT_ID)?.props.children;
+      if (!actions.running && sentence !== undefined) {
+        harness.held.answerShown(PROJECT);
+      }
+      return {
+        agent: view.kind === "form" ? view.agentId : undefined,
+        sentence,
+      };
+    },
+    leave: async () => {
+      leave();
+      await settled();
+    },
+  };
+}
+
+/** Every kind of answer to a grant and to a revocation, with its sentence. */
+const ANSWERS: readonly {
+  readonly act: "grant" | "revoke";
+  readonly result: GrantCapabilityResult | RevokeGrantResult;
+  readonly sentence: string;
+}[] = [
+  ...(
+    [
+      { outcome: "ok", grantId: GRANT_1 },
+      { outcome: "refused", reason: "conflict", retryAfterMs: null },
+      { outcome: "refused", reason: "rate_limited", retryAfterMs: 60_000 },
+      { outcome: "unknown" },
+    ] as const
+  ).map((result) => ({
+    act: "grant" as const,
+    result,
+    sentence: describeGrantResult(result),
+  })),
+  ...(
+    [
+      { outcome: "ok" },
+      { outcome: "refused", reason: "not_found", retryAfterMs: null },
+      { outcome: "unknown" },
+    ] as const
+  ).map((result) => ({
+    act: "revoke" as const,
+    result,
+    sentence: describeRevokeResult(result),
+  })),
+];
+
+/** Grants or revokes for the second agent, which the person chooses first. */
+function actForSecond(
+  screen: ReturnType<typeof openScreen>,
+  act: "grant" | "revoke",
+): void {
+  screen.handlers().onAgent(SECOND);
+  if (act === "grant") {
+    screen.handlers().onScope(WEB);
+    screen.grant();
+  } else {
+    screen.handlers().onRevoke(SECOND, GRANT_1, null);
+  }
+}
+
+test("choosing another agent ends the sentence of the last answer, whatever it says, and it does not come back with its agent", async () => {
+  for (const { act, result, sentence } of ANSWERS) {
+    const harness = heldHarness();
+    const screen = openScreen(harness);
+    actForSecond(screen, act);
+    expect(screen.draw()).toEqual({
+      agent: SECOND,
+      sentence: GRANT_MESSAGES.running,
+    });
+    await harness.answer(result);
+    expect(screen.draw()).toEqual({ agent: SECOND, sentence });
+    // Another choice of the form leaves it.
+    screen.handlers().onCapability("repo.write");
+    expect(screen.draw()).toEqual({ agent: SECOND, sentence });
+
+    screen.handlers().onAgent(HERE);
+    expect(screen.draw()).toEqual({ agent: HERE, sentence: undefined });
+    screen.handlers().onAgent(SECOND);
+    expect(screen.draw()).toEqual({ agent: SECOND, sentence: undefined });
+  }
+});
+
+test("an answer that comes while the person is away shows on the return with its agent selected, whatever it says, until the person chooses another one", async () => {
+  for (const { act, result, sentence } of ANSWERS) {
+    const harness = heldHarness();
+    const first = openScreen(harness);
+    actForSecond(first, act);
+    first.draw();
+    await first.leave();
+    await harness.answer(result);
+
+    const second = openScreen(harness);
+    expect(second.draw()).toEqual({ agent: SECOND, sentence });
+    second.handlers().onAgent(HERE);
+    expect(second.draw()).toEqual({ agent: HERE, sentence: undefined });
+    await second.leave();
+
+    // Nothing is left of it: the next opening selects the first agent.
+    const third = openScreen(harness);
+    expect(third.draw()).toEqual({ agent: HERE, sentence: undefined });
+  }
+});
+
+test("an action that still waits on the return has its agent selected, and its answer shows there", async () => {
+  for (const { act, result, sentence } of ANSWERS) {
+    const harness = heldHarness();
+    const first = openScreen(harness);
+    actForSecond(first, act);
+    first.draw();
+    await first.leave();
+
+    const second = openScreen(harness);
+    expect(second.draw()).toEqual({
+      agent: SECOND,
+      sentence: GRANT_MESSAGES.running,
+    });
+    await harness.answer(result);
+    expect(second.draw()).toEqual({ agent: SECOND, sentence });
+  }
+});
+
+test("an answer never shows under an agent that was chosen while its request waited, and shows once its own agent is selected", async () => {
+  for (const { act, result, sentence } of ANSWERS) {
+    const harness = heldHarness();
+    const screen = openScreen(harness);
+    actForSecond(screen, act);
+    screen.handlers().onAgent(HERE);
+    // The request goes on, and the lists wait for it.
+    expect(screen.draw()).toEqual({
+      agent: HERE,
+      sentence: GRANT_MESSAGES.running,
+    });
+    await harness.answer(result);
+    expect(screen.draw()).toEqual({ agent: HERE, sentence: undefined });
+    screen.handlers().onAgent(SECOND);
+    expect(screen.draw()).toEqual({ agent: SECOND, sentence });
+  }
+});
+
+test("the answer for an agent that is no longer offered shows under no other agent, and waits until its agent is offered again", async () => {
+  const [builder, reviewer] = AGENTS.agents;
+  const harness = heldHarness();
+  const first = openScreen(harness);
+  actForSecond(first, "grant");
+  first.draw();
+  await first.leave();
+  await harness.answer({ outcome: "unknown" });
+
+  const without = openScreen(harness, [builder!]);
+  expect(without.draw()).toEqual({ agent: HERE, sentence: undefined });
+  await without.leave();
+  const again = openScreen(harness, [builder!]);
+  again.draw();
+  again.offer([builder!, reviewer!]);
+  expect(again.draw()).toEqual({
+    agent: SECOND,
+    sentence: GRANT_RESULT_MESSAGES.grantUnknown,
+  });
+  // Drawn, it ends with the screen.
+  await again.leave();
+  expect(openScreen(harness).draw()).toEqual({
+    agent: HERE,
+    sentence: undefined,
+  });
+});
+
+test("while no agent is offered, the answer shows, because it can be read as no other agent's", async () => {
+  const [builder, reviewer] = AGENTS.agents;
+  const harness = heldHarness();
+  const screen = openScreen(harness);
+  actForSecond(screen, "grant");
+  // Its agent is disabled while the request waits, and it was the only one.
+  screen.offer([]);
+  await harness.answer({
+    outcome: "refused",
+    reason: "conflict",
+    retryAfterMs: null,
+  });
+  const sentence = `${GRANT_RESULT_MESSAGES.notGranted} ${GRANT_REFUSAL_MESSAGES.conflict}`;
+  expect(screen.draw()).toEqual({ agent: null, sentence });
+  screen.offer([builder!]);
+  expect(screen.draw()).toEqual({ agent: HERE, sentence: undefined });
+  screen.offer([builder!, reviewer!]);
+  expect(screen.draw()).toEqual({ agent: SECOND, sentence });
+});
+
+test("the confirmation of a grant for an agent that a return selected is that agent's, and choosing another agent ends it with the sentence", async () => {
+  const harness = heldHarness();
+  const first = openScreen(harness);
+  actForSecond(first, "revoke");
+  await first.leave();
+  await harness.answer({ outcome: "ok" });
+
+  const second = openScreen(harness);
+  second.handlers().onCapability("terminal.execute");
+  second.handlers().onScope(WEB);
+  second.grant();
+  expect(second.form().confirming).toMatchObject({ agentId: SECOND });
+  expect(second.draw()).toEqual({
+    agent: SECOND,
+    sentence: GRANT_RESULT_MESSAGES.revoked,
+  });
+  second.handlers().onAgent(HERE);
+  expect(second.form().confirming).toBeNull();
+  expect(second.draw()).toEqual({ agent: HERE, sentence: undefined });
+  expect(harness.calls).toEqual(["revoke"]);
+
+  // Confirmed, the answer belongs to the agent that the person confirmed.
+  second.handlers().onAgent(SECOND);
+  second.grant();
+  second.confirm();
+  expect(harness.calls).toEqual(["revoke", "grant"]);
+  await second.leave();
+  await harness.answer({ outcome: "ok", grantId: GRANT_1 });
+  expect(openScreen(harness).draw()).toEqual({
+    agent: SECOND,
+    sentence: GRANT_RESULT_MESSAGES.granted,
+  });
+});
+
+test("the hook draws the section with the agent of the action selected, and counts an answer as drawn only while its sentence shows", () => {
+  const code = wiringOf(SOURCES["./PermissionGrants.tsx"] ?? "");
+  expect(code).toContain(
+    "const form = selectActionAgent(chosen, actionsView);",
+  );
+  expect(code).toContain(
+    "const drawsAnswer = shownAnswer(view, actionsView) !== undefined;",
+  );
+  expect(code).toContain(
+    "useEffect(() => { if (drawsAnswer) { heldActions?.answerShown(projectId); } }, [drawsAnswer, actionsView, heldActions, projectId]);",
+  );
 });

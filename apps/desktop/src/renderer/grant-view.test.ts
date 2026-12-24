@@ -737,7 +737,7 @@ test("after a confirmation closes, the focus goes back to Grant where it can be 
   const closed = describeGrantSection(
     input({ form: endConfirmation(asked.state) }),
   );
-  const running = { running: true, message: undefined } as const;
+  const running = { ...IDLE_GRANT_ACTIONS, running: true } as const;
   expect(formOf(closed).ready).toBe(true);
 
   // Cancelled, or confirmed without a request: back to "Grant".
@@ -752,7 +752,7 @@ test("after a confirmation closes, the focus goes back to Grant where it can be 
   expect(focusAfterConfirmation("sent", closed, running)).toBe("result");
   expect(
     focusAfterConfirmation("sent", closed, {
-      running: false,
+      ...IDLE_GRANT_ACTIONS,
       message: GRANT_RESULT_MESSAGES.granted,
     }),
   ).toBe("result");
@@ -2171,14 +2171,16 @@ test("the actions run one at a time and say how each went, also when the bridge 
   await first;
   await actions.revoke(HERE, GRANT_1);
   expect(views).toEqual([
-    { running: true, message: undefined },
+    { running: true, agentId: HERE, message: undefined },
     {
       running: false,
+      agentId: HERE,
       message: `${GRANT_RESULT_MESSAGES.notGranted} ${GRANT_REFUSAL_MESSAGES.conflict}`,
     },
-    { running: true, message: undefined },
+    { running: true, agentId: HERE, message: undefined },
     {
       running: false,
+      agentId: HERE,
       message: `${GRANT_RESULT_MESSAGES.notRevoked} ${GRANT_RESULT_MESSAGES.notSent}`,
     },
   ]);
