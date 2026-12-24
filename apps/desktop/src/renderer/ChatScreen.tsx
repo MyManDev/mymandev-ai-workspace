@@ -51,6 +51,13 @@ import {
   type RunRepositoriesSource,
   type RunRequestState,
 } from "./run-request-view.ts";
+import { useFocusAfterLeave, type FocusHandlers } from "./AgentPanel.tsx";
+
+/** The IDs of the elements that take the focus once a button has left. */
+const CHAT_TITLE_ID = "chat-title";
+const COMPOSER_ID = "composer";
+const OLDER_NOTE_ID = "chat-older-note";
+const PENDING_HEADING_ID = "pending-heading";
 
 /**
  * The chat of the open project: its messages, the person's messages that
@@ -84,9 +91,15 @@ export function ChatScreen({
    */
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
 }) {
+  const screen = useChatScreen(chat, projectId, drafts);
+  const keepFocus = {
+    pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),
+    older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),
+  };
   return (
     <ChatScreenContent
-      {...useChatScreen(chat, projectId, drafts)}
+      {...screen}
+      keepFocus={keepFocus}
       run={useRunRequest(
         agents,
         providerConnections,
@@ -115,6 +128,47 @@ export interface ChatScreenContentProps {
    * the agent bridge, when no message offers it.
    */
   readonly run?: ChatRunProps | undefined;
+  /**
+   * Follow the focus of the buttons that leave the page with the next state
+   * of the chat (`useFocusAfterLeave`); optional, the hook passes them.
+   */
+  readonly keepFocus?: ChatFocusHandlers | undefined;
+}
+
+/**
+ * The handlers of "Retry", "Discard", and the waiting messages' heading,
+ * and of "Load older messages" and the note that takes its place.
+ */
+export interface ChatFocusHandlers {
+  readonly pending: FocusHandlers;
+  readonly older: FocusHandlers;
+}
+
+/**
+ * What takes the focus once a waiting message's button has left: the
+ * heading of the waiting messages, and once none waits, the composer's
+ * form. The text area in it does not, because a key that the person still
+ * holds would then act on the text, and Enter would send it.
+ */
+export function focusAfterWaitingMessage(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return (
+    page.getElementById(PENDING_HEADING_ID) ?? page.getElementById(COMPOSER_ID)
+  );
+}
+
+/**
+ * What takes the focus once "Load older messages" has left: the note in its
+ * place, for example that the chat starts here, or without one the chat's
+ * title.
+ */
+export function focusAfterOlderMessages(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return (
+    page.getElementById(OLDER_NOTE_ID) ?? page.getElementById(CHAT_TITLE_ID)
+  );
 }
 
 /** What the screen needs to offer "Run with agent" (#35). */
@@ -149,7 +203,10 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
  * rendered, empty when there is nothing to say, so that a screen reader
  * announces a new text. Names and bodies are text that people and agents
  * entered: each one takes its direction from its own content
- * (`dir="auto"`), and a body keeps its line breaks.
+ * (`dir="auto"`), and a body keeps its line breaks. "Retry", "Discard", and
+ * "Load older messages" leave the page with a state of the chat; when one
+ * has the focus then, the element after it takes the focus without a tab
+ * stop (`tabIndex={-1}`, `keepFocus`).
  */
 export function ChatScreenContent({
   view,
@@ -158,6 +215,7 @@ export function ChatScreenContent({
   olderNotice,
   actions,
   run,
+  keepFocus,
 }: ChatScreenContentProps) {
   const { status, lists, canWrite } = describeChatScreen(view, projectId);
   // A run is requested only in the project that the main process has open,
@@ -178,8 +236,8 @@ export function ChatScreenContent({
           ),
         };
   return (
-    <section className="chat" aria-labelledby="chat-title">
-      <h2 id="chat-title" tabIndex={-1}>
+    <section className="chat" aria-labelledby={CHAT_TITLE_ID}>
+      <h2 id={CHAT_TITLE_ID} tabIndex={-1}>
         Chat
       </h2>
       <p className="chat-status" role="status">
@@ -191,6 +249,7 @@ export function ChatScreenContent({
           olderNotice={olderNotice}
           actions={actions}
           runs={runs}
+          keepFocus={keepFocus}
         />
       )}
       {run === undefined ? null : (
@@ -223,11 +282,13 @@ function Timeline({
   olderNotice,
   actions,
   runs,
+  keepFocus,
 }: {
   readonly lists: ChatLists;
   readonly olderNotice: string | undefined;
   readonly actions: ChatScreenActions | undefined;
   readonly runs: TimelineRuns | undefined;
+  readonly keepFocus: ChatFocusHandlers | undefined;
 }) {
   const olderNote = describeOlder(lists);
   const format = chatTimeFormat();
@@ -238,12 +299,20 @@ function Timeline({
     <>
       <div className="chat-older">
         {olderNote === undefined ? null : (
-          <p className="chat-note">{olderNote}</p>
+          <p
+            className="chat-note"
+            id={OLDER_NOTE_ID}
+            tabIndex={-1}
+            {...keepFocus?.older}
+          >
+            {olderNote}
+          </p>
         )}
         {lists.older === "available" || lists.older === "loading" ? (
           <LoadOlderButton
             loading={lists.older === "loading"}
             onLoadOlder={actions?.loadOlder}
+            focusHandlers={keepFocus?.older}
           />
         ) : null}
         <p className="chat-older-status" role="status">
@@ -266,12 +335,22 @@ function Timeline({
       ) : null}
       {lists.pending.length === 0 ? null : (
         <>
-          <h3 className="pending-heading" id="pending-heading">
+          <h3
+            className="pending-heading"
+            id={PENDING_HEADING_ID}
+            tabIndex={-1}
+            {...keepFocus?.pending}
+          >
             {CHAT_MESSAGES.pendingHeading}
           </h3>
-          <ol className="pending-list" aria-labelledby="pending-heading">
+          <ol className="pending-list" aria-labelledby={PENDING_HEADING_ID}>
             {lists.pending.map((row) => (
-              <PendingItem key={row.eventId} row={row} actions={actions} />
+              <PendingItem
+                key={row.eventId}
+                row={row}
+                actions={actions}
+                focusHandlers={keepFocus?.pending}
+              />
             ))}
           </ol>
         </>
@@ -290,9 +369,11 @@ function Timeline({
 function LoadOlderButton({
   loading,
   onLoadOlder,
+  focusHandlers,
 }: {
   readonly loading: boolean;
   readonly onLoadOlder: (() => void) | undefined;
+  readonly focusHandlers: FocusHandlers | undefined;
 }) {
   return (
     <button
@@ -300,6 +381,7 @@ function LoadOlderButton({
       className="chat-load-older"
       aria-disabled={loading ? "true" : undefined}
       onClick={loading ? undefined : onLoadOlder}
+      {...focusHandlers}
     >
       {loading ? CHAT_MESSAGES.loadingOlder : CHAT_MESSAGES.loadOlder}
     </button>
@@ -570,9 +652,11 @@ function RunForm({
 function PendingItem({
   row,
   actions,
+  focusHandlers,
 }: {
   readonly row: PendingRow;
   readonly actions: ChatScreenActions | undefined;
+  readonly focusHandlers: FocusHandlers | undefined;
 }) {
   const bodyId = `pending-body-${row.eventId}`;
   return (
@@ -594,6 +678,7 @@ function PendingItem({
               className="pending-action"
               aria-describedby={bodyId}
               onClick={() => actions?.retry(row.eventId)}
+              {...focusHandlers}
             >
               Retry
             </button>
@@ -604,6 +689,7 @@ function PendingItem({
               className="pending-action"
               aria-describedby={bodyId}
               onClick={() => actions?.discard(row.eventId)}
+              {...focusHandlers}
             >
               Discard
             </button>
@@ -615,10 +701,12 @@ function PendingItem({
 }
 
 /**
- * The composer: a labelled text area and Send. Enter sends, and Shift+Enter
- * adds a line (`composerKeyAction`). It is disabled while the shown project
- * is not open in the main process, which is also the case without a
- * signed-in device, and read-only while a send waits for its answer.
+ * The composer: a labelled text area and Send, in a form that takes the
+ * focus without a tab stop once the last waiting message has left
+ * (`focusAfterWaitingMessage`). Enter sends, and Shift+Enter adds a line
+ * (`composerKeyAction`). It is disabled while the shown project is not open
+ * in the main process, which is also the case without a signed-in device,
+ * and read-only while a send waits for its answer.
  */
 function Composer({
   composer,
@@ -637,6 +725,8 @@ function Composer({
   return (
     <form
       className="composer"
+      id={COMPOSER_ID}
+      tabIndex={-1}
       aria-label="New message"
       onSubmit={(event) => {
         event.preventDefault();

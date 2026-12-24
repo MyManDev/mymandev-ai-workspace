@@ -15,6 +15,8 @@ import type { ChatBridge } from "../shared/desktop-bridge.ts";
 import {
   ChatScreen,
   ChatScreenContent,
+  focusAfterOlderMessages,
+  focusAfterWaitingMessage,
   type ChatRunProps,
   type ChatScreenActions,
   type ChatScreenContentProps,
@@ -186,7 +188,7 @@ function status(text: string): string {
 }
 
 const DISABLED_COMPOSER =
-  '<form class="composer" aria-label="New message">' +
+  '<form class="composer" id="composer" tabindex="-1" aria-label="New message">' +
   '<label class="composer-label" for="composer-text">Message</label>' +
   '<textarea id="composer-text" class="composer-text" rows="3" dir="auto" disabled="" aria-describedby="composer-hint composer-status"></textarea>' +
   `<p class="composer-hint" id="composer-hint">${CHAT_MESSAGES.composerDisabled}</p>` +
@@ -321,7 +323,7 @@ test("waiting messages show their state, why they were not sent, and Retry and D
   const html = render({ view: known({ pending: PENDING }) });
 
   expect(html).toContain(
-    '<h3 class="pending-heading" id="pending-heading">Messages waiting to be sent</h3><ol class="pending-list" aria-labelledby="pending-heading">',
+    '<h3 class="pending-heading" id="pending-heading" tabindex="-1">Messages waiting to be sent</h3><ol class="pending-list" aria-labelledby="pending-heading">',
   );
   expect(html).toContain(
     `<li class="pending" data-status="waiting"><p class="message-body" id="pending-body-${WAITING}" dir="auto">First</p>` +
@@ -396,14 +398,103 @@ test("Load older messages is offered while available, does nothing while loading
     '<button type="button" class="chat-load-older" aria-disabled="true">Loading older messages…</button>',
   );
   expect(render({ view: known({ older: "none" }) })).toContain(
-    '<div class="chat-older"><p class="chat-note">This is the start of the chat.</p>',
+    '<div class="chat-older"><p class="chat-note" id="chat-older-note" tabindex="-1">This is the start of the chat.</p>',
   );
   expect(render({ view: known({ older: "not_shown" }) })).toContain(
-    '<p class="chat-note">Older messages are not shown.</p>',
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">Older messages are not shown.</p>',
   );
   expect(
     render({ view: known({ older: "not_shown", moreMessages: 1 }) }),
-  ).toContain('<p class="chat-note">1 older message is not shown.</p>');
+  ).toContain(
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">1 older message is not shown.</p>',
+  );
+});
+
+test("Retry, Discard, and Load older messages report their focus, and so do the heading and the note that take it once they left", () => {
+  const reports: string[] = [];
+  const handlers = (part: string) => ({
+    onFocus: () => reports.push(`${part} focus`),
+    onBlur: () => reports.push(`${part} blur`),
+  });
+  /** What reports to each part, by its text, in the order of the page. */
+  const reporters = (overrides: Partial<ChatView>) => {
+    const keepFocus = {
+      pending: handlers("pending"),
+      older: handlers("older"),
+    } as unknown as NonNullable<ChatScreenContentProps["keepFocus"]>;
+    return elements({ view: known(overrides), keepFocus }).flatMap(
+      (element) => {
+        const { onFocus, onBlur } = element.props as {
+          onFocus?: () => void;
+          onBlur?: () => void;
+        };
+        if (onFocus === undefined) {
+          return [];
+        }
+        reports.length = 0;
+        onFocus();
+        onBlur?.();
+        return [[textOf(element.props.children), ...reports]];
+      },
+    );
+  };
+  const waiting = ["pending focus", "pending blur"];
+  const older = ["older focus", "older blur"];
+  expect(reporters({ pending: PENDING, older: "available" })).toEqual([
+    [CHAT_MESSAGES.loadOlder, ...older],
+    [CHAT_MESSAGES.pendingHeading, ...waiting],
+    ["Discard", ...waiting],
+    ["Retry", ...waiting],
+    ["Discard", ...waiting],
+  ]);
+  expect(reporters({ older: "loading" })).toEqual([
+    [CHAT_MESSAGES.loadingOlder, ...older],
+  ]);
+  expect(reporters({ older: "none" })).toEqual([
+    [CHAT_MESSAGES.startOfChat, ...older],
+  ]);
+});
+
+test("once Retry or Discard has left, the focus goes to the waiting messages' heading, or without one to the composer's form, not into its text; once Load older messages has left, to the note in its place, or without one to the chat's title", () => {
+  const page = (...ids: string[]) => ({
+    getElementById: (id: string) =>
+      ids.includes(id) ? ({ id } as HTMLElement) : null,
+  });
+  const always = ["chat-title", "composer"];
+  const all = [...always, "pending-heading", "chat-older-note"];
+  expect(focusAfterWaitingMessage(page(...all))?.id).toBe("pending-heading");
+  expect(focusAfterWaitingMessage(page(...always))?.id).toBe("composer");
+  expect(focusAfterOlderMessages(page(...all))?.id).toBe("chat-older-note");
+  expect(focusAfterOlderMessages(page(...always))?.id).toBe("chat-title");
+
+  // The page has them under these IDs, and each can take the focus.
+  const focusable = (view: ChatScreenView) =>
+    [...render({ view }).matchAll(/ id="([^"]*)" tabindex="-1"/g)].map(
+      ([, id]) => id,
+    );
+  expect(focusable(known({ pending: PENDING, older: "none" })).sort()).toEqual(
+    [...all].sort(),
+  );
+  expect(focusable({ kind: "pending" }).sort()).toEqual([...always].sort());
+});
+
+// The hook's wiring, which needs a DOM to run. AgentPanel.test.tsx checks
+// what `useFocusAfterStop` does with it.
+
+const SOURCES = import.meta.glob<string>("./ChatScreen.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("the screen decides about the focus with every new state of the chat", () => {
+  const code = (SOURCES["./ChatScreen.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),",
+    "older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),",
+  ]) {
+    expect(code).toContain(part);
+  }
 });
 
 test("why the last older page did not load and the answer to Load older messages share one status paragraph", () => {
