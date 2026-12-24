@@ -287,10 +287,10 @@ export function repositoriesUnreadable(
  * get a number in its order, "web (1)" and "web (2)"; a name that does not
  * repeat stays as it is. A run runs on the agent's host device, which is
  * this one, so a repository without a folder here is not offered; one whose
- * linked folder is not mounted now is offered as not `mounted`. No path and
- * no mount ID is shown. None when the repositories could not be read
- * (`repositoriesUnreadable`); null while the repositories or the links are
- * not known for that project.
+ * linked folder is not mounted now is offered as not `mounted` (the
+ * decision of 2026-12-24). No path and no mount ID is shown. None when the
+ * repositories could not be read (`repositoriesUnreadable`); null while the
+ * repositories or the links are not known for that project.
  */
 export function runRepositories(
   source: RunRepositoriesSource,
@@ -446,9 +446,9 @@ function chosen(
  * chose and that is no longer offered is never replaced by another. A
  * choice of none stays none.
  *
- * Not part of those decisions: the one repository is preselected only while
- * its folder is mounted, because the run would go without it. A default
- * until the Project Manager decides (#450).
+ * The one repository is preselected only while its folder is mounted,
+ * because the run would go without it (the Project Manager's decision of
+ * 2026-12-24).
  */
 function chosenRepository(
   choices: readonly RunRepositoryChoice[] | null,
