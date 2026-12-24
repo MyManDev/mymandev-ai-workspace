@@ -7,7 +7,8 @@
 // rendered; the tests read the props that `App` passes to its children.
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves. The last
-// test checks when `App` forgets the texts of the chat composers.
+// two tests check when `App` forgets the texts of the chat composers, and
+// when its header stops saying that a new sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -15,8 +16,12 @@
 // first instead of reaching React without a renderer.
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { WorkspaceBridge } from "../shared/desktop-bridge.ts";
 import type {
+  AccountBridge,
+  WorkspaceBridge,
+} from "../shared/desktop-bridge.ts";
+import type {
+  AccountStatus,
   CreateProjectResult,
   CreateWorkspaceResult,
   WorkspaceView,
@@ -184,6 +189,7 @@ const focused: string[] = [];
 const missing = new Set<string>();
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -268,14 +274,14 @@ function fakeWorkspaces(createResult: CreateWorkspaceResult) {
   };
 }
 
-/** The shell over `bridge`, rendered again after every change. */
-function shell(bridge: WorkspaceBridge) {
+/** The shell over the bridges, rendered again after every change. */
+function shell(bridge: WorkspaceBridge, account?: AccountBridge) {
   let tree: ReactElement | undefined;
   const render = () => {
     for (let round = 0; round < 50; round += 1) {
       hooks.store.dirty = false;
       hooks.store.index = 0;
-      tree = App({ workspaces: bridge }) as ReactElement;
+      tree = App({ workspaces: bridge, account }) as ReactElement;
       const effects = hooks.store.effects;
       hooks.store.effects = [];
       for (const effect of effects) {
@@ -345,6 +351,9 @@ function shell(bridge: WorkspaceBridge) {
       propsWith<{ chatDrafts: import("./chat-view.ts").ChatDrafts }>(
         "chatDrafts",
       ).chatDrafts,
+    /** Whether the header gets that a new sign-in cannot start yet. */
+    signInWaits: () =>
+      propsWith<{ signInWaits: boolean }>("signInWaits").signInWaits,
   };
 }
 
@@ -688,4 +697,64 @@ test("App keeps the text of each project's chat through a switch of the workspac
   fake.publish(workspaceState());
   app.render();
   expect(texts()).toEqual(["", ""]);
+});
+
+test("App tells its header that a new sign-in must wait until the time that the account panel names, and stops by itself at that time, or on the window's focus when the timer is late", () => {
+  vi.useFakeTimers({ now: Date.parse("2026-11-06T10:00:00.000Z") });
+  const win = new EventTarget();
+  const doc = new EventTarget();
+  vi.stubGlobal("window", win);
+  Object.assign(document, {
+    addEventListener: doc.addEventListener.bind(doc),
+    removeEventListener: doc.removeEventListener.bind(doc),
+  });
+  let publish: (status: AccountStatus) => void = () => undefined;
+  const account = {
+    subscribeStatus: (next: (status: AccountStatus) => void) => {
+      publish = next;
+      return () => undefined;
+    },
+  } as unknown as AccountBridge;
+  const waiting = (lostKeyWaitEnd: string): AccountStatus => ({
+    revision: 1,
+    account: {
+      kind: "signed_in",
+      login: "octocat",
+      displayName: "The Octocat",
+      deviceId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a9",
+      signInExpiresAt: "2026-12-02T10:00:00.000Z",
+    },
+    deviceKey: "ready",
+    replacementPending: true,
+    lostKeyWaitEnd,
+    apiOrigin: "set",
+    device: "auth_failed",
+    signIn: { kind: "idle" },
+    lastOutcome: null,
+  });
+  const app = shell(fakeWorkspaces({ outcome: "unknown" }).bridge, account);
+  expect(app.signInWaits()).toBe(false);
+
+  publish(waiting("2026-11-06T10:09:30.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  vi.advanceTimersByTime(569_999);
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  // No status and no click: the time alone.
+  vi.advanceTimersByTime(1);
+  app.render();
+  expect(app.signInWaits()).toBe(false);
+
+  // The computer slept past the time of the next wait: the timer has not
+  // fired yet when the window gets the focus.
+  publish(waiting("2026-11-06T10:20:00.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  vi.setSystemTime(Date.parse("2026-11-06T10:20:00.000Z"));
+  app.render();
+  expect(app.signInWaits()).toBe(true);
+  win.dispatchEvent(new Event("focus"));
+  app.render();
+  expect(app.signInWaits()).toBe(false);
 });

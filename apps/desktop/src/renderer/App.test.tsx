@@ -58,6 +58,7 @@ import {
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
+  SIGN_IN_WAIT_DETAIL,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
@@ -1076,6 +1077,30 @@ test("the shell renders the project panel once, in one place, and without a key,
   expect(code).toContain(
     "{open === undefined ? null : (<ProjectPanel panel={open.view.panel}",
   );
+});
+
+test("the header says that a new sign-in cannot start yet instead of asking for one, while the shell says that it must wait", () => {
+  const end = "2026-11-03T10:09:30.000Z";
+  const header = (signInWaits: boolean) =>
+    renderToString(
+      <ConnectionStatusIndicator
+        view={{
+          kind: "known",
+          status: { state: "stopped", reason: "auth_failed", revision: 1 },
+        }}
+        account={knownAccount({
+          ...SIGNED_IN_STATUS,
+          device: "auth_failed",
+          replacementPending: true,
+          lostKeyWaitEnd: end,
+        })}
+        signInWaits={signInWaits}
+      />,
+    );
+  expect(header(true)).toContain(SIGN_IN_WAIT_DETAIL);
+  expect(header(true)).not.toContain("Sign in with GitHub");
+  expect(header(false)).toContain("Sign in with GitHub again.");
+  expect(header(false)).not.toContain(SIGN_IN_WAIT_DETAIL);
 });
 
 test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {

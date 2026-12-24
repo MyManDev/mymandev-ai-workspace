@@ -39,7 +39,14 @@ import type {
 import { PRODUCT_NAME } from "../shared/product.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
 import { RunningCommandsIndicator } from "./AgentPanel.tsx";
-import { initialAccountView, type AccountView } from "./account-view.ts";
+import {
+  initialAccountView,
+  signInMustWait,
+  signInRetryAt,
+  signInRetryReading,
+  watchSignInRetry,
+  type AccountView,
+} from "./account-view.ts";
 import { ChatScreen } from "./ChatScreen.tsx";
 import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
@@ -78,6 +85,7 @@ import {
   useHeldPeopleActions,
   type HeldPeopleActions,
 } from "./PeopleScreen.tsx";
+import { watchClockReads } from "./people-actions-view.ts";
 import { ProjectPanel } from "./ProjectPanel.tsx";
 import { useClaimsScreen } from "./RecentClaims.tsx";
 import {
@@ -233,6 +241,7 @@ export function App({
   const runtimeView = useRuntimeView(runtime);
   const connectionView = useConnectionView(connection);
   const accountView = useAccountView(account);
+  const signInWaits = useSignInWait(accountView);
   const removal = useDeviceRemoval(account, accountView);
   const onActionFocus = useConnectionStatusFocus(
     describeConnectionView(connectionView, accountView).actions,
@@ -287,6 +296,7 @@ export function App({
           <ConnectionStatusIndicator
             view={connectionView}
             account={accountView}
+            signInWaits={signInWaits}
             onReconnect={
               connection === undefined
                 ? undefined
@@ -683,6 +693,46 @@ function useAccountView(account: AccountBridge | undefined): AccountView {
 }
 
 /**
+ * Whether a new sign-in cannot start yet (`signInMustWait`), for the
+ * connection indicator, which shows on every screen. The clock is read as
+ * in the account panel, so that both change their sentences at the same
+ * time and by themselves: when the time of the wait changes
+ * (`signInRetryReading`), when it comes (`watchSignInRetry`), and, while
+ * there is one, when the window gets the focus or becomes visible, because
+ * a timer can fire late after the computer slept.
+ */
+function useSignInWait(account: AccountView): boolean {
+  const retryAt =
+    account.kind === "known" ? signInRetryAt(account.status) : undefined;
+  const [heldReading, setReading] = useState(() =>
+    signInRetryReading(undefined, retryAt),
+  );
+  const reading = signInRetryReading(heldReading, retryAt);
+  if (reading !== heldReading) {
+    setReading(reading);
+  }
+  const { now } = reading;
+  useEffect(
+    () =>
+      watchSignInRetry(retryAt, now, (later) =>
+        setReading(Object.freeze({ retryAt, now: later })),
+      ),
+    [retryAt, now],
+  );
+  const timed = retryAt !== undefined;
+  useEffect(
+    () =>
+      timed
+        ? watchClockReads(window, document, () =>
+            setReading((last) => Object.freeze({ ...last, now: Date.now() })),
+          )
+        : undefined,
+    [timed],
+  );
+  return signInMustWait(account, now);
+}
+
+/**
  * Follows the claim marks of the other workspaces while the shell is
  * mounted, starting with `initialState` when there is one, for tests and
  * previews.
@@ -838,6 +888,7 @@ function useConnectionStatusFocus(
 export function ConnectionStatusIndicator({
   view,
   account,
+  signInWaits = false,
   onReconnect,
   onReconnecting,
   onRemoveDevice,
@@ -847,6 +898,8 @@ export function ConnectionStatusIndicator({
   readonly view: ConnectionView;
   /** The account status: it decides the sign-in sentence and the actions after `connection_replaced`. */
   readonly account: AccountView;
+  /** Whether a new sign-in cannot start yet, so that no sentence asks for one. */
+  readonly signInWaits?: boolean | undefined;
   readonly onReconnect?: (() => void) | undefined;
   /**
    * The removal's `reconnecting`: "Retry now" and "Reconnect here once"
@@ -867,6 +920,7 @@ export function ConnectionStatusIndicator({
     view,
     account,
     removal.message,
+    signInWaits,
   );
   const reconnect =
     onReconnect === undefined
