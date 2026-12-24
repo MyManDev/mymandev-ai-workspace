@@ -302,7 +302,9 @@ test("without the bridge, the chat is not available and its composer is disabled
     '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
   );
   expect(html).not.toContain("<ol");
-  expect(html).toContain('<form class="composer" aria-label="New message">');
+  expect(html).toContain(
+    '<form class="composer" id="composer" tabindex="-1" aria-label="New message">',
+  );
   expect(html).toContain(
     '<label class="composer-label" for="composer-text">Message</label>',
   );

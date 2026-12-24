@@ -681,6 +681,22 @@ function useFocusAfterStop(
   }, []);
 }
 
+/** The handlers of an element whose focus is followed. */
+export type FocusHandlers = ReturnType<typeof stopFocusHandlers>;
+
+/**
+ * `useFocusAfterStop` for the buttons of another part of the application
+ * that leave the page with a new `state`, such as "Retry" in the chat.
+ * Returns the handlers for each of them, and for a title that takes the
+ * focus and can leave as well.
+ */
+export function useFocusAfterLeave(
+  state: unknown,
+  titleOf: (page: Document) => HTMLElement | null,
+): FocusHandlers {
+  return stopFocusHandlers(useFocusAfterStop(state, titleOf));
+}
+
 /** The heading that takes the focus once a "Stop run" has left. */
 function runsInProgressHeading(page: Document): HTMLElement | null {
   return page.getElementById(UNFINISHED_RUNS_TITLE_ID);
