@@ -4,7 +4,7 @@ This guide is for people who use the MyManDev desktop application. It describes 
 
 ## Pages
 
-- [Account and devices](account-and-devices.md): signing in with GitHub, renewing the sign-in, signing out, and managing the devices of your account.
+- [Account and devices](account-and-devices.md): signing in with GitHub, renewing the sign-in, signing out, managing the devices of your account, and adding the AI providers that your agents use.
 - [Workspaces and projects](workspaces-and-projects.md): creating a workspace and a project, and opening them.
 - [People and roles](people-and-roles.md): the owner, the admins, and the members, what each may do, handing over the ownership, removing a person, and leaving.
 - [Inviting people and answering join requests](inviting-people.md): invitation codes, approving, denying, or blocking a request to join, and checking who joined recently.
@@ -15,7 +15,7 @@ This guide is for people who use the MyManDev desktop application. It describes 
 The sidebar on the left lists the screens of the selected workspace: "Home", "Account", "People", "Join", and "About". Below them it lists your workspaces, and the projects of the selected workspace.
 
 - "Home" asks you to sign in while this device is not signed in, and offers to create your first workspace once it is.
-- "Account" shows this device and its sign-in, and every device of your account.
+- "Account" shows this device and its sign-in, every device of your account, and the AI provider connections of this device.
 - "People" shows the people of the selected workspace, and for the owner and the admins also the recent claims, the open invitations, and the join requests.
 - "Join" lets you join a workspace with an invitation code, or ask to join one with its ID.
 
