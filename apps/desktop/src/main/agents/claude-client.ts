@@ -45,7 +45,8 @@ export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
- * `429`, a `5xx`, or a lost connection (its default; default until the
+ * `429`, a `5xx`, or a lost connection, also one that is lost while a good
+ * answer arrives (`withWholeAnswer`) (its default; default until the
  * Project Manager decides, #450).
  */
 export const CLAUDE_MAX_RETRIES = 2;

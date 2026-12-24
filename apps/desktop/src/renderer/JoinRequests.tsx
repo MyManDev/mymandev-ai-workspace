@@ -7,17 +7,11 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type {
-  InvitationActionsBridge,
-  JoinRequestActionsBridge,
-  JoinRequestsBridge,
-} from "../shared/desktop-bridge.ts";
+import type { JoinRequestsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import {
-  createJoinRequestActions,
   describeJoinRequestQuestion,
   followJoinRequests,
-  IDLE_JOIN_REQUEST_ACTIONS,
   initialJoinRequestsScreenView,
   JOIN_REQUEST_ACTION_LABELS,
   JOIN_REQUEST_MESSAGES,
@@ -26,6 +20,7 @@ import {
   type BlockedRequestRow,
   type InviteOption,
   type JoinRequestActionRequest,
+  type JoinRequestActions,
   type JoinRequestActionsView,
   type JoinRequestDialog,
   type JoinRequestsModel,
@@ -754,25 +749,21 @@ export function useTitleFocusAfterAction(
 }
 
 /**
- * The join request actions of the screen (`createJoinRequestActions`) while
- * it is shown, which follow every view of the people and the join requests;
- * undefined handlers unless the three bridges that they use are there (the
- * Project Manager's decision of 2026-11-13): the join requests, their
- * actions, and the invitation actions, which create the invitation of "Deny
- * and invite instead". A question remembers the button that opened it,
- * which the dialogs give the focus back to; when the question or the code's
- * dialog closes after that button left the page (`joinRequestDialogsOpen`),
- * the focus moves to the screen's title. After an action that ran, also a
- * refused or uncertain one, the focus moves there too once its button left
- * the page, with a state of the people or of the join requests, and the
- * focus fell to the page (`useTitleFocusAfterAction`, #274).
+ * The join request actions of the screen while it is shown: `controller`
+ * (`createJoinRequestActions`), which the shell holds with its view
+ * `actions`, follows every view of the people and the join requests;
+ * undefined handlers without it. A question remembers the button that
+ * opened it, which the dialogs give the focus back to; when the question or
+ * the code's dialog closes after that button left the page
+ * (`joinRequestDialogsOpen`), the focus moves to the screen's title. After
+ * an action that ran, also a refused or uncertain one, the focus moves
+ * there too once its button left the page, with a state of the people or of
+ * the join requests, and the focus fell to the page
+ * (`useTitleFocusAfterAction`, #274).
  */
 export function useJoinRequestActions(
-  bridges: {
-    readonly joinRequestActions: JoinRequestActionsBridge | undefined;
-    readonly joinRequests: JoinRequestsBridge | undefined;
-    readonly invitationActions: InvitationActionsBridge | undefined;
-  },
+  controller: JoinRequestActions | undefined,
+  actions: JoinRequestActionsView,
   people: PeopleScreenView,
   joinRequests: JoinRequestsScreenView,
 ): {
@@ -781,20 +772,6 @@ export function useJoinRequestActions(
   /** Ends the sentence of the last action (#319); undefined without the bridges. */
   readonly clearMessage: (() => void) | undefined;
 } {
-  const [actions, setActions] = useState(IDLE_JOIN_REQUEST_ACTIONS);
-  const { joinRequestActions, joinRequests: list, invitationActions } = bridges;
-  const controller = useMemo(
-    () =>
-      joinRequestActions === undefined ||
-      list === undefined ||
-      invitationActions === undefined
-        ? undefined
-        : createJoinRequestActions(
-            { joinRequestActions, joinRequests: list, invitationActions },
-            setActions,
-          ),
-    [joinRequestActions, list, invitationActions],
-  );
   useEffect(
     () => controller?.listChanged(people, joinRequests),
     [controller, people, joinRequests],

@@ -36,7 +36,7 @@ import type {
 
 /**
  * The bounds of the file list (`maxFiles` by the Project Manager's decision
- * of 2026-11-26; the others defaults until the Project Manager decides):
+ * of 2026-11-26; the others defaults until the Project Manager decides, #450):
  *
  * - `maxFiles`: at most this many files are listed; a repository with more
  *   is answered with the first ones and `truncated: true`.
@@ -67,7 +67,7 @@ export const REPOSITORY_FILE_LIST_LIMITS = Object.freeze({
  * The folder names whose files no lister answers, at any depth, in exactly
  * this case (Project Manager decision of 2026-11-26): the walk never enters
  * them, and a file that Git tracks in one is left out (default until the
- * Project Manager decides). A file of such a name is listed.
+ * Project Manager decides, #450). A file of such a name is listed.
  */
 export const SKIPPED_FOLDER_NAMES: ReadonlySet<string> = Object.freeze(
   new Set(["node_modules", "dist", "out", "build"]),

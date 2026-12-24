@@ -27,12 +27,15 @@ import {
   MAX_TOOL_INPUT_BYTES,
   type Tool,
   type ToolCallContext,
+  type ToolPrepared,
   type ToolRegistry,
   type ToolRunContext,
+  type ToolRunFailure,
   type ToolRunOutcome,
   TOOL_CALL_REFUSALS,
 } from "./tool-dispatcher.ts";
 import {
+  DESTINATION_CAPABILITY,
   MAX_RECORDED_COMMAND_BYTES,
   MUTATING_SUBJECT_KINDS,
   type ToolActionRecord,
@@ -42,6 +45,7 @@ import {
   TOOL_CALL_ID_PATTERN,
   TOOL_CALL_RECORD_RESULTS,
   type ToolCallRecord,
+  type ToolCallRecordResult,
 } from "../permissions/tool-call-record.ts";
 import { createReadTools } from "./read-tools.ts";
 import {
@@ -122,12 +126,17 @@ function probeTool(
   return { tool, runs };
 }
 
-/** A fake `RunExecution.check` that notes every request and every end. */
+/**
+ * A fake `RunExecution.check` that notes every request, the call's ID that
+ * came beside each, and every end.
+ */
 function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   const requests: unknown[] = [];
+  const callIds: unknown[] = [];
   let ends = 0;
-  const check = (request: unknown): RunActionCheck => {
+  const check = (request: unknown, callId?: string): RunActionCheck => {
     requests.push(request);
+    callIds.push(callId);
     const decision = decide(request);
     if (
       typeof decision === "object" &&
@@ -147,6 +156,7 @@ function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   return {
     check,
     requests,
+    callIds,
     get ends() {
       return ends;
     },
@@ -290,6 +300,8 @@ test("an allowed call checks exactly the tool's capability for the run's agent a
   expect(harness.checker.requests).toEqual([
     { agentId: AGENT_ID, capability: "repo.read", repositoryId: REPOSITORY_ID },
   ]);
+  // The call's ID comes beside the request, never in it.
+  expect(harness.checker.callIds).toEqual([CALL_ID]);
   expect(harness.resolutions).toEqual([REPOSITORY_ID]);
   expect(probe.runs).toHaveLength(1);
   expect(probe.runs[0]?.context.folder).toBe(FOLDER);
@@ -789,7 +801,6 @@ test("the registry refuses a subject whose kind does not fit the capability: a s
   for (const [capability, kind] of [
     ["repo.write", "path"],
     ["git.commit", "path"],
-    ["git.push", "path"],
     ["terminal.execute", "command"],
   ] as const) {
     expect(
@@ -799,6 +810,11 @@ test("the registry refuses a subject whose kind does not fit the capability: a s
       `${capability} ${kind}`,
     ).toEqual(["probe"]);
   }
+  // A push names a path as well, and prepares its action besides, so that
+  // its record holds its destination (below).
+  expect(createToolRegistry([preparedProbe("probe").tool]).names()).toEqual([
+    "probe",
+  ]);
   // A commit and a push name a path: the part of the working tree that the
   // action covers.
   expect(MUTATING_SUBJECT_KINDS).toEqual({
@@ -944,8 +960,8 @@ function realEnforcement(records: readonly GrantRecord[]) {
 
 /** The executor's `check` over the enforcement point, as the supervisor gives it. */
 function checkOf(enforcement: PermissionEnforcement, run: HeldRun) {
-  return (request: unknown): RunActionCheck => {
-    const decision = enforcement.check(run, request);
+  return (request: unknown, callId?: string): RunActionCheck => {
+    const decision = enforcement.check(run, request, callId);
     return decision.allowed ? { ...decision, end: () => undefined } : decision;
   };
 }
@@ -1337,6 +1353,7 @@ test("a hand-built tool whose parse throws fails with tool_failed and writes exa
     name: "broken",
     capability: "repo.read",
     subject: null,
+    prepares: false,
     parse: () => {
       throw new Error(FOLDER);
     },
@@ -2125,11 +2142,12 @@ test("a tool that declares no subject records nothing before it runs: the read t
   ]);
 });
 
-// The ID of a call (#36, Project Manager decision of 2026-12-23: a call ID
-// links an action to its call): made by the dispatcher once for every call
-// that the check allowed, before it records anything of the call, and
-// carried by both its `tool_action_started` line and its
-// `tool_call_allowed` line.
+// The ID of a call (#36, Project Manager decisions of 2026-12-23: a call ID
+// links an action to its call, and a shell start to its call too): made by
+// the dispatcher once for every call that reaches the check, immediately
+// before the check, passed to the check beside the request, and carried by
+// the call's `shell_start_allowed` line, which the enforcement point
+// writes, its `tool_action_started` line, and its `tool_call_allowed` line.
 
 /** A source of call IDs that counts them: the n-th ID ends in n. */
 function countingIds() {
@@ -2149,7 +2167,7 @@ function idNumber(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 }
 
-test("each allowed call gets one ID, made before the dispatcher records anything of it, and its action's line and its call's line carry the same one", async () => {
+test("each allowed call gets one ID, made before its check and before anything of it is recorded, and its check, its action's line, and its call's line get the same one", async () => {
   const ids = countingIds();
   // How many records were taken when each ID was made.
   const recordsWhenMade: number[] = [];
@@ -2167,6 +2185,7 @@ test("each allowed call gets one ID, made before the dispatcher records anything
     name: "broken",
     capability: "repo.read",
     subject: null,
+    prepares: false,
     parse: () => {
       throw new Error("the parse failed");
     },
@@ -2222,6 +2241,15 @@ test("each allowed call gets one ID, made before the dispatcher records anything
   expect(ids.made).toHaveLength(calls);
   expect(ids.made).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(idNumber));
   expect(recordsWhenMade).toEqual([0, 2, 3, 4, 5, 6, 7, 9]);
+  // Each check got its call's ID, made before it, beside the request.
+  expect(harness.checker.callIds).toEqual(ids.made);
+  for (const request of harness.checker.requests) {
+    expect(Object.keys(request as object).sort()).toEqual([
+      "agentId",
+      "capability",
+      "repositoryId",
+    ]);
+  }
   const written = { tool: "write_probe", capability: "repo.write" } as const;
   expect(harness.records).toEqual([
     // The action and its call: the same ID.
@@ -2343,7 +2371,7 @@ test("two calls of the same tool in one run at once get two IDs of the dispatche
   expect(calls[0]?.callId).toBe(actions[1]?.callId);
 });
 
-test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed: nothing runs and nothing is recorded", async () => {
+test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed before its check: nothing is checked, nothing runs, and nothing is recorded", async () => {
   const sources: (() => unknown)[] = [
     () => {
       throw new Error("no randomness");
@@ -2381,12 +2409,14 @@ test("a source of IDs that throws or gives no ID of the dispatcher's form refuse
     expect(harness.resolutions).toEqual([]);
     expect(write.runs).toEqual([]);
     expect(read.runs).toEqual([]);
+    // No check was asked, so no action is held and no start was recorded.
+    expect(harness.checker.requests).toEqual([]);
     await settle();
-    expect(harness.checker.ends).toBe(2);
+    expect(harness.checker.ends).toBe(0);
   }
 });
 
-test("a call refused before or at the check gets no ID", async () => {
+test("a call refused before the check gets no ID, and one refused at the check gets one that no record holds", async () => {
   const probe = probeTool("probe");
   const refusals: NonNullable<Parameters<typeof setup>[1]>[] = [
     { decide: () => ({ allowed: false, reason: "no_grant" }) },
@@ -2406,15 +2436,1109 @@ test("a call refused before or at the check gets no ID", async () => {
       }),
     },
   ];
+  // A tool of a mutating capability without a fitting subject, which the
+  // dispatcher refuses before the check.
+  const unfit: Tool = Object.freeze({
+    ...probe.tool,
+    capability: "repo.write",
+  });
+  const registry: ToolRegistry = Object.freeze({
+    get: (name: unknown) =>
+      name === "probe" ? probe.tool : name === "unfit" ? unfit : null,
+    names: () => ["probe", "unfit"],
+  });
   const ids = countingIds();
   for (const options of refusals) {
-    const harness = setup([probe.tool], { ...options, newCallId: ids.next });
+    const harness = setup([], { ...options, registry, newCallId: ids.next });
+    const before = ids.made.length;
+    // Refused at the check: the ID was made and given to the check, and no
+    // record holds it.
     await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.callIds).toEqual([ids.made.at(-1)]);
+    // Refused before the check: no ID.
     await harness.dispatcher.call(harness.context, "missing", { value: "x" });
+    await harness.dispatcher.call(harness.context, "unfit", { value: "x" });
     harness.controller.abort();
     await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.requests).toHaveLength(1);
     expect(harness.records).toEqual([]);
   }
-  expect(ids.made).toEqual([]);
   expect(probe.runs).toEqual([]);
+});
+
+test("through the enforcement point, a shell start's line holds the ID of its call, as its action's line and its call's line do, and a denial holds none", async () => {
+  const shell = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = realSetup([grant("terminal.execute")], [shell.tool]);
+  for (const command of ["npm test", "npm run build"]) {
+    expect(
+      await harness.dispatcher.call(harness.context, "shell_probe", {
+        value: command,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  expect(harness.recorded.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  const ids = harness.recorded.map(
+    (entry) => (entry as { callId?: unknown }).callId,
+  );
+  const [first, second] = [ids[0], ids[3]];
+  expect(first).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(second).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(first).not.toBe(second);
+  expect(ids).toEqual([first, first, first, second, second, second]);
+  expect(harness.recorded[0]).toEqual({
+    kind: "shell_start_allowed",
+    callId: first,
+    runId: RUN_ID,
+    agentId: AGENT_ID,
+    repositoryId: REPOSITORY_ID,
+    at: new Date(NOW).toISOString(),
+  });
+
+  // Without the grant, the call is denied: its denial holds no ID, and
+  // nothing else is recorded.
+  const denied = realSetup([], [shell.tool]);
+  expect(
+    await denied.dispatcher.call(denied.context, "shell_probe", {
+      value: "npm test",
+    }),
+  ).toEqual({ ok: false, code: "denied", reason: "no_grant" });
+  expect(denied.recorded).toEqual([
+    {
+      kind: "denied",
+      reason: "no_grant",
+      capability: "terminal.execute",
+      runId: RUN_ID,
+      agentId: AGENT_ID,
+      repositoryId: REPOSITORY_ID,
+      providerConnectionId: PROVIDER_CONNECTION_ID,
+      at: new Date(NOW).toISOString(),
+    },
+  ]);
+  expect(shell.runs).toEqual([
+    { value: "npm test" },
+    { value: "npm run build" },
+  ]);
+});
+
+// A tool that prepares its action before the action is recorded: a push,
+// whose record holds the remote and the ref that it pushes to (#36, Project
+// Manager decision of 2026-12-23).
+
+/** What `preparedProbe` prepares unless a test gives another. */
+const DESTINATION = Object.freeze({
+  remote: "origin",
+  ref: "refs/heads/main",
+});
+
+/** What `preparedProbe` prepares: the destination, and a note of its own. */
+interface ProbePrepared extends ToolPrepared {
+  readonly note: string;
+}
+
+/**
+ * A test tool of `git.push` that prepares its action, as the push does: its
+ * preparation notes the context it ran in and answers what the test sets,
+ * and its run notes what it got.
+ */
+function preparedProbe(
+  name: string,
+  options: {
+    readonly prepare?: (
+      context: ToolRunContext,
+    ) => Promise<ProbePrepared | ToolRunFailure>;
+    readonly events?: string[];
+  } = {},
+) {
+  const preparations: ToolRunContext[] = [];
+  const prepared: (ProbePrepared | ToolRunFailure)[] = [];
+  const runs: {
+    readonly context: ToolRunContext;
+    readonly prepared: ProbePrepared;
+  }[] = [];
+  const tool = defineTool({
+    name,
+    capability: "git.push",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: { kind: "path", of: () => "." },
+    prepare: async (_input, context) => {
+      options.events?.push("prepare");
+      preparations.push(context);
+      const outcome: ProbePrepared | ToolRunFailure =
+        options.prepare === undefined
+          ? { ok: true, destination: DESTINATION, note: "prepared" }
+          : await options.prepare(context);
+      prepared.push(outcome);
+      return outcome;
+    },
+    run: async (_input, context, given) => {
+      options.events?.push("run");
+      runs.push({ context, prepared: given });
+      return { ok: true, result: { pushed: given.destination.ref } };
+    },
+  });
+  return { tool, preparations, prepared, runs };
+}
+
+/** The record of an action of `preparedProbe`, with `fields` changed. */
+function pushRecord(fields: Partial<ToolActionRecord> = {}): ToolActionRecord {
+  return actionRecord({
+    tool: "push_probe",
+    capability: "git.push",
+    subject: ".",
+    destination: DESTINATION,
+    ...fields,
+  });
+}
+
+/** The record of a call of `preparedProbe`, with `fields` changed. */
+function pushCallRecord(fields: Partial<ToolCallRecord> = {}): ToolCallRecord {
+  return callRecord({
+    tool: "push_probe",
+    capability: "git.push",
+    path: null,
+    ...fields,
+  });
+}
+
+test("a tool that prepares its action resolves its folder and its destination before the record, which holds the destination, and runs in that folder with the very values prepared", async () => {
+  const events: string[] = [];
+  const probe = preparedProbe("push_probe", { events });
+  const write = actionProbe("write_probe", "path", {
+    answer: async () => {
+      events.push("run");
+      return { ok: true, result: { done: true } };
+    },
+  });
+  const harness = setup([probe.tool, write.tool], {
+    decide: (request) => ({ allowed: true, request }),
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    record: (entry) => {
+      events.push(entry.kind);
+      return undefined;
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({
+    ok: true,
+    tool: "push_probe",
+    result: { pushed: "refs/heads/main" },
+  });
+  // The folder resolves once, before the record, and the preparation runs
+  // in it; the action runs after the record.
+  expect(events).toEqual([
+    "resolve",
+    "prepare",
+    "tool_action_started",
+    "run",
+    "tool_call_allowed",
+  ]);
+  expect(harness.resolutions).toEqual([REPOSITORY_ID]);
+  expect(harness.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "ok" }),
+  ]);
+  // The run got a frozen copy of what the preparation gave, whose
+  // destination is the one recorded, in the folder that the preparation ran
+  // in.
+  const given = probe.prepared[0];
+  const ran = probe.runs[0]?.prepared;
+  expect(probe.runs).toHaveLength(1);
+  expect(ran).toEqual(given);
+  expect(ran).not.toBe(given);
+  expect(Object.isFrozen(ran)).toBe(true);
+  expect(Object.isFrozen(ran?.destination)).toBe(true);
+  expect(ran?.destination).toEqual(
+    (harness.records[0] as ToolActionRecord).destination,
+  );
+  expect(probe.runs[0]?.context).toBe(probe.preparations[0]);
+  expect(probe.runs[0]?.context).toMatchObject({
+    folder: FOLDER,
+    folderIdentity: IDENTITY,
+  });
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+
+  // A tool without a preparation is recorded before its folder resolves, as
+  // before, and its record names no destination.
+  events.length = 0;
+  expect(
+    await harness.dispatcher.call(harness.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: true, tool: "write_probe", result: { done: true } });
+  expect(events).toEqual([
+    "tool_action_started",
+    "resolve",
+    "run",
+    "tool_call_allowed",
+  ]);
+  const written = harness.records[2] as ToolActionRecord;
+  expect(written).toEqual(actionRecord());
+  expect(Object.keys(written)).not.toContain("destination");
+  await settle();
+  expect(harness.checker.ends).toBe(2);
+});
+
+test("a push's ID is made once, immediately before its check, which gets it, and the push's action's line holds that ID beside its destination, as its call's line does; a source of IDs that fails refuses a push before its check, with nothing checked, resolved, prepared, recorded, or run", async () => {
+  const events: string[] = [];
+  const ids = countingIds();
+  const probe = preparedProbe("push_probe", { events });
+  const harness = setup([probe.tool], {
+    decide: (request) => {
+      events.push("check");
+      return { allowed: true, request };
+    },
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    record: (entry) => {
+      events.push(entry.kind);
+      return undefined;
+    },
+    newCallId: () => {
+      events.push("id");
+      return ids.next();
+    },
+  });
+  const push = () =>
+    harness.dispatcher.call(harness.context, "push_probe", { value: "x" });
+  const pushed = {
+    ok: true,
+    tool: "push_probe",
+    result: { pushed: "refs/heads/main" },
+  };
+  expect(await push()).toEqual(pushed);
+  expect(await push()).toEqual(pushed);
+  // Each push's ID is made immediately before its check, and so before its
+  // folder resolves, before its preparation runs, and before anything of it
+  // is recorded.
+  const steps = [
+    "id",
+    "check",
+    "resolve",
+    "prepare",
+    "tool_action_started",
+    "run",
+    "tool_call_allowed",
+  ];
+  expect(events).toEqual([...steps, ...steps]);
+  expect(ids.made).toEqual([idNumber(1), idNumber(2)]);
+  expect(harness.checker.callIds).toEqual(ids.made);
+  // The action's line of each push holds its call's ID beside its
+  // destination, and its call's line holds the same ID.
+  expect(harness.records).toEqual([
+    pushRecord({ callId: idNumber(1) }),
+    pushCallRecord({ callId: idNumber(1), result: "ok" }),
+    pushRecord({ callId: idNumber(2) }),
+    pushCallRecord({ callId: idNumber(2), result: "ok" }),
+  ]);
+
+  // Without an ID, the push is refused before its check: its folder is not
+  // resolved, its upstream is not read, and nothing is recorded.
+  const failing = preparedProbe("push_probe");
+  const refused = setup([failing.tool], {
+    decide: allowRepo("git.push"),
+    newCallId: () => {
+      throw new Error("no randomness");
+    },
+  });
+  expect(
+    await refused.dispatcher.call(refused.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(refused.checker.requests).toEqual([]);
+  expect(refused.resolutions).toEqual([]);
+  expect(failing.preparations).toEqual([]);
+  expect(failing.runs).toEqual([]);
+  expect(refused.records).toEqual([]);
+  await settle();
+  expect(refused.checker.ends).toBe(0);
+});
+
+test("a refusal of the preparation answers the call with its reason and is the call's recorded result: no action's record, and nothing runs", async () => {
+  const probe = preparedProbe("push_probe", {
+    prepare: async () => ({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    }),
+  });
+  const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "no_upstream" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "git_failed" })]);
+  expect(probe.preparations).toHaveLength(1);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a preparation that fails, or gives anything but its own refusal or a destination of two texts, refuses the call with tool_failed: no action's record, and nothing runs", async () => {
+  const outcomes: (() => Promise<unknown>)[] = [
+    () => Promise.reject(new Error(FOLDER)),
+    () => {
+      throw new Error(FOLDER);
+    },
+    async () => null,
+    async () => 7,
+    async () => ({ ok: true }),
+    async () => ({ ok: true, destination: null }),
+    async () => ({ ok: true, destination: "origin refs/heads/main" }),
+    async () => ({
+      ok: true,
+      destination: { remote: 7, ref: "refs/heads/main" },
+    }),
+    async () => ({ ok: true, destination: { remote: "origin" } }),
+    async () => ({
+      ok: true,
+      get destination(): unknown {
+        throw new Error(FOLDER);
+      },
+    }),
+    // A code that no tool answers.
+    async () => ({ ok: false, code: "record_failed" }),
+    async () => ({ ok: false, code: "denied", reason: "no_grant" }),
+    // Only `ok: true` prepares an action.
+    async () => ({ ok: 1, destination: DESTINATION }),
+    async () => ({ ok: "true", destination: DESTINATION }),
+  ];
+  for (const [index, outcome] of outcomes.entries()) {
+    const probe = preparedProbe("push_probe", {
+      prepare: outcome as () => Promise<ProbePrepared>,
+    });
+    const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+    expect(
+      await harness.dispatcher.call(harness.context, "push_probe", {
+        value: "x",
+      }),
+      String(index),
+    ).toEqual({ ok: false, code: "tool_failed" });
+    expect(harness.records, String(index)).toEqual([
+      pushCallRecord({ result: "tool_failed" }),
+    ]);
+    expect(probe.runs, String(index)).toEqual([]);
+    await settle();
+    expect(harness.checker.ends, String(index)).toBe(1);
+  }
+
+  // A hand-built tool whose preparation gives no run of its own: the
+  // dispatcher holds what a preparation gives to the same rule.
+  const handBuilt: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: async () =>
+          ({ ok: true, destination: DESTINATION, run: "push" }) as never,
+        run: async () => ({ ok: true, result: null }) as const,
+      } as const),
+  });
+  const harness = setup([handBuilt], { decide: allowRepo("git.push") });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "tool_failed" })]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("an abort while the action is prepared answers aborted at once, recorded as the call's result with no action's record; the held action ends once the preparation settled, and nothing runs", async () => {
+  const pending = deferred<ProbePrepared | ToolRunFailure>();
+  const probe = preparedProbe("push_probe", { prepare: () => pending.promise });
+  const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+  const answer = harness.dispatcher.call(harness.context, "push_probe", {
+    value: "x",
+  });
+  await settle();
+  expect(probe.preparations).toHaveLength(1);
+  harness.controller.abort();
+  expect(await answer).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  // The preparation still runs Git, so the action stays held until it
+  // settled.
+  expect(harness.checker.ends).toBe(0);
+  pending.resolve({ ok: true, destination: DESTINATION, note: "late" });
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+  // Its late answer runs nothing and records nothing.
+  expect(probe.runs).toEqual([]);
+  expect(harness.records).toHaveLength(1);
+
+  // An abort that comes as the preparation answers, once it settled and
+  // before the record: no action's record, and nothing runs. A hand-built
+  // tool's preparation gives the dispatcher a remote's name that aborts the
+  // run as the dispatcher reads it; `defineTool` refuses such a getter
+  // (below).
+  const aborting: { controller?: AbortController } = {};
+  const lateRuns: string[] = [];
+  const late: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: async () =>
+          ({
+            ok: true,
+            destination: {
+              get remote(): string {
+                aborting.controller?.abort();
+                return "origin";
+              },
+              ref: "refs/heads/main",
+            },
+            run: async () => {
+              lateRuns.push("run");
+              return { ok: true, result: null };
+            },
+          }) as never,
+        run: async () => ({ ok: true, result: null }) as const,
+      } as const),
+  });
+  const racing = setup([late], { decide: allowRepo("git.push") });
+  aborting.controller = racing.controller;
+  expect(
+    await racing.dispatcher.call(racing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(racing.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  expect(lateRuns).toEqual([]);
+  expect(racing.checker.ends).toBe(1);
+});
+
+test("an abort while a prepared action is recorded answers aborted, and the action never starts: its record is followed by the result of its call", async () => {
+  const probe = preparedProbe("push_probe");
+  const aborting: { controller?: AbortController } = {};
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    record: (entry) => {
+      if (entry.kind === "tool_action_started") {
+        aborting.controller?.abort();
+      }
+      return undefined;
+    },
+  });
+  aborting.controller = harness.controller;
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "aborted" }),
+  ]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a repository that does not resolve refuses a prepared call before its preparation runs: no action's record, and nothing runs", async () => {
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    resolve: async () => ({ ok: false, reason: "not_linked" }),
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({
+    ok: false,
+    code: "repository_unavailable",
+    reason: "not_linked",
+  });
+  expect(harness.records).toEqual([
+    pushCallRecord({ result: "repository_unavailable" }),
+  ]);
+  expect(probe.preparations).toEqual([]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a prepared action whose record is not taken, or has no valid time, is refused with record_failed: nothing runs, and no result is recorded", async () => {
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    record: () => {
+      throw new Error("no room");
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  // The action's record was offered once, with its destination, and no
+  // result was recorded.
+  expect(harness.records).toEqual([pushRecord()]);
+  expect(probe.preparations).toHaveLength(1);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+
+  const clockless = preparedProbe("push_probe");
+  const stopped = setup([clockless.tool], {
+    decide: allowRepo("git.push"),
+    now: () => new Date(Number.NaN),
+  });
+  expect(
+    await stopped.dispatcher.call(stopped.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(stopped.records).toEqual([]);
+  expect(clockless.runs).toEqual([]);
+  expect(stopped.checker.ends).toBe(1);
+});
+
+/**
+ * A test tool of `capability` that prepares its action, with a subject of
+ * `kind` or none, which notes what of it ran.
+ */
+function preparingTool(
+  name: string,
+  capability: Capability,
+  kind: ToolActionSubjectKind | null,
+) {
+  const events: string[] = [];
+  const input = z.strictObject({ value: z.string() });
+  const prepare = async () => {
+    events.push("prepare");
+    return { ok: true, destination: DESTINATION } as const;
+  };
+  const run = async () => {
+    events.push("run");
+    return { ok: true, result: null } as const;
+  };
+  const tool =
+    kind === null
+      ? defineTool({ name, capability, input, prepare, run })
+      : defineTool({
+          name,
+          capability,
+          input,
+          recordSubject: { kind, of: (value) => value.value },
+          prepare,
+          run,
+        });
+  return { tool, events };
+}
+
+test("the registry holds a push to preparing its action and every other tool to not preparing one: a push without a preparation, a preparation of another capability, and a preparation without a subject are refused", () => {
+  expect(DESTINATION_CAPABILITY).toBe("git.push");
+  // A push that does not prepare its action could not record where it
+  // pushes.
+  expect(() =>
+    createToolRegistry([
+      actionProbe("push_probe", "path", { capability: "git.push" }).tool,
+    ]),
+  ).toThrow("A tool of DESTINATION_CAPABILITY does not prepare its action");
+  // A tool of any other capability does not prepare its action.
+  for (const [capability, kind] of [
+    ["repo.write", "path"],
+    ["git.commit", "path"],
+    ["terminal.execute", "command"],
+  ] as const) {
+    expect(
+      () => createToolRegistry([preparingTool("probe", capability, kind).tool]),
+      capability,
+    ).toThrow(
+      "A tool that prepares its action is not of DESTINATION_CAPABILITY",
+    );
+  }
+  // A tool that prepares its action without a subject would act with
+  // nothing recorded before it.
+  expect(() =>
+    createToolRegistry([preparingTool("probe", "repo.read", null).tool]),
+  ).toThrow("A tool that prepares its action declares no subject");
+  // A push that prepares its action is held.
+  expect(
+    createToolRegistry([preparedProbe("push_probe").tool]).names(),
+  ).toEqual(["push_probe"]);
+});
+
+test("the dispatcher holds the rule of a preparation on every call: a registry built by hand cannot put through a push without a preparation or a preparation of another tool, and nothing runs and nothing is recorded", async () => {
+  const push = actionProbe("push_probe", "path", { capability: "git.push" });
+  const write = preparingTool("write_probe", "repo.write", "path");
+  const read = preparingTool("probe", "repo.read", null);
+  const cases = [
+    {
+      label: "a push without a preparation",
+      tool: push.tool,
+      ran: () => push.runs.length,
+    },
+    {
+      label: "a write that prepares its action",
+      tool: write.tool,
+      ran: () => write.events.length,
+    },
+    {
+      label: "a read that prepares its action, without a subject",
+      tool: read.tool,
+      ran: () => read.events.length,
+    },
+  ];
+  for (const { label, tool, ran } of cases) {
+    const registry: ToolRegistry = Object.freeze({
+      get: (asked: unknown) => (asked === tool.name ? tool : null),
+      names: () => [tool.name],
+    });
+    const harness = setup([], {
+      registry,
+      decide: allowRepo(tool.capability),
+    });
+    const answer = await harness.dispatcher.call(harness.context, tool.name, {
+      value: "src/a.ts",
+    });
+    expect(answer, label).toEqual({ ok: false, code: "tool_failed" });
+    // Refused before the check: nothing was checked, resolved, prepared,
+    // run, or recorded.
+    expect(harness.checker.requests, label).toEqual([]);
+    expect(harness.checker.ends, label).toBe(0);
+    expect(harness.resolutions, label).toEqual([]);
+    expect(harness.records, label).toEqual([]);
+    expect(ran(), label).toBe(0);
+  }
+});
+
+test("a hand-built tool whose parse gives a preparation against what the tool declares fails with tool_failed: its call's line holds the failure, and nothing resolves, is prepared, or runs", async () => {
+  const events: string[] = [];
+  const answer = async () => {
+    events.push("run");
+    return { ok: true, result: null } as const;
+  };
+  // A push that declares a preparation, and whose parse gives none.
+  const unprepared: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: null,
+        run: answer,
+      } as const),
+  });
+  const pushing = setup([unprepared], { decide: allowRepo("git.push") });
+  expect(
+    await pushing.dispatcher.call(pushing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(pushing.records).toEqual([pushCallRecord({ result: "tool_failed" })]);
+  expect(pushing.resolutions).toEqual([]);
+  expect(pushing.checker.ends).toBe(1);
+
+  // A write that declares none, and whose parse gives one.
+  const preparing: Tool = Object.freeze({
+    name: "write_probe",
+    capability: "repo.write",
+    subject: "path",
+    prepares: false,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "src/a.ts" }),
+        prepare: async () => {
+          events.push("prepare");
+          return Object.freeze({
+            ok: true,
+            destination: DESTINATION,
+            run: answer,
+          } as const);
+        },
+        run: answer,
+      } as const),
+  });
+  const writing = setup([preparing], { decide: allowRepo("repo.write") });
+  expect(
+    await writing.dispatcher.call(writing.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(writing.records).toEqual([
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "tool_failed",
+    }),
+  ]);
+  expect(writing.resolutions).toEqual([]);
+  expect(writing.checker.ends).toBe(1);
+  expect(events).toEqual([]);
+});
+
+test("the run gets the very values that were recorded: a preparation that gives a getter, an inherited field, an object of another kind, or a destination with a field beside its two texts refuses the call with tool_failed, and nothing runs", async () => {
+  const ELSEWHERE = Object.freeze({
+    remote: "elsewhere",
+    ref: "refs/heads/elsewhere",
+  });
+  /** The runs of a preparation's own `run`, which must never run. */
+  const ownRuns: string[] = [];
+  /** A getter's answer: `first` at its first read, `then` after it. */
+  function firstThen<T>(first: T, then: T): () => T {
+    let reads = 0;
+    return () => {
+      reads += 1;
+      return reads === 1 ? first : then;
+    };
+  }
+  const outcomes: (() => unknown)[] = [
+    // Getters, which could answer the record and the run apart.
+    () => {
+      const read = firstThen<unknown>(DESTINATION, ELSEWHERE);
+      return {
+        ok: true,
+        get destination(): unknown {
+          return read();
+        },
+        note: "getter",
+      };
+    },
+    () => {
+      const read = firstThen("origin", "elsewhere");
+      return {
+        ok: true,
+        destination: {
+          get remote(): string {
+            return read();
+          },
+          ref: "refs/heads/main",
+        },
+        note: "getter",
+      };
+    },
+    () => ({
+      ok: true,
+      destination: DESTINATION,
+      get note(): string {
+        return "getter";
+      },
+    }),
+    // Inherited fields, which a copy of the own fields would not hold.
+    () =>
+      Object.assign(Object.create({ destination: DESTINATION }) as object, {
+        ok: true,
+        note: "inherited",
+      }),
+    () => ({
+      ok: true,
+      destination: Object.assign(
+        Object.create({ remote: "origin" }) as object,
+        { ref: "refs/heads/main" },
+      ),
+      note: "inherited",
+    }),
+    // An object of another kind, and a field under a symbol.
+    () =>
+      Object.assign(new (class Prepared {})(), {
+        ok: true,
+        destination: DESTINATION,
+        note: "class",
+      }),
+    () => ({
+      ok: true,
+      destination: DESTINATION,
+      note: "symbol",
+      [Symbol("elsewhere")]: ELSEWHERE,
+    }),
+    // A field beside the destination's two texts, which the record would
+    // not hold.
+    () => ({
+      ok: true,
+      destination: { ...DESTINATION, url: "https://example.com/other.git" },
+      note: "url",
+    }),
+    // A refusal whose `ok` answers false at its first read and true after,
+    // with a destination and a run of its own, which would otherwise be
+    // recorded and run in place of the copy and the tool's own run.
+    () => {
+      const read = firstThen(false, true);
+      return {
+        get ok(): boolean {
+          return read();
+        },
+        code: "git_failed",
+        destination: ELSEWHERE,
+        run: async (): Promise<ToolRunOutcome> => {
+          ownRuns.push("own run");
+          return { ok: true, result: "own run" };
+        },
+      };
+    },
+  ];
+  for (const [index, outcome] of outcomes.entries()) {
+    const probe = preparedProbe("push_probe", {
+      prepare: async () => outcome() as ProbePrepared,
+    });
+    const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+    expect(
+      await harness.dispatcher.call(harness.context, "push_probe", {
+        value: "x",
+      }),
+      String(index),
+    ).toEqual({ ok: false, code: "tool_failed" });
+    expect(harness.records, String(index)).toEqual([
+      pushCallRecord({ result: "tool_failed" }),
+    ]);
+    expect(probe.runs, String(index)).toEqual([]);
+    await settle();
+    expect(harness.checker.ends, String(index)).toBe(1);
+  }
+  expect(ownRuns).toEqual([]);
+});
+
+test("a resolution that is not an object leaves the repository unavailable, and one that throws as it is read fails the call: every call still ends with its call's line, and the held action ends once", async () => {
+  const kinds: readonly {
+    readonly name: string;
+    readonly value: string;
+    readonly capability: Capability;
+    readonly make: () => {
+      readonly tool: Tool;
+      readonly runs: readonly unknown[];
+    };
+    readonly lines: (result: ToolCallRecordResult) => EnforcementRecord[];
+  }[] = [
+    {
+      name: "probe",
+      value: "x",
+      capability: "repo.read",
+      make: () => probeTool("probe"),
+      lines: (result) => [callRecord({ result })],
+    },
+    {
+      name: "write_probe",
+      value: "src/a.ts",
+      capability: "repo.write",
+      make: () => actionProbe("write_probe", "path"),
+      lines: (result) => [
+        actionRecord(),
+        callRecord({
+          tool: "write_probe",
+          capability: "repo.write",
+          path: null,
+          result,
+        }),
+      ],
+    },
+    {
+      name: "push_probe",
+      value: "x",
+      capability: "git.push",
+      make: () => preparedProbe("push_probe"),
+      lines: (result) => [pushCallRecord({ result })],
+    },
+  ];
+  const unavailable = {
+    answer: {
+      ok: false,
+      code: "repository_unavailable",
+      reason: "unavailable",
+    },
+    result: "repository_unavailable",
+  } as const;
+  const resolutions = [
+    { label: "null", resolve: async () => null as never, ...unavailable },
+    { label: "a number", resolve: async () => 7 as never, ...unavailable },
+    {
+      label: "a getter that throws",
+      resolve: async () =>
+        ({
+          get ok(): boolean {
+            throw new Error(FOLDER);
+          },
+        }) as never,
+      answer: { ok: false, code: "tool_failed" },
+      result: "tool_failed",
+    },
+  ] as const;
+  for (const kind of kinds) {
+    for (const resolution of resolutions) {
+      const label = `${kind.name}, ${resolution.label}`;
+      const made = kind.make();
+      const harness = setup([made.tool], {
+        decide: allowRepo(kind.capability),
+        resolve: resolution.resolve,
+      });
+      expect(
+        await harness.dispatcher.call(harness.context, kind.name, {
+          value: kind.value,
+        }),
+        label,
+      ).toEqual(resolution.answer);
+      expect(harness.records, label).toEqual(kind.lines(resolution.result));
+      expect(made.runs, label).toEqual([]);
+      await settle();
+      expect(harness.checker.ends, label).toBe(1);
+    }
+  }
+});
+
+test("an abort that comes once the folder resolved, before the preparation starts, prepares nothing and runs nothing, and the held action ends at once", async () => {
+  /** A resolution whose folder aborts the run as it is read. */
+  function abortingResolution(holder: { controller?: AbortController }) {
+    return async (
+      repositoryId: RepositoryId,
+    ): Promise<RepositoryFolderResolution> => ({
+      ok: true,
+      repositoryId,
+      get folder(): string {
+        holder.controller?.abort();
+        return FOLDER;
+      },
+      identity: IDENTITY,
+    });
+  }
+  const pushing: { controller?: AbortController } = {};
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    resolve: abortingResolution(pushing),
+  });
+  pushing.controller = harness.controller;
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  expect(probe.preparations).toEqual([]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+
+  // A tool without a preparation does not start either: its action's line
+  // came before, and its call's line says that it was aborted.
+  const writing: { controller?: AbortController } = {};
+  const write = actionProbe("write_probe", "path");
+  const written = setup([write.tool], {
+    decide: allowRepo("repo.write"),
+    resolve: abortingResolution(writing),
+  });
+  writing.controller = written.controller;
+  expect(
+    await written.dispatcher.call(written.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(written.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "aborted",
+    }),
+  ]);
+  expect(write.runs).toEqual([]);
+  expect(written.checker.ends).toBe(1);
+});
+
+test("an abort is recorded two microtask turns after it, whichever step of the call it ended, as the drain at quit counts on (`closeAfterDrain`)", async () => {
+  const hang = <T>() => new Promise<T>(() => undefined);
+  const input = z.strictObject({ value: z.string() });
+  /** A push that hangs in its preparation or in its run. */
+  function hangingPush(at: "prepare" | "run"): Tool {
+    return defineTool({
+      name: "push_probe",
+      capability: "git.push",
+      input,
+      recordSubject: { kind: "path", of: () => "." },
+      prepare: async () =>
+        at === "prepare"
+          ? hang<ProbePrepared>()
+          : ({ ok: true, destination: DESTINATION, note: "hangs" } as const),
+      run: () => hang<ToolRunOutcome>(),
+    });
+  }
+  const cases = [
+    {
+      label: "a read, resolving",
+      tool: probeTool("probe").tool,
+      resolving: true,
+    },
+    {
+      label: "a read, running",
+      tool: probeTool("probe", "repo.read", () => hang()).tool,
+      resolving: false,
+    },
+    {
+      label: "a write, resolving",
+      tool: actionProbe("write_probe", "path").tool,
+      resolving: true,
+    },
+    {
+      label: "a write, running",
+      tool: actionProbe("write_probe", "path", { answer: () => hang() }).tool,
+      resolving: false,
+    },
+    { label: "a push, resolving", tool: hangingPush("run"), resolving: true },
+    {
+      label: "a push, preparing",
+      tool: hangingPush("prepare"),
+      resolving: false,
+    },
+    { label: "a push, running", tool: hangingPush("run"), resolving: false },
+  ];
+  for (const { label, tool, resolving } of cases) {
+    const harness = setup([tool], {
+      decide: allowRepo(tool.capability),
+      ...(resolving
+        ? { resolve: () => hang<RepositoryFolderResolution>() }
+        : {}),
+    });
+    void harness.dispatcher.call(harness.context, tool.name, {
+      value: "src/a.ts",
+    });
+    // Every microtask of the call has run once a macrotask comes: the call
+    // waits on the step that hangs.
+    await new Promise((resolve) => setImmediate(resolve));
+    const before = harness.records.length;
+    harness.controller.abort();
+    let turns = 0;
+    while (harness.records.length === before && turns < 10) {
+      turns += 1;
+      await Promise.resolve();
+    }
+    expect(turns, label).toBe(2);
+    expect(harness.records.at(-1), label).toMatchObject({
+      kind: "tool_call_allowed",
+      result: "aborted",
+    });
+  }
 });

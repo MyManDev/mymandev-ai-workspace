@@ -17,7 +17,10 @@ import {
   type WorkspaceActionFailure,
   workspaceActionFailureOf,
 } from "../api-actions.ts";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import type { PersonState, WorkspaceState } from "../workspace/service.ts";
 import type { LinkConfirmationRequest } from "./confirmation.ts";
@@ -280,6 +283,7 @@ class Harness {
   /** Identities that a test changed, or a folder that became a link. */
   readonly identities = new Map<string, RepositoryFolderIdentity | "link">();
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaceListeners = new Set<(state: WorkspaceState) => void>();
@@ -315,6 +319,10 @@ class Harness {
       onStatusChange: (listener: (status: AccountStatus) => void) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener: () => void) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name: string, params: unknown) =>
         new Promise((resolve) => {
@@ -461,6 +469,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   open(workspaceId: WorkspaceId | null, projectId: ProjectId | null): void {
@@ -636,6 +652,60 @@ test("a failed load shows its problem, keeps what was loaded, and is retried; an
   expectNoSecretInLogs(harness);
 });
 
+test("a load that the account service held back is no failure: what was shown stays, the events keep waiting, and one load goes once reads go on", async () => {
+  const harness = new Harness();
+  await settle();
+  harness.connect();
+  harness.open(WS_A, null);
+  harness.deliver(subscribed());
+  harness.open(WS_A, PROJECT_1);
+  await harness.answerRead(workspaceReadHeldBack());
+  expect(harness.state.status).toBe("loading");
+  expect(harness.state).not.toHaveProperty("problem");
+  expect(harness.timers).toEqual([]);
+  harness.deliver(registeredEvent(repository(REPO_2)));
+  expect(harness.reads).toHaveLength(1);
+  await harness.resumeReads();
+  expect(harness.reads).toHaveLength(2);
+  await harness.answerRead({ ok: true, value: list(repository(REPO_1)) });
+  expect(harness.state.status).toBe("ready");
+  expect(harness.state.repositories.map((entry) => entry.repositoryId)).toEqual(
+    [REPO_1, REPO_2],
+  );
+
+  harness.deliver(subscribed());
+  await harness.answerRead(workspaceReadHeldBack());
+  expect(harness.state.status).toBe("ready");
+  await harness.resumeReads();
+  // The first failure in a row: no held-back load counts.
+  await harness.answerRead({ ok: false, reason: "unavailable" });
+  expect(harness.state.status).toBe("unavailable");
+  expect(harness.timers.map((timer) => timer.delayMs)).toEqual([2_000]);
+});
+
+test("a load that was held back goes only for the project that is still open, and not after a lost connection or a sign-out", async () => {
+  const harness = new Harness();
+  await harness.ready(repository(REPO_1));
+  harness.deliver(subscribed());
+  await harness.answerRead(workspaceReadHeldBack());
+  harness.open(WS_A, PROJECT_2);
+  await harness.resumeReads();
+  expect(harness.reads.slice(2)).toEqual([
+    expect.objectContaining({ params: { projectId: PROJECT_2 } }),
+  ]);
+
+  await harness.answerRead(workspaceReadHeldBack());
+  harness.disconnect();
+  await harness.resumeReads();
+  expect(harness.reads).toHaveLength(3);
+  harness.connect();
+  harness.deliver(subscribed());
+  await harness.answerRead(workspaceReadHeldBack());
+  harness.setAccount(accountStatus(false));
+  await harness.resumeReads();
+  expect(harness.reads).toHaveLength(4);
+});
+
 test("a registered event adds the repository and a removed event drops it, after the reload when they arrive during it", async () => {
   const harness = new Harness();
   await harness.ready(repository(REPO_1));
@@ -686,6 +756,36 @@ test("a sign-out, another workspace, or another project clears the repositories 
   harness.reads[2]?.answer({ ok: true, value: list(repository(REPO_1)) });
   await settle();
   expect(harness.state.repositories).toEqual([]);
+});
+
+test("while the device record cannot be read, the repositories and an open confirmation stay, and a sign-out then drops them", async () => {
+  const unread = { ...accountStatus(), device: "unavailable" } as AccountStatus;
+  const harness = new Harness();
+  await harness.ready(repository(REPO_1));
+  harness.mount(MOUNT_1, FOLDER_1);
+  const hold = deferred<boolean>();
+  harness.holdConfirm = hold;
+  const answer = harness.service.link(REPO_1, MOUNT_1);
+  await settle();
+
+  harness.setAccount(unread);
+  expect(harness.state).toMatchObject({
+    status: "ready",
+    projectId: PROJECT_1,
+    repositories: [{ repositoryId: REPO_1 }],
+  });
+  harness.setAccount(accountStatus());
+  harness.holdConfirm = null;
+  hold.resolve(true);
+  await expect(answer).resolves.toEqual({ outcome: "linked" });
+
+  harness.setAccount(unread);
+  harness.setAccount(accountStatus(false));
+  expect(harness.state).toMatchObject({
+    status: "no_project",
+    projectId: null,
+    repositories: [],
+  });
 });
 
 test("a device counts as signed in only with its key ready: until then nothing loads, links, or resolves", async () => {

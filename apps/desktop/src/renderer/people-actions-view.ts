@@ -8,6 +8,7 @@ import type {
 import { MAX_CLOCK_WAIT_MS } from "./device-view.ts";
 import type { PeopleScreenView } from "./people-view.ts";
 import { describeWait } from "./wait-text.ts";
+import type { WorkspacePanelView } from "./workspace-view.ts";
 
 /**
  * The longest display name in characters (Unicode code points), as the
@@ -31,9 +32,9 @@ export type PeopleActionKind =
 
 /**
  * An action that the screen offers, with what it needs: the selected
- * workspace's ID when the screen showed it, and the person's member ID and
- * display name for an action on a person. The IDs go only to the bridge;
- * the screen never shows them.
+ * workspace's ID when the screen showed it, and the person's member ID,
+ * display name, and GitHub login for an action on a person. The IDs go only
+ * to the bridge; the screen never shows them.
  */
 export type PeopleActionRequest =
   | {
@@ -41,12 +42,16 @@ export type PeopleActionRequest =
       readonly workspaceId: string;
       readonly memberId: string;
       readonly name: string;
+      /** The person's GitHub login; null for an unclaimed person. */
+      readonly login: string | null;
     }
   | {
       readonly kind: "remove";
       readonly workspaceId: string;
       readonly memberId: string;
       readonly name: string;
+      /** The person's GitHub login; null for an unclaimed person. */
+      readonly login: string | null;
       /** Whether an account claimed the person; it changes the question. */
       readonly claimed: boolean;
     }
@@ -118,6 +123,12 @@ export interface PeopleActionQuestion {
    * null.
    */
   readonly name: string | null;
+  /**
+   * The person's GitHub login, shown beside the name, because a name is not
+   * unique and can look like another person's (ADR 0014, "People and
+   * roles"); null for a workspace and for a person without one.
+   */
+  readonly login: string | null;
 }
 
 /**
@@ -134,6 +145,7 @@ export function describePeopleActionQuestion(
         text: "Enter the new name. Everyone in the workspace sees it.",
         confirm: "Save",
         name: request.name,
+        login: request.login,
       };
     case "remove":
       return request.claimed
@@ -142,12 +154,14 @@ export function describePeopleActionQuestion(
             text: "They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.",
             confirm: "Remove",
             name: request.name,
+            login: request.login,
           }
         : {
             title: "Remove this unclaimed person?",
             text: "Their invitation, if there is one, stops working, and nobody can claim this person any more. They are listed as a former member.",
             confirm: "Remove",
             name: request.name,
+            login: request.login,
           };
     case "demote":
       return {
@@ -155,6 +169,7 @@ export function describePeopleActionQuestion(
         text: "They can no longer manage the workspace's people, and the invitations that they created and that are still open are revoked.",
         confirm: "Make member",
         name: request.name,
+        login: request.login,
       };
     case "offer":
       return {
@@ -162,6 +177,7 @@ export function describePeopleActionQuestion(
         text: "If they accept within 7 days, they become the owner and you become an admin. You can withdraw the offer until then.",
         confirm: "Offer ownership",
         name: request.name,
+        login: request.login,
       };
     case "accept":
       return {
@@ -169,6 +185,7 @@ export function describePeopleActionQuestion(
         text: "You become the owner, and the current owner becomes an admin.",
         confirm: "Accept the ownership",
         name: request.workspaceName,
+        login: null,
       };
     case "leave":
       return {
@@ -176,6 +193,7 @@ export function describePeopleActionQuestion(
         text: "You lose access to the workspace and its projects at once. Your agents in its projects are disabled, the permissions on them are revoked, your unfinished runs are cancelled, and the invitations that you created and that are still open are revoked. To come back, you need a new invitation or join request.",
         confirm: "Leave",
         name: request.workspaceName,
+        login: null,
       };
     case "promote":
     case "withdraw":
@@ -185,10 +203,14 @@ export function describePeopleActionQuestion(
 
 /** The live ownership offer as the screen shows it. */
 export type OwnershipOfferRow =
-  /** To the owner, who made it: the target's name, or null when not shown. */
+  /**
+   * To the owner, who made it: the target's name and GitHub login, or null
+   * when not shown.
+   */
   | {
       readonly kind: "made";
       readonly targetName: string | null;
+      readonly targetLogin: string | null;
       readonly expiresAt: string;
       readonly withdraw: PeopleActionRequest;
     }
@@ -249,6 +271,7 @@ function actionsOn(
     workspaceId,
     memberId: person.memberId,
     name: person.displayName,
+    login: person.login,
   };
   const requests: PeopleActionRequest[] = [];
   if (manager && !person.claimed) {
@@ -314,11 +337,13 @@ export function describePeopleActions(
   let offer: OwnershipOfferRow | null = null;
   if (ownershipOffer !== null && offerLive) {
     if (own.role === "owner") {
+      const target = active.find(
+        (person) => person.memberId === ownershipOffer.memberId,
+      );
       offer = {
         kind: "made",
-        targetName:
-          active.find((person) => person.memberId === ownershipOffer.memberId)
-            ?.displayName ?? null,
+        targetName: target?.displayName ?? null,
+        targetLogin: target?.login ?? null,
         expiresAt: ownershipOffer.expiresAt,
         withdraw: { kind: "withdraw", ...workspace },
       };
@@ -340,10 +365,11 @@ export function describePeopleActions(
 
 /**
  * Whether the screen still offers `request` as it is: the same action on
- * the same person in the same workspace, with the same name, and for a
- * removal the same claim. A question whose action went away or changed,
- * for example with the person, a claim, a new name, or an offer that
- * expired, closes, so that it never shows a text that is no longer true.
+ * the same person in the same workspace, with the same name and login, and
+ * for a removal the same claim. A question whose action went away or
+ * changed, for example with the person, a claim, a new name or login, or an
+ * offer that expired, closes, so that it never shows a text that is no
+ * longer true.
  */
 export function isOffered(
   model: PeopleActionsModel,
@@ -553,6 +579,32 @@ export function describePeopleActionResult(
   }
 }
 
+/** The sentence after a confirmed offer that waited for the screen. */
+const OWNERSHIP_OFFERED_BEFORE = "The ownership was offered.";
+
+/**
+ * The sentence after a result that the screen shows only `passed`
+ * milliseconds after its answer, because another screen was shown: it says
+ * what is left of a refusal's wait, and a wait that is over is the
+ * shortest one, as for the kept outcome of a run request. The seven days
+ * of an offer have begun by then, and its line on the screen says its end.
+ */
+function describeLateResult(
+  kind: PeopleActionKind,
+  result: PersonActionResult | DefinePersonResult,
+  passed: number,
+): string {
+  if (result.outcome === "ok" && kind === "offer") {
+    return OWNERSHIP_OFFERED_BEFORE;
+  }
+  return describePeopleActionResult(
+    kind,
+    result.outcome === "refused" && result.retryAfterMs !== null
+      ? { ...result, retryAfterMs: Math.max(1, result.retryAfterMs - passed) }
+      : result,
+  );
+}
+
 function refusalText(
   kind: PeopleActionKind,
   reason: PersonActionRefusal,
@@ -669,7 +721,8 @@ export interface PeopleActions {
   /**
    * Defines a person in `workspaceId` with the trimmed name of the field,
    * once it passes `namePrompt`, and keeps the problem otherwise; empties
-   * the field once the API confirmed it. Resolves to false.
+   * the field once the API confirmed it, unless another name was typed
+   * meanwhile. Resolves to false.
    */
   readonly define: (workspaceId: string) => Promise<boolean>;
   /**
@@ -691,17 +744,35 @@ export interface PeopleActions {
    *   that the leave brings.
    */
   readonly listChanged: (view: PeopleScreenView, now: number) => void;
+  /**
+   * The shell no longer shows the screen: the open question, a sentence that
+   * the screen showed, and the field of a definition end. While an action
+   * runs, the field stays, nothing else starts, and the action's sentence
+   * waits for the first people that the screen shows again, with the wait
+   * of a refusal counted from the answer.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * Follows the selected workspace while the screen is not shown, as
+   * `listChanged` does while it is: the people end with the screen.
+   */
+  readonly workspacesChanged: (view: WorkspacePanelView) => void;
+  /** The account's session ended; the shell passes on every such state. */
+  readonly sessionEnded: () => void;
 }
 
 /**
  * The people actions of the screen: one action at a time, each sent once.
  * The result is a fixed sentence; the people change only with the view
  * that the main process sends once the API's event arrives, never from the
- * answer.
+ * answer. The shell holds the actions, so that they outlive the screen
+ * (`screenLeft`). `clock` is the renderer's clock in milliseconds, for the
+ * time of an answer.
  */
 export function createPeopleActions(
   bridge: PeopleActionsBridge,
   onView: (view: PeopleActionsView) => void,
+  clock: () => number = Date.now,
 ): PeopleActions {
   let running = false;
   let message: string | undefined;
@@ -723,10 +794,74 @@ export function createPeopleActions(
   let signedOut = false;
   /** Whether the sentence of a confirmed leave stays through the next switch. */
   let keepThroughSwitch = false;
+  /** Whether the screen is not shown, so that a sentence waits. */
+  let away = false;
+  /**
+   * The result that `message` is about and the time of its answer, when it
+   * came while the screen was not shown; undefined for any other sentence.
+   */
+  let late:
+    | {
+        readonly kind: PeopleActionKind;
+        readonly result: PersonActionResult | DefinePersonResult;
+        readonly at: number;
+      }
+    | undefined;
   const show = () =>
     onView(
-      Object.freeze({ running, message, dialog, defineDraft, defineProblem }),
+      Object.freeze({
+        running,
+        // The status paragraph gets the sentence after it is on the page:
+        // only then does a screen reader announce it.
+        message: away ? undefined : message,
+        dialog,
+        defineDraft,
+        defineProblem,
+      }),
     );
+
+  /**
+   * A sign-out ends everything, also after no workspace was selected.
+   * Returns whether there was something.
+   */
+  function endSession(): boolean {
+    if (!signedOut) {
+      signedOut = true;
+      session += 1;
+      selection += 1;
+    }
+    selected = null;
+    const ended =
+      dialog !== undefined ||
+      message !== undefined ||
+      defineDraft !== "" ||
+      defineProblem !== undefined;
+    dialog = undefined;
+    message = undefined;
+    keepThroughSwitch = false;
+    defineDraft = "";
+    defineProblem = undefined;
+    return ended;
+  }
+
+  /** Follows the selected workspace. Returns whether it is another one. */
+  function select(workspaceId: string | null): boolean {
+    const before = selected;
+    signedOut = false;
+    selected = workspaceId;
+    if (before === undefined || before === workspaceId) {
+      return false;
+    }
+    selection += 1;
+    dialog = undefined;
+    defineDraft = "";
+    defineProblem = undefined;
+    if (!keepThroughSwitch) {
+      message = undefined;
+    }
+    keepThroughSwitch = false;
+    return true;
+  }
 
   /**
    * Runs an action on `workspaceId` and says how it went, but only while
@@ -750,17 +885,21 @@ export function createPeopleActions(
   ): Promise<boolean> {
     running = true;
     message = undefined;
+    late = undefined;
     dialog = undefined;
     keepThroughSwitch = false;
     show();
     const startSelection = selection;
     const startSession = session;
+    /** The name in the field at the start: the one that a definition sends. */
+    const startName = defineDraft.trim();
     let ok = false;
     let sentence: string;
     try {
       const result = await call();
       ok = result.outcome === "ok";
       sentence = describePeopleActionResult(kind, result);
+      late = away ? { kind, result, at: clock() } : undefined;
     } catch {
       sentence = `${PEOPLE_ACTION_NOT_DONE_MESSAGES[kind]} ${PEOPLE_ACTION_NOT_SENT}`;
     }
@@ -771,7 +910,8 @@ export function createPeopleActions(
     if (still || left) {
       message = sentence;
     }
-    if (still && ok && kind === "define") {
+    // Another name typed meanwhile is for the next person, so it stays.
+    if (still && ok && kind === "define" && defineDraft.trim() === startName) {
       defineDraft = "";
     }
     keepThroughSwitch = still && left;
@@ -891,42 +1031,64 @@ export function createPeopleActions(
       }
       if (view.kind === "known") {
         const { state } = view;
-        const before = selected;
-        if (state.status === "signed_out") {
-          // A sign-out ends everything, also after no workspace was selected.
-          if (!signedOut) {
-            signedOut = true;
-            session += 1;
-            selection += 1;
-          }
-          selected = null;
-          changed ||=
-            dialog !== undefined ||
-            message !== undefined ||
-            defineDraft !== "" ||
-            defineProblem !== undefined;
-          dialog = undefined;
-          message = undefined;
-          keepThroughSwitch = false;
-          defineDraft = "";
-          defineProblem = undefined;
-        } else {
-          signedOut = false;
-          selected = state.workspaceId;
-          if (before !== undefined && before !== selected) {
-            selection += 1;
-            dialog = undefined;
-            defineDraft = "";
-            defineProblem = undefined;
-            if (!keepThroughSwitch) {
-              message = undefined;
+        if (away) {
+          away = false;
+          if (message !== undefined) {
+            if (late !== undefined) {
+              message = describeLateResult(
+                late.kind,
+                late.result,
+                now - late.at,
+              );
             }
-            keepThroughSwitch = false;
             changed = true;
           }
         }
+        const followed =
+          state.status === "signed_out"
+            ? endSession()
+            : select(state.workspaceId);
+        changed ||= followed;
       }
       if (changed) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      if (away) {
+        return;
+      }
+      away = true;
+      let changed = dialog !== undefined || message !== undefined;
+      dialog = undefined;
+      message = undefined;
+      keepThroughSwitch = false;
+      if (!running) {
+        changed ||= defineDraft !== "" || defineProblem !== undefined;
+        defineDraft = "";
+        defineProblem = undefined;
+      }
+      if (changed) {
+        show();
+      }
+    },
+    workspacesChanged: (view: WorkspacePanelView) => {
+      // While the screen is shown, its people say the same, a little later;
+      // a switch counts once.
+      if (!away || view.kind !== "known") {
+        return;
+      }
+      const { state } = view;
+      if (
+        state.status === "signed_out"
+          ? endSession()
+          : select(state.selectedWorkspaceId)
+      ) {
+        show();
+      }
+    },
+    sessionEnded: () => {
+      if (endSession()) {
         show();
       }
     },

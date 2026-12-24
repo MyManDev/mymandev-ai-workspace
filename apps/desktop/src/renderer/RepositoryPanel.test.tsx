@@ -1,3 +1,4 @@
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
 import type {
@@ -71,7 +72,7 @@ test("an empty list says so and offers to add a repository", () => {
   const html = render();
 
   expect(html).toContain(
-    '<h2 id="panel-title">Repositories</h2><section class="repository-section" aria-labelledby="device-repositories-title"><h3 class="repository-section-title" id="device-repositories-title">On this device</h3><button type="button" class="panel-action">Add a repository</button>',
+    '<h2 id="panel-title">Repositories</h2><section class="repository-section" aria-labelledby="device-repositories-title"><h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><button type="button" class="panel-action">Add a repository</button>',
   );
   expect(html).toContain("<p>No repositories yet.</p>");
   expect(html).toContain(
@@ -181,17 +182,90 @@ test("a repository that is loading, unavailable, or not watched says so", () => 
   expect(html.match(/Not watching for file changes\./g)).toHaveLength(1);
 });
 
-test("a refusal message is announced, and the button is disabled while busy", () => {
-  const html = render({
-    busy: true,
-    message: "The selected folder is not a Git repository.",
-  });
-
-  expect(html).toContain(
-    '<button type="button" class="panel-action" disabled="">Add a repository</button>',
-  );
-  expect(html).toContain(
+test("a refusal message is announced", () => {
+  expect(
+    render({ message: "The selected folder is not a Git repository." }),
+  ).toContain(
     '<p class="panel-message" role="alert">The selected folder is not a Git repository.</p>',
+  );
+});
+
+interface ButtonProps {
+  readonly children?: ReactNode;
+  readonly disabled?: boolean;
+  readonly "aria-disabled"?: string;
+  readonly onClick?: (event: { readonly currentTarget: unknown }) => void;
+}
+
+/** The buttons of the panel, found by calling its components, which use no hooks. */
+function buttonsOf(node: ReactNode): ReactElement<ButtonProps>[] {
+  if (Array.isArray(node)) {
+    return node.flatMap((child: ReactNode) => buttonsOf(child));
+  }
+  if (!isValidElement<ButtonProps>(node)) {
+    return [];
+  }
+  if (typeof node.type === "function") {
+    return buttonsOf(
+      (node.type as (props: ButtonProps) => ReactNode)(node.props),
+    );
+  }
+  return node.type === "button" ? [node] : buttonsOf(node.props.children);
+}
+
+test("while the folder dialog is open, Add a repository stays focusable and does nothing, so that it still has the focus after a cancel or a refusal", () => {
+  const calls: string[] = [];
+  const add = (busy: boolean, view: RepositoryPanelView) => {
+    const [button] = buttonsOf(
+      RepositoryPanelContent({
+        view,
+        busy,
+        message: undefined,
+        onMount: () => calls.push("mount"),
+        onUnmount: () => undefined,
+      }),
+    );
+    button?.props.onClick?.({ currentTarget: null });
+    return button?.props;
+  };
+  const list: RepositoryPanelView = { kind: "known", list: listOf() };
+
+  const busy = add(true, list);
+  expect(busy?.disabled).toBe(false);
+  expect(busy?.["aria-disabled"]).toBe("true");
+  expect(calls).toEqual([]);
+  const ready = add(false, list);
+  expect(ready?.disabled).toBe(false);
+  expect(ready?.["aria-disabled"]).toBeUndefined();
+  expect(calls).toEqual(["mount"]);
+  // Before the first list, nothing can be added yet.
+  expect(add(false, { kind: "pending" })?.disabled).toBe(true);
+});
+
+test("Remove passes its button on, and the title of this device's repositories can take the focus once that button has left with its row", () => {
+  const calls: unknown[][] = [];
+  const [, remove] = buttonsOf(
+    RepositoryPanelContent({
+      view: { kind: "known", list: listOf(READY) },
+      busy: false,
+      message: undefined,
+      onMount: () => undefined,
+      onUnmount: (mountId, button) => calls.push([mountId, button]),
+    }),
+  );
+  const pressed = {} as HTMLButtonElement;
+  remove?.props.onClick?.({ currentTarget: pressed });
+  expect(calls).toEqual([[READY.mountId, pressed]]);
+  expect(render()).toContain(
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3>',
+  );
+
+  // The rest needs a DOM to run. `decideFocusAfterLeave` has its own tests
+  // in JoinRequests.test.tsx.
+  const code = sourceOfPanel();
+  expect(code).toContain("removed.current = button;");
+  expect(code).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(removed, false, false, document.activeElement, document.body)) { document.getElementById(DEVICE_REPOSITORIES_TITLE_ID)?.focus(); } }, [mounts]);",
   );
 });
 
@@ -315,20 +389,25 @@ const SOURCES = import.meta.glob<string>("./RepositoryPanel.tsx", {
   eager: true,
 });
 
-test("the panel shows the mount list and the project's repositories that the project panel passes in, with their part above this device's repositories, and follows neither itself (#310)", () => {
-  const code = (SOURCES["./RepositoryPanel.tsx"] ?? "")
+/** The panel's source without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
+function sourceOfPanel(): string {
+  return (SOURCES["./RepositoryPanel.tsx"] ?? "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/[^\n]*/g, "")
     .replace(/\s+/g, " ")
     .replace(/\( /g, "(")
     .replace(/,? \)/g, ")");
+}
+
+test("the panel shows the mount list and the project's repositories that the project panel passes in, with their part above this device's repositories, and follows neither itself (#310)", () => {
+  const code = sourceOfPanel();
   const start = code.indexOf("export function RepositoryPanel(");
   const end = code.indexOf("export interface RepositoryPanelContentProps");
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
   const panel = code.slice(start, end);
   expect(panel).toContain(
-    "const actions = useMountActions(repositories); return (<RepositoryPanelContent view={mounts} {...actions} project={<ProjectRepositoriesPart {...project} />} />); }",
+    "const actions = useMountActions(repositories, mounts); return (<RepositoryPanelContent view={mounts} {...actions} project={<ProjectRepositoriesPart {...project} />} />); }",
   );
   // Neither the project's repositories nor the mount list is followed here.
   expect(panel).not.toMatch(/useProjectRepositories|useMountList|subscribe/);

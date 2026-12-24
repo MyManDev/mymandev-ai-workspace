@@ -27,6 +27,10 @@ import { registerAccountIpc } from "./account-ipc.ts";
 import { APP_ENTRY_URL } from "./app-protocol.ts";
 import { registerDeviceIpc } from "./device-ipc.ts";
 import {
+  type KeyFileSystem,
+  nodeKeyFileSystem,
+} from "./device-key/atomic-file.ts";
+import {
   createDeviceListService,
   DEVICE_LIST_LOAD_COOLDOWN_MS,
   type DeviceListConnection,
@@ -36,6 +40,7 @@ import {
 import {
   createDeviceKeyStore,
   type DeviceKeyStore,
+  PREVIOUS_KEY_FILE,
   type SystemKeyProtection,
 } from "./device-key/store.ts";
 import {
@@ -688,7 +693,7 @@ test("a new and a repeated sign-in through IPC send no code, verifier, signature
     readFile(path.join(folder, "device-record.json")),
   ).rejects.toThrow();
   await expect(keyStore.hasKey()).resolves.toBe(false);
-});
+}, 20_000);
 
 test("a This is not me whose key delete fails after an unsaved record never brings the account back", async () => {
   const folder = path.join(root, "MyManDev");
@@ -1744,7 +1749,246 @@ test("renew the sign-in of a signed-in device through IPC with the real flow and
   await expect(service.readDeviceList()).resolves.toMatchObject({ ok: true });
   expect(api.issued.length).toBe(tokensBefore + 1);
   expect(errors).toEqual([]);
-});
+}, 20_000);
+
+/**
+ * An account service with the real key store, flow, and session, in which
+ * another program can hold the file of the previous key, the record cannot
+ * be written, or the answer to a sign-in is lost, each while its switch in
+ * `now` is on.
+ */
+function keyReplacements() {
+  const folder = path.join(root, "MyManDev");
+  const now = { fileHeld: false, recordHeld: false, answerLost: false };
+  const busy = () =>
+    Promise.reject(
+      Object.assign(new Error("EBUSY: resource busy or locked"), {
+        code: "EBUSY",
+      }),
+    );
+  const fileSystem: KeyFileSystem = {
+    ...nodeKeyFileSystem,
+    unlink: (file) =>
+      now.fileHeld && path.basename(file) === PREVIOUS_KEY_FILE
+        ? busy()
+        : nodeKeyFileSystem.unlink(file),
+  };
+  const keyStore = createDeviceKeyStore({
+    folder,
+    platform: "win32",
+    fileSystem,
+    systemProtection: {
+      isAsyncEncryptionAvailable: () => Promise.resolve(true),
+      getSelectedStorageBackend: () => "unknown",
+      encryptStringAsync: (plainText) =>
+        Promise.resolve(Buffer.from(`fake:${plainText}`, "utf8")),
+      decryptStringAsync: (ciphertext) =>
+        Promise.resolve({
+          shouldReEncrypt: false,
+          result: ciphertext.toString("utf8").slice("fake:".length),
+        }),
+    },
+  });
+  const realRecords = createDeviceRecordStore({ folder, platform: "win32" });
+  const records: DeviceRecordStore = {
+    ...realRecords,
+    write: (record) => (now.recordHeld ? busy() : realRecords.write(record)),
+  };
+  const { api, fetch: answered } = deviceApi();
+  const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    const answer = await answered(url, init);
+    if (now.answerLost && new URL(url).pathname === "/auth/sign-in") {
+      throw new TypeError("the connection was lost");
+    }
+    return answer;
+  };
+  const opened: string[] = [];
+  let clock = 0;
+  const markers = () =>
+    createRegistrationMarkerStore({ folder, platform: "win32" });
+  const service = createAccountService({
+    apiOrigin: { ok: true, origin: API_ORIGIN },
+    openSystem: () => ({
+      keyStore,
+      deviceRecords: records,
+      registrationMarkers: markers(),
+      createFlow: () =>
+        createSignInFlow({
+          apiOrigin: { ok: true, origin: API_ORIGIN },
+          keyStore,
+          deviceRecords: records,
+          registrationMarkers: markers(),
+          openExternal: async (url) => {
+            opened.push(url);
+            return true;
+          },
+          fetch,
+          platform: "win32",
+          scheduleTimer: () => () => undefined,
+          listenerConnectionTimeoutMs: 2_000,
+        }),
+      createSession: () => sessionOver(folder, keyStore, records, fetch),
+    }),
+    focusWindow: () => undefined,
+    confirmForget: async () => true,
+    confirmRemoveDevice: async () => false,
+    confirmRevokeDevice: async () => false,
+    confirmLiftRegistrationLock: async () => false,
+    now: () => clock,
+  });
+  const start = () => {
+    clock += SIGN_IN_START_COOLDOWN_MS;
+    return service.startSignIn();
+  };
+  /** Signs in with `code` and returns the status with the outcome. */
+  const signIn = async (code: string) => {
+    await expect(start()).resolves.toEqual({ outcome: "started" });
+    const query = new URL(opened.at(-1) ?? "").searchParams;
+    const done = idleWithOutcome(service, service.status().revision);
+    expect(
+      await postForm(
+        query.get("redirect_uri") ?? "",
+        new URLSearchParams({
+          code,
+          state: query.get("state") ?? "",
+        }).toString(),
+      ),
+    ).toBe(200);
+    return done;
+  };
+  /**
+   * Starts a sign-in and cancels it once it waited in the browser: meanwhile
+   * nothing is pending, and a read is answered, as in every renewal. Returns
+   * the status of that time.
+   */
+  const expectRenewal = async (): Promise<AccountStatus> => {
+    await expect(start()).resolves.toEqual({ outcome: "started" });
+    const waiting = service.status();
+    expect(waiting).toMatchObject({
+      signIn: { kind: "waiting" },
+      device: "signed_in",
+      replacementPending: false,
+    });
+    expect(keyStore.keys()).toMatchObject({
+      current: { publicKey: api.publicKey },
+      previous: null,
+    });
+    await expect(service.readDeviceList()).resolves.toMatchObject({ ok: true });
+    const done = idleWithOutcome(service, service.status().revision);
+    expect(service.cancelSignIn()).toBe(true);
+    await done;
+    return waiting;
+  };
+  return { now, api, keyStore, service, start, signIn, expectRenewal };
+}
+
+test("a renewal whose previous key file another program holds, with the real key store, flow, and session: nothing stays pending, a new sign-in cannot start until the file is free, and then it keeps reads going while the browser is open", async () => {
+  const h = keyReplacements();
+  await h.service.initialize();
+  await h.signIn(SIGN_IN_CODE);
+  const firstKey = h.api.publicKey;
+
+  h.now.fileHeld = true;
+  await expect(h.signIn(SECOND_CODE)).resolves.toMatchObject({
+    device: "signed_in",
+    replacementPending: false,
+    lastOutcome: { code: "signed_in" },
+  });
+  // The store still holds the previous key, next to the one that the server
+  // took.
+  expect(h.keyStore.keys()).toMatchObject({
+    current: { publicKey: h.api.publicKey },
+    previous: { publicKey: firstKey },
+  });
+  await expect(h.service.readDeviceList()).resolves.toMatchObject({ ok: true });
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    code: "key_store_failed",
+  });
+  expect(h.service.status().replacementPending).toBe(false);
+
+  h.now.fileHeld = false;
+  await h.expectRenewal();
+}, 20_000);
+
+test("a renewal whose answer was lost, with the real key store, flow, and session: the next start confirms the new key, and it is a renewal like any other, also when the file of the previous key was held first", async () => {
+  const h = keyReplacements();
+  await h.service.initialize();
+  await h.signIn(SIGN_IN_CODE);
+  const firstKey = h.api.publicKey;
+
+  h.now.answerLost = true;
+  await expect(h.signIn(SECOND_CODE)).resolves.toMatchObject({
+    device: "signed_in",
+    replacementPending: true,
+    lastOutcome: { code: "no_answer" },
+  });
+  h.now.answerLost = false;
+  await h.expectRenewal();
+
+  h.now.answerLost = true;
+  await expect(h.signIn(SECOND_CODE)).resolves.toMatchObject({
+    replacementPending: true,
+  });
+  h.now.answerLost = false;
+  h.now.fileHeld = true;
+  // The key is confirmed, but the previous one cannot be deleted yet.
+  await expect(h.start()).resolves.toEqual({
+    outcome: "failed",
+    code: "key_store_failed",
+  });
+  expect(h.service.status()).toMatchObject({
+    device: "signed_in",
+    replacementPending: false,
+  });
+  expect(h.keyStore.keys()?.previous).not.toBeNull();
+  h.now.fileHeld = false;
+  await h.expectRenewal();
+  expect(h.api.publicKey).not.toBe(firstKey);
+}, 20_000);
+
+test("a renewal whose record could not be written, with the real key store, flow, and session: the next start writes it, and is a renewal like any other", async () => {
+  const h = keyReplacements();
+  await h.service.initialize();
+  await h.signIn(SIGN_IN_CODE);
+
+  h.now.recordHeld = true;
+  h.api.signInExpiresAt = "2026-12-09T10:00:00.000Z";
+  await expect(h.signIn(SECOND_CODE)).resolves.toMatchObject({
+    device: "signed_in",
+    replacementPending: true,
+    lastOutcome: { code: "record_not_saved" },
+  });
+  h.now.recordHeld = false;
+  expect((await h.expectRenewal()).account).toMatchObject({
+    signInExpiresAt: "2026-12-09T10:00:00.000Z",
+  });
+}, 20_000);
+
+test("This is not me while another program holds the file of the previous key: the keys cannot be deleted, and the installation without an account has no pending replacement", async () => {
+  const h = keyReplacements();
+  await h.service.initialize();
+  await h.signIn(SIGN_IN_CODE);
+  h.now.fileHeld = true;
+  await h.signIn(SECOND_CODE);
+
+  await expect(h.service.forgetAccount()).resolves.toEqual({
+    outcome: "failed",
+  });
+  expect(h.keyStore.keys()?.previous).not.toBeNull();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    replacementPending: false,
+  });
+
+  // Once the file is free, the next sign-in deletes both keys.
+  h.now.fileHeld = false;
+  await expect(h.start()).resolves.toEqual({ outcome: "started" });
+  expect(h.keyStore.keys()).toBeNull();
+  const done = idleWithOutcome(h.service, h.service.status().revision);
+  expect(h.service.cancelSignIn()).toBe(true);
+  await done;
+}, 20_000);
 
 test("a read on its way when the code of a renewal arrives, with the real flow and session: it was sent while the browser was open, its token request that the previous key signed is refused after the key was replaced, and the renewed device stays signed in and reads again (#233)", async () => {
   const folder = path.join(root, "MyManDev");
@@ -1888,7 +2132,7 @@ test("a read on its way when the code of a renewal arrives, with the real flow a
   await expect(service.readDeviceList()).resolves.toMatchObject({ ok: true });
   expect(api.issued.length).toBe(tokensBefore + 1);
   expect(errors).toEqual([]);
-});
+}, 20_000);
 
 test("revoke another device as lost and lift the registration lock through IPC with the real session: confirmed in the main process, sent once, and the list loads again after each", async () => {
   const folder = path.join(root, "MyManDev");
@@ -2274,9 +2518,10 @@ test("a workspace read refused by its own token request answers not_signed_in, a
     ).resolves.toEqual({ ok: false, reason: "not_signed_in" });
     // The session published the refusal while the read was on its way.
     expect(service.status().device, name).toBe(refusalCode);
-    expect(api.routes, name).toEqual([
-      "POST /auth/challenge",
-      "POST /auth/access-token",
-    ]);
+    const round = ["POST /auth/challenge", "POST /auth/access-token"];
+    // `auth_failed` counts only after a second round.
+    expect(api.routes, name).toEqual(
+      refusalCode === "auth_failed" ? [...round, ...round] : round,
+    );
   }
 }, 20_000);

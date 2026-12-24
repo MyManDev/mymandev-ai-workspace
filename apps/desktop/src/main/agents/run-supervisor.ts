@@ -7,10 +7,12 @@
 // - Adoption. Only the unfinished runs of the open project whose agent this
 //   signed-in device hosts (`hostDeviceId`, which only the owner's account
 //   reads, #342) and that is not disabled, while the agent activity is live
-//   (`gateLive`) and the connection is open. A run of a closed project waits
-//   until the project is opened. The agents in `reservedAgentIds` are left
-//   alone: the development agent switch of an unpackaged build moves their
-//   runs, and the supervisor never sends for them.
+//   (`gateLive`), the connection is open, and the membership of the
+//   project's workspace has not ended (see "The end of a membership"). A run
+//   of a closed project waits until the project is opened. The agents in
+//   `reservedAgentIds` are left alone: the development agent switch of an
+//   unpackaged build moves their runs, and the supervisor never sends for
+//   them.
 // - Order. One run of an agent at a time, the oldest `createdAt` first. An
 //   agent is busy while the supervisor holds one of its runs, while an
 //   executor of one of its runs has not settled (also after an abort), while
@@ -96,6 +98,26 @@
 //   start that is acknowledged afterwards is reported the same way instead
 //   of starting, and no queued run is adopted until a new sign-in moves the
 //   end. An end that cannot be read counts as passed.
+// - The end of a membership. When the account's person is removed from a
+//   workspace or leaves it, the server disables the person's agents there
+//   and cancels their runs, ends this device's subscription first, and sends
+//   the cancelled runs only to the workspace's remaining subscribers; an
+//   event of that workspace from this device would then close the whole
+//   connection (`not_a_member`). The connection client records the end
+//   (`membershipEnded`: `workspace.unsubscribed` with `membership_ended`, or
+//   `account.removed_from_workspace`) before any listener hears the frame.
+//   The supervisor then lets go of every run of that workspace, whatever its
+//   stage, and reports nothing: an execution is aborted, a transition on its
+//   way is abandoned (not sent again, and a late acknowledgement starts
+//   nothing), and a due or owed one is dropped. It does so when its own
+//   listener hears the frame, before it checks its held actions again, and
+//   before every send: the workspace service, which hears the frame first,
+//   selects another workspace, and the agent activity and the grant store
+//   follow in the same call, before the supervisor's own listener hears it.
+//   So, in every order, nothing is sent, and no denial is recorded or
+//   logged. The activity of such a workspace is not live, so none of its
+//   runs is adopted or stopped until its next `workspace.subscribed`. The
+//   runs of other workspaces go on.
 // - Interrupted runs (default 6 of 2026-11-24). A lost connection aborts
 //   every run, which is reported `failed` with `host_interrupted`. After
 //   each reload of the runs, a run of an adopted agent in `running` or
@@ -349,7 +371,7 @@ export type RunSupervisorAccount = Pick<
 /** The part of the connection client that the supervisor uses. */
 export type RunSupervisorConnection = Pick<
   ConnectionClient,
-  "sendAs" | "onMessage" | "status" | "onStatusChange"
+  "sendAs" | "onMessage" | "status" | "onStatusChange" | "membershipEnded"
 >;
 /** The part of the agent activity service that the supervisor uses. */
 export type RunSupervisorAgents = Pick<
@@ -792,7 +814,8 @@ export function createRunSupervisor(
       state.status !== "ready" ||
       state.workspaceId === null ||
       state.projectId === null ||
-      !agents.gateLive()
+      !agents.gateLive() ||
+      connection.membershipEnded(state.workspaceId)
     ) {
       return null;
     }
@@ -945,14 +968,24 @@ export function createRunSupervisor(
     }
   }
 
-  function checkAction(execution: Execution, request: unknown): RunActionCheck {
+  /**
+   * One check of an executor (`RunExecution.check`). The call's ID goes to
+   * the enforcement point as it came, beside the request, for the record of
+   * an allowed shell start; the held action is the checked request alone,
+   * so a re-check never needs the ID.
+   */
+  function checkAction(
+    execution: Execution,
+    request: unknown,
+    callId: string | undefined,
+  ): RunActionCheck {
     if (closed || execution.aborted || enforcement === null) {
       return CHECK_FAILED;
     }
     let decision;
     let key: string;
     try {
-      decision = enforcement.check(execution.held, request);
+      decision = enforcement.check(execution.held, request, callId);
       if (!decision.allowed) {
         return Object.freeze({ allowed: false, reason: decision.reason });
       }
@@ -1003,7 +1036,8 @@ export function createRunSupervisor(
       inputMessageId: plan.inputMessageId ?? null,
       providerKind: plan.providerKind,
       signal: execution.controller.signal,
-      check: (request: unknown) => checkAction(execution, request),
+      check: (request: unknown, callId: string | undefined) =>
+        checkAction(execution, request, callId),
       offer: (request: unknown) => offerAction(execution, request),
     });
     log("The host run supervisor started a run.");
@@ -1175,6 +1209,43 @@ export function createRunSupervisor(
     };
   }
 
+  // The end of a membership.
+
+  /**
+   * Lets go of every run of a workspace whose membership the connection
+   * recorded as ended, whatever its stage, and reports nothing; see "The end
+   * of a membership". Returns whether there was one.
+   */
+  function letGoOfEndedMemberships(): boolean {
+    let found = false;
+    for (const entry of [...entries.values()]) {
+      if (!connection.membershipEnded(entry.workspaceId)) {
+        continue;
+      }
+      found = true;
+      const stage = entry.stage;
+      if (stage.kind === "executing") {
+        abortExecution(entry, null, "due");
+        continue;
+      }
+      if (stage.kind === "sending") {
+        // A late acknowledgement must not start the executor or move the
+        // run on, and a resend would close the connection.
+        stage.model.close();
+        if (inFlight === entry) {
+          inFlight = null;
+        }
+      }
+      entries.delete(entry.runId);
+    }
+    if (found) {
+      log(
+        "A workspace membership ended; its runs on this device stop without a report.",
+      );
+    }
+    return found;
+  }
+
   function accountChanged(status: AccountStatus): void {
     const next = signedInDevice(status);
     if (next === device) {
@@ -1211,11 +1282,16 @@ export function createRunSupervisor(
   /**
    * Checks every held action again; the first denial stops its run. A
    * queued run that waits after `beforeStart` is decided again by the
-   * evaluation that follows.
+   * evaluation that follows. The runs of a workspace whose membership ended
+   * are let go of first, unchecked.
    */
   function grantsChanged(): void {
     accountChanged(account.status());
     connectionChanged(connection.status().state);
+    // The change may come from the end of a membership before the
+    // supervisor's own listener heard its frame: a re-check would record and
+    // log a denial for a run that reports nothing.
+    letGoOfEndedMemberships();
     startWaits.clear();
     for (const entry of [...entries.values()]) {
       if (entry.stage.kind !== "executing") {
@@ -1658,6 +1734,10 @@ export function createRunSupervisor(
     if (closed || device === null || !connected) {
       return;
     }
+    // Nothing goes for a workspace whose membership ended, also when the
+    // change that led here came before the supervisor's own listener heard
+    // the frame that ended it.
+    letGoOfEndedMemberships();
     if (inFlight !== null) {
       const stage = inFlight.stage;
       if (
@@ -2027,6 +2107,13 @@ export function createRunSupervisor(
     grants.onGrantsChanged(() => {
       grantsChanged();
       evaluate();
+    }),
+    connection.onMessage((message) => {
+      // The connection recorded the end of a membership before any listener
+      // heard its frame: the executions of that workspace stop at once.
+      if (message.kind === "frame" && letGoOfEndedMemberships()) {
+        evaluate();
+      }
     }),
   ];
 

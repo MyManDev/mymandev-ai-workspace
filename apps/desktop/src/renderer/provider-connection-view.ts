@@ -18,7 +18,9 @@ import type {
   SetProviderModelRefusal,
   SetProviderModelResult,
 } from "../shared/ipc-contract.ts";
-import { describeWait } from "./wait-text.ts";
+import type { AccountView } from "./account-view.ts";
+import { signedInDevice } from "./device-view.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 // This device's AI provider connections on the Account screen (#32): each
 // connection's kind, label, and status, registering one by its kind and
@@ -1032,19 +1034,46 @@ export interface ProviderConnectionActions {
   readonly cancel: () => void;
   /**
    * Follows the section's model, which the section passes after every
-   * render: a sign-out drops the question, the fields, the key form, and
-   * the last sentence, which belonged to the device that left, and the
-   * question and the key form end once their connection is no longer
-   * listed.
+   * render with the `kind` of its view: a sign-out drops the question, the
+   * fields, the key form, and the last sentence, which belonged to the
+   * device that left, and the question and the key form end once their
+   * connection is no longer listed. The first model that is not `pending`
+   * also shows a sentence that waited for the section (`screenLeft`).
    */
-  readonly follow: (model: ProviderConnectionsModel) => void;
+  readonly follow: (
+    model: ProviderConnectionsModel,
+    kind?: ProviderConnectionSectionView["kind"],
+  ) => void;
+  /**
+   * Passes the text of the key field on to the section, now and with every
+   * change, until the returned function is called. The shell shows no key
+   * that is typed, so that none is left in what it holds.
+   */
+  readonly followKey: (onKey: (text: string) => void) => () => void;
+  /**
+   * The shell no longer shows the section: the question, the fields, the
+   * open form with a typed key, and the sentence that the section showed
+   * end. While an action runs, nothing else starts, and its sentence waits
+   * until the section follows the connections again, with the wait of a
+   * refusal counted from the answer.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * Follows the account status, because the connections are followed only
+   * while the section is shown: a sign-out and a sign-in as another device
+   * end the same as a sign-out in `follow`, also the sentence of an action
+   * whose answer is still on its way.
+   */
+  readonly accountChanged: (account: AccountView) => void;
 }
 
 /**
  * The actions of the section: one at a time, each sent once and never again
  * on its own. The list changes only with the states that the main process
  * sends, never from an answer. An answer that comes after a sign-out shows
- * no sentence.
+ * no sentence. The shell holds the actions, so that they outlive the
+ * section (`screenLeft`). `now` is the renderer's clock in milliseconds,
+ * for the time of an answer.
  */
 export function createProviderConnectionActions(
   bridge: Pick<
@@ -1052,15 +1081,54 @@ export function createProviderConnectionActions(
     "register" | "remove" | "saveKey" | "setModel" | "removeKey" | "check"
   >,
   onView: (view: ProviderConnectionActionsView) => void,
+  now: () => number = Date.now,
 ): ProviderConnectionActions {
   let view = IDLE_PROVIDER_CONNECTION_ACTIONS;
   let model: ProviderConnectionsModel | undefined;
   /** Grows with every sign-out. */
   let generation = 0;
+  /** The signed-in device; undefined before the first account status. */
+  let signedIn: string | null | undefined;
+  /** Whether the section is not shown, so that a sentence waits. */
+  let away = false;
+  /** Grows whenever the person leaves the section. */
+  let visit = 0;
+  /**
+   * How the sentence reads some milliseconds after its answer, and the time
+   * of that answer, when it came while the section was not shown; undefined
+   * for any other sentence.
+   */
+  let late:
+    | { readonly say: (passed: number) => string; readonly at: number }
+    | undefined;
+  /** Gets the text of the key field, while the section follows it. */
+  let onKey: ((text: string) => void) | undefined;
   const show = (change: Partial<ProviderConnectionActionsView>) => {
+    const keyBefore = view.draftKey;
     view = Object.freeze({ ...view, ...change });
-    onView(view);
+    if (view.draftKey !== keyBefore) {
+      onKey?.(view.draftKey);
+    }
+    // The status paragraph gets the sentence after it is on the page: only
+    // then does a screen reader announce it.
+    onView(
+      away && view.message !== undefined
+        ? Object.freeze({ ...view, message: undefined })
+        : view,
+    );
   };
+
+  /** The device that was signed in is no longer: everything of it ends. */
+  function endSession(): void {
+    generation += 1;
+    show({
+      ...CLOSED_FORMS,
+      message: undefined,
+      question: undefined,
+      draftLabel: "",
+      labelProblem: undefined,
+    });
+  }
 
   const listed = (row: ProviderConnectionRow): boolean =>
     model?.rows?.some((shown) => shown.id === row.id) === true;
@@ -1077,7 +1145,7 @@ export function createProviderConnectionActions(
     action: ProviderConnectionQuestion["action"],
   ): ProviderConnectionQuestion => Object.freeze({ ...targetOf(row), action });
 
-  async function run<T>(
+  async function run<T extends { readonly outcome: string }>(
     call: () => Promise<T>,
     describe: (result: T) => string,
     failed: string,
@@ -1085,18 +1153,21 @@ export function createProviderConnectionActions(
   ): Promise<boolean> {
     show({ running: true, message: undefined, question: undefined });
     const started = generation;
-    let sentence: string;
+    const startVisit = visit;
+    let say: (passed: number) => string;
     let ok = false;
     try {
       const result = await call();
       ok = happened(result);
-      sentence = describe(result);
+      say = (passed) => describe(afterWait(result, passed));
     } catch {
-      sentence = `${failed} ${PROVIDER_CONNECTION_NOT_SENT}`;
+      say = () => `${failed} ${PROVIDER_CONNECTION_NOT_SENT}`;
     }
     const still = generation === started;
-    show({ running: false, message: still ? sentence : undefined });
-    return still && ok;
+    late = away ? { say, at: now() } : undefined;
+    show({ running: false, message: still ? say(0) : undefined });
+    // The forms and the pressed button went as the person left the section.
+    return still && ok && visit === startVisit;
   }
 
   return Object.freeze({
@@ -1246,12 +1317,17 @@ export function createProviderConnectionActions(
         return false;
       }
       if (question.action === "removeKey") {
-        await run(
+        const done = await run(
           () => bridge.removeKey(question.id),
           describeRemoveProviderKey,
           PROVIDER_CONNECTION_NOT_DONE_MESSAGES.removeKey,
           (result) => result.outcome === "ok",
         );
+        // Without its key, the connection has no model to change. While the
+        // status is `unknown`, no state says so.
+        if (done && view.modelFor?.id === question.id) {
+          show(CLOSED_FORMS);
+        }
         return false;
       }
       return run(
@@ -1266,19 +1342,25 @@ export function createProviderConnectionActions(
         show({ question: undefined });
       }
     },
-    follow: (next: ProviderConnectionsModel) => {
-      const left = model?.signedIn === true && !next.signedIn;
+    follow: (
+      next: ProviderConnectionsModel,
+      kind: ProviderConnectionSectionView["kind"] = "known",
+    ) => {
+      if (kind === "pending") {
+        return;
+      }
+      const back = away;
+      away = false;
+      const left =
+        !next.signedIn &&
+        (model?.signedIn === true || (back && kind === "known"));
       model = next;
       if (left) {
-        generation += 1;
-        show({
-          ...CLOSED_FORMS,
-          message: undefined,
-          question: undefined,
-          draftLabel: "",
-          labelProblem: undefined,
-        });
+        endSession();
         return;
+      }
+      if (back && view.message !== undefined) {
+        show({ message: late?.say(now() - late.at) ?? view.message });
       }
       const question = view.question;
       if (
@@ -1295,15 +1377,50 @@ export function createProviderConnectionActions(
         show(CLOSED_FORMS);
       }
       // The model form ends once its connection is gone or no longer has a
-      // stored key whose model can change.
+      // stored key whose model can change. `unknown` does not say that the
+      // key is gone, only that the device is offline, for example, and
+      // storing a model needs no server.
       const modelFor = view.modelFor;
       if (
         modelFor !== undefined &&
         next.rows?.some(
-          (row) => row.id === modelFor.id && row.modelAction !== null,
+          (row) =>
+            row.id === modelFor.id &&
+            (row.modelAction !== null || row.status === "unknown"),
         ) !== true
       ) {
         show(CLOSED_FORMS);
+      }
+    },
+    followKey: (next: (text: string) => void) => {
+      onKey = next;
+      next(view.draftKey);
+      return () => {
+        if (onKey === next) {
+          onKey = undefined;
+        }
+      };
+    },
+    screenLeft: () => {
+      if (away) {
+        return;
+      }
+      away = true;
+      visit += 1;
+      model = undefined;
+      if (view !== IDLE_PROVIDER_CONNECTION_ACTIONS) {
+        show({ ...IDLE_PROVIDER_CONNECTION_ACTIONS, running: view.running });
+      }
+    },
+    accountChanged: (account: AccountView) => {
+      const next = signedInDevice(account);
+      if (next === undefined) {
+        return;
+      }
+      const before = signedIn;
+      signedIn = next;
+      if (before !== undefined && before !== null && before !== next) {
+        endSession();
       }
     },
   });

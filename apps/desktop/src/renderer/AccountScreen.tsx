@@ -4,8 +4,11 @@ import type {
   ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
 import { AccountPanel } from "./AccountPanel.tsx";
-import { DevicesSection } from "./DevicesSection.tsx";
-import { ProviderConnectionsSection } from "./ProviderConnectionsSection.tsx";
+import { DevicesSection, type HeldDeviceActions } from "./DevicesSection.tsx";
+import {
+  ProviderConnectionsSection,
+  type HeldProviderConnectionActions,
+} from "./ProviderConnectionsSection.tsx";
 
 /**
  * The ID of the account screen's title. "Go to Account" on the home screen
@@ -25,14 +28,24 @@ export const ACCOUNT_SCREEN_TITLE_ID = "account-screen-title";
 export function AccountScreen({
   account,
   devices,
+  heldDeviceActions,
   providerConnections,
+  heldProviderConnectionActions,
 }: {
   /** The account functions from the preload script; undefined outside Electron. */
   readonly account?: AccountBridge | undefined;
   /** The device list functions from the preload script; undefined outside Electron. */
   readonly devices?: DeviceListBridge | undefined;
+  /** The device actions, which the shell holds (`useHeldDeviceActions`). */
+  readonly heldDeviceActions?: HeldDeviceActions | undefined;
   /** The provider connection functions from the preload script; undefined outside Electron. */
   readonly providerConnections?: ProviderConnectionsBridge | undefined;
+  /**
+   * The provider connection actions, which the shell holds
+   * (`useHeldProviderConnectionActions`).
+   */
+  readonly heldProviderConnectionActions?:
+    HeldProviderConnectionActions | undefined;
 }) {
   return (
     <section aria-labelledby={ACCOUNT_SCREEN_TITLE_ID}>
@@ -45,8 +58,11 @@ export function AccountScreen({
         device.
       </p>
       <AccountPanel account={account} />
-      <DevicesSection devices={devices} />
-      <ProviderConnectionsSection providerConnections={providerConnections} />
+      <DevicesSection devices={devices} heldActions={heldDeviceActions} />
+      <ProviderConnectionsSection
+        providerConnections={providerConnections}
+        heldActions={heldProviderConnectionActions}
+      />
     </section>
   );
 }

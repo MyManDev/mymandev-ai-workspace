@@ -283,6 +283,54 @@ test("editing the text ends its problem, its preview, and the question", async (
   });
 });
 
+test("editing the text ends the sentence of a preview, which was about the text as it was, and keeps the sentence of an accept", async () => {
+  // A shown invitation, then a text that is not a code.
+  const shown = controllerWith();
+  shown.join.editCode(CODE);
+  await shown.join.preview();
+  expect(shown.last().message).toBe(JOIN_RESULT_MESSAGES.previewShown);
+  shown.join.editCode(`${CODE}x`);
+  expect(shown.last().message).toBeUndefined();
+  await shown.join.preview();
+  expect(shown.last()).toMatchObject({
+    problem: JOIN_MESSAGES.notACode,
+    message: undefined,
+  });
+
+  // An invitation that expired while it was shown.
+  const expired = controllerWith();
+  expired.join.editCode(CODE);
+  await expired.join.preview();
+  expired.setNow(EXPIRES_AT);
+  expired.join.clockChanged();
+  expect(expired.last().message).toBe(JOIN_RESULT_MESSAGES.previewExpired);
+  expired.join.editCode(OTHER_CODE);
+  expect(expired.last().message).toBeUndefined();
+
+  // A code that did not work.
+  const invalid = controllerWith(() =>
+    Promise.resolve(refused("invitation_invalid")),
+  );
+  invalid.join.editCode(CODE);
+  await invalid.join.preview();
+  expect(invalid.last().message).toBe(
+    describePreviewFailure(refused("invitation_invalid")),
+  );
+  invalid.join.editCode(OTHER_CODE);
+  expect(invalid.last().message).toBeUndefined();
+
+  // The accept took its code from the field, so its sentence is not about
+  // the text that the person types afterwards.
+  const joined = await asking(() => Promise.resolve(ACCEPTED));
+  await joined.join.confirm();
+  joined.join.editCode(OTHER_CODE);
+  expect(joined.last()).toMatchObject({
+    code: OTHER_CODE,
+    message: "You joined the workspace.",
+    joined: { workspaceId: JOINED, workspaceName: "Team" },
+  });
+});
+
 test("a preview shows the invitation's facts and a sentence, and keeps nothing else of the answer", async () => {
   const { join, last } = controllerWith(() =>
     Promise.resolve({
@@ -1069,4 +1117,140 @@ test("the trim takes a pair of surrogates as one character at either end, and ke
   expect(pastedCode(`${CODE}\udc00`)).toBe(`${CODE}\udc00`);
   expect(pastedCode(`\ud800${CODE}`)).toBe(`\ud800${CODE}`);
   expect(pastedCode(" ")).toBe("");
+});
+
+/** An accept that still ran as the person left the screen. */
+async function acceptedAndLeft() {
+  const pending = pendingAnswer<AcceptInvitationResult>();
+  const setup = await asking(() => pending.promise);
+  const confirmed = setup.join.confirm();
+  setup.join.screenLeft();
+  return {
+    ...setup,
+    answer: async (result: AcceptInvitationResult) => {
+      pending.resolve(result);
+      await confirmed;
+    },
+  };
+}
+
+test("an accept that still runs when the person leaves the screen lets nothing else start until its answer, which the screen says when it is shown again, once", async () => {
+  // The person comes back before the answer.
+  const back = await acceptedAndLeft();
+  expect(back.last()).toEqual({ ...IDLE_JOIN_INVITATION, running: true });
+  back.join.screenShown();
+  back.join.editCode(OTHER_CODE);
+  await back.join.preview();
+  expect(back.last()).toEqual({ ...IDLE_JOIN_INVITATION, running: true });
+  expect(back.calls).toHaveLength(2);
+  await back.answer(refused("invitation_invalid"));
+  expect(back.last()).toEqual({
+    ...IDLE_JOIN_INVITATION,
+    message: describeAcceptResult(refused("invitation_invalid")),
+  });
+
+  // The answer comes first: the sentence waits until the screen is on the
+  // page, so that a screen reader announces it.
+  const away = await acceptedAndLeft();
+  await away.answer(ACCEPTED);
+  expect(away.last()).toEqual(IDLE_JOIN_INVITATION);
+  away.join.screenShown();
+  expect(away.last()).toEqual({
+    ...IDLE_JOIN_INVITATION,
+    message: JOIN_RESULT_MESSAGES.joined,
+    joined: { workspaceId: JOINED, workspaceName: "Team" },
+  });
+  away.join.screenLeft();
+  away.join.screenShown();
+  expect(away.last()).toEqual(IDLE_JOIN_INVITATION);
+});
+
+test("an accept's sentence that waited for the screen says what is left of the server's wait", async () => {
+  for (const [passed, wait] of [
+    [0, "1 minute"],
+    [20_000, "40 seconds"],
+    // A wait that is over is the shortest one.
+    [3 * 3_600_000, "1 second"],
+  ] as const) {
+    const { join, last, answer, setNow } = await acceptedAndLeft();
+    await answer(refused("rate_limited", 60_000));
+    setNow(NOW + passed);
+    join.screenShown();
+    expect(last().message).toContain(`Try again in ${wait}.`);
+  }
+});
+
+test("leaving the screen drops the code, its preview, the question, and the sentence at once, and the answer of a preview brings none of them back", async () => {
+  const shown = await asking(() => Promise.reject(new Error("not expected")));
+  shown.join.screenLeft();
+  expect(shown.last()).toEqual(IDLE_JOIN_INVITATION);
+  shown.join.screenShown();
+  await expect(shown.join.confirm()).resolves.toBe(false);
+  expect(shown.last()).toEqual(IDLE_JOIN_INVITATION);
+
+  for (const [answer, message] of [
+    [PREVIEW, undefined],
+    [
+      refused("invitation_invalid"),
+      describePreviewFailure(refused("invitation_invalid")),
+    ],
+  ] as const) {
+    for (const answered of ["before", "after"]) {
+      const pending = pendingAnswer<PreviewInvitationResult>();
+      const { join, last, views } = controllerWith(() => pending.promise);
+      join.editCode(CODE);
+      const previewed = join.preview();
+      join.screenLeft();
+      const from = views.length - 1;
+      expect(last()).toEqual({ ...IDLE_JOIN_INVITATION, running: true });
+      if (answered === "after") {
+        join.screenShown();
+      }
+      pending.resolve(answer);
+      await previewed;
+      join.screenShown();
+      expect(last(), answered).toEqual({ ...IDLE_JOIN_INVITATION, message });
+      expect(JSON.stringify(views.slice(from))).not.toContain(CODE);
+    }
+  }
+});
+
+test("leaving the screen before it said a sentence that waited drops the code, and keeps the sentence for the next time", async () => {
+  const { join, last, answer } = await acceptedAndLeft();
+  await answer(refused("invitation_invalid"));
+  // The screen is there, but it has not said that it is on the page yet.
+  join.editCode(OTHER_CODE);
+  expect(last().code).toBe(OTHER_CODE);
+  join.screenLeft();
+  expect(last()).toEqual(IDLE_JOIN_INVITATION);
+  join.screenShown();
+  expect(last()).toEqual({
+    ...IDLE_JOIN_INVITATION,
+    message: describeAcceptResult(refused("invitation_invalid")),
+  });
+});
+
+test("while the screen is not shown, a sign-out ends an accept's answer, before it comes and after it, also when the shell passes on only the end of the session; another selected workspace keeps it", async () => {
+  type Join = Awaited<ReturnType<typeof acceptedAndLeft>>["join"];
+  for (const end of [
+    (join: Join) => join.workspacesChanged(SIGNED_OUT),
+    (join: Join) => join.sessionEnded(),
+  ]) {
+    for (const answered of [false, true]) {
+      const { join, last, answer } = await acceptedAndLeft();
+      if (answered) {
+        await answer(ACCEPTED);
+      }
+      end(join);
+      join.workspacesChanged(known());
+      await answer(ACCEPTED);
+      join.screenShown();
+      expect(last()).toEqual(IDLE_JOIN_INVITATION);
+    }
+  }
+  const kept = await acceptedAndLeft();
+  await kept.answer(ACCEPTED);
+  kept.join.workspacesChanged(known({ selectedWorkspaceId: WORKSPACE_B }));
+  kept.join.screenShown();
+  expect(kept.last().message).toBe(JOIN_RESULT_MESSAGES.joined);
 });

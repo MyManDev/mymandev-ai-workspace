@@ -297,9 +297,10 @@ function checkPage(
 }
 
 /**
- * Whether the server holds messages older than a page: when the page is
- * full and does not reach `seq` 1. The server numbers a project's messages
- * from 1 without gaps (`packages/database/src/chat.ts`).
+ * Whether the server holds messages older than `lowestSeq`, the lowest `seq`
+ * of a page or of the held messages that reach it: when the page is full and
+ * `lowestSeq` is not 1. The server numbers a project's messages from 1
+ * without gaps (`packages/database/src/chat.ts`).
  */
 function olderExist(
   page: ChatHistoryResponse,
@@ -345,12 +346,52 @@ function sameMessages(
 }
 
 /**
- * Applies the newest page: the page replaces the held messages, so a reload
- * never leaves a gap, also after messages were missed while the connection
- * was down. Held messages newer than the page's newest message stay, because
+ * The held messages older than a newest page that stay when it is applied:
+ * all of them, when no `seq` between the oldest one and the page is missing
+ * and the page holds every held message of its range as it is held. None
+ * otherwise, and none for a page that is the oldest one.
+ *
+ * The page cannot show a change below its range. The server neither changes
+ * nor deletes a stored message (`packages/database/src/chat.ts`); once it
+ * does, the older messages need another way to learn it.
+ */
+function olderThatStay(
+  timeline: ChatTimeline,
+  query: ChatPageQuery,
+  page: ChatHistoryResponse,
+  newestSeq: number,
+): readonly ChatMessage[] {
+  const lowestSeq = lowestSeqOf(page.messages);
+  const older = timeline.messages.filter((message) => message.seq < lowestSeq);
+  const oldest = older[0];
+  if (
+    oldest === undefined ||
+    lowestSeq - oldest.seq !== older.length ||
+    !olderExist(page, query, lowestSeq)
+  ) {
+    return NO_MESSAGES;
+  }
+  const read = new Map(page.messages.map((message) => [message.seq, message]));
+  const unchanged = timeline.messages.every((held) => {
+    if (held.seq < lowestSeq || held.seq > newestSeq) {
+      return true;
+    }
+    const message = read.get(held.seq);
+    return message !== undefined && sameMessage(held, message);
+  });
+  return unchanged ? older : NO_MESSAGES;
+}
+
+/**
+ * Applies the newest page: the page replaces the held messages of its range.
+ * The older ones, for example the older pages that the person loaded, stay
+ * only while they reach the page without a gap (`olderThatStay`), so a reload
+ * never leaves one, also after messages were missed while the connection was
+ * down. Held messages newer than the page's newest message stay, because
  * they arrived over the connection after the server read the page. The
- * pending copies stay. `hasOlder` becomes true when the page is full and does
- * not reach `seq` 1. A reload that changes nothing returns the same timeline.
+ * pending copies stay. `hasOlder` becomes true when the page is full and the
+ * messages do not reach `seq` 1. A reload that changes nothing returns the
+ * same timeline.
  *
  * While older pages exist, a page whose newest `seq` + 1 is below the lowest
  * held `seq` is `stale`: the server read it before the page that the
@@ -375,10 +416,10 @@ export function applyNewestPage(
     return Object.freeze({ kind: "stale" });
   }
   const newer = timeline.messages.filter((message) => message.seq > newestSeq);
-  const messages = merge(page.messages.map(heldMessage), newer);
+  const older = olderThatStay(timeline, query, page, newestSeq);
+  const messages = merge(page.messages.map(heldMessage), [...older, ...newer]);
   const hasOlder =
-    page.messages.length > 0 &&
-    olderExist(page, query, lowestSeqOf(page.messages));
+    page.messages.length > 0 && olderExist(page, query, lowestSeqOf(messages));
   if (
     timeline.loaded &&
     timeline.hasOlder === hasOlder &&

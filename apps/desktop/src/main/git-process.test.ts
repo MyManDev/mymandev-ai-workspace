@@ -527,6 +527,52 @@ test("a Git older than 2.15, or of unknown version, runs no command, and is chec
   expect(fake.versionChecks()).toBe(3);
 });
 
+test("a git version that fails is never the answer of the command that waited for it", async () => {
+  // The first two are what the Git of macOS answers without its command line
+  // tools, and before their license was accepted.
+  const cases: [ExecFileError, string][] = [
+    [execError({ code: 1 }), "git-unsupported"],
+    [execError({ code: 69 }), "git-unsupported"],
+    [execError({ code: "EACCES" }), "git-unsupported"],
+    [execError({ code: "ENOENT" }), "git-missing"],
+    [execError({ code: null, killed: true }), "timeout"],
+  ];
+  for (const [error, failure] of cases) {
+    let broken = true;
+    const commands: string[] = [];
+    const runner = createGitRunner({
+      execFile: (_file, args, _options, callback) => {
+        if (args.at(-1) !== "version") {
+          commands.push(String(args.at(-1)));
+          callback(null, "out", "");
+        } else if (broken) {
+          callback(error, "", "a note about Git\n");
+        } else {
+          callback(null, "git version 2.55.0\n", "");
+        }
+      },
+      environment: ENVIRONMENT,
+      locateGit: async () => "/usr/bin/git",
+    });
+
+    expect(await runner.run("/repo", ["status"], LIMITS)).toEqual({
+      ok: false,
+      failure,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+    });
+    expect(commands).toEqual([]);
+
+    // A Git that works again is used from the next command on.
+    broken = false;
+    expect(await runner.run("/repo", ["status"], LIMITS)).toEqual({
+      ok: true,
+      stdout: "out",
+    });
+  }
+});
+
 test("the runner classifies exit codes, timeouts, the output limit, aborts, and spawn errors", async () => {
   const cases: [ExecFileError, string, number | null][] = [
     [execError({ code: 128 }), "exit", 128],
@@ -670,7 +716,11 @@ test("an aborted signal starts no process, and a throwing execFile is a spawn fa
   expect(fake.calls).toEqual([]);
 
   const throwing = createGitRunner({
-    execFile: () => {
+    execFile: (_file, args, _options, callback) => {
+      if (args.at(-1) === "version") {
+        callback(null, "git version 2.55.0\n", "");
+        return;
+      }
       throw new TypeError("invalid");
     },
     environment: ENVIRONMENT,

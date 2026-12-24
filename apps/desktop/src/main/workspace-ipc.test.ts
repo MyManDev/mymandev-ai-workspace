@@ -640,6 +640,7 @@ async function realService() {
   const account: WorkspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData: ((name: string) =>
       name === "listWorkspaces"
         ? Promise.resolve({

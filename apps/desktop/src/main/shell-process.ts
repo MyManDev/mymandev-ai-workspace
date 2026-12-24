@@ -81,7 +81,10 @@ export type ShellCommandEnd = (typeof SHELL_COMMAND_ENDS)[number];
 export type ShellFailure =
   /** The system's interpreter is not where it must be. */
   | "shell_unavailable"
-  /** The process could not be started. */
+  /**
+   * The process could not be started, or was not, because its folder on
+   * Windows is not on a drive (`run` of `createShellRunner`).
+   */
   | "spawn"
   /** The run's signal aborted, or local execution was stopped. */
   | "aborted";
@@ -205,8 +208,9 @@ export type ScheduleTimer = (
 
 export interface ShellRunner {
   /**
-   * Runs `command` in the folder `cwd`. Never rejects: every failure is an
-   * outcome.
+   * Runs `command` in the folder `cwd` and in no other: on Windows, a folder
+   * that `cmd.exe` cannot start in is a failure. Never rejects: every failure
+   * is an outcome.
    */
   run(
     cwd: string,
@@ -239,7 +243,8 @@ export interface ShellRunner {
    * runner's own right. The run supervisor's close aborts every execution
    * and the kill goes out in the same tick, so nothing is left behind
    * today; this is the backstop for a day when the runner has a caller that
-   * is not a run.
+   * is not a run. The quit then waits for the kills that Windows still
+   * carries out (`endOfRunningKills`).
    */
   close(): void;
 }
@@ -373,6 +378,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
     new Promise<ShellOutcome>((resolve) => {
       if (signal?.aborted === true) {
         resolve(failed("aborted"));
+        return;
+      }
+      // `cmd.exe` takes no working folder that begins with two separators: it
+      // warns on standard error and runs the command in the Windows folder
+      // instead, which nobody checked or allowed. The folder is a real path,
+      // so one on a network share has this form also when the person reaches
+      // it through a drive letter that is mapped to the share.
+      if (platform === "win32" && !isLocalDrivePath(cwd)) {
+        resolve(failed("spawn"));
         return;
       }
       const program = shellProgram(platform, options.environment, command);
@@ -570,6 +584,22 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
   return Object.freeze({ run, stopAll, close: stopAll });
 }
 
+/** The kills of process trees that the system still carries out. */
+const runningKills = new Set<Promise<void>>();
+
+/**
+ * Settles when every kill of a process tree that runs now has ended, whether
+ * it worked or not; never rejects. Undefined when none runs, so that the quit
+ * (`stopRuntimeOnQuit`) then waits for nothing. Windows ends `taskkill` with
+ * the application that started it, and what it had not reached yet would go
+ * on. Every kill of this process counts, whichever runner asked for it.
+ */
+export function endOfRunningKills(): Promise<void> | undefined {
+  return runningKills.size === 0
+    ? undefined
+    : Promise.all(runningKills).then(() => undefined);
+}
+
 /**
  * Kills the whole process tree of a process ID. On Windows `taskkill /t /f`
  * walks the parent links that the system keeps at that moment and kills what
@@ -578,12 +608,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
  * ID names the process group that `detached` gave the child, so every child
  * it started, and every child of those, is killed with it. A process that is
  * already gone, and a `taskkill` that fails, change nothing: the call that
- * started the process is answered either way.
+ * started the process is answered either way. The result settles when the kill
+ * has ended, and never rejects: on Windows `taskkill` runs on after the call,
+ * and elsewhere the kill is over with it. The process itself must still run
+ * when `taskkill` starts, or nothing below it is found.
  */
 export function createSystemKillProcessTree(
   platform: NodeJS.Platform = process.platform,
   environment: Readonly<Record<string, string | undefined>> = process.env,
-): KillProcessTree {
+): (pid: number) => Promise<void> {
   if (platform === "win32") {
     const taskkill = path.win32.join(
       systemFolder(environment),
@@ -591,16 +624,22 @@ export function createSystemKillProcessTree(
       "taskkill.exe",
     );
     return (pid) => {
-      try {
-        execFile(
-          taskkill,
-          ["/pid", String(pid), "/t", "/f"],
-          { windowsHide: true },
-          () => undefined,
-        );
-      } catch {
-        // Nothing more to do: the call is answered without the kill.
-      }
+      const kill = new Promise<void>((resolve) => {
+        try {
+          execFile(
+            taskkill,
+            ["/pid", String(pid), "/t", "/f"],
+            { windowsHide: true },
+            () => resolve(),
+          );
+        } catch {
+          // Nothing more to do: the call is answered without the kill.
+          resolve();
+        }
+      });
+      runningKills.add(kill);
+      void kill.then(() => runningKills.delete(kill));
+      return kill;
     };
   }
   return (pid) => {
@@ -615,6 +654,7 @@ export function createSystemKillProcessTree(
         // Already gone.
       }
     }
+    return Promise.resolve();
   };
 }
 

@@ -26,7 +26,7 @@
 // name. The walk is bounded, and a tree that cannot be read whole is refused
 // (`write-tools.ts`, `movedFolderRefusal`).
 //
-// The list is a default until the Project Manager decides otherwise. It errs
+// The list is a default until the Project Manager decides (#450). It errs
 // on the side of refusing, as the secret list does: every rule holds at any
 // depth, so a nested package's `.husky` or `.github/workflows` is denied
 // too, although only the repository's own top-level folder makes GitHub run
@@ -47,7 +47,7 @@
 // check, and so does the source that a build or a development run loads.
 // What the list does cover is named below. Still outside it, and an open
 // question for the Project Manager (`apps/desktop/docs/tool-execution.md`,
-// "Write deny list", "Decided on 2026-12-14, and what is still open"):
+// "Write deny list", "Decided on 2026-12-14, and what is still open"; #450):
 // `.gitattributes`, `tsconfig*.json`, `conftest.py`, `sitecustomize.py`,
 // `setup.py`, `pyproject.toml`, `Cargo.toml`, and `gradlew`. Reading the
 // change before a commit or a push is the control that does hold.
@@ -55,7 +55,7 @@
 /**
  * The rules of the deny list (Project Manager decisions of 2026-12-08 and of
  * 2026-12-14, which grew it; the list itself is a default until the Project
- * Manager decides).
+ * Manager decides, #450).
  *
  * - `folders`: a segment of this name, at any depth, with everything under
  *   it: the Git folder (`.git`, which the name rules of
@@ -94,8 +94,8 @@
  * which refuses more than the decision's own text, since `scripts/**` and
  * `.circleci/**` name the repository's own top-level folders while a
  * `folders` rule also refuses `apps/desktop/scripts`. That is this module's
- * rule for every class (see the note at the top), and the cost is that an
- * agent writes no folder named `scripts` anywhere in the repository. A rule
+ * rule for every class (see the note at the top), and the cost is that the
+ * write tools write no `scripts` folder anywhere in the repository. A rule
  * for the top level alone would be a new class whose answer depends on where
  * a path starts, and `move_path` asks this module about paths that it builds
  * from a destination and from a moved tree, so that class would have to say
@@ -116,9 +116,10 @@
  * later change can invalidate, and on JSON that can hold the same key twice
  * or spell it with escapes. Refusing the file is one comparison of one
  * segment, it is provable by a test, and it cannot be worked around by the
- * shape of the JSON. The cost is that an agent cannot add a dependency or
- * change a version; the person does that, or a later decision of the
- * Project Manager narrows the rule.
+ * shape of the JSON. The cost is that the write tools cannot add a
+ * dependency or change a version; the person does that, or a terminal
+ * command does under `terminal.execute`, or a later decision of the Project
+ * Manager narrows the rule.
  */
 export const WRITE_DENY_RULES = Object.freeze({
   folders: Object.freeze([

@@ -57,6 +57,8 @@ import type {
   ConnectionIdentity,
   ServerMessage,
 } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "../workspace/resync.ts";
 import {
@@ -194,7 +196,7 @@ export interface ChatSwitchOptions {
 /** The part of the account service that the chat service uses. */
 export type ChatAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the chat service uses. */
@@ -318,23 +320,6 @@ interface OlderRequest {
   readonly query: OlderChatPageQuery;
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. Compared only; it never reaches the state or
- * a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -390,7 +375,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /**
    * The account and device of the connection's last `auth.ok` for that
@@ -628,7 +613,9 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     stopReloadRetry();
     const at = epoch;
     const { projectId } = timeline.key;
-    account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY).then(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY),
+    ).then(
       (result) => run(() => reloadAnswered(at, projectId, generation, result)),
       () =>
         run(() =>
@@ -652,6 +639,15 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       timeline === null ||
       timeline.key.projectId !== projectId
     ) {
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now. It is still the same reload, so an older page asked
+      // for since stays.
+      if (gate.generation() === generation) {
+        startReload(generation);
+      }
       return;
     }
     const outcome = result.ok
@@ -707,7 +703,8 @@ export function createChatService(options: ChatServiceOptions): ChatService {
         if (
           timeline !== null &&
           timeline.key.projectId === projectId &&
-          (state === "failed" || state === "overflowed")
+          // `inactive`: the page failed without a subscription.
+          (state === "failed" || state === "overflowed" || state === "inactive")
         ) {
           startReload(gate.begin("all").generation);
         }
@@ -737,19 +734,17 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     older = request;
     olderProblem = null;
     touch();
-    account
-      .readWorkspaceData(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData(
         "listMessages",
         { projectId: request.projectId },
         { beforeSeq: query.beforeSeq, limit: query.limit },
-      )
-      .then(
-        (result) => run(() => olderAnswered(request, result)),
-        () =>
-          run(() =>
-            olderAnswered(request, { ok: false, reason: "unavailable" }),
-          ),
-      );
+      ),
+    ).then(
+      (result) => run(() => olderAnswered(request, result)),
+      () =>
+        run(() => olderAnswered(request, { ok: false, reason: "unavailable" })),
+    );
     return "started";
   }
 
@@ -769,6 +764,11 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       gate.generation() !== request.generation
     ) {
       // A reload began, or the project changed, after it was asked for.
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken, and reads go on now.
+      loadOlder();
       return;
     }
     if (!result.ok) {
@@ -1112,7 +1112,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -1136,7 +1136,16 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       // A lost connection ends the subscription, and a message that was
       // sent waits again: its answer may never come.
       gate.end();
-      stopReloadRetry();
+      if (timeline === null || (timeline.loaded && problem === null)) {
+        stopReloadRetry();
+      } else if (cancelReloadRetry === null) {
+        // The gate dropped the answer of a newest page on its way that the
+        // chat still needs. It is asked for again, as for a project opened
+        // while offline: a connection that the server ended for good brings
+        // no `workspace.subscribed` that would load it. A retry that waits
+        // stays for the same reason.
+        startReload(gate.begin("all").generation);
+      }
       stopPump();
       if (timeline !== null) {
         let next = timeline;

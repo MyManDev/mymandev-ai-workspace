@@ -6,7 +6,10 @@ import {
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import {
   type PersonState,
@@ -270,6 +273,7 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (
       name: string,
@@ -278,8 +282,22 @@ function fakeAccount() {
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as ClaimMarkServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
@@ -687,6 +705,37 @@ test("unavailable and rate_limited are retried with the backoff, the reads after
   }
 });
 
+test("a read that the account service held back is no failure: the workspace is read first once reads go on, without a wait, and the others follow", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  expect(live.timers.retries()).toEqual([]);
+  expect(live.logs).toEqual([]);
+  // The others would be held back as well: they wait with it.
+  expect(live.readIds()).toEqual([WS_B]);
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_B]);
+  await live.answer(1, list(WS_B, FIRST));
+  expect(live.marked()).toEqual([WS_B]);
+  expect(live.readIds()).toEqual([WS_B, WS_B, WS_C]);
+  // The first failure in a row: the held-back read does not count.
+  await live.answer(2, { ok: false, reason: "unavailable" });
+  expect(live.timers.retries()).toEqual([WORKSPACE_RETRY_BASE_MS]);
+});
+
+test("a read that was held back is not repeated for a workspace that was selected or left the list meanwhile", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  live.workspaces.set({ selected: WS_B });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C]);
+  await live.answer(1, workspaceReadHeldBack());
+  live.workspaces.set({ list: [{ id: WS_A, role: "owner" }] });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_A]);
+});
+
 test("a transient failure keeps what was held; offline, no retry is scheduled, a lost connection cancels one, and the next list reads again", async () => {
   const live = setup();
   live.workspaces.set({ list: FOUR, selected: WS_A });
@@ -908,6 +957,45 @@ test("any answer for a workspace that was selected while its read was on its way
   }
 });
 
+test("any answer for a workspace that was selected and left again while its read was on its way is ignored: the claims that the claim service loaded meanwhile keep their mark", async () => {
+  const answers: readonly (readonly [string, ListResult])[] = [
+    ["an older list", list(WS_B, FIRST)],
+    ...(
+      [
+        "failed",
+        "not_found",
+        "not_signed_in",
+        "unavailable",
+        "rate_limited",
+      ] as const
+    ).map((reason) => [reason, { ok: false, reason }] as const),
+  ];
+  for (const [step, answer] of answers) {
+    const live = setup();
+    live.workspaces.set({ list: FOUR, selected: WS_A });
+    expect(live.readIds(), step).toEqual([WS_B]);
+    live.workspaces.set({ selected: WS_B });
+    live.claims.set({
+      status: "ready",
+      workspaceId: WS_B,
+      claims: [claimState(SECOND), claimState(FIRST)],
+    });
+    live.claims.see(WS_B, [FIRST]);
+    live.workspaces.set({ selected: WS_A });
+    expect(live.marked(), step).toEqual([WS_B]);
+
+    await live.answer(0, answer);
+    expect(live.marked(), step).toEqual([WS_B]);
+    expect(live.logs, step).toEqual([]);
+    expect(live.timers.retries(), step).toEqual([]);
+    // C follows at once, and B is not read again.
+    expect(live.readIds(), step).toEqual([WS_B, WS_C]);
+    await live.answer(1, list(WS_C));
+    expect(live.readIds(), step).toEqual([WS_B, WS_C]);
+    expect(live.marked(), step).toEqual([WS_B]);
+  }
+});
+
 test("a retried failure for a workspace that was selected while its read was on its way schedules no retry, and the next read starts at once", async () => {
   for (const reason of ["rate_limited", "unavailable"] as const) {
     const live = setup();
@@ -943,40 +1031,37 @@ test("a workspace that is left with a load owed is read after the others, also w
   // B's read may be older than what the claim service missed.
   live.claims.leaveUnloaded(WS_B);
   live.workspaces.set({ selected: WS_A });
-  await live.answer(0, list(WS_B));
+  await live.answer(0, list(WS_B, FIRST));
   await live.answer(1, list(WS_C));
   expect(live.readIds()).toEqual([WS_B, WS_C, WS_B]);
+  // So its answer is ignored, and the newer read marks B.
+  expect(live.marked()).toEqual([]);
   await live.answer(2, list(WS_B, FIRST));
   expect(live.marked()).toEqual([WS_B]);
   await settle();
   expect(live.readIds()).toHaveLength(3);
 });
 
-test("a workspace that is left during a read of it that fails is read again once: at the retry, or not before the next list", async () => {
-  for (const [reason, reads] of [
-    ["unavailable", [WS_B, WS_B, WS_C]],
-    ["failed", [WS_B, WS_C]],
-  ] as const) {
+test("a workspace that is left with a load owed during a read of it that fails is read again once, after the others, and after a refusal not before the next list", async () => {
+  for (const reason of ["unavailable", "failed"] as const) {
     const live = setup();
     live.workspaces.set({ list: FOUR, selected: WS_A });
     live.workspaces.set({ selected: WS_B });
     live.claims.leaveUnloaded(WS_B);
     live.workspaces.set({ selected: WS_A });
     await live.answer(0, { ok: false, reason });
-    live.timers.fire();
-    await live.answer(1, list(reads[1]));
-    await live.answer(2, list(WS_C));
-    expect(live.readIds(), reason).toEqual(reads);
+    expect(live.timers.retries(), reason).toEqual([]);
+    await live.answer(1, list(WS_C));
+    expect(live.readIds(), reason).toEqual([WS_B, WS_C, WS_B]);
 
-    if (reason === "failed") {
-      // A refusal holds until the list loads again.
-      live.workspaces.set({ selected: WS_B });
-      live.workspaces.set({ selected: WS_A });
-      await settle();
-      expect(live.readIds(), reason).toEqual(reads);
-      live.workspaces.set({ list: FOUR });
-      expect(live.readIds(), reason).toEqual([...reads, WS_B]);
-    }
+    // A refusal of that read holds until the list loads again.
+    await live.answer(2, { ok: false, reason: "failed" });
+    live.workspaces.set({ selected: WS_B });
+    live.workspaces.set({ selected: WS_A });
+    await settle();
+    expect(live.readIds(), reason).toHaveLength(3);
+    live.workspaces.set({ list: FOUR });
+    expect(live.readIds(), reason).toEqual([WS_B, WS_C, WS_B, WS_B]);
   }
 });
 
@@ -1181,6 +1266,22 @@ test("with the claim service: a workspace whose claims are loaded, also again af
   await again.answerSelected(1, list(WS_A, FIRST));
   await again.leaveAndExpectNoRead("loaded again");
   expect(again.marked()).toEqual([WS_A]);
+});
+
+test("with the claim service: a workspace whose new claim loaded while it was selected keeps its mark when an older read of it answers late", async () => {
+  const both = await setupBoth();
+  both.workspaces.set({ list: TWO });
+  expect(both.readIds()).toEqual([WS_B, WS_B]);
+  both.workspaces.set({ selected: WS_B });
+  both.workspaces.set({ gateLive: true });
+  await both.answerSelected(0, list(WS_B, FIRST));
+  expect(both.claims.state().status).toBe("ready");
+  both.workspaces.set({ selected: WS_A });
+  expect(both.marked()).toEqual([WS_B]);
+
+  await both.answer(1, list(WS_B));
+  expect(both.marked()).toEqual([WS_B]);
+  expect(both.readIds()).toHaveLength(2);
 });
 
 test("with the claim service: after a lost role or a sign-out, a workspace that is left is not read", async () => {

@@ -15,11 +15,15 @@
 // added under format version 1, and the lines of the kinds before it did not
 // change. Its field `subjectEscaped` (Project Manager decision of
 // 2026-12-23 on #36 and #37) is a new field of an existing kind, which
-// raised the version to 2. Its field `callId` (Project Manager decision of
-// 2026-12-23 on #36), the ID of the call that the `tool_call_allowed` line
-// of the same call holds as well (`tool-call-record.ts`), joined version 2
-// before any release had written a line of version 2, so the version stayed
-// 2.
+// raised the version to 2. Its field `callId` (Project Manager decisions of
+// 2026-12-23 on #36), the ID of the call, which the `tool_call_allowed` line
+// of the same call holds as well (`tool-call-record.ts`), and so does the
+// `shell_start_allowed` line that the enforcement point writes for an
+// allowed `run_command` (`enforcement.ts`), joined version 2 before any
+// release had written a line of version 2, so the version stayed 2, and so
+// did its field `destination`, where a push sends its commits (Project
+// Manager decision of 2026-12-23 on #36), which only the line of a push
+// holds.
 import type {
   AgentId,
   Capability,
@@ -82,6 +86,9 @@ export type ToolActionSubjectKind = (typeof TOOL_ACTION_SUBJECT_KINDS)[number];
  * `recordPath`: the `tool_call_allowed` record of a call of a mutating
  * capability may still hold `path: null`, so the action record is the
  * audit line of what the action named.
+ *
+ * Where a push sends its commits is not its subject: its record holds it in
+ * a field of its own (`destination`, `DESTINATION_CAPABILITY`).
  */
 export const MUTATING_SUBJECT_KINDS = Object.freeze({
   "repo.write": "path",
@@ -103,6 +110,53 @@ export const MUTATING_SUBJECT_KINDS = Object.freeze({
  * is a file's content.
  */
 export const MAX_RECORDED_COMMAND_BYTES = 1024;
+
+/**
+ * Where a push sends its commits, as the record of its action holds it
+ * (#36, Project Manager decision of 2026-12-23): the remote's name and the
+ * ref that the push updates, exactly as the push takes them from the
+ * branch's upstream configuration (`branch.<name>.remote` and
+ * `branch.<name>.merge`) and then names them to Git. The push resolves them
+ * before its action is recorded, and runs with the values recorded, reading
+ * neither again (`tools/git-tools.ts`).
+ *
+ * The remote's URL is never recorded: it can hold a credential, and the
+ * push reads it only to see that it is set. Git resolves the remote's URL or
+ * URLs when it pushes, from the repository's configuration at that moment:
+ * `remote.<name>.url`, one or more `remote.<name>.pushurl`, all of which a
+ * push updates, `url.<base>.insteadOf`, which rewrites a push URL as well,
+ * and `url.<base>.pushInsteadOf`. So the record tells a push to a remote
+ * that the agent added under a name of its own from a push to the
+ * project's remote, but not a push to a remote that kept its name and was
+ * pointed elsewhere: a change of a remote's URL settings, by a terminal
+ * command for example, is shown only by that command's own record.
+ *
+ * Both texts are held to the push's own rules
+ * (`tools/git-push-destination.ts`): a remote's name of at most 100
+ * characters and a ref under `refs/heads/` of at most 241, of ASCII
+ * letters, digits, and a few marks only. So a destination holds no
+ * character that a reader would not see (`isInvisibleCharacter`) and no
+ * `<`, is never escaped and never cut, and a reader reads it as it is. The
+ * push refuses a destination outside the rules (`no_upstream`) before
+ * anything is recorded or pushed, so no destination is ever recorded in
+ * part.
+ */
+export interface ToolActionDestination {
+  /** The remote's name (`branch.<name>.remote`), never its URL. */
+  readonly remote: string;
+  /** The ref that the push updates (`branch.<name>.merge`). */
+  readonly ref: string;
+}
+
+/**
+ * The capability whose actions are recorded with their destination: a
+ * push, the one action that sends what it acts on away from the device.
+ * The line of an action of this capability must hold `destination`, and
+ * the line of an action of any other capability must not. A tool of this
+ * capability prepares its action, which gives the destination, and no tool
+ * of another capability does (`prepare` of `defineTool`).
+ */
+export const DESTINATION_CAPABILITY = "git.push" satisfies MutatingCapability;
 
 /**
  * An action that a tool is about to take, as the dispatcher records it after
@@ -136,10 +190,12 @@ export interface ToolActionRecord {
   /**
    * The ID of the call that takes the action (`TOOL_CALL_ID_PATTERN` of
    * `tool-call-record.ts`), made by the dispatcher once for the call before
-   * this record. The `tool_call_allowed` record of the same call, written
-   * once the call has its answer, holds the same ID, so a reader matches
-   * an action to its call by it, also for two calls of one tool in one run
-   * at once, which the run and the tool cannot tell apart.
+   * the check, and so before this record. The `tool_call_allowed` record of
+   * the same call, written once the call has its answer, holds the same ID,
+   * and so does the `shell_start_allowed` record that the enforcement point
+   * writes at the check of an allowed `run_command`, so a reader matches an
+   * action and a shell start to their call by it, also for two calls of one
+   * tool in one run at once, which the run and the tool cannot tell apart.
    */
   readonly callId: string;
   /** The tool's name (`TOOL_NAME_PATTERN`). */
@@ -184,6 +240,15 @@ export interface ToolActionRecord {
    * a reader that the part it does not show holds one.
    */
   readonly subjectEscaped: boolean;
+  /**
+   * Where the action sends what it acts on (`ToolActionDestination`): on
+   * the line of a push (`DESTINATION_CAPABILITY`), and on no other line.
+   * The field joined format version 2 before any release had written a line
+   * of version 2, so a line of version 1, and a push's line of version 2
+   * that a development build of `develop` wrote before the field, has none:
+   * a reader checks for the field rather than the version.
+   */
+  readonly destination?: ToolActionDestination;
   readonly runId: RunId;
   readonly agentId: AgentId;
   /** The repository of the allowed request. */

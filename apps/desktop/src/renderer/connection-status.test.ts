@@ -12,6 +12,7 @@ import {
   canStartSignIn,
   DEVICE_ACTION_FAILURE_MESSAGES,
   DEVICE_ACTION_MESSAGES,
+  signInMustWait,
   type AccountView,
 } from "./account-view.ts";
 import {
@@ -27,6 +28,7 @@ import {
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
+  SIGN_IN_WAIT_DETAIL,
   type DeviceRemovalView,
 } from "./connection-status.ts";
 
@@ -348,6 +350,88 @@ test("offline without a signed-in device names the sign-in on the Account screen
   expect(OFFLINE_SIGN_IN_DETAIL).toBe(
     "Sign in with GitHub on the Account screen to connect.",
   );
+});
+
+test("while a new sign-in cannot start yet, the header asks for none and names the Account screen for the time, and asks for it once that time has come", () => {
+  const end = Date.parse("2026-11-03T10:09:30.000Z");
+  /** The header's sentence for `status` at `now`. */
+  const detailAt = (
+    now: number,
+    connection: ConnectionStatus,
+    status: AccountStatus,
+    message?: string,
+  ) =>
+    describeConnectionView(
+      { kind: "known", status: connection },
+      account(status),
+      message,
+      signInMustWait(account(status), now),
+    ).detail;
+  const stopped = (reason: "auth_failed" | "sign_in_required") =>
+    ({ state: "stopped", reason, revision: 1 }) as const;
+
+  // The server refused both keys of the last sign-in once.
+  const refusedKeys: AccountStatus = {
+    ...SIGNED_IN,
+    device: "auth_failed",
+    replacementPending: true,
+    lostKeyWaitEnd: new Date(end).toISOString(),
+  };
+  // A start refused during the grace period of an uncertain sign-in.
+  const refusedStart: AccountStatus = {
+    ...SIGNED_IN,
+    device: "sign_in_required",
+    replacementPending: true,
+    lastOutcome: {
+      code: "replacement_pending",
+      retryAfter: new Date(end).toISOString(),
+    },
+  };
+  expect(SIGN_IN_WAIT_DETAIL).toBe(
+    "A new sign-in cannot start yet. The Account screen says when it can.",
+  );
+  for (const [connection, status, waits, asks] of [
+    [OFFLINE_STATUS, refusedKeys, SIGN_IN_WAIT_DETAIL, OFFLINE_SIGN_IN_DETAIL],
+    [OFFLINE_STATUS, refusedStart, SIGN_IN_WAIT_DETAIL, OFFLINE_SIGN_IN_DETAIL],
+    [
+      stopped("auth_failed"),
+      refusedKeys,
+      `The server did not accept the device key. ${SIGN_IN_WAIT_DETAIL}`,
+      "The server did not accept the device key. Sign in with GitHub again.",
+    ],
+    [
+      stopped("sign_in_required"),
+      refusedStart,
+      "The server asks for a new GitHub sign-in. The Account screen says when it can start.",
+      "Sign in with GitHub on the Account screen to connect again.",
+    ],
+  ] as const) {
+    expect(detailAt(end - 600_000, connection, status)).toBe(waits);
+    expect(detailAt(end - 1, connection, status)).toBe(waits);
+    expect(detailAt(end, connection, status)).toBe(asks);
+    // The replacement was resolved before that time.
+    expect(
+      detailAt(end - 1, connection, { ...status, replacementPending: false }),
+    ).toBe(asks);
+  }
+
+  // Where the header asks for no sign-in, the wait changes nothing.
+  for (const status of [
+    { ...refusedKeys, signIn: { kind: "starting" } } as const,
+    { ...refusedKeys, deviceKey: "passphrase_required" } as const,
+  ]) {
+    expect(detailAt(end - 1, OFFLINE_STATUS, status)).toBe(NOT_READY_DETAIL);
+  }
+  expect(
+    detailAt(end - 1, OFFLINE_STATUS, refusedKeys, REGISTER_AGAIN_MESSAGE),
+  ).toBe(NOT_READY_DETAIL);
+  expect(detailAt(end - 1, REPLACED_STATUS, refusedKeys)).toBe(
+    known(REPLACED_STATUS).detail,
+  );
+  // Without a known account status, no wait is known.
+  for (const view of [{ kind: "pending" }, { kind: "unavailable" }] as const) {
+    expect(signInMustWait(view, end - 1)).toBe(false);
+  }
 });
 
 test("while the register-again message shows, offline does not ask for the sign-in a second time", () => {

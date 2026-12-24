@@ -16,9 +16,11 @@ import {
   canRunWith,
   closeRunForm,
   chooseRunAgent,
+  chooseRunConnection,
   chooseRunRepository,
   confirmedRunRequest,
   continueRunForm,
+  createRunFormFocus,
   createRunRequestController,
   describeRunForm,
   describeRunResult,
@@ -57,6 +59,8 @@ const RUN = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819401";
 const WEB = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819501";
 const API = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819502";
 const DOCS = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819503";
+/** The mount of a linked folder that is in this device's list. */
+const MOUNT = "5f0c7b1e-7d0a-4b5e-9a34-0f2d6c1b8a11";
 const AT = "2026-11-25T08:00:00.000Z";
 
 function agent(overrides: Partial<AgentView>): AgentView {
@@ -127,7 +131,7 @@ function repository(
     repositoryId: WEB,
     name: "web",
     linked: true,
-    mountId: null,
+    mountId: overrides.linked === false ? null : MOUNT,
     removable: false,
     ...overrides,
   };
@@ -274,7 +278,7 @@ test("a form opens on an own message only, with the first agent and connection c
       { id: CONNECTION, label: "Work laptop (Claude)" },
       { id: OTHER_CONNECTION, label: "Home (Codex)" },
     ],
-    repositories: [{ id: WEB, label: "web" }],
+    repositories: [{ id: WEB, label: "web", mounted: true }],
     agentId: RUNNABLE,
     connectionId: CONNECTION,
     repositoryId: WEB,
@@ -284,6 +288,7 @@ test("a form opens on an own message only, with the first agent and connection c
     connectionLabel: "Work laptop (Claude)",
     repositoryLabel: "web",
     repositoryHint: RUN_REQUEST_MESSAGES.repositoryHint,
+    repositoryNotMounted: undefined,
     repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
   });
   const chosen = chooseRunAgent(opened, SECOND);
@@ -323,6 +328,18 @@ test("each reason why nothing can be requested shows in the form, and Continue d
     [
       { connections: connections({ connections: [] }) },
       RUN_REQUEST_MESSAGES.noConnections,
+    ],
+    // A list that could not be read is not a device without a connection.
+    [
+      {
+        connections: {
+          revision: 2,
+          status: "unavailable",
+          problem: "rate_limited",
+          connections: [],
+        },
+      },
+      RUN_REQUEST_MESSAGES.connectionsUnavailable,
     ],
     // The repositories or this device's links are not known yet (#362).
     [{ repositories: undefined }, RUN_REQUEST_MESSAGES.repositoriesPending],
@@ -403,6 +420,139 @@ test("Run with agent on an open form closes it from either step, and keeps the l
   expect(closeRunForm(sending)).toBe(sending);
 });
 
+test("opening the form, Continue, and Cancel of the confirmation ask for the focus in the form; a choice in it does not", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  expect(opened.focus).toBe("form");
+  for (const chosen of [
+    chooseRunAgent(opened, SECOND),
+    chooseRunConnection(opened, CONNECTION),
+    chooseRunRepository(opened, NO_REPOSITORY),
+  ]) {
+    expect(chosen.focus).toBeNull();
+  }
+  const confirming = continueRunForm(opened, form(opened));
+  expect(confirming.focus).toBe("form");
+  expect(cancelRunForm(confirming, form(confirming)).focus).toBe("form");
+});
+
+/**
+ * A page with a message field and the run form's box, whose controls the
+ * test replaces as the form changes. `shows` renders the form with a first
+ * control, or without the form, and says where the focus is then.
+ */
+function pageWithRunForm() {
+  const focus = createRunFormFocus();
+  const body = { name: "page" };
+  const field = { name: "message field" };
+  let active: object | null = field;
+  let controls: object[] = [];
+  const box = {
+    contains: (node: unknown) => controls.includes(node as object),
+  };
+  const nameOf = (element: object | null) =>
+    (element as { name?: string } | null)?.name;
+  return {
+    focus,
+    /** The person moves the focus to the field, the page, or the form. */
+    goesTo: (place: "field" | "page" | "form") => {
+      if (place === "form") {
+        focus.noted(box as unknown as Element);
+        active = controls.at(-1) ?? null;
+      } else {
+        // Only a form that is on the page reports that the focus left it.
+        if (active !== null && controls.includes(active)) {
+          focus.noted(undefined);
+        }
+        active = place === "field" ? field : body;
+      }
+    },
+    shows: (first: string | null) => {
+      const control = {
+        name: first ?? "",
+        focus: () => {
+          focus.noted(box as unknown as Element);
+          active = control;
+        },
+      };
+      // The focus falls to the page with a control that leaves.
+      if (active !== null && controls.includes(active)) {
+        active = body;
+      }
+      controls = first === null ? [] : [control, { name: "last control" }];
+      focus.first(null);
+      if (first !== null) {
+        focus.first(control as unknown as HTMLElement);
+      }
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    /** Renders the same controls, as a new state of the chat does. */
+    showsAgain: () => {
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    active: () => nameOf(active),
+  };
+}
+
+test("the person's own step moves the focus to the first control of the form", () => {
+  const page = pageWithRunForm();
+  // A form that shows does not take the focus by itself.
+  expect(page.shows("agents")).toBe("message field");
+  page.focus.move();
+  expect(page.active()).toBe("agents");
+  // Without a form, nothing moves.
+  page.goesTo("field");
+  page.shows(null);
+  page.focus.move();
+  expect(page.active()).toBe("message field");
+});
+
+test("a form that changes on its own keeps the focus in it, and never takes it from another place", () => {
+  for (const place of ["field", "page"] as const) {
+    const page = pageWithRunForm();
+    page.shows("cancel");
+    page.focus.move();
+    expect(page.active()).toBe("cancel");
+    // The person goes on with a message, or clicks beside the form.
+    page.goesTo(place);
+    const outside = page.active();
+    // The lists appear, a confirmation falls back to the choice, and the
+    // form's message leaves the shown messages and comes back.
+    expect(page.shows("agents")).toBe(outside);
+    expect(page.shows(null)).toBe(outside);
+    expect(page.shows("agents")).toBe(outside);
+    // Inside the form again, its next change keeps the focus in it.
+    page.goesTo("form");
+    expect(page.shows("cancel")).toBe("cancel");
+    expect(page.shows("agents")).toBe("agents");
+  }
+});
+
+test("a form that renders again with the same first control leaves the focus on the control that has it", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  page.goesTo("form");
+  expect(page.active()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+});
+
+test("a form that leaves with the focus and comes back takes it again, unless the person went elsewhere meanwhile", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  expect(page.shows(null)).toBe("page");
+  expect(page.shows("agents")).toBe("agents");
+
+  expect(page.shows(null)).toBe("page");
+  page.goesTo("field");
+  expect(page.shows(null)).toBe("message field");
+  page.goesTo("page");
+  expect(page.shows("agents")).toBe("page");
+});
+
 test("the controller's close ends the form from the confirmation, where its Cancel steps back", () => {
   const c = controlled();
   c.controller.open(MINE);
@@ -458,8 +608,8 @@ test("only a shown confirmation yields the request, with the four IDs and the co
 
 test("the repositories offered are the project's that the account linked on this device, by name, in the list's order", () => {
   expect(runRepositories(twoLinked(), PROJECT)).toEqual([
-    { id: WEB, label: "web" },
-    { id: DOCS, label: "docs" },
+    { id: WEB, label: "web", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
   ]);
   // Not known: no view, another project's, none open, loading, or the
   // links not read yet.
@@ -496,7 +646,7 @@ test("the repositories offered are the project's that the account linked on this
       } as ProjectRepositoriesView,
       PROJECT,
     ),
-  ).toEqual([{ id: WEB, label: "web" }]);
+  ).toEqual([{ id: WEB, label: "web", mounted: true }]);
   // A failed first load, or a refused subscription: none, and no wait.
   const failed = {
     ...repositories({ repositories: [] }),
@@ -534,10 +684,10 @@ test("names that repeat among the registered repositories get a number in the li
     ],
   });
   expect(runRepositories(view, PROJECT)).toEqual([
-    { id: WEB, label: "web (1)" },
-    { id: API, label: "api (2)" },
-    { id: WEB_2, label: "web (2)" },
-    { id: WEB_3, label: "Web" },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API, label: "api (2)", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
+    { id: WEB_3, label: "Web", mounted: true },
   ]);
   // The confirmation shows the same label.
   const opened = chooseRunRepository(
@@ -571,11 +721,11 @@ test("each repeated name is numbered on its own", () => {
       PROJECT,
     ),
   ).toEqual([
-    { id: API, label: "api (1)" },
-    { id: WEB, label: "web (1)" },
-    { id: API_2, label: "api (2)" },
-    { id: DOCS, label: "docs" },
-    { id: WEB_2, label: "web (2)" },
+    { id: API, label: "api (1)", mounted: true },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API_2, label: "api (2)", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
   ]);
 });
 
@@ -900,6 +1050,90 @@ test("while a repository is chosen, the form and the confirmation say that the n
   ).toBeUndefined();
 });
 
+test("the one linked repository is not preselected while its folder is not in this device's list, as after every start, and the form says how to use it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [repository({ mountId: null })],
+  });
+  const model = form(opened, { repositories: source });
+  // It stays in the form, and the person can go on without it.
+  expect(model?.repositories.map((choice) => choice.label)).toEqual(["web"]);
+  expect(model?.repositoryId).toBeNull();
+  expect(model?.repositoryLabel).toBe(RUN_REQUEST_MESSAGES.noRepository);
+  expect(model?.canContinue).toBe(true);
+  expect(model?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  );
+  for (const text of [
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  ]) {
+    // The words of the Repositories panel for the same state.
+    expect(text).toContain("not in the list of this device's repositories");
+    expect(text).toContain('"Add a repository"');
+  }
+  // Once the folder is added, the repository is preselected as before.
+  const added = form(opened);
+  expect(added?.repositoryId).toBe(WEB);
+  expect(added?.repositoryNotMounted).toBeUndefined();
+  // A person who chose "No repository" is told nothing about it.
+  expect(
+    form(chooseRunRepository(opened, NO_REPOSITORY), { repositories: source })
+      ?.repositoryNotMounted,
+  ).toBeUndefined();
+});
+
+test("a chosen repository whose folder is not in this device's list can be requested, and the form and the confirmation say that the run goes without it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [
+      repository({}),
+      repository({ repositoryId: DOCS, name: "docs", mountId: null }),
+    ],
+  });
+  // Before a choice, the form says that such a repository is offered.
+  expect(form(opened, { repositories: source })).toMatchObject({
+    repositoryId: null,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  });
+  const web = chooseRunRepository(opened, WEB);
+  expect(form(web, { repositories: source })).toMatchObject({
+    repositoryId: WEB,
+    repositoryNotMounted: undefined,
+  });
+  const docs = chooseRunRepository(opened, DOCS);
+  const model = form(docs, { repositories: source });
+  expect(model).toMatchObject({
+    repositoryId: DOCS,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+    // The folder may be added before the run starts.
+    repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
+    canContinue: true,
+  });
+  const confirming = continueRunForm(docs, model);
+  const confirmation = form(confirming, { repositories: source });
+  expect(confirmation?.step).toBe("confirm");
+  expect(confirmation?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  );
+  expect(
+    confirmedRunRequest(confirming, confirmation, PROJECT)?.repositoryId,
+  ).toBe(DOCS);
+  // A folder that leaves the list after Continue shows there too.
+  const confirmingWeb = continueRunForm(web, form(web));
+  expect(form(confirmingWeb)?.repositoryNotMounted).toBeUndefined();
+  expect(
+    form(confirmingWeb, {
+      repositories: repositories({
+        repositories: [repository({ mountId: null })],
+      }),
+    }),
+  ).toMatchObject({
+    step: "confirm",
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  });
+});
+
 test("every answer has one sentence; the waits say how long, and an uncertain answer says that the run may have been created", () => {
   expect(describeRunResult({ outcome: "ok", runId: RUN })).toBe(
     RUN_REQUEST_MESSAGES.requested,
@@ -974,6 +1208,19 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
   expect(describeRunResult({ outcome: "ok" })).toBe(
     RUN_REQUEST_MESSAGES.requested,
   );
+});
+
+test("the sentence after a request stays true when the run has gone on, because it can show until the next request and on a later visit", () => {
+  for (const result of [
+    { outcome: "ok", runId: RUN },
+    // The outcome that the main process kept, possibly for hours.
+    { outcome: "ok" },
+  ] as const) {
+    // It names no state of the run, which only the agent activity follows.
+    expect(describeRunResult(result)).toBe(
+      "The run was requested. Its state shows in the agent activity.",
+    );
+  }
 });
 
 /** A bridge whose answers the test gives. */

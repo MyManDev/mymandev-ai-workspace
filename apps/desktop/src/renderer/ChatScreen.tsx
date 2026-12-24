@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref,
+} from "react";
 import type {
   AgentBridge,
   ChatBridge,
@@ -10,18 +17,20 @@ import type {
   ChatMessageView,
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
+import { stopFocusHandlers } from "./AgentPanel.tsx";
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
+  chatTimeFormat,
   composerKeyAction,
   createChatScreen,
   describeChatScreen,
   describeMorePending,
   describeOlder,
-  EMPTY_COMPOSER,
   formatChatTime,
   initialChatScreenView,
   type ChatComposer,
+  type ChatDrafts,
   type ChatLists,
   type ChatScreenController,
   type ChatScreenView,
@@ -29,17 +38,26 @@ import {
 } from "./chat-view.ts";
 import {
   canRunWith,
+  createRunFormFocus,
   createRunRequestController,
   describeRunForm,
   followRunRepositories,
   IDLE_RUN_REQUEST,
   NO_REPOSITORY,
   RUN_REQUEST_MESSAGES,
+  type RunFormFocus,
   type RunFormModel,
   type RunRequestController,
   type RunRepositoriesSource,
   type RunRequestState,
 } from "./run-request-view.ts";
+import { useFocusAfterLeave, type FocusHandlers } from "./AgentPanel.tsx";
+
+/** The IDs of the elements that take the focus once a button has left. */
+const CHAT_TITLE_ID = "chat-title";
+const COMPOSER_ID = "composer";
+const OLDER_NOTE_ID = "chat-older-note";
+const PENDING_HEADING_ID = "pending-heading";
 
 /**
  * The chat of the open project: its messages, the person's messages that
@@ -49,6 +67,7 @@ import {
 export function ChatScreen({
   chat,
   projectId,
+  drafts,
   agents,
   providerConnections,
   projectRepositories,
@@ -57,6 +76,8 @@ export function ChatScreen({
   readonly chat: ChatBridge | undefined;
   /** The project that the shell shows. */
   readonly projectId: string;
+  /** The composer of each project, which the shell keeps. */
+  readonly drafts: ChatDrafts;
   /**
    * The agent activity and the run request (#35); without it, no message
    * offers "Run with agent".
@@ -70,9 +91,15 @@ export function ChatScreen({
    */
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
 }) {
+  const screen = useChatScreen(chat, projectId, drafts);
+  const keepFocus = {
+    pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),
+    older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),
+  };
   return (
     <ChatScreenContent
-      {...useChatScreen(chat)}
+      {...screen}
+      keepFocus={keepFocus}
       run={useRunRequest(
         agents,
         providerConnections,
@@ -101,6 +128,47 @@ export interface ChatScreenContentProps {
    * the agent bridge, when no message offers it.
    */
   readonly run?: ChatRunProps | undefined;
+  /**
+   * Follow the focus of the buttons that leave the page with the next state
+   * of the chat (`useFocusAfterLeave`); optional, the hook passes them.
+   */
+  readonly keepFocus?: ChatFocusHandlers | undefined;
+}
+
+/**
+ * The handlers of "Retry", "Discard", and the waiting messages' heading,
+ * and of "Load older messages" and the note that takes its place.
+ */
+export interface ChatFocusHandlers {
+  readonly pending: FocusHandlers;
+  readonly older: FocusHandlers;
+}
+
+/**
+ * What takes the focus once a waiting message's button has left: the
+ * heading of the waiting messages, and once none waits, the composer's
+ * form. The text area in it does not, because a key that the person still
+ * holds would then act on the text, and Enter would send it.
+ */
+export function focusAfterWaitingMessage(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return (
+    page.getElementById(PENDING_HEADING_ID) ?? page.getElementById(COMPOSER_ID)
+  );
+}
+
+/**
+ * What takes the focus once "Load older messages" has left: the note in its
+ * place, for example that the chat starts here, or without one the chat's
+ * title.
+ */
+export function focusAfterOlderMessages(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return (
+    page.getElementById(OLDER_NOTE_ID) ?? page.getElementById(CHAT_TITLE_ID)
+  );
 }
 
 /** What the screen needs to offer "Run with agent" (#35). */
@@ -116,15 +184,16 @@ export interface ChatRunProps {
    */
   readonly repositories: RunRepositoriesSource;
   readonly actions: RunRequestController;
-  /** Where the hook puts the focus after a cancel and after an answer. */
+  /** Where the hook puts the focus after the person's steps and an answer. */
   readonly focus?: RunFocus;
 }
 
 /**
  * The elements that take the focus: the "Run with agent" of the message
- * whose form closed, and the sentence after an answer.
+ * whose form closed, the sentence after an answer, and the first control of
+ * the open form, whose box reports the focus in it (`createRunFormFocus`).
  */
-export interface RunFocus {
+export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
   readonly trigger: Ref<HTMLButtonElement>;
   readonly notice: Ref<HTMLParagraphElement>;
 }
@@ -134,7 +203,10 @@ export interface RunFocus {
  * rendered, empty when there is nothing to say, so that a screen reader
  * announces a new text. Names and bodies are text that people and agents
  * entered: each one takes its direction from its own content
- * (`dir="auto"`), and a body keeps its line breaks.
+ * (`dir="auto"`), and a body keeps its line breaks. "Retry", "Discard", and
+ * "Load older messages" leave the page with a state of the chat; when one
+ * has the focus then, the element after it takes the focus without a tab
+ * stop (`tabIndex={-1}`, `keepFocus`).
  */
 export function ChatScreenContent({
   view,
@@ -143,6 +215,7 @@ export function ChatScreenContent({
   olderNotice,
   actions,
   run,
+  keepFocus,
 }: ChatScreenContentProps) {
   const { status, lists, canWrite } = describeChatScreen(view, projectId);
   // A run is requested only in the project that the main process has open,
@@ -163,8 +236,10 @@ export function ChatScreenContent({
           ),
         };
   return (
-    <section className="chat" aria-labelledby="chat-title">
-      <h2 id="chat-title">Chat</h2>
+    <section className="chat" aria-labelledby={CHAT_TITLE_ID}>
+      <h2 id={CHAT_TITLE_ID} tabIndex={-1}>
+        Chat
+      </h2>
       <p className="chat-status" role="status">
         {status}
       </p>
@@ -174,6 +249,7 @@ export function ChatScreenContent({
           olderNotice={olderNotice}
           actions={actions}
           runs={runs}
+          keepFocus={keepFocus}
         />
       )}
       {run === undefined ? null : (
@@ -206,13 +282,16 @@ function Timeline({
   olderNotice,
   actions,
   runs,
+  keepFocus,
 }: {
   readonly lists: ChatLists;
   readonly olderNotice: string | undefined;
   readonly actions: ChatScreenActions | undefined;
   readonly runs: TimelineRuns | undefined;
+  readonly keepFocus: ChatFocusHandlers | undefined;
 }) {
   const olderNote = describeOlder(lists);
+  const format = chatTimeFormat();
   const olderStatus = [lists.olderProblem, olderNotice].filter(
     (text) => text !== undefined,
   );
@@ -220,12 +299,20 @@ function Timeline({
     <>
       <div className="chat-older">
         {olderNote === undefined ? null : (
-          <p className="chat-note">{olderNote}</p>
+          <p
+            className="chat-note"
+            id={OLDER_NOTE_ID}
+            tabIndex={-1}
+            {...keepFocus?.older}
+          >
+            {olderNote}
+          </p>
         )}
         {lists.older === "available" || lists.older === "loading" ? (
           <LoadOlderButton
             loading={lists.older === "loading"}
             onLoadOlder={actions?.loadOlder}
+            focusHandlers={keepFocus?.older}
           />
         ) : null}
         <p className="chat-older-status" role="status">
@@ -235,7 +322,12 @@ function Timeline({
       {lists.messages.length > 0 ? (
         <ol className="message-list" aria-label="Messages">
           {lists.messages.map((message) => (
-            <MessageItem key={message.id} message={message} runs={runs} />
+            <MessageItem
+              key={message.id}
+              message={message}
+              format={format}
+              runs={runs}
+            />
           ))}
         </ol>
       ) : lists.pending.length === 0 && lists.morePending === 0 ? (
@@ -243,12 +335,22 @@ function Timeline({
       ) : null}
       {lists.pending.length === 0 ? null : (
         <>
-          <h3 className="pending-heading" id="pending-heading">
+          <h3
+            className="pending-heading"
+            id={PENDING_HEADING_ID}
+            tabIndex={-1}
+            {...keepFocus?.pending}
+          >
             {CHAT_MESSAGES.pendingHeading}
           </h3>
-          <ol className="pending-list" aria-labelledby="pending-heading">
+          <ol className="pending-list" aria-labelledby={PENDING_HEADING_ID}>
             {lists.pending.map((row) => (
-              <PendingItem key={row.eventId} row={row} actions={actions} />
+              <PendingItem
+                key={row.eventId}
+                row={row}
+                actions={actions}
+                focusHandlers={keepFocus?.pending}
+              />
             ))}
           </ol>
         </>
@@ -267,9 +369,11 @@ function Timeline({
 function LoadOlderButton({
   loading,
   onLoadOlder,
+  focusHandlers,
 }: {
   readonly loading: boolean;
   readonly onLoadOlder: (() => void) | undefined;
+  readonly focusHandlers: FocusHandlers | undefined;
 }) {
   return (
     <button
@@ -277,6 +381,7 @@ function LoadOlderButton({
       className="chat-load-older"
       aria-disabled={loading ? "true" : undefined}
       onClick={loading ? undefined : onLoadOlder}
+      {...focusHandlers}
     >
       {loading ? CHAT_MESSAGES.loadingOlder : CHAT_MESSAGES.loadOlder}
     </button>
@@ -295,9 +400,11 @@ export function runFormId(messageId: string): string {
 
 function MessageItem({
   message,
+  format,
   runs,
 }: {
   readonly message: ChatMessageView;
+  readonly format: Intl.DateTimeFormat;
   readonly runs: TimelineRuns | undefined;
 }) {
   const bodyId = messageBodyId(message.id);
@@ -314,7 +421,7 @@ function MessageItem({
           {AUTHOR_KIND_LABELS[message.authorKind]}
         </span>
         <time className="message-time" dateTime={message.createdAt}>
-          {formatChatTime(message.createdAt)}
+          {formatChatTime(message.createdAt, format)}
         </time>
       </p>
       <p className="message-body" id={bodyId} dir="auto">
@@ -358,11 +465,12 @@ function MessageItem({
  * three, with "Cancel" first, which takes the focus. The repository list
  * offers "No repository" first, then the project's repositories that the
  * account linked on this device, by name; its hint says which ones it
- * offers, or that they cannot be read, and while a repository is chosen,
- * the list and the confirmation say that the names of its files and
- * folders are sent to the provider if the agent may read it. Why nothing
- * can be requested shows in its place. While a request waits, nothing can
- * change or be sent again.
+ * offers, or that they cannot be read, and a sentence below it says that a
+ * run goes without a repository whose folder is not in this device's list.
+ * While a repository is chosen, the list and the confirmation say that the
+ * names of its files and folders are sent to the provider if the agent may
+ * read it. Why nothing can be requested shows in its place. While a request
+ * waits, nothing can change or be sent again.
  */
 function RunForm({
   form,
@@ -380,14 +488,17 @@ function RunForm({
   const connectionId = `${id}-connection`;
   const repositoryId = `${id}-repository`;
   const repositoryHintId = `${id}-repository-hint`;
+  const repositoryNotMountedId = `${id}-repository-not-mounted`;
   const repositoryFilesId = `${id}-repository-files`;
   if (form.step === "confirm") {
     const textId = `${id}-confirm-text`;
     const summaryId = `${id}-confirm-summary`;
+    const notMountedId = `${id}-confirm-not-mounted`;
     const filesId = `${id}-confirm-files`;
     const describedBy = [
       textId,
       summaryId,
+      ...(form.repositoryNotMounted === undefined ? [] : [notMountedId]),
       ...(form.repositoryFiles === undefined ? [] : [filesId]),
       noteId,
       bodyId,
@@ -399,6 +510,7 @@ function RunForm({
         role="group"
         aria-labelledby={titleId}
         aria-describedby={describedBy}
+        {...stopFocusHandlers(runs.focus?.noted)}
       >
         <h3 id={titleId}>{RUN_REQUEST_MESSAGES.confirmTitle}</h3>
         <p id={textId}>{RUN_REQUEST_MESSAGES.confirmText}</p>
@@ -410,6 +522,11 @@ function RunForm({
           <dt>{RUN_REQUEST_MESSAGES.repositoryLabel}</dt>
           <dd dir="auto">{form.repositoryLabel}</dd>
         </dl>
+        {form.repositoryNotMounted === undefined ? null : (
+          <p className="run-hint" id={notMountedId}>
+            {form.repositoryNotMounted}
+          </p>
+        )}
         {form.repositoryFiles === undefined ? null : (
           <p className="run-hint" id={filesId}>
             {form.repositoryFiles}
@@ -423,7 +540,7 @@ function RunForm({
         ) : null}
         <button
           type="button"
-          autoFocus
+          ref={runs.focus?.first}
           disabled={form.sending}
           onClick={() => runs.actions.cancel(form)}
         >
@@ -449,6 +566,7 @@ function RunForm({
         event.preventDefault();
         runs.actions.continue(form);
       }}
+      {...stopFocusHandlers(runs.focus?.noted)}
     >
       <h3 id={titleId}>{RUN_REQUEST_MESSAGES.formTitle}</h3>
       {form.problem === undefined ? (
@@ -456,7 +574,7 @@ function RunForm({
           <label htmlFor={agentId}>{RUN_REQUEST_MESSAGES.agentLabel}</label>
           <select
             id={agentId}
-            autoFocus
+            ref={runs.focus?.first}
             value={form.agentId ?? ""}
             onChange={(event) => runs.actions.chooseAgent(event.target.value)}
           >
@@ -487,11 +605,15 @@ function RunForm({
           </label>
           <select
             id={repositoryId}
-            aria-describedby={
-              form.repositoryFiles === undefined
-                ? repositoryHintId
-                : `${repositoryHintId} ${repositoryFilesId}`
-            }
+            aria-describedby={[
+              repositoryHintId,
+              ...(form.repositoryNotMounted === undefined
+                ? []
+                : [repositoryNotMountedId]),
+              ...(form.repositoryFiles === undefined
+                ? []
+                : [repositoryFilesId]),
+            ].join(" ")}
             value={form.repositoryId ?? NO_REPOSITORY}
             onChange={(event) =>
               runs.actions.chooseRepository(event.target.value)
@@ -509,6 +631,11 @@ function RunForm({
           <p className="run-hint" id={repositoryHintId}>
             {form.repositoryHint}
           </p>
+          {form.repositoryNotMounted === undefined ? null : (
+            <p className="run-hint" id={repositoryNotMountedId}>
+              {form.repositoryNotMounted}
+            </p>
+          )}
           {form.repositoryFiles === undefined ? null : (
             <p className="run-hint" id={repositoryFilesId}>
               {form.repositoryFiles}
@@ -526,7 +653,7 @@ function RunForm({
       </button>{" "}
       <button
         type="button"
-        autoFocus={form.problem !== undefined}
+        ref={form.problem === undefined ? undefined : runs.focus?.first}
         onClick={() => runs.actions.cancel(form)}
       >
         {RUN_REQUEST_MESSAGES.cancel}
@@ -543,9 +670,11 @@ function RunForm({
 function PendingItem({
   row,
   actions,
+  focusHandlers,
 }: {
   readonly row: PendingRow;
   readonly actions: ChatScreenActions | undefined;
+  readonly focusHandlers: FocusHandlers | undefined;
 }) {
   const bodyId = `pending-body-${row.eventId}`;
   return (
@@ -567,6 +696,7 @@ function PendingItem({
               className="pending-action"
               aria-describedby={bodyId}
               onClick={() => actions?.retry(row.eventId)}
+              {...focusHandlers}
             >
               Retry
             </button>
@@ -577,6 +707,7 @@ function PendingItem({
               className="pending-action"
               aria-describedby={bodyId}
               onClick={() => actions?.discard(row.eventId)}
+              {...focusHandlers}
             >
               Discard
             </button>
@@ -588,10 +719,12 @@ function PendingItem({
 }
 
 /**
- * The composer: a labelled text area and Send. Enter sends, and Shift+Enter
- * adds a line (`composerKeyAction`). It is disabled while the shown project
- * is not open in the main process, which is also the case without a
- * signed-in device, and read-only while a send waits for its answer.
+ * The composer: a labelled text area and Send, in a form that takes the
+ * focus without a tab stop once the last waiting message has left
+ * (`focusAfterWaitingMessage`). Enter sends, and Shift+Enter adds a line
+ * (`composerKeyAction`). It is disabled while the shown project is not open
+ * in the main process, which is also the case without a signed-in device,
+ * and read-only while a send waits for its answer.
  */
 function Composer({
   composer,
@@ -610,6 +743,8 @@ function Composer({
   return (
     <form
       className="composer"
+      id={COMPOSER_ID}
+      tabIndex={-1}
       aria-label="New message"
       onSubmit={(event) => {
         event.preventDefault();
@@ -658,8 +793,11 @@ function Composer({
 /**
  * Follows the agent activity, this device's provider connections, and the
  * open project's repositories with this device's links (#362) while the
- * screen is shown, and carries out the run request (#35) of the project. The focus goes back to a message's "Run with agent" after a
- * cancel, and to the sentence after an answer. The controller starts with
+ * screen is shown, and carries out the run request (#35) of the project.
+ * The focus goes to the form as the person opens it and goes on in it, back
+ * to a message's "Run with agent" after a cancel, and to the sentence after
+ * an answer; a form that changes on its own never takes it from another
+ * place (`createRunFormFocus`). The controller starts with
  * the effect and stops with its cleanup, so that it applies answers again
  * when React's development mode runs the effect a second time. Undefined
  * without the agent bridge.
@@ -707,13 +845,21 @@ function useRunRequest(
   );
   const trigger = useRef<HTMLButtonElement>(null);
   const notice = useRef<HTMLParagraphElement>(null);
+  const [formFocus] = useState(createRunFormFocus);
   useEffect(() => {
-    if (state.focus === "trigger") {
+    if (state.focus === "form") {
+      formFocus.move();
+    } else if (state.focus === "trigger") {
       trigger.current?.focus();
     } else if (state.focus === "notice") {
       notice.current?.focus();
     }
-  }, [state]);
+  }, [state, formFocus]);
+  // After every render, because the form also changes with the chat, the
+  // agents, the connections, and the repositories.
+  useEffect(() => {
+    formFocus.changed(document.activeElement, document.body);
+  });
   return controller === undefined
     ? undefined
     : {
@@ -722,25 +868,33 @@ function useRunRequest(
         connections,
         repositories,
         actions: controller,
-        focus: { trigger, notice },
+        focus: {
+          trigger,
+          notice,
+          first: formFocus.first,
+          noted: formFocus.noted,
+        },
       };
 }
 
 /** Follows the chat while the screen is shown, and carries out the person's actions. */
 function useChatScreen(
   chat: ChatBridge | undefined,
+  projectId: string,
+  drafts: ChatDrafts,
 ): Omit<ChatScreenContentProps, "projectId"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
   );
-  const [composer, setComposer] = useState(EMPTY_COMPOSER);
+  const kept = () => drafts.composer(projectId);
+  const composer = useSyncExternalStore(drafts.subscribe, kept, kept);
   const [olderNotice, setOlderNotice] = useState<string | undefined>(undefined);
   const controller = useMemo(
     () =>
       chat === undefined
         ? undefined
-        : createChatScreen(chat, setView, setComposer, setOlderNotice),
-    [chat],
+        : createChatScreen(chat, projectId, drafts, setView, setOlderNotice),
+    [chat, projectId, drafts],
   );
   useEffect(() => controller?.start(), [controller]);
   return { view, composer, olderNotice, actions: controller };
