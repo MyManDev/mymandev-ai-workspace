@@ -1,6 +1,6 @@
 # @mymandev/desktop
 
-The desktop application: an Electron shell with a React renderer. It shows the product UI skeleton, the status of the local runtime in the main process, the local Git repositories mounted on this device, the sign-in of this installation, the account's devices, the account's workspaces and projects, the people of the selected workspace, and the chat and the agents and runs of the open project, which the renderer reads through a typed IPC contract; the permission screen grants and revokes permissions and shows what each one allows and its risk, and the tasks and decisions screens show placeholder content. The decisions behind it are recorded in [ADR 0016](../../docs/architecture/decisions/0016-desktop-toolchain.md).
+The desktop application: an Electron shell with a React renderer. It shows the product UI skeleton, the status of the local runtime in the main process, the local Git repositories mounted on this device, the sign-in of this installation, the account's devices, the account's workspaces and projects, the people of the selected workspace, and the chat, the decisions, and the agents and runs of the open project, which the renderer reads through a typed IPC contract; the permission screen grants and revokes permissions and shows what each one allows and its risk, and the tasks screen shows placeholder content. The decisions behind it are recorded in [ADR 0016](../../docs/architecture/decisions/0016-desktop-toolchain.md).
 
 ## Start locally
 

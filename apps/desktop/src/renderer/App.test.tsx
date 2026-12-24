@@ -30,6 +30,7 @@ import {
   DEVICE_STATES,
   type AccountStatus,
   type ClaimsView,
+  type DecisionsView,
   type RemoveDeviceResult,
   type WorkspaceView,
 } from "../shared/ipc-contract.ts";
@@ -200,7 +201,7 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   {
     view: { screen: "decisions", projectId: "project-a", panel: "agents" },
     title: '<h2 id="decisions-title" tabindex="-1">Decisions</h2>',
-    placeholder: "No decisions yet.",
+    placeholder: "The decisions are not available.",
     current: ["Workspace B (true)", "Project A (true)", "Decisions (page)"],
   },
   {
@@ -295,6 +296,38 @@ test("the project navigation names the open project and reaches tasks and decisi
       `<button type="button" class="nav-item">${label}</button>`,
     );
   }
+});
+
+test("the project navigation says how many questions wait for an answer from this device, on every screen of the open project only", () => {
+  const initialDecisionsState: DecisionsView = {
+    revision: 1,
+    status: "ready",
+    workspaceId: "workspace-b",
+    projectId: "project-a",
+    openDecisions: [],
+    moreOpenDecisions: 2,
+    closedDecisions: [],
+    moreClosedDecisions: 0,
+    waitingForMe: 2,
+  };
+  const counted =
+    '<button type="button" class="nav-item" aria-label="Decisions, 2 questions wait for an answer from this device">Decisions<span class="nav-count" aria-hidden="true">2</span></button>';
+  for (const screen of ["chat", "tasks", "permissions"] as const) {
+    expect(
+      render({
+        initialDecisionsState,
+        initialView: { screen, projectId: "project-a", panel: "agents" },
+      }),
+    ).toContain(counted);
+  }
+  const other = render({
+    initialDecisionsState,
+    initialView: { screen: "chat", projectId: "project-b", panel: "agents" },
+  });
+  expect(other).not.toContain("nav-count");
+  expect(other).toContain(
+    '<button type="button" class="nav-item">Decisions</button>',
+  );
 });
 
 test("without the bridge, the chat is not available and its composer is disabled", () => {
@@ -1139,6 +1172,17 @@ test("the shell keeps the text of each project's chat above the chat screen, whi
   );
   expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
   expect(app).toContain("chatDrafts={chatDrafts}");
+  // So are the answers to the questions of agents, which the end of the
+  // session forgets as well.
+  expect(app).toContain(
+    'const heldDecisions = useHeldDecisions( decisions, state.view.screen === "decisions" ? state.view.projectId : null, initialDecisionsState, );',
+  );
+  expect(app).toContain("endDecisions?.();");
+  expect(app).toContain("heldDecisions={heldDecisions}");
+  // The prop is optional, so the type check does not miss it here.
+  expect(ENTRY_SOURCES["./main.tsx"]).toContain(
+    "decisions={window.desktop?.decisions}",
+  );
   expect(code).toContain("drafts={chatDrafts}");
 });
 

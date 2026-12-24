@@ -15,6 +15,7 @@ import type {
   ClaimMarksBridge,
   ClaimsBridge,
   ConnectionBridge,
+  DecisionBridge,
   DeviceListBridge,
   GrantBridge,
   InvitationActionsBridge,
@@ -36,6 +37,7 @@ import type {
 import type {
   ClaimMarksView,
   ClaimsView,
+  DecisionsView,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
@@ -67,6 +69,12 @@ import {
   type CreationControls,
 } from "./Creation.tsx";
 import { createdOpenPaths } from "./creation-view.ts";
+import {
+  DecisionsScreen,
+  useHeldDecisions,
+  type HeldDecisions,
+} from "./DecisionsScreen.tsx";
+import { decisionsWaitingForMe } from "./decisions-view.ts";
 import {
   CONNECTION_ACTION_LABELS,
   CONNECTION_STATUS_TEXT_ID,
@@ -112,11 +120,7 @@ import {
   type HeldProviderConnectionActions,
 } from "./ProviderConnectionsSection.tsx";
 import { useClaimsScreen } from "./RecentClaims.tsx";
-import {
-  DecisionsScreen,
-  PermissionsScreen,
-  TasksScreen,
-} from "./ProjectScreens.tsx";
+import { PermissionsScreen, TasksScreen } from "./ProjectScreens.tsx";
 import {
   describeRuntimeView,
   initialRuntimeView,
@@ -198,6 +202,8 @@ export interface AppProps {
   readonly grants?: GrantBridge | undefined;
   /** The open project's chat from the preload script; undefined outside Electron. */
   readonly chat?: ChatBridge | undefined;
+  /** The open project's decisions from the preload script; undefined outside Electron. */
+  readonly decisions?: DecisionBridge | undefined;
   /** The account's devices from the preload script; undefined outside Electron. */
   readonly devices?: DeviceListBridge | undefined;
   /** This device's AI provider connections from the preload script; undefined outside Electron. */
@@ -218,6 +224,11 @@ export interface AppProps {
    * until the first state.
    */
   readonly initialClaimMarksState?: ClaimMarksView | undefined;
+  /**
+   * The decisions shown until the bridge delivers them, for tests and
+   * previews. Without it, the decisions screen waits for the first state.
+   */
+  readonly initialDecisionsState?: DecisionsView | undefined;
   /** The view shown first. An invalid view shows the home screen. */
   readonly initialView?: ShellView;
 }
@@ -245,11 +256,13 @@ export function App({
   shell,
   grants,
   chat,
+  decisions,
   devices,
   providerConnections,
   initialWorkspaceState,
   initialClaimsState,
   initialClaimMarksState,
+  initialDecisionsState,
   initialView = HOME_VIEW,
 }: AppProps) {
   const [state, dispatch] = useReducer(shellReducer, initialView, (view) =>
@@ -257,6 +270,14 @@ export function App({
   );
   // The composer of each project's chat, which outlives the chat screen.
   const [chatDrafts] = useState(createChatDrafts);
+  // The open project's decisions, and the answers begun, which outlive the
+  // decisions screen.
+  const heldDecisions = useHeldDecisions(
+    decisions,
+    state.view.screen === "decisions" ? state.view.projectId : null,
+    initialDecisionsState,
+  );
+  const endDecisions = heldDecisions.actions?.sessionEnded;
   // The forms that create an agent, which outlive the agent panel.
   const agentForms = useHeldAgentCreateForms();
   const endAgentForms = agentForms.sessionEnded;
@@ -271,12 +292,14 @@ export function App({
   const endJoinSession = heldJoinInvitation.invitation?.sessionEnded;
   const onSignedOut = useCallback(() => {
     chatDrafts.sessionEnded();
+    endDecisions?.();
     endAgentForms();
     endGrantActions?.();
     endPeopleSession?.();
     endJoinSession?.();
   }, [
     chatDrafts,
+    endDecisions,
     endAgentForms,
     endGrantActions,
     endPeopleSession,
@@ -398,6 +421,10 @@ export function App({
         <ProjectNav
           project={open.project}
           screen={open.view.screen}
+          decisionsWaiting={decisionsWaitingForMe(
+            heldDecisions.state.view,
+            open.project.id,
+          )}
           dispatch={dispatch}
         />
       )}
@@ -424,6 +451,7 @@ export function App({
           account={account}
           chat={chat}
           chatDrafts={chatDrafts}
+          heldDecisions={heldDecisions}
           devices={devices}
           heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
@@ -481,6 +509,7 @@ function ScreenContent({
   account,
   chat,
   chatDrafts,
+  heldDecisions,
   devices,
   heldDeviceActions,
   providerConnections,
@@ -518,6 +547,7 @@ function ScreenContent({
   readonly chat: ChatBridge | undefined;
   /** The composer of each project, which outlives the chat screen. */
   readonly chatDrafts: ChatDrafts;
+  readonly heldDecisions: HeldDecisions;
   readonly devices: DeviceListBridge | undefined;
   /** The devices section's actions that outlive the account screen. */
   readonly heldDeviceActions: HeldDeviceActions;
@@ -605,7 +635,13 @@ function ScreenContent({
     case "tasks":
       return <TasksScreen />;
     case "decisions":
-      return <DecisionsScreen />;
+      return (
+        <DecisionsScreen
+          key={view.projectId}
+          projectId={view.projectId}
+          held={heldDecisions}
+        />
+      );
     case "permissions":
       // Each project gets its own screen, so no choice of the form moves to
       // another one; the shell holds each project's actions.
