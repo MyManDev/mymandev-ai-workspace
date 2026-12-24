@@ -2,14 +2,38 @@
 
 ## Scripts
 
-| Script      | Runs                                                        |
-| ----------- | ----------------------------------------------------------- |
-| `dev`       | `install-electron && electron-vite dev`                     |
-| `build`     | `electron-vite build`                                       |
-| `typecheck` | `tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json` |
-| `test`      | `vitest run`                                                |
+| Script            | Runs                                                        |
+| ----------------- | ----------------------------------------------------------- |
+| `dev`             | `install-electron && electron-vite dev`                     |
+| `build`           | `electron-vite build`                                       |
+| `package:windows` | `electron-vite build && node config/package-windows.ts`     |
+| `typecheck`       | `tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json` |
+| `test`            | `vitest run`                                                |
 
 Run them from the repository root with `-w @mymandev/desktop`, or from `apps/desktop`. `build` writes the bundles to `out/`: `out/main/index.js` (an ES module), `out/preload/index.cjs`, and `out/renderer/`. The type check, the tests, and the build do not need the Electron binary. `npx --no-install electron-vite preview` builds the application and starts it from `out/` the way a build runs: the renderer loads from `app://renderer/`.
+
+## Windows test package
+
+`npm run package:windows -w @mymandev/desktop` builds the application and makes an installer for 64-bit Windows (#17). Run it on Windows. It is for trying a build on another computer. **It is not a release: do not pass it on as one.**
+
+It writes to `apps/desktop/dist/`, which Git ignores:
+
+- `mymandev-ai-workspace-setup-<version>-x64-unsigned.exe`: the installer.
+- `win-unpacked/`: the same application without an installer.
+- `builder-debug.yml`: what electron-builder did, for finding a fault. It holds paths of the computer that made the package.
+- `builder-effective-config.yaml`: the configuration that electron-builder used. It is written only when the script runs in a terminal, outside CI.
+
+What to know before you use it:
+
+- **It is not signed.** Windows warns about it: SmartScreen says "Windows protected your PC" and names an unknown publisher. A company's computer may refuse it.
+- **It cannot sign in yet.** A packaged application uses only the fixed address of the production server, and hosting (#96) has not chosen one: `PRODUCTION_API_ORIGIN` in [`api-origin.ts`](../src/main/api-origin.ts) is null. It never reads `MYMANDEV_API_ORIGIN`. To sign in, use `npm run dev`.
+- **It has no icon of its own.** The repository has none, so Windows shows Electron's.
+- **It does not update itself.** Install a newer package over it.
+- **No test has run the installer.** Installing, starting the installed application, and uninstalling are not checked.
+
+The installer installs for the current user, in `%LOCALAPPDATA%\Programs\mymandev-ai-workspace`, and does not ask for an administrator. It starts the application at the end. An uninstall removes the application and keeps its data: the [data folder](shell.md#local-data) and the [device key](sign-in.md#device-key). It also leaves a copy of the installer, about 110 MB, which the installer puts in `%LOCALAPPDATA%\mymandev-ai-workspace-updater`. The installed application uses the same data as a development run on that computer, and only one of the two can run at a time.
+
+[`windows-package.ts`](../config/windows-package.ts) holds the configuration of electron-builder, and [`windows-package.test.ts`](../config/windows-package.test.ts) checks it. The package holds `out/` and `package.json`, in `resources/app.asar`, and no `node_modules`, because electron-vite bundles every package that the application uses. A certificate or a token in the environment changes nothing: the script never signs and never publishes. The first run downloads Electron and the tools of electron-builder into the caches of the user account. Electron is checked against the checksums in its npm package, and the tools against those in electron-builder. CI does not make the package.
 
 ## Development agent switch
 
@@ -77,7 +101,7 @@ Without these three files, 10 runs with threads on Node.js 24.15.0 had no crash.
 - Storing mounted repositories across restarts (a [repository link](repositories.md#project-repositories-and-links) applies again once its folder is mounted), and the remote URL in the cloud data model (ADR 0013 defers it to M1-05; it needs a decision on persistence).
 - The rest of the account screen (#95), beyond the sign-in of this installation, the account's devices, and this device's AI provider connections. On the people screen, choosing an invitation's lifetime: the screen sends none, so every invitation lasts the API's 7 days. On the account screen, beside the [devices section](account-and-devices.md#devices-section): retrying the API's refusals. The [sign-in renewal](sign-in.md#sign-in-renewal) does not take the end from `auth.ok` or reconcile it with the device list. The join screen does not say which limit a refused request reached, because the API does not tell them apart, and it shows the name of a workspace that a request asks to join only once the account is a member.
 - When creating a workspace: choosing its limit of unclaimed people, which the desktop does not send, so the API applies 500, and choosing the account's own name in it, which is always the account's display name. Renaming and archiving a workspace or a project, and opening a new project at once: it shows in the list when its event arrives.
-- Packaging, code signing, the application name and ID, and Electron fuses (#17). With it, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
+- A package to release (#17): code signing, an icon, Electron fuses, updates, and packages for macOS and Linux. The [Windows test package](#windows-test-package) is the first part. With it, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
 - Tests that launch Electron.
 - For an agent (#294): disabling it on the desktop, and renaming it, which the API does not offer.
 - Using a stored [provider key](providers.md#provider-keys) beyond the [Claude adapter](run-context-and-adapters.md#claude-adapter) and the [Codex executor](run-context-and-adapters.md#codex-executor), and the [key check](providers.md#checking-a-key-against-the-provider) of both kinds (the Codex check has not been tried against the real API): support for the providers' CLIs, which comes later as its own slice (D1 of 2026-11-25 on #33). Nothing reads a provider CLI's credentials.
