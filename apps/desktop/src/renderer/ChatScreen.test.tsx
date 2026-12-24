@@ -771,6 +771,8 @@ const CONFIRMING: RunRequestState = {
   agentId: RUN_AGENT,
   connectionId: RUN_CONNECTION,
   repositoryChoice: RUN_REPOSITORY,
+  confirmedAgentLabel: "Builder",
+  confirmedConnectionLabel: "Work laptop (Claude)",
   confirmedRepositoryLabel: "web",
   step: "confirm",
 };

@@ -11,6 +11,7 @@ import type {
   UnlinkRepositoryRefusal,
   UnlinkRepositoryResult,
 } from "../shared/ipc-contract.ts";
+import { repositoryLabels } from "./repeated-names.ts";
 import type { RepositoryPanelView } from "./repository-view.ts";
 import { describeWait } from "./wait-text.ts";
 
@@ -419,6 +420,11 @@ export type RepositoryLinkRow =
 export interface RepositoryRow {
   readonly repositoryId: string;
   readonly name: string;
+  /**
+   * What the panel calls it (`repositoryLabels`): its name, with a number
+   * when another repository of the project has the same one.
+   */
+  readonly label: string;
   readonly linked: boolean;
   /** The mount of its linked folder while it is mounted, else null. */
   readonly mountId: string | null;
@@ -501,9 +507,11 @@ function rowsOf(
   folders: readonly FolderChoice[] | null,
 ): readonly RepositoryRow[] {
   const linksReady = state.links === "ready";
+  const labels = repositoryLabels(state.repositories);
   return state.repositories.map((repository) => ({
     repositoryId: repository.repositoryId,
     name: repository.name,
+    label: labels.get(repository.repositoryId) ?? repository.name,
     linked: repository.linked,
     mountId: repository.mountId,
     link: linksReady
@@ -620,8 +628,8 @@ export function linkOffered(model: ProjectRepositoriesModel): boolean {
  * repository while this device's links are `ready` for the shown project,
  * whatever the state of its list, and "Remove from the project" while the
  * list is `ready` on a repository that the account may remove
- * (`removable`, #309). Each carries the project, the repository's ID, and
- * its name.
+ * (`removable`, #309). Each carries the project, the repository's ID, its
+ * name, and its label.
  */
 export function repositoryActions(
   model: ProjectRepositoriesModel,
@@ -636,6 +644,7 @@ export function repositoryActions(
     projectId: target,
     repositoryId: row.repositoryId,
     name: row.name,
+    label: row.label,
   });
   return [
     ...(projectId !== null && linkOffered(model)
@@ -687,14 +696,17 @@ export function initialFolderChoice(
 
 /**
  * An action that the panel offers on a repository, with what it needs: the
- * project's ID when the panel showed it, and the repository's ID and name.
- * The IDs go only to the bridge; the panel never shows them.
+ * project's ID when the panel showed it, and the repository's ID, name, and
+ * label. The IDs go only to the bridge; the panel never shows them. The
+ * label is only shown, never sent.
  */
 export interface RepositoryActionRequest {
   readonly kind: "remove" | "link" | "unlink";
   readonly projectId: string;
   readonly repositoryId: string;
   readonly name: string;
+  /** The row's label, which the question shows. */
+  readonly label: string;
 }
 
 /** The open question of the panel. */
@@ -743,8 +755,10 @@ export const IDLE_PROJECT_REPOSITORY_ACTIONS: ProjectRepositoryActionsView =
 /**
  * Whether the panel still offers the question of `dialog` as it was asked:
  * the same project with its repositories `ready`, the repository listed
- * under the same name, for a removal, still one that the account may
- * remove, and for a link, "Link to a folder" offered.
+ * under the same label, for a removal, still one that the account may
+ * remove, and for a link, "Link to a folder" offered. The number of a
+ * repeated name can move to another repository meanwhile, and the person
+ * confirms the text that they see.
  */
 function isOffered(
   model: ProjectRepositoriesModel,
@@ -757,7 +771,7 @@ function isOffered(
   const row = model.rows?.find(
     (entry) =>
       entry.repositoryId === request.repositoryId &&
-      entry.name === request.name,
+      entry.label === request.label,
   );
   if (row === undefined) {
     return false;

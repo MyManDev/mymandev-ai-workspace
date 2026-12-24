@@ -22,8 +22,11 @@ import type {
   RunRequestView,
 } from "../shared/ipc-contract.ts";
 import { RUN_REQUEST_LOCAL_REFUSALS } from "../shared/run-request-refusals.ts";
-import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
-import { repositoryLabels } from "./repeated-names.ts";
+import {
+  connectionLabels,
+  ownAgentLabels,
+  repositoryLabels,
+} from "./repeated-names.ts";
 import { describeWait } from "./wait-text.ts";
 
 /** The fixed texts of the run request. */
@@ -198,7 +201,10 @@ export interface RunRepositoryChoice extends RunChoice {
  * The agents that this device can run for the project that the chat shows:
  * the enabled agents that the account owns and that this device hosts,
  * which the agent activity marks `grantableHere`, in the server's order.
- * null while the activity is not known for that project.
+ * Names that repeat are numbered by `ownAgentLabels` over all of the
+ * account's own agents of the project, as on the permission screen (the
+ * Project Manager's decision of 2026-12-24), so "Builder (2)" can be offered
+ * alone. null while the activity is not known for that project.
  */
 export function runnableAgents(
   activity: AgentActivityView | undefined,
@@ -212,14 +218,19 @@ export function runnableAgents(
   ) {
     return null;
   }
+  const labels = ownAgentLabels(activity.agents);
   return activity.agents
     .filter((agent) => agent.grantableHere && agent.disabledAt === null)
-    .map((agent) => ({ id: agent.id, label: agent.name }));
+    .map((agent) => ({
+      id: agent.id,
+      label: labels.get(agent.id) ?? agent.name,
+    }));
 }
 
 /**
  * This device's provider connections as choices, "label (provider)", in
- * the list's order. An agent has no provider of its own, so every
+ * the list's order, with a number when both repeat (`connectionLabels`; the
+ * decision of 2026-12-24). An agent has no provider of its own, so every
  * connection of this device is offered; the agent still needs
  * `provider.use` on it before the run starts. null while the list is not
  * known.
@@ -234,9 +245,9 @@ export function runConnections(
   ) {
     return null;
   }
-  return list.connections.map((connection) => ({
-    id: connection.id,
-    label: `${connection.label} (${PROVIDER_KIND_NAMES[connection.kind]})`,
+  return Array.from(connectionLabels(list.connections), ([id, label]) => ({
+    id,
+    label,
   }));
 }
 
@@ -342,11 +353,14 @@ export interface RunRequestState {
    */
   readonly repositoryChoice: string | null;
   /**
-   * The repository's label that the confirmation showed at Continue, or
-   * null before. A confirmation whose label changed since, for example
+   * The labels of the agent, the connection, and the repository that the
+   * confirmation showed at Continue, or null before. Until the request is
+   * sent, a confirmation with a label that changed since, for example
    * "web (2)" that became "web (1)", goes back to the choice: the person
    * confirms exactly the text that they see.
    */
+  readonly confirmedAgentLabel: string | null;
+  readonly confirmedConnectionLabel: string | null;
   readonly confirmedRepositoryLabel: string | null;
   /** The choice, then the separate confirmation. */
   readonly step: "choose" | "confirm";
@@ -369,6 +383,8 @@ export const IDLE_RUN_REQUEST: RunRequestState = Object.freeze({
   agentId: null,
   connectionId: null,
   repositoryChoice: null,
+  confirmedAgentLabel: null,
+  confirmedConnectionLabel: null,
   confirmedRepositoryLabel: null,
   step: "choose",
   sending: false,
@@ -527,16 +543,20 @@ export function describeRunForm(
     repository?.label ?? RUN_REQUEST_MESSAGES.noRepository;
   // A confirmation shows only the agent, the connection, and the repository
   // that the person chose: when one is no longer offered, it goes back to
-  // the choice rather than confirm another one. So does a repository whose
-  // label changed since Continue, so that the text confirmed is the text
-  // that was shown.
+  // the choice rather than confirm another one. So does one whose label
+  // changed since Continue, so that the text confirmed is the text that was
+  // shown. A request on its way keeps its confirmation when a label changes:
+  // nothing is left to confirm.
   const confirmable =
     ready &&
     state.step === "confirm" &&
     agent.id === state.agentId &&
     connection.id === state.connectionId &&
     (repository?.id ?? NO_REPOSITORY) === state.repositoryChoice &&
-    repositoryLabel === state.confirmedRepositoryLabel;
+    (state.sending ||
+      (agent.label === state.confirmedAgentLabel &&
+        connection.label === state.confirmedConnectionLabel &&
+        repositoryLabel === state.confirmedRepositoryLabel));
   return {
     messageId,
     step: confirmable ? "confirm" : "choose",
@@ -632,6 +652,8 @@ export function continueRunForm(
     // What the form showed becomes the person's choice: also a preselected
     // repository, and none.
     repositoryChoice: model.repositoryId ?? NO_REPOSITORY,
+    confirmedAgentLabel: model.agentLabel,
+    confirmedConnectionLabel: model.connectionLabel,
     confirmedRepositoryLabel: model.repositoryLabel,
     step: "confirm",
     focus: "form",
