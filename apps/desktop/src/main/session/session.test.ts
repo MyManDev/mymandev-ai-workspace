@@ -83,6 +83,8 @@ import {
 import {
   createSessionNotesStore,
   SESSION_NOTES_FILE,
+  type SessionNotesRead,
+  type SessionNotesStore,
 } from "./session-notes.ts";
 import {
   createSignOutMarkerStore,
@@ -625,6 +627,7 @@ interface Harness {
   /** The record store without the log, for setting up and reading. */
   readonly records: DeviceRecordStore;
   readonly markers: SignOutMarkerStore;
+  readonly notes: SessionNotesStore;
   readonly session: DeviceSession;
   readonly errors: string[];
   readonly timers: { delayMs: number; callback: () => void }[];
@@ -635,6 +638,9 @@ interface Harness {
   failRecordWrites: boolean;
   /** Reads the record for the session; a test may let it reject. */
   readRecord: () => Promise<DeviceRecordRead>;
+  /** Reads the notes for the session; a test may let it reject. */
+  readNotes: () => Promise<SessionNotesRead>;
+  failNotesWrites: boolean;
 }
 
 function harness(
@@ -659,6 +665,11 @@ function harness(
     platform: "win32",
     fileSystem,
   });
+  const notes = createSessionNotesStore({
+    folder,
+    platform: "win32",
+    fileSystem,
+  });
   const timers: Harness["timers"] = [];
   const scheduleTimer: ScheduleTimer = (callback, delayMs) => {
     const timer = { delayMs, callback };
@@ -676,6 +687,7 @@ function harness(
     keyStore,
     records,
     markers,
+    notes,
     errors: [] as string[],
     timers,
     clock: mono,
@@ -683,6 +695,8 @@ function harness(
     calls,
     failRecordWrites: false,
     readRecord: () => records.read(),
+    readNotes: () => notes.read(),
+    failNotesWrites: false,
     session: undefined as unknown as DeviceSession,
   };
   const loggedKeyStore: SessionKeyStore = {
@@ -720,11 +734,15 @@ function harness(
     keyStore: wrapKeyStore(loggedKeyStore),
     deviceRecords: loggedRecords,
     signOutMarkers: markers,
-    sessionNotes: createSessionNotesStore({
-      folder,
-      platform: "win32",
-      fileSystem,
-    }),
+    sessionNotes: {
+      read: () => h.readNotes(),
+      write: async (next) => {
+        if (h.failNotesWrites) {
+          throw fileError("EBUSY", "unlink", SESSION_NOTES_FILE);
+        }
+        await notes.write(next);
+      },
+    },
     fetch: apiFetch(api),
     scheduleTimer,
     now: () => h.clock.now,
@@ -2511,32 +2529,32 @@ describe("device states", () => {
   });
 });
 
-describe("a device record that cannot be read for a moment", () => {
-  /** A folder of its own for the next harness of a test. */
-  function nextFolder(): void {
-    memory = memoryFileSystem();
-    fileSystem = memory;
-  }
+/** A folder of its own for the next harness of a test. */
+function nextFolder(): void {
+  memory = memoryFileSystem();
+  fileSystem = memory;
+}
 
+/**
+ * Lets the wait for the next try of a file pass, and that try end. Returns
+ * how long the wait was; there is exactly one.
+ */
+async function nextTry(h: Harness): Promise<number> {
+  const [timer, ...others] = h.timers.splice(0);
+  if (timer === undefined) {
+    throw new Error("Nothing waits to try the file again.");
+  }
+  expect(others).toEqual([]);
+  advance(timer.delayMs);
+  timer.callback();
+  await idle();
+  return timer.delayMs;
+}
+
+describe("a device record that cannot be read for a moment", () => {
   /** Another program holds the file. */
   function recordHeld(): Promise<DeviceRecordRead> {
     return Promise.reject(fileError("EBUSY", "open", DEVICE_RECORD_FILE));
-  }
-
-  /**
-   * Lets the wait for the next read of the record pass, and that read end.
-   * Returns how long the wait was; there is exactly one.
-   */
-  async function nextTry(h: Harness): Promise<number> {
-    const [timer, ...others] = h.timers.splice(0);
-    if (timer === undefined) {
-      throw new Error("Nothing waits to read the record again.");
-    }
-    expect(others).toEqual([]);
-    advance(timer.delayMs);
-    timer.callback();
-    await idle();
-    return timer.delayMs;
   }
 
   /** A signed-in device whose record cannot be read since the last read. */
@@ -2911,6 +2929,247 @@ describe("a device record that cannot be read for a moment", () => {
 
     expect(h.errors.join("\n")).not.toContain(DEVICE_RECORD_FILE);
   });
+});
+
+describe("session notes that cannot be read or saved for a moment", () => {
+  const REVOKE_PATH = `/devices/${DEVICE_ID}/revoke`;
+  const UNREAD = { ok: false, reason: "record_unreadable" };
+
+  /** Another program holds the file. */
+  function notesHeld(): Promise<SessionNotesRead> {
+    return Promise.reject(fileError("EBUSY", "open", SESSION_NOTES_FILE));
+  }
+
+  /** Removes the device while the API cannot be reached for it. */
+  async function removeOffline(h: Harness): Promise<void> {
+    h.api.intercept = (request) =>
+      request.path === REVOKE_PATH
+        ? Promise.reject(new TypeError("offline"))
+        : undefined;
+    expect(await h.session.removeDevice()).toEqual({
+      ok: true,
+      value: "pending",
+    });
+    h.api.intercept = null;
+  }
+
+  /** A signed-in device whose removal waits. */
+  async function removalWaits(): Promise<Harness> {
+    const h = harness();
+    await existingDevice(h);
+    await removeOffline(h);
+    return h;
+  }
+
+  /** A restart at which the notes cannot be read. */
+  async function restartUnread(h: Harness): Promise<Harness> {
+    const next = harness(h.api);
+    next.readNotes = notesHeld;
+    await next.keyStore.load();
+    await next.session.refresh();
+    return next;
+  }
+
+  test("a removal that waits is not forgotten: until the notes are read, the device is unavailable and nothing uses its key", async () => {
+    const h = await restartUnread(await removalWaits());
+    const sent = h.api.requests.length;
+
+    expect(h.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "record_unreadable",
+    });
+    expect(await h.session.authenticate()).toEqual(UNREAD);
+    expect(await h.session.listDevices()).toEqual(UNREAD);
+    expect(await h.session.signWebSocketChallenge(challengeFrame())).toEqual(
+      UNREAD,
+    );
+    // An action of the person says so too, and leaves nothing half done.
+    expect(await h.session.removalAsksApi()).toBe(false);
+    expect(await h.session.removeDevice()).toEqual(UNREAD);
+    expect(await h.session.signOut()).toEqual(UNREAD);
+    expect((await h.markers.read()).kind).toBe("none");
+
+    expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+    expect(h.session.state().kind).toBe("unavailable");
+
+    h.readNotes = () => h.notes.read();
+    expect(await nextTry(h)).toBe(2 * RECORD_RETRY_BASE_MS);
+    expect(h.session.state().kind).toBe("removal_pending");
+    expect(h.timers).toEqual([]);
+    expect(h.api.requests).toHaveLength(sent);
+
+    expect(await h.session.removeDevice()).toEqual({
+      ok: true,
+      value: "removed",
+    });
+    expect(await keyFiles()).toEqual([]);
+  });
+
+  test("a sign-in while the notes cannot be read ends the removal for good, also at a later start", async () => {
+    const h = await restartUnread(await removalWaits());
+    const sent = count(h, "POST", REVOKE_PATH);
+
+    h.session.signInStarted();
+    const state = await h.session.signInFinished({ kind: "signed_in" });
+
+    expect(state.kind).toBe("signed_in");
+    expect(h.timers).toEqual([]);
+    expect(await notesFile()).toBeNull();
+    expect((await restart(h)).session.state().kind).toBe("signed_in");
+    expect(count(h, "POST", REVOKE_PATH)).toBe(sent);
+  });
+
+  test("a removal that a sign-in ended does not come back at a later start when the first writes of the notes fail", async () => {
+    const h = await removalWaits();
+    const sent = count(h, "POST", REVOKE_PATH);
+
+    h.failNotesWrites = true;
+    const state = await h.session.signInFinished({ kind: "signed_in" });
+    expect(state.kind).toBe("signed_in");
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+
+    expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+    expect(await nextTry(h)).toBe(2 * RECORD_RETRY_BASE_MS);
+    h.failNotesWrites = false;
+    expect(await nextTry(h)).toBe(4 * RECORD_RETRY_BASE_MS);
+
+    expect(h.timers).toEqual([]);
+    expect(await notesFile()).toBeNull();
+    expect(h.session.state().kind).toBe("signed_in");
+    expect((await restart(h)).session.state().kind).toBe("signed_in");
+    expect(count(h, "POST", REVOKE_PATH)).toBe(sent);
+  });
+
+  test("after a write of the notes that succeeded, the next one that fails is tried again after the first wait", async () => {
+    const h = await removalWaits();
+    h.failNotesWrites = true;
+    await h.session.signInFinished({ kind: "signed_in" });
+    await nextTry(h);
+    h.failNotesWrites = false;
+    expect(await nextTry(h)).toBe(2 * RECORD_RETRY_BASE_MS);
+    expect(await notesFile()).toBeNull();
+
+    h.failNotesWrites = true;
+    await removeOffline(h);
+    expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+  });
+
+  test("a later change of the notes takes the place of the write that waits", async () => {
+    const h = await removalWaits();
+    h.failNotesWrites = true;
+    await h.session.signInFinished({ kind: "signed_in" });
+    expect(h.timers).toHaveLength(1);
+
+    h.failNotesWrites = false;
+    await removeOffline(h);
+
+    expect(h.timers).toEqual([]);
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+  });
+
+  test("the quit writes notes that wait once more at once, and starts no other wait", async () => {
+    for (const fails of [false, true]) {
+      nextFolder();
+      const h = await removalWaits();
+      h.failNotesWrites = true;
+      await h.session.signInFinished({ kind: "signed_in" });
+      expect(h.timers).toHaveLength(1);
+
+      h.failNotesWrites = fails;
+      h.session.close();
+      await idle();
+
+      expect(h.timers).toEqual([]);
+      expect((await notesFile()) === null).toBe(!fails);
+    }
+  });
+
+  test("the grace period of an uncertain sign-in keeps its end across a start whose first read of the notes fails", async () => {
+    const h = harness();
+    await pendingReplacement(h, { inGrace: true });
+    const end = await h.session.replacementGraceEnd();
+    expect(end).not.toBeNull();
+    advance(REPLACEMENT_GRACE_MS / 2);
+
+    const next = await restartUnread(h);
+    // Neither key is tried or given up before the notes are known.
+    expect(await next.session.authenticate()).toEqual(UNREAD);
+    expect(await next.session.replacementGraceEnd()).toBeNull();
+    expect(h.api.requests).toEqual([]);
+
+    next.readNotes = () => next.notes.read();
+    await nextTry(next);
+    expect(await next.session.replacementGraceEnd()).toBe(end);
+    expect(await keyFiles()).toEqual([
+      CURRENT_KEY_FILE,
+      PREVIOUS_KEY_FILE,
+      DEVICE_RECORD_FILE,
+    ]);
+  });
+
+  test("a signed-out device still says so while the notes cannot be read", async () => {
+    const h = harness();
+    await existingDevice(h);
+    await h.session.signOut();
+
+    const next = await restartUnread(h);
+    expect(next.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "record_unreadable",
+      signedOut: true,
+    });
+
+    next.readNotes = () => next.notes.read();
+    await nextTry(next);
+    expect(next.session.state().kind).toBe("signed_out");
+  });
+
+  test("without a device, or with a key that is not loaded, notes that cannot be read change nothing", async () => {
+    const none = await restartUnread(harness());
+    expect(none.session.state()).toEqual({ kind: "no_device" });
+    expect(none.timers).toEqual([]);
+
+    const locked = harness((await removalWaits()).api);
+    locked.readNotes = notesHeld;
+    await locked.session.refresh();
+    expect(locked.session.state().kind).toBe("key_not_loaded");
+    expect(await locked.session.listDevices()).toEqual({
+      ok: false,
+      reason: "key_not_loaded",
+    });
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+  });
+
+  test.each([
+    ["corrupt", "{"],
+    [
+      "from a newer version",
+      JSON.stringify({ version: 2, removal: { deviceId: DEVICE_ID } }),
+    ],
+  ])(
+    "a notes file that is %s is not used and stays until a sign-in ends its notes",
+    async (_name, text) => {
+      const h = harness();
+      await existingDevice(h);
+      await writeText(SESSION_NOTES_FILE, text);
+
+      const next = await restart(h);
+      expect(next.session.state().kind).toBe("signed_in");
+      expect(next.timers).toEqual([]);
+      next.session.close();
+      await idle();
+      expect(await readText(SESSION_NOTES_FILE)).toBe(text);
+
+      await next.session.signInFinished({ kind: "signed_in" });
+      await expect(readText(SESSION_NOTES_FILE)).rejects.toThrow("ENOENT");
+    },
+  );
 });
 
 describe("sign-out", () => {
