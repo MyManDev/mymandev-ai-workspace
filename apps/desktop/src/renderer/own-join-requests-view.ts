@@ -908,6 +908,13 @@ export function createOwnJoinRequestActions(
       if (running) {
         return;
       }
+      // Its start empties the sentence, so that the same answer again is
+      // announced (#319).
+      if (message !== undefined) {
+        message = undefined;
+        refreshedAt = undefined;
+        show();
+      }
       const startSession = session;
       const startAction = actionCount;
       let loading = false;

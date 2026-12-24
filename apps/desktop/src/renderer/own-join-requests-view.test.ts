@@ -1053,6 +1053,32 @@ test("a refresh before the first state ends its sentence with the first state", 
   expect(last().listMessage).toBeUndefined();
 });
 
+test("a refresh empties the sentence at its start, so that the same answer twice is a new sentence (#319)", async () => {
+  for (const [answer, sentence] of [
+    [{ outcome: "loading" }, OWN_JOIN_REQUEST_REFRESH_MESSAGES.loading],
+    [
+      { outcome: "refused", reason: "too_soon" },
+      OWN_JOIN_REQUEST_REFRESH_MESSAGES.too_soon,
+    ],
+    [undefined, OWN_JOIN_REQUEST_REFRESH_MESSAGES.failed],
+  ] as const) {
+    const load = pending<OwnJoinRequestLoadResult>();
+    const { actions, last } = controllerWith({ load: load.answer });
+    for (const round of ["first", "second"]) {
+      const done = actions.refresh();
+      // The start empties the sentence, so that the same one is new again.
+      expect(last().listMessage, round).toBeUndefined();
+      if (answer === undefined) {
+        load.reject();
+      } else {
+        load.resolve(answer);
+      }
+      await done;
+      expect(last().listMessage, round).toBe(sentence);
+    }
+  }
+});
+
 test("a refresh's answer after a sign-out, or after an action that started meanwhile, shows nothing", async () => {
   const load = pending<OwnJoinRequestLoadResult>();
   const first = controllerWith({ load: load.answer });
