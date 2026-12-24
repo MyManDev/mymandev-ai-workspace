@@ -125,8 +125,8 @@ export function useHeldJoinInvitation(
  * know it, because `shown` says whether the shell shows the screen, and they
  * say it once the screen is shown again. The code, the texts of the fields,
  * and what else the screen showed end as the person leaves it. The code
- * follows every state of `workspaces`, for a switch and a sign-out, and the
- * join requests every status of `account`. The requests need both bridges
+ * follows every state of `workspaces`, for a switch, a sign-out, and the end
+ * of the joined membership, and the join requests every status of `account`. The requests need both bridges
  * that their part uses: the own join requests, for the list and its refresh,
  * and their actions, for the create and the withdrawal.
  */

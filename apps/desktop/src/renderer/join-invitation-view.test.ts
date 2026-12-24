@@ -716,6 +716,101 @@ test("a switch keeps an accept's sentence and the joined workspace, also when th
   expect(second.last().message).toBe(JOIN_RESULT_MESSAGES.acceptUnknown);
 });
 
+/** The loaded list with the joined workspace in it. */
+const LISTED = {
+  workspaces: [
+    { id: JOINED, name: "Team" },
+    { id: WORKSPACE_A, name: "Workspace A" },
+  ],
+};
+
+test("once a state listed the joined workspace, a loaded list without it ends the joined workspace and the accept's sentence, and nothing else", async () => {
+  for (const first of [
+    known(LISTED),
+    known({ ...LISTED, selectedWorkspaceId: JOINED }),
+    known({ ...LISTED, status: "loading" }),
+    known({ ...LISTED, status: "unavailable", problem: "failed" }),
+  ]) {
+    const { join, last } = await asking(() => Promise.resolve(ACCEPTED));
+    await join.confirm();
+    join.workspacesChanged(first);
+    // Still a member, also once another workspace is selected.
+    join.workspacesChanged(known({ ...LISTED, revision: 2 }));
+    join.editCode(OTHER_CODE);
+    expect(last()).toMatchObject({
+      message: JOIN_RESULT_MESSAGES.joined,
+      joined: { workspaceId: JOINED, workspaceName: "Team" },
+    });
+
+    join.workspacesChanged(known({ revision: 3 }));
+    expect(last()).toEqual({ ...IDLE_JOIN_INVITATION, code: OTHER_CODE });
+  }
+});
+
+test("a membership that ends after the list held the workspace before the accept's answer came ends the joined workspace too", async () => {
+  const pending = pendingAnswer<AcceptInvitationResult>();
+  const { join, last } = await asking(() => pending.promise);
+  const done = join.confirm();
+  join.workspacesChanged(known(LISTED));
+  pending.resolve(ACCEPTED);
+  await done;
+  expect(last()).toMatchObject({
+    message: JOIN_RESULT_MESSAGES.joined,
+    joined: { workspaceId: JOINED, workspaceName: "Team" },
+  });
+
+  join.workspacesChanged(known());
+  expect(last()).toEqual(IDLE_JOIN_INVITATION);
+});
+
+test("a joined workspace that no state listed yet stays, and so does a listed one while the list is loading, unavailable, or not known", async () => {
+  const { join, last } = await asking(() => Promise.resolve(ACCEPTED));
+  await join.confirm();
+  const stays = (workspaces: WorkspacePanelView, title: string) => {
+    join.workspacesChanged(workspaces);
+    expect(last(), title).toMatchObject({
+      message: JOIN_RESULT_MESSAGES.joined,
+      joined: { workspaceId: JOINED, workspaceName: "Team" },
+    });
+  };
+  stays(known(), "loaded before the accept");
+  stays(known({ revision: 2 }), "loaded before the accept, again");
+  stays(known(LISTED), "listed");
+  stays(known({ status: "loading", workspaces: [] }), "loading");
+  stays(
+    known({ status: "unavailable", problem: "failed", workspaces: [] }),
+    "unavailable",
+  );
+  stays({ kind: "pending" }, "pending");
+  stays({ kind: "unavailable" }, "no bridge");
+
+  join.workspacesChanged(known());
+  expect(last()).toEqual(IDLE_JOIN_INVITATION);
+});
+
+test("another workspace that was joined after the first one waits for its own listing", async () => {
+  const answers: AcceptInvitationResult[] = [
+    ACCEPTED,
+    { outcome: "ok", workspaceId: WORKSPACE_B, workspaceName: "Workspace B" },
+  ];
+  const { join, last } = await asking(() =>
+    Promise.resolve(answers.shift() ?? { outcome: "unknown" }),
+  );
+  await join.confirm();
+  const onlyA = { workspaces: [{ id: WORKSPACE_A, name: "Workspace A" }] };
+  join.workspacesChanged(known(LISTED));
+  join.editCode(OTHER_CODE);
+  await join.preview();
+  join.ask();
+  await join.confirm();
+  // The first one's listing says nothing about the second one.
+  join.workspacesChanged(known(onlyA));
+  expect(last()).toMatchObject({
+    message: JOIN_RESULT_MESSAGES.joined,
+    joined: { workspaceId: WORKSPACE_B, workspaceName: "Workspace B" },
+  });
+});
+
 test("a sign-out drops everything, also the joined workspace and an accept's answer on its way, and every sign-out ends the session", async () => {
   const { join, last } = await asking(() => Promise.resolve(ACCEPTED));
   await join.confirm();
@@ -1231,6 +1326,19 @@ test("leaving the screen before it said a sentence that waited drops the code, a
     ...IDLE_JOIN_INVITATION,
     message: describeAcceptResult(refused("invitation_invalid")),
   });
+});
+
+test("while the screen is not shown, a membership that ends takes the accept's sentence that waited with it", async () => {
+  const pending = pendingAnswer<AcceptInvitationResult>();
+  const { join, last } = await asking(() => pending.promise);
+  const done = join.confirm();
+  join.screenLeft();
+  pending.resolve(ACCEPTED);
+  await done;
+  join.workspacesChanged(known(LISTED));
+  join.workspacesChanged(known());
+  join.screenShown();
+  expect(last()).toEqual(IDLE_JOIN_INVITATION);
 });
 
 test("while the screen is not shown, a sign-out ends an accept's answer, before it comes and after it, also when the shell passes on only the end of the session; another selected workspace keeps it", async () => {

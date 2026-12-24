@@ -3,6 +3,7 @@ import type {
   AcceptInvitationResult,
   JoinInvitationRefusal,
   PreviewInvitationResult,
+  WorkspaceView,
 } from "../shared/ipc-contract.ts";
 import { describeWait } from "./people-actions-view.ts";
 import { afterWait } from "./wait-text.ts";
@@ -288,7 +289,8 @@ function refusalText(
  * list holds it and another one or none is selected, and `not_listed`
  * until the list holds it. The workspace service loads the list again
  * after an accept and selects the joined workspace only when none was
- * selected.
+ * selected. Once a loaded list no longer holds it, the controller drops it
+ * (`workspacesChanged`).
  */
 export function describeJoined(
   joined: JoinedWorkspace,
@@ -424,8 +426,11 @@ export interface JoinInvitation {
    * a preview; a preview's answer that was on its way is dropped. The
    * sentence of an accept and the joined workspace stay, because they are
    * not about the selected workspace, and the service may select the
-   * joined one by itself. A sign-out drops everything, also an accept's
-   * answer that is still on its way.
+   * joined one by itself. Both go once the list held the joined workspace
+   * and a later loaded list (`ready`) does not: the membership ended. The
+   * list held it when a state after the accept's answer lists it, or the
+   * latest state before the answer did. A sign-out drops everything, also
+   * an accept's answer that is still on its way.
    */
   readonly workspacesChanged: (workspaces: WorkspacePanelView) => void;
   /** The account's session ended; the shell passes on every such state. */
@@ -479,8 +484,12 @@ export function createJoinInvitation(
   /** Whether the sentence is about an accept, which a switch and an edit keep. */
   let messageOfAccept = false;
   let joined: JoinedWorkspace | undefined;
+  /** Whether the list has held `joined`, so that its absence says something. */
+  let joinedListed = false;
   /** The selected workspace of the latest state; undefined before one. */
   let selected: string | null | undefined;
+  /** The workspaces of the latest state; none before one and after a sign-out. */
+  let listed: WorkspaceView["workspaces"] = [];
   /** Whether the latest state is `signed_out`, so that a session ends once. */
   let signedOut = false;
   /**
@@ -572,6 +581,11 @@ export function createJoinInvitation(
     );
   }
 
+  /** Whether the latest state lists `workspace`. */
+  function lists(workspace: JoinedWorkspace): boolean {
+    return listed.some(({ id }) => id === workspace.workspaceId);
+  }
+
   /** Drops the sentence and the joined workspace. */
   function dropResult(): void {
     setMessage(undefined, false);
@@ -586,6 +600,7 @@ export function createJoinInvitation(
       generation += 1;
     }
     selected = null;
+    listed = [];
     const ended = hasCode() || message !== undefined || joined !== undefined;
     dropCode();
     dropResult();
@@ -722,6 +737,8 @@ export function createJoinInvitation(
         checksExpiry = false;
         expired = false;
         joined = joinedNow;
+        // The list may have loaded before the answer arrived.
+        joinedListed = joined !== undefined && lists(joined);
         setAnswer(say, true);
       }
       show();
@@ -755,6 +772,16 @@ export function createJoinInvitation(
       signedOut = false;
       const before = selected;
       selected = state.selectedWorkspaceId;
+      listed = state.workspaces;
+      let changed = false;
+      if (joined !== undefined) {
+        if (lists(joined)) {
+          joinedListed = true;
+        } else if (joinedListed && state.status === "ready") {
+          dropResult();
+          changed = true;
+        }
+      }
       // The first selection after none, such as the default workspace that
       // the service selects once the list loads, is no switch: a preview
       // and an accept are not tied to the selected workspace.
@@ -764,6 +791,9 @@ export function createJoinInvitation(
         if (!messageOfAccept) {
           setMessage(undefined, false);
         }
+        changed = true;
+      }
+      if (changed) {
         show();
       }
     },
