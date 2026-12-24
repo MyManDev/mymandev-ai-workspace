@@ -56,9 +56,10 @@
 //    `maxOutputTokens` output tokens in each, and at most `maxRunTokens`
 //    input and output tokens over the run. Before each request, its input
 //    is estimated from the size of its body (`estimateRequestTokens`),
-//    scaled up by how far the previous request's reported input tokens
-//    passed its own estimate, so that text which counts more tokens than
-//    its bytes suggest is not undercounted again on every turn; a
+//    scaled up by the furthest that the reported input tokens of a request
+//    of the run so far passed its own estimate, so that text which counts
+//    more tokens than its bytes suggest is not undercounted again on every
+//    turn; a
 //    request whose estimate and `max_tokens` exceed what is left of the run
 //    is replaced by the last request, with the oldest tool results left out
 //    as needed, or the run fails with `token_limit` before anything is
@@ -82,8 +83,8 @@
 // was already sent may still be stored by the server.
 //
 // Defaults until the Project Manager decides (#450): the limits' values, the
-// estimate of a request's tokens and its scale from the previous request's
-// reported input, the tool results that count as content,
+// estimate of a request's tokens and its scale from the reported input of
+// the run's requests so far, the tool results that count as content,
 // system prompt's text, the shape of the first message, requests that are
 // not streamed, no `thinking`, `effort`, sampling, or caching parameter
 // (the model is the person's choice, and those differ between models), the
@@ -247,8 +248,8 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
  * and line breaks is escaped twice. Text that is mostly rare characters
  * could still count more tokens than its bytes divided by 3; the run's
  * tally then corrects with the counts that Claude reports, and the estimate
- * of every later request is scaled by how far the previous request's
- * reported input passed its estimate (`estimateRequestTokens`). The SDK's
+ * of every later request is scaled by the furthest that the reported input
+ * of a request so far passed its estimate (`estimateRequestTokens`). The SDK's
  * `countTokens` is not used: it is another request to the provider that
  * sends the same repository content, so it would need its own checks of
  * `provider.use` and `repo.read`, and it adds a round trip and its own rate
