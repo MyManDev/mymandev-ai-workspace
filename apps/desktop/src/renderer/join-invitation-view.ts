@@ -5,6 +5,7 @@ import type {
   PreviewInvitationResult,
 } from "../shared/ipc-contract.ts";
 import { describeWait } from "./people-actions-view.ts";
+import { afterWait } from "./wait-text.ts";
 import type { WorkspacePanelView } from "./workspace-view.ts";
 
 /**
@@ -328,7 +329,8 @@ export interface JoinInvitationView {
   /**
    * The text of the field, as pasted. It is the only place of the code in
    * the renderer, apart from a request on its way; it is empty again after
-   * an accept, "Cancel", a workspace switch, and a sign-out.
+   * an accept, "Cancel", a workspace switch, a sign-out, and as the person
+   * leaves the screen.
    */
   readonly code: string;
   /**
@@ -420,6 +422,20 @@ export interface JoinInvitation {
    * answer that is still on its way.
    */
   readonly workspacesChanged: (workspaces: WorkspacePanelView) => void;
+  /** The account's session ended; the shell passes on every such state. */
+  readonly sessionEnded: () => void;
+  /**
+   * The shell no longer shows the screen: the code, its problem, its
+   * preview, the question, the sentence, and the joined workspace that the
+   * screen showed end. While a request runs, nothing else starts, and the
+   * sentence of its answer waits for the screen, with the workspace that an
+   * accept joined and the wait of a refusal counted from the answer. An
+   * invitation that a preview shows only then is dropped without a
+   * sentence, because its code is gone.
+   */
+  readonly screenLeft: () => void;
+  /** The screen is on the page again and can say the sentence that waited. */
+  readonly screenShown: () => void;
   /**
    * Reads the clock again, at the shown invitation's expiry and when the
    * window gets the focus or becomes visible: once it has expired, the
@@ -436,7 +452,8 @@ export interface JoinInvitation {
  * Manager's decision of 2026-11-06). The code lives only in the field's
  * text and in a request on its way: no sentence, problem, preview, or log
  * holds it. Only the joined workspace's ID and name are kept of an
- * accept's answer. `now` is the renderer's clock in milliseconds.
+ * accept's answer. The shell holds the controller, so that it outlives the
+ * screen (`screenLeft`). `now` is the renderer's clock in milliseconds.
  */
 export function createJoinInvitation(
   bridge: Pick<InvitationActionsBridge, "preview" | "accept">,
@@ -468,6 +485,18 @@ export function createJoinInvitation(
   let generation = 0;
   /** Grows with every sign-out, so that no answer outlives the session. */
   let session = 0;
+  /** Whether the screen is not shown, so that a sentence waits. */
+  let away = false;
+  /** Grows whenever the person leaves the screen. */
+  let visit = 0;
+  /**
+   * How `message` reads some milliseconds after its answer, and the time of
+   * that answer, when it came while the screen was not shown; undefined for
+   * any other sentence.
+   */
+  let late:
+    | { readonly say: (passed: number) => string; readonly at: number }
+    | undefined;
   const show = () =>
     onView(
       Object.freeze({
@@ -478,8 +507,10 @@ export function createJoinInvitation(
         checksExpiry,
         expired,
         asking,
-        message,
-        joined,
+        // The status paragraph gets the sentence after it is on the page:
+        // only then does a screen reader announce it.
+        message: away ? undefined : message,
+        joined: away ? undefined : joined,
       }),
     );
 
@@ -517,6 +548,42 @@ export function createJoinInvitation(
   function setMessage(text: string | undefined, ofAccept: boolean): void {
     message = text;
     messageOfAccept = ofAccept;
+    late = undefined;
+  }
+
+  /** Sets the sentence of an answer that arrives now. */
+  function setAnswer(say: (passed: number) => string, ofAccept: boolean): void {
+    setMessage(say(0), ofAccept);
+    if (away) {
+      late = { say, at: now() };
+    }
+  }
+
+  /** Whether there is a code, or anything that is about it. */
+  function hasCode(): boolean {
+    return (
+      code !== "" || problem !== undefined || preview !== undefined || asking
+    );
+  }
+
+  /** Drops the sentence and the joined workspace. */
+  function dropResult(): void {
+    setMessage(undefined, false);
+    joined = undefined;
+  }
+
+  /** A sign-out ends everything. Returns whether there was something. */
+  function endSession(): boolean {
+    if (!signedOut) {
+      signedOut = true;
+      session += 1;
+      generation += 1;
+    }
+    selected = null;
+    const ended = hasCode() || message !== undefined || joined !== undefined;
+    dropCode();
+    dropResult();
+    return ended;
   }
 
   return Object.freeze({
@@ -554,8 +621,9 @@ export function createJoinInvitation(
       setMessage(undefined, false);
       show();
       const startGeneration = generation;
+      const startVisit = visit;
       let shown: InvitationPreview | undefined;
-      let sentence: string;
+      let say: (passed: number) => string;
       try {
         const result = await bridge.preview(sent);
         if (result.outcome === "ok") {
@@ -568,23 +636,27 @@ export function createJoinInvitation(
             inviterVerifiedAt: result.inviterVerifiedAt,
             expiresAt: result.expiresAt,
           });
-          sentence = JOIN_RESULT_MESSAGES.previewShown;
+          say = () => JOIN_RESULT_MESSAGES.previewShown;
         } else {
-          sentence = describePreviewFailure(result);
+          say = (passed) => describePreviewFailure(afterWait(result, passed));
         }
       } catch {
         // A fixed text: never the error, which might name the call.
-        sentence = `${JOIN_RESULT_MESSAGES.previewNotDone} ${JOIN_RESULT_MESSAGES.previewNotSent}`;
+        say = () =>
+          `${JOIN_RESULT_MESSAGES.previewNotDone} ${JOIN_RESULT_MESSAGES.previewNotSent}`;
       }
       running = false;
-      if (generation === startGeneration) {
+      // The code went as the person left the screen, so an invitation has
+      // nothing to join with any more; a failure still says what happened.
+      const counts = shown === undefined || visit === startVisit;
+      if (generation === startGeneration && counts) {
         preview = shown;
         // The server found the invitation live as it answered. A clock
         // already past the expiry runs ahead, so it ends nothing; the
         // server decides on the accept.
         checksExpiry = shown !== undefined && !previewExpired(shown, now());
         expired = false;
-        setMessage(sentence, false);
+        setAnswer(say, false);
       }
       show();
     },
@@ -621,7 +693,7 @@ export function createJoinInvitation(
       setMessage(undefined, false);
       show();
       const startSession = session;
-      let sentence: string;
+      let say: (passed: number) => string;
       let joinedNow: JoinedWorkspace | undefined;
       try {
         const result = await bridge.accept(sent);
@@ -632,9 +704,10 @@ export function createJoinInvitation(
             workspaceName: result.workspaceName,
           });
         }
-        sentence = describeAcceptResult(result);
+        say = (passed) => describeAcceptResult(afterWait(result, passed));
       } catch {
-        sentence = `${JOIN_RESULT_MESSAGES.acceptNotDone} ${JOIN_RESULT_MESSAGES.acceptNotSent}`;
+        say = () =>
+          `${JOIN_RESULT_MESSAGES.acceptNotDone} ${JOIN_RESULT_MESSAGES.acceptNotSent}`;
       }
       running = false;
       const counts = session === startSession;
@@ -643,7 +716,7 @@ export function createJoinInvitation(
         checksExpiry = false;
         expired = false;
         joined = joinedNow;
-        setMessage(sentence, true);
+        setAnswer(say, true);
       }
       show();
       return counts;
@@ -668,23 +741,7 @@ export function createJoinInvitation(
       }
       const { state } = workspaces;
       if (state.status === "signed_out") {
-        if (!signedOut) {
-          signedOut = true;
-          session += 1;
-          generation += 1;
-        }
-        selected = null;
-        const changed =
-          code !== "" ||
-          problem !== undefined ||
-          preview !== undefined ||
-          asking ||
-          message !== undefined ||
-          joined !== undefined;
-        dropCode();
-        setMessage(undefined, false);
-        joined = undefined;
-        if (changed) {
+        if (endSession()) {
           show();
         }
         return;
@@ -701,6 +758,35 @@ export function createJoinInvitation(
         if (!messageOfAccept) {
           setMessage(undefined, false);
         }
+        show();
+      }
+    },
+    sessionEnded: () => {
+      if (endSession()) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      let changed = hasCode();
+      dropCode();
+      visit += 1;
+      // A sentence that still waits for the screen was never shown.
+      if (!away) {
+        away = true;
+        changed ||= message !== undefined || joined !== undefined;
+        dropResult();
+      }
+      if (changed) {
+        show();
+      }
+    },
+    screenShown: () => {
+      if (!away) {
+        return;
+      }
+      away = false;
+      if (message !== undefined) {
+        message = late?.say(now() - late.at) ?? message;
         show();
       }
     },

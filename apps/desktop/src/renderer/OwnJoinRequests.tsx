@@ -6,23 +6,18 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type {
-  OwnJoinRequestActionsBridge,
-  OwnJoinRequestsBridge,
-} from "../shared/desktop-bridge.ts";
-import type { AccountView } from "./account-view.ts";
+import type { OwnJoinRequestsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction, formatDeviceTime } from "./device-view.ts";
 import { focusesTitleAfterLeave } from "./join-invitation-view.ts";
 import { focusOnButtonOrPage, syncModal } from "./JoinRequests.tsx";
 import {
-  createOwnJoinRequestActions,
   followOwnJoinRequests,
-  IDLE_OWN_JOIN_REQUEST_ACTIONS,
   initialOwnJoinRequestsScreenView,
   JOIN_REQUEST_FORM_MESSAGES,
   OWN_JOIN_REQUEST_MESSAGES,
   OWN_JOIN_REQUEST_OUTCOME_LABELS,
   WITHDRAW_QUESTION,
+  type OwnJoinRequestActions,
   type OwnJoinRequestActionsView,
   type OwnJoinRequestRow,
   type OwnJoinRequestsModel,
@@ -500,12 +495,9 @@ export function useOwnJoinRequestsScreen(
 }
 
 /**
- * The join request actions of the screen (`createOwnJoinRequestActions`)
- * while it is shown, which follow every account status and every state of
- * the own join requests; undefined handlers unless both bridges that the
- * part uses are there: the own join requests, for the list and its
- * refresh, and their actions, for the create and the withdrawal. Leaving
- * the screen drops the controller with the fields' texts.
+ * The join request actions of the screen while it is shown (`controller`,
+ * which the shell holds, with its view), which follow every state of the
+ * own join requests; undefined handlers without the controller.
  *
  * The focus moves to the screen's title (`titleId`) when "Withdraw" leaves
  * the page: after a withdrawal that the API confirmed, while the focus is
@@ -519,30 +511,14 @@ export function useOwnJoinRequestsScreen(
  * a later list never moves the focus.
  */
 export function useOwnJoinRequestActions(
-  bridges: {
-    readonly ownJoinRequests: OwnJoinRequestsBridge | undefined;
-    readonly ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined;
-  },
+  controller: OwnJoinRequestActions | undefined,
+  view: OwnJoinRequestActionsView,
   list: OwnJoinRequestsScreenView,
-  account: AccountView,
   titleId: string,
 ): {
   readonly view: OwnJoinRequestActionsView;
   readonly handlers: OwnJoinRequestHandlers | undefined;
 } {
-  const [view, setView] = useState(IDLE_OWN_JOIN_REQUEST_ACTIONS);
-  const { ownJoinRequests, ownJoinRequestActions } = bridges;
-  const controller = useMemo(
-    () =>
-      ownJoinRequests === undefined || ownJoinRequestActions === undefined
-        ? undefined
-        : createOwnJoinRequestActions(
-            { ownJoinRequests, ownJoinRequestActions },
-            setView,
-          ),
-    [ownJoinRequests, ownJoinRequestActions],
-  );
-  useEffect(() => controller?.accountChanged(account), [controller, account]);
   useEffect(() => controller?.listChanged(list), [controller, list]);
   const focusTitle = useCallback(() => {
     document.getElementById(titleId)?.focus();

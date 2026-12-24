@@ -19,6 +19,7 @@ import {
   PEOPLE_ACTION_NOT_SENT,
   PEOPLE_ACTION_REFUSAL_MESSAGES,
 } from "./people-actions-view.ts";
+import { afterWait } from "./wait-text.ts";
 import type { WorkspacePanelView } from "./workspace-view.ts";
 
 // The requester's side of the join requests on the join screen (#95; ADR
@@ -27,8 +28,8 @@ import type { WorkspacePanelView } from "./workspace-view.ts";
 // with a requested display name, the account's own join requests, and the
 // withdrawal of a pending one. The main process holds the requests (#260);
 // the screen shows them and passes the person's actions on. It reads no
-// clock: the main process marks a pending request past its expiry as
-// `expired`.
+// clock for them: the main process marks a pending request past its expiry
+// as `expired`.
 
 /** What the screen knows of the account's own join requests. */
 export type OwnJoinRequestsScreenView =
@@ -421,6 +422,19 @@ export const OWN_JOIN_REQUEST_DONE_MESSAGES = Object.freeze({
   withdraw: "The request was withdrawn.",
 });
 
+/**
+ * The sentences after a confirmed create whose answer came while the screen
+ * was not shown: the request can have been decided by the time that they
+ * show, so they say nothing that a decision ends.
+ */
+const CREATED_BEFORE_MESSAGES: Readonly<
+  Record<"create" | "createPending", string>
+> = Object.freeze({
+  create: "Your request to join was sent. It shows under Your join requests.",
+  createPending:
+    "You already had a pending request for this workspace, so no new one was made. It shows under Your join requests, with the name it was sent with.",
+});
+
 /** The start of the sentence after an action that did not happen. */
 export const OWN_JOIN_REQUEST_NOT_DONE_MESSAGES: Readonly<
   Record<OwnJoinRequestActionKind, string>
@@ -541,19 +555,21 @@ function refusalText(
  * pending request that the account already had for the workspace. This is
  * best effort: a pending request with the same name that the list did not
  * show yet reads as a new one. The list of own join requests, which the
- * main process loads again after the answer, is authoritative.
+ * main process loads again after the answer, is authoritative. `done` holds
+ * the sentences of a confirmed create.
  */
 export function describeCreateResult(
   result: CreateJoinRequestResult,
   sentName: string,
   heldPending: ReadonlySet<string>,
+  done: typeof CREATED_BEFORE_MESSAGES = OWN_JOIN_REQUEST_DONE_MESSAGES,
 ): string {
   switch (result.outcome) {
     case "ok":
       return heldPending.has(result.joinRequestId) ||
         result.requestedName !== sentName
-        ? OWN_JOIN_REQUEST_DONE_MESSAGES.createPending
-        : OWN_JOIN_REQUEST_DONE_MESSAGES.create;
+        ? done.createPending
+        : done.create;
     case "unknown":
       return OWN_JOIN_REQUEST_UNKNOWN_MESSAGES.create;
     case "refused":
@@ -726,9 +742,18 @@ export interface OwnJoinRequestActions {
    * Follows the own join requests: the question ends once its request is
    * no longer pending as it was asked (`isWithdrawalOffered`), so a later
    * confirmation sends nothing, and the refresh's sentence ends with the
-   * next state.
+   * next state. The first ones that the screen shows also show a sentence
+   * that waited for it (`screenLeft`).
    */
   readonly listChanged: (view: OwnJoinRequestsScreenView) => void;
+  /**
+   * The shell no longer shows the screen: the fields' texts and problems,
+   * the question, the sentence that the screen showed, and the answer of a
+   * refresh end. While a create or a withdrawal runs, nothing else starts,
+   * and its sentence waits for the first own join requests that the screen
+   * shows again, with the wait of a refusal counted from the answer.
+   */
+  readonly screenLeft: () => void;
 }
 
 /**
@@ -738,11 +763,15 @@ export interface OwnJoinRequestActions {
  * that the main process sends, never from an answer. A create is not tied
  * to the selected workspace, because the account is not a member of the
  * workspace that it names, so a switch of the selected workspace changes
- * nothing here; the session is the signed-in account and device.
+ * nothing here; the session is the signed-in account and device. The shell
+ * holds the actions, so that they outlive the screen (`screenLeft`).
+ * `clock` is the renderer's clock in milliseconds, for the time of an
+ * answer.
  */
 export function createOwnJoinRequestActions(
   bridges: OwnJoinRequestActionsBridges,
   onView: (view: OwnJoinRequestActionsView) => void,
+  clock: () => number,
 ): OwnJoinRequestActions {
   let running = false;
   let workspaceText = "";
@@ -765,8 +794,9 @@ export function createOwnJoinRequestActions(
    */
   let session = 0;
   /**
-   * Grows with every create and withdrawal that starts, so that a refresh's
-   * answer shows only when no action started after the refresh.
+   * Grows with every create and withdrawal that starts, and as the person
+   * leaves the screen, so that a refresh's answer shows only when neither
+   * happened after the refresh.
    */
   let actionCount = 0;
   /** The latest own join requests. */
@@ -776,7 +806,20 @@ export function createOwnJoinRequestActions(
    * `loading`, while its sentence shows; a later state ends the sentence.
    */
   let refreshedAt: number | undefined;
-  const show = () =>
+  /** Whether the screen is not shown, so that a sentence waits. */
+  let away = false;
+  /**
+   * How `message` reads some milliseconds after its answer, and the time of
+   * that answer, when it came while the screen was not shown; undefined for
+   * any other sentence.
+   */
+  let late:
+    | { readonly say: (passed: number) => string; readonly at: number }
+    | undefined;
+  const show = () => {
+    // The status paragraph gets the sentence after it is on the page: only
+    // then does a screen reader announce it.
+    const said = away ? undefined : message;
     onView(
       Object.freeze({
         running,
@@ -784,11 +827,12 @@ export function createOwnJoinRequestActions(
         name: draft ?? accountName ?? "",
         workspaceProblem,
         nameProblem,
-        formMessage: message?.place === "form" ? message.text : undefined,
-        listMessage: message?.place === "list" ? message.text : undefined,
+        formMessage: said?.place === "form" ? said.text : undefined,
+        listMessage: said?.place === "list" ? said.text : undefined,
         withdrawal,
       }),
     );
+  };
 
   /** Starts an action: the last sentence and a refresh's wait end. */
   function begin(): void {
@@ -796,6 +840,42 @@ export function createOwnJoinRequestActions(
     actionCount += 1;
     message = undefined;
     refreshedAt = undefined;
+  }
+
+  /** Sets the sentence of an action whose answer arrives now. */
+  function setAnswer(
+    say: (passed: number) => string,
+    place: "form" | "list",
+  ): void {
+    message = { text: say(0), place };
+    late = away ? { say, at: clock() } : undefined;
+  }
+
+  /**
+   * Drops the fields' texts and problems, and the question. Returns whether
+   * there was one of them.
+   */
+  function dropInput(): boolean {
+    const changed =
+      workspaceText !== "" ||
+      draft !== undefined ||
+      workspaceProblem !== undefined ||
+      nameProblem !== undefined ||
+      withdrawal !== undefined;
+    workspaceText = "";
+    draft = undefined;
+    workspaceProblem = undefined;
+    nameProblem = undefined;
+    withdrawal = undefined;
+    return changed;
+  }
+
+  /** Drops the sentence. Returns whether there was one. */
+  function dropMessage(): boolean {
+    const changed = message !== undefined;
+    message = undefined;
+    refreshedAt = undefined;
+    return changed;
   }
 
   return Object.freeze({
@@ -836,17 +916,27 @@ export function createOwnJoinRequestActions(
       const startSession = session;
       const heldPending = pendingIds(latest);
       let ok = false;
-      let sentence: string;
+      let say: (passed: number) => string;
       try {
         const result = await bridges.ownJoinRequestActions.create(
           workspaceId,
           name,
         );
         ok = result.outcome === "ok";
-        sentence = describeCreateResult(result, name, heldPending);
+        const done = away
+          ? CREATED_BEFORE_MESSAGES
+          : OWN_JOIN_REQUEST_DONE_MESSAGES;
+        say = (passed) =>
+          describeCreateResult(
+            afterWait(result, passed),
+            name,
+            heldPending,
+            done,
+          );
       } catch {
         // A fixed text: never the error, which might name the call.
-        sentence = `${OWN_JOIN_REQUEST_NOT_DONE_MESSAGES.create} ${PEOPLE_ACTION_NOT_SENT}`;
+        say = () =>
+          `${OWN_JOIN_REQUEST_NOT_DONE_MESSAGES.create} ${PEOPLE_ACTION_NOT_SENT}`;
       }
       // The end of its session already ended it, and an action of the new
       // session may run now.
@@ -854,7 +944,7 @@ export function createOwnJoinRequestActions(
         return;
       }
       running = false;
-      message = { text: sentence, place: "form" };
+      setAnswer(say, "form");
       if (ok) {
         workspaceText = "";
         draft = undefined;
@@ -886,21 +976,23 @@ export function createOwnJoinRequestActions(
       show();
       const startSession = session;
       let answer: WithdrawJoinRequestResult | undefined;
-      let sentence: string;
+      let say: (passed: number) => string;
       try {
-        answer = await bridges.ownJoinRequestActions.withdraw(
+        const result = await bridges.ownJoinRequestActions.withdraw(
           request.joinRequestId,
         );
-        sentence = describeWithdrawResult(answer);
+        answer = result;
+        say = (passed) => describeWithdrawResult(afterWait(result, passed));
       } catch {
-        sentence = `${OWN_JOIN_REQUEST_NOT_DONE_MESSAGES.withdraw} ${PEOPLE_ACTION_NOT_SENT}`;
+        say = () =>
+          `${OWN_JOIN_REQUEST_NOT_DONE_MESSAGES.withdraw} ${PEOPLE_ACTION_NOT_SENT}`;
       }
       // As for a create: an answer of an earlier session changes nothing.
       if (session !== startSession) {
         return "none";
       }
       running = false;
-      message = { text: sentence, place: "list" };
+      setAnswer(say, "list");
       show();
       return withdrawOutcome(answer);
     },
@@ -947,21 +1039,9 @@ export function createOwnJoinRequestActions(
       identity = next;
       if (ended) {
         session += 1;
-        changed ||=
-          running ||
-          workspaceText !== "" ||
-          draft !== undefined ||
-          workspaceProblem !== undefined ||
-          nameProblem !== undefined ||
-          message !== undefined ||
-          withdrawal !== undefined;
-        workspaceText = "";
-        draft = undefined;
-        workspaceProblem = undefined;
-        nameProblem = undefined;
-        message = undefined;
-        withdrawal = undefined;
-        refreshedAt = undefined;
+        const inputDropped = dropInput();
+        const messageDropped = dropMessage();
+        changed ||= running || inputDropped || messageDropped;
         // The new session is not locked until the old answer arrives.
         running = false;
       }
@@ -972,6 +1052,15 @@ export function createOwnJoinRequestActions(
     listChanged: (view: OwnJoinRequestsScreenView) => {
       latest = view;
       let changed = false;
+      if (away && view.kind !== "pending") {
+        away = false;
+        if (message !== undefined) {
+          if (late !== undefined) {
+            message = { ...message, text: late.say(clock() - late.at) };
+          }
+          changed = true;
+        }
+      }
       if (
         view.kind === "known" &&
         refreshedAt !== undefined &&
@@ -986,6 +1075,19 @@ export function createOwnJoinRequestActions(
       if (withdrawal !== undefined && !isWithdrawalOffered(view, withdrawal)) {
         withdrawal = undefined;
         changed = true;
+      }
+      if (changed) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      let changed = dropInput();
+      actionCount += 1;
+      // A sentence that still waits for the screen was never shown.
+      if (!away) {
+        away = true;
+        const messageDropped = dropMessage();
+        changed ||= messageDropped;
       }
       if (changed) {
         show();

@@ -74,7 +74,16 @@ import {
   type ConnectionView,
   type DeviceRemovalView,
 } from "./connection-status.ts";
-import { JoinScreen } from "./JoinScreen.tsx";
+import {
+  useHeldDeviceActions,
+  type HeldDeviceActions,
+} from "./DevicesSection.tsx";
+import {
+  JoinScreen,
+  useHeldJoinActions,
+  useHeldJoinInvitation,
+  type HeldJoinActions,
+} from "./JoinScreen.tsx";
 import {
   ProjectNav,
   WorkspaceNav,
@@ -234,10 +243,14 @@ export function App({
   // The people actions, which outlive the people screen.
   const heldPeople = useHeldPeople(peopleActions);
   const endPeopleSession = heldPeople.people?.sessionEnded;
+  // The invitation code of the join screen, whose answers outlive it.
+  const heldJoinInvitation = useHeldJoinInvitation(invitationActions);
+  const endJoinSession = heldJoinInvitation.invitation?.sessionEnded;
   const onSignedOut = useCallback(() => {
     chatDrafts.sessionEnded();
     endPeopleSession?.();
-  }, [chatDrafts, endPeopleSession]);
+    endJoinSession?.();
+  }, [chatDrafts, endPeopleSession, endJoinSession]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
     chat,
@@ -282,6 +295,18 @@ export function App({
     { invitations, invitationActions, joinRequests, joinRequestActions },
     state.view.screen === "people",
     workspaceSidebar.view,
+  );
+  const heldJoinActions = useHeldJoinActions(
+    heldJoinInvitation,
+    { ownJoinRequests, ownJoinRequestActions },
+    state.view.screen === "join",
+    accountView,
+    workspaceSidebar.view,
+  );
+  const heldDeviceActions = useHeldDeviceActions(
+    devices,
+    state.view.screen === "account",
+    accountView,
   );
   // The shell follows the claims for the sidebar's marker; the people
   // screen follows them on its own while it is shown.
@@ -350,19 +375,18 @@ export function App({
           workspaceBridge={workspaces}
           people={people}
           invitations={invitations}
-          invitationActions={invitationActions}
           joinRequests={joinRequests}
           heldPeopleActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
+          heldJoinActions={heldJoinActions}
           workspaces={workspaceSidebar}
           account={account}
-          accountView={accountView}
           chat={chat}
           chatDrafts={chatDrafts}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
           agents={agents}
           projectRepositories={projectRepositories}
@@ -404,19 +428,18 @@ function ScreenContent({
   workspaceBridge,
   people,
   invitations,
-  invitationActions,
   joinRequests,
   heldPeopleActions,
   claims,
   shellDialogOpen,
   ownJoinRequests,
-  ownJoinRequestActions,
+  heldJoinActions,
   workspaces,
   account,
-  accountView,
   chat,
   chatDrafts,
   devices,
+  heldDeviceActions,
   providerConnections,
   agents,
   projectRepositories,
@@ -434,7 +457,6 @@ function ScreenContent({
   readonly workspaceBridge: WorkspaceBridge | undefined;
   readonly people: PeopleBridge | undefined;
   readonly invitations: InvitationsBridge | undefined;
-  readonly invitationActions: InvitationActionsBridge | undefined;
   readonly joinRequests: JoinRequestsBridge | undefined;
   /** The people screen's actions that outlive it. */
   readonly heldPeopleActions: HeldPeopleActions;
@@ -442,16 +464,17 @@ function ScreenContent({
   /** Whether a modal dialog of the shell is open, for the people screen. */
   readonly shellDialogOpen: boolean;
   readonly ownJoinRequests: OwnJoinRequestsBridge | undefined;
-  readonly ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined;
+  /** The join screen's actions that outlive it. */
+  readonly heldJoinActions: HeldJoinActions;
   /** The workspace part of the sidebar, for the join screen. */
   readonly workspaces: WorkspaceSidebar;
   readonly account: AccountBridge | undefined;
-  /** The account status that the shell follows, for the join screen. */
-  readonly accountView: AccountView;
   readonly chat: ChatBridge | undefined;
   /** The composer of each project, which outlives the chat screen. */
   readonly chatDrafts: ChatDrafts;
   readonly devices: DeviceListBridge | undefined;
+  /** The devices section's actions that outlive the account screen. */
+  readonly heldDeviceActions: HeldDeviceActions;
   readonly providerConnections: ProviderConnectionsBridge | undefined;
   /** For the permission screen (#342) and the chat's run request (#35). */
   readonly agents: AgentBridge | undefined;
@@ -484,6 +507,7 @@ function ScreenContent({
         <AccountScreen
           account={account}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
         />
       );
@@ -502,10 +526,8 @@ function ScreenContent({
     case "join":
       return (
         <JoinScreen
-          invitationActions={invitationActions}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
-          account={accountView}
+          heldActions={heldJoinActions}
           workspaces={workspaces.view}
           onOpenWorkspace={workspaces.onSelect}
         />

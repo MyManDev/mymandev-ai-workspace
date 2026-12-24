@@ -20,6 +20,7 @@ import {
   joinAvailability,
   nextJoinClockChange,
   type InvitationPreview,
+  type JoinInvitation,
   type JoinInvitationView,
   type JoinedWorkspace,
 } from "./join-invitation-view.ts";
@@ -33,8 +34,11 @@ import {
   type OwnJoinRequestHandlers,
 } from "./OwnJoinRequests.tsx";
 import {
+  createOwnJoinRequestActions,
   describeOwnJoinRequests,
+  IDLE_OWN_JOIN_REQUEST_ACTIONS,
   JOIN_REQUEST_FORM_MESSAGES,
+  type OwnJoinRequestActions,
   type OwnJoinRequestActionsView,
   type OwnJoinRequestsModel,
   type OwnJoinRequestsScreenView,
@@ -68,6 +72,103 @@ export interface JoinInvitationHandlers {
 }
 
 /**
+ * The invitation code of the join screen (`createJoinInvitation`), which the
+ * shell holds, with what it shows; the controller is undefined without the
+ * bridge.
+ */
+export interface HeldJoinInvitation {
+  readonly invitation: JoinInvitation | undefined;
+  readonly invitationView: JoinInvitationView;
+}
+
+/**
+ * The two ways of joining that the shell holds for the join screen, each
+ * with what it shows; a controller is undefined without its bridges.
+ */
+export interface HeldJoinActions extends HeldJoinInvitation {
+  readonly requests: OwnJoinRequestActions | undefined;
+  readonly requestsView: OwnJoinRequestActionsView;
+}
+
+const NO_HELD_ACTIONS: HeldJoinActions = Object.freeze({
+  invitation: undefined,
+  invitationView: IDLE_JOIN_INVITATION,
+  requests: undefined,
+  requestsView: IDLE_OWN_JOIN_REQUEST_ACTIONS,
+});
+
+/**
+ * Holds the invitation code of the join screen while the shell is mounted.
+ * It is apart from the join requests (`useHeldJoinActions`), because the
+ * shell ends its session with every state without a signed-in device as it
+ * arrives, so it needs it before it follows the workspaces.
+ */
+export function useHeldJoinInvitation(
+  bridge: InvitationActionsBridge | undefined,
+): HeldJoinInvitation {
+  const [invitationView, setInvitationView] = useState(IDLE_JOIN_INVITATION);
+  const invitation = useMemo(
+    () =>
+      bridge === undefined
+        ? undefined
+        : createJoinInvitation(bridge, setInvitationView),
+    [bridge],
+  );
+  return { invitation, invitationView };
+}
+
+/**
+ * Holds the join request actions of the join screen while the shell is
+ * mounted, and joins them with its invitation code (`useHeldJoinInvitation`).
+ * An answer can come after the person left the screen: the controllers then
+ * know it, because `shown` says whether the shell shows the screen, and they
+ * say it once the screen is shown again. The code, the texts of the fields,
+ * and what else the screen showed end as the person leaves it. The code
+ * follows every state of `workspaces`, for a switch and a sign-out, and the
+ * join requests every status of `account`. The requests need both bridges
+ * that their part uses: the own join requests, for the list and its refresh,
+ * and their actions, for the create and the withdrawal.
+ */
+export function useHeldJoinActions(
+  { invitation, invitationView }: HeldJoinInvitation,
+  bridges: {
+    readonly ownJoinRequests?: OwnJoinRequestsBridge | undefined;
+    readonly ownJoinRequestActions?: OwnJoinRequestActionsBridge | undefined;
+  },
+  shown: boolean,
+  account: AccountView,
+  workspaces: WorkspacePanelView,
+): HeldJoinActions {
+  const { ownJoinRequests, ownJoinRequestActions } = bridges;
+  const [requestsView, setRequestsView] = useState(
+    IDLE_OWN_JOIN_REQUEST_ACTIONS,
+  );
+  const requests = useMemo(
+    () =>
+      ownJoinRequests === undefined || ownJoinRequestActions === undefined
+        ? undefined
+        : createOwnJoinRequestActions(
+            { ownJoinRequests, ownJoinRequestActions },
+            setRequestsView,
+            Date.now,
+          ),
+    [ownJoinRequests, ownJoinRequestActions],
+  );
+  useEffect(() => {
+    if (!shown) {
+      invitation?.screenLeft();
+      requests?.screenLeft();
+    }
+  }, [shown, invitation, requests]);
+  useEffect(
+    () => invitation?.workspacesChanged(workspaces),
+    [invitation, workspaces],
+  );
+  useEffect(() => requests?.accountChanged(account), [requests, account]);
+  return { invitation, invitationView, requests, requestsView };
+}
+
+/**
  * Joining a workspace (#95). A person whom a workspace already added
  * claims that person with an invitation code: the screen previews the
  * pasted code and then accepts it after a question (decision D2). Anyone
@@ -76,41 +177,37 @@ export interface JoinInvitationHandlers {
  * the withdrawal of a pending one (ADR 0014, "Join requests").
  */
 export function JoinScreen({
-  invitationActions,
   ownJoinRequests,
-  ownJoinRequestActions,
-  account,
+  heldActions = NO_HELD_ACTIONS,
   workspaces,
   onOpenWorkspace,
 }: {
-  /** The invitation actions from the preload script; undefined outside Electron. */
-  readonly invitationActions: InvitationActionsBridge | undefined;
   /** The account's own join requests from the preload script; undefined outside Electron. */
   readonly ownJoinRequests: OwnJoinRequestsBridge | undefined;
-  /** The own join request actions from the preload script; undefined outside Electron. */
-  readonly ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined;
   /**
-   * The account status that the shell follows, for the default name of a
-   * request and the end of a session.
+   * The invitation code and the join request actions, which the shell holds
+   * (`useHeldJoinActions`); none without it.
    */
-  readonly account: AccountView;
-  /** The workspace state that the shell follows, for a switch and a sign-out. */
+  readonly heldActions?: HeldJoinActions | undefined;
+  /** The workspace state that the shell follows. */
   readonly workspaces: WorkspacePanelView;
   /** Selects a workspace, as the sidebar does. */
   readonly onOpenWorkspace: (workspaceId: string) => void;
 }) {
+  const list = useOwnJoinRequestsScreen(
+    followedOwnJoinRequests(ownJoinRequests, heldActions.requests),
+  );
   const { view, handlers } = useJoinInvitation(
-    invitationActions,
+    heldActions.invitation,
+    heldActions.invitationView,
+    list.kind !== "pending",
     workspaces,
     onOpenWorkspace,
   );
-  const list = useOwnJoinRequestsScreen(
-    followedOwnJoinRequests(ownJoinRequests, ownJoinRequestActions),
-  );
   const requests = useOwnJoinRequestActions(
-    { ownJoinRequests, ownJoinRequestActions },
+    heldActions.requests,
+    heldActions.requestsView,
     list,
-    account,
     JOIN_TITLE_ID,
   );
   return (
@@ -124,15 +221,15 @@ export function JoinScreen({
 }
 
 /**
- * The own join requests that the screen subscribes to: only with both
- * bridges, because the part shows only then; otherwise none, and nothing
- * is read.
+ * The own join requests that the screen subscribes to: only with their
+ * actions, which need both bridges, because the part shows only then;
+ * otherwise none, and nothing is read.
  */
 export function followedOwnJoinRequests(
   ownJoinRequests: OwnJoinRequestsBridge | undefined,
-  ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined,
+  actions: OwnJoinRequestActions | undefined,
 ): OwnJoinRequestsBridge | undefined {
-  return ownJoinRequestActions === undefined ? undefined : ownJoinRequests;
+  return actions === undefined ? undefined : ownJoinRequests;
 }
 
 /**
@@ -628,9 +725,12 @@ function focusOnButtonOrPage(button: Element | null): boolean {
 }
 
 /**
- * The invitation code of the screen (`createJoinInvitation`) while it is
- * shown, which follows every workspace state; undefined handlers without
- * the bridge. Leaving the screen drops the controller with the code.
+ * The invitation code of the screen while it is shown (`controller`, which
+ * the shell holds, with its view); undefined handlers without the bridge.
+ * `listShown` says that the screen has its first own join requests, or
+ * follows none: only then does it say a sentence that waited for it, so
+ * that both ways of joining say theirs at the same time, after their
+ * paragraphs are on the page.
  *
  * The focus moves to the screen's title when the control that had it
  * leaves the page: "Cancel" after a click, while the focus is still on it
@@ -645,23 +745,20 @@ function focusOnButtonOrPage(button: Element | null): boolean {
  * visible, because a timer can fire late after the computer slept.
  */
 export function useJoinInvitation(
-  bridge: InvitationActionsBridge | undefined,
+  controller: JoinInvitation | undefined,
+  view: JoinInvitationView,
+  listShown: boolean,
   workspaces: WorkspacePanelView,
   onOpenWorkspace: (workspaceId: string) => void,
 ): {
   readonly view: JoinInvitationView;
   readonly handlers: JoinInvitationHandlers | undefined;
 } {
-  const [view, setView] = useState(IDLE_JOIN_INVITATION);
-  const controller = useMemo(
-    () =>
-      bridge === undefined ? undefined : createJoinInvitation(bridge, setView),
-    [bridge],
-  );
-  useEffect(
-    () => controller?.workspacesChanged(workspaces),
-    [controller, workspaces],
-  );
+  useEffect(() => {
+    if (listShown) {
+      controller?.screenShown();
+    }
+  }, [controller, listShown]);
   // A timer that fired before the change, after a change of the system's
   // clock, sets another one.
   const [reads, setReads] = useState(0);
