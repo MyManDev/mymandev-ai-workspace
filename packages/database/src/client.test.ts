@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm";
 import pg from "pg";
 import { checkDatabaseUrl, createDatabase } from "./client.ts";
 import { DatabaseError, withDatabaseErrors } from "./errors.ts";
+import { LostCommitError, noticingLostCommits } from "./lost-commit.ts";
 import { createTestDatabase } from "./testing.ts";
 
 test(
@@ -178,6 +179,122 @@ for (const statement of ["begin", "select 1", "commit"]) {
     }
   });
 }
+
+/** The server's answer to a statement that it refuses, or its last word before it ends the connection. */
+function refusal(sqlState: string): Buffer {
+  return message("E", Buffer.from(`SERROR\0C${sqlState}\0Mrefused\0\0`));
+}
+
+test("a connection that ends at the COMMIT makes noticingLostCommits reject with LostCommitError; a refused COMMIT, a read-only transaction, and a connection that ends inside the callback do not", async (t) => {
+  const end = (socket: net.Socket) => {
+    socket.destroy();
+  };
+  const refuse = (socket: net.Socket) => {
+    socket.write(Buffer.concat([refusal("40001"), READY]));
+  };
+  const shutDown = (socket: net.Socket) => {
+    socket.end(refusal("57P01"));
+  };
+  for (const [statement, reaction, accessMode, lost] of [
+    ["commit", end, "read write", true],
+    ["commit", shutDown, "read write", true],
+    ["commit", refuse, "read write", false],
+    ["commit", end, "read only", false],
+    ["select 1", end, "read write", false],
+    ["begin", end, "read write", false],
+  ] as const) {
+    const label = `${reaction.name} at ${statement}, ${accessMode}`;
+    let reached = 0;
+    const url = await fakeServer(t, (text, socket) => {
+      if (!text.startsWith(statement)) {
+        return false;
+      }
+      reached += 1;
+      reaction(socket);
+      return true;
+    });
+    const connection = createDatabase(url, { max: 1 });
+    const db = noticingLostCommits(connection.db);
+    try {
+      await assert.rejects(
+        withDatabaseErrors(() =>
+          db.transaction((tx) => tx.execute(sql`select 1`), { accessMode }),
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof DatabaseError, label);
+          assert.equal(error instanceof LostCommitError, lost, label);
+          return true;
+        },
+      );
+      assert.equal(reached, 1, label);
+    } finally {
+      await connection.close();
+    }
+  }
+});
+
+test("a connection that ends between the callback and the COMMIT, or during the ROLLBACK of a refused COMMIT, counts as a lost commit too", async (t) => {
+  const sockets: net.Socket[] = [];
+  const statements: string[] = [];
+  const url = await fakeServer(t, (text, socket) => {
+    sockets.push(socket);
+    statements.push(text);
+    if (text === "commit") {
+      socket.write(Buffer.concat([refusal("40001"), READY]));
+      return true;
+    }
+    if (text === "rollback") {
+      socket.destroy();
+      return true;
+    }
+    return false;
+  });
+  const connection = createDatabase(url, { max: 1 });
+  const db = noticingLostCommits(connection.db);
+  try {
+    await assert.rejects(
+      db.transaction(async (tx) => {
+        await tx.execute(sql`select 1`);
+        const pool: unknown = Reflect.get(connection.db, "$client");
+        assert.ok(pool instanceof pg.Pool);
+        // The broken client leaves the pool before the COMMIT.
+        const removed = once(pool, "remove");
+        sockets.at(-1)?.destroy();
+        await removed;
+      }),
+      LostCommitError,
+    );
+    assert.deepEqual(statements.splice(0), ["begin", "select 1"]);
+    await assert.rejects(
+      db.transaction((tx) => tx.execute(sql`select 1`)),
+      LostCommitError,
+    );
+    assert.deepEqual(statements, ["begin", "select 1", "commit", "rollback"]);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("noticingLostCommits passes the result of a transaction and an error of its callback through", async (t) => {
+  const connection = createDatabase(await fakeServer(t, () => false), {
+    max: 1,
+  });
+  const db = noticingLostCommits(connection.db);
+  try {
+    assert.equal(await db.transaction(async () => "stored"), "stored");
+    const refused = new Error("refused");
+    await assert.rejects(
+      db.transaction(async () => {
+        throw refused;
+      }),
+      (error: unknown) => error === refused,
+    );
+    // Everything beside the transactions is the database's own.
+    await db.execute(sql`select 1`);
+  } finally {
+    await connection.close();
+  }
+});
 
 test("a connection that ends at a query outside a transaction rejects it, and the pool goes on", async (t) => {
   // The pool gives the client of a query back itself when it breaks, after

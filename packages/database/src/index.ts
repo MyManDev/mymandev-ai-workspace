@@ -304,6 +304,7 @@ export {
   toDatabaseError,
   withDatabaseErrors,
 } from "./errors.ts";
+export { LostCommitError, noticingLostCommits } from "./lost-commit.ts";
 export {
   AUDIT_ACTIONS,
   AUDIT_REASONS,

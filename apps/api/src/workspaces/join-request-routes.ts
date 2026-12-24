@@ -157,9 +157,11 @@ async function changeThenReadApprovers<T>(
   return database.transaction(async (tx) => {
     await lockActor(tx, auth, now.getTime());
     const { result, announceIn } = await change(tx);
-    const approvers =
-      announceIn === null ? [] : await joinRequestApprovers(tx, announceIn);
-    return { result, approvers };
+    if (announceIn === null) {
+      return { result, approvers: [] };
+    }
+    request.changedWorkspaces = [announceIn];
+    return { result, approvers: await joinRequestApprovers(tx, announceIn) };
   });
 }
 
