@@ -417,6 +417,7 @@ export function App({
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
+          connection={connection}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
           onStartSignIn={homeStart.onStart}
@@ -472,6 +473,7 @@ function ScreenContent({
   agents,
   projectRepositories,
   grants,
+  connection,
   homeSignIn,
   homeStart,
   onStartSignIn,
@@ -510,6 +512,8 @@ function ScreenContent({
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
   readonly grants: GrantBridge | undefined;
+  /** For the permission screen's reads after a failed one (#559). */
+  readonly connection: ConnectionBridge | undefined;
   /** What the home screen says about the sign-in. */
   readonly homeSignIn: HomeSignIn;
   /** The sign-in that the home screen started. */
@@ -593,6 +597,8 @@ function ScreenContent({
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
+          providerConnections={providerConnections}
+          connection={connection}
         />
       );
   }

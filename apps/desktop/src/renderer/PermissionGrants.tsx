@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import type {
   AgentBridge,
+  ConnectionBridge,
   GrantBridge,
   ProjectRepositoriesBridge,
+  ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
 import {
   agentTimeFormat,
@@ -21,18 +23,18 @@ import {
   focusAfterConfirmation,
   followAgentGrants,
   followGrants,
+  followGrantConnections,
   GRANT_MESSAGES,
   IDLE_GRANT_ACTIONS,
   INITIAL_GRANT_FORM,
+  initialConnectionsView,
   initialGrantsView,
-  needsProviderConnections,
   nextAgentGrantExpiry,
   NO_AGENT_GRANTS,
   submitGrant,
   type AgentChoice,
   type AgentGrantsPanelView,
   type ConfirmationEnd,
-  type ConnectionsPanelView,
   type GrantActions,
   type GrantActionsView,
   type GrantConfirmationView,
@@ -594,62 +596,26 @@ function useFollow<V>(
 }
 
 /**
- * Reads this device's provider connections while the section is shown, only
- * while an agent is grantable here (`needed`), and again each time that
- * changes from none to some. An answer that comes after the section is
- * gone, or after no agent is grantable any more, is dropped.
- */
-function useConnections(
-  grants: GrantBridge | undefined,
-  needed: boolean,
-): ConnectionsPanelView {
-  const [view, setView] = useState<ConnectionsPanelView>({ kind: "pending" });
-  useEffect(() => {
-    if (grants === undefined || !needed) {
-      return undefined;
-    }
-    let live = true;
-    grants.listProviderConnections().then(
-      (result) => {
-        if (live) {
-          setView({ kind: "known", result });
-        }
-      },
-      () => {
-        if (live) {
-          setView({
-            kind: "known",
-            result: { outcome: "refused", reason: "failed" },
-          });
-        }
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [grants, needed]);
-  return view;
-}
-
-/**
  * Reads the grants of `agentId`, an agent that another device hosts, while
  * the section shows it (`agentGrantsToRead`), and again for each new
- * `refresh`, after a revocation (#345), with `followAgentGrants`. An
- * answer that comes after the section is gone, after another agent was
- * selected, or after a later read began, is dropped.
+ * `refresh`, after a revocation (#345), with `followAgentGrants`, which
+ * also reads again after a failed read (#559). An answer that comes after
+ * the section is gone, after another agent was selected, or after a later
+ * read began, is dropped.
  */
 function useAgentGrants(
   grants: GrantBridge | undefined,
   agentId: string | null,
   refresh: number,
+  connection: ConnectionBridge | undefined,
 ): AgentGrantsPanelView {
   const [view, setView] = useState<AgentGrantsPanelView>(NO_AGENT_GRANTS);
   useEffect(
     () =>
       grants === undefined
         ? undefined
-        : followAgentGrants(grants, agentId, refresh, setView),
-    [grants, agentId, refresh],
+        : followAgentGrants(grants, agentId, refresh, setView, connection),
+    [grants, agentId, refresh, connection],
   );
   return view;
 }
@@ -693,17 +659,22 @@ export function sectionGrantActions(
  * The grant section of the permission screen, with the open project's
  * agents, its registered repositories, the grants of its agents, the
  * grants of the account's agents that another device hosts, and this
- * device's provider connections. Without the bridges, outside Electron, it
- * says that granting is not available.
+ * device's provider connections. `connection` tells when a failed read can
+ * be made again. Without the bridges, outside Electron, it says that
+ * granting is not available.
  */
 export function PermissionGrants({
   agents,
   projectRepositories,
   grants,
+  providerConnections,
+  connection,
 }: {
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
   readonly grants: GrantBridge | undefined;
+  readonly providerConnections: ProviderConnectionsBridge | undefined;
+  readonly connection: ConnectionBridge | undefined;
 }) {
   const available = agents !== undefined && grants !== undefined;
   const agentView = useFollow(
@@ -742,9 +713,17 @@ export function PermissionGrants({
       [grants],
     ),
   );
-  const connections = useConnections(
-    grants,
-    needsProviderConnections(agentView),
+  const connections = useFollow(
+    providerConnections !== undefined,
+    initialConnectionsView,
+    useMemo(
+      () =>
+        providerConnections === undefined
+          ? undefined
+          : (onView: Parameters<typeof followGrantConnections>[1]) =>
+              followGrantConnections(providerConnections, onView),
+      [providerConnections],
+    ),
   );
   const [form, setForm] = useState<GrantFormState>(INITIAL_GRANT_FORM);
   const [actionsView, setActionsView] =
@@ -763,6 +742,7 @@ export function PermissionGrants({
     grants,
     agentGrantsToRead(agentView, form),
     revocations,
+    connection,
   );
   const now = Date.now();
   useRenderAt(nextAgentGrantExpiry(agentGrants, now));

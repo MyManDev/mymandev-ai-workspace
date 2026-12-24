@@ -2,9 +2,9 @@
 // Manager's decisions of 2026-11-20 and 2026-11-23), in the main process:
 // the list that the server holds for this device (`GET
 // /provider-connections`, read with the account service's
-// `readWorkspaceData`, the same read as the permission screen's), a status
-// for each connection, and the two writes, registering and removing a
-// connection, sent with `sendWorkspaceAction`.
+// `readWorkspaceData`; the run form and the permission screen follow it),
+// a status for each connection, and the two writes, registering and
+// removing a connection, sent with `sendWorkspaceAction`.
 //
 // - Metadata to the server. A connection is its ID, its kind, its label,
 //   and when it was registered. A registration sends the kind and the label

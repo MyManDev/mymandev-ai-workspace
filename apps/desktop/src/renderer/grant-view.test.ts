@@ -10,10 +10,12 @@ import type {
   AgentActivityView,
   AgentGrantsResult,
   AgentView,
+  ConnectionStatus,
   GrantCapabilityResult,
   GrantsView,
   GrantView,
   ProjectRepositoriesView,
+  ProviderConnectionListView,
   RevokeGrantResult,
 } from "../shared/ipc-contract.ts";
 import {
@@ -24,6 +26,7 @@ import {
 import { agentTimeFormat } from "./agent-view.ts";
 import {
   AGENT_GRANTS_PROBLEM_MESSAGES,
+  AGENT_GRANTS_WAIT_MS,
   agentGrantsToRead,
   askConfirmation,
   bundleableCapabilities,
@@ -40,6 +43,7 @@ import {
   expiryChoices,
   focusAfterConfirmation,
   followAgentGrants,
+  followGrantConnections,
   GRANT_MESSAGES,
   GRANT_REFUSAL_MESSAGES,
   GRANT_RESULT_MESSAGES,
@@ -49,13 +53,13 @@ import {
   INITIAL_GRANT_FORM,
   missingShellGitCapabilities,
   missingShellGitCapabilitiesIn,
-  needsProviderConnections,
   nextAgentGrantExpiry,
   NO_AGENT_GRANTS,
   NO_EXPIRY_ID,
   OFFERED_CAPABILITIES,
   preselectableCapabilities,
   proposedExpiryId,
+  grantConnectionsView,
   REVOKE_REFUSAL_MESSAGES,
   submitGrant,
   type ConnectionsPanelView,
@@ -1097,43 +1101,115 @@ test("the section waits for the agents, and says when granting is not available 
   ).toEqual({ kind: "message", text: GRANT_MESSAGES.pending });
 });
 
-test("the provider connections are needed only while an agent of the open project is grantable here", () => {
-  const known = (agents: readonly AgentView[]) =>
-    ({ kind: "known", state: agentsState(agents) }) as const;
-  expect(needsProviderConnections({ kind: "unavailable" })).toBe(false);
-  expect(needsProviderConnections({ kind: "pending" })).toBe(false);
-  expect(needsProviderConnections(known([]))).toBe(false);
-  expect(
-    needsProviderConnections(
-      known([
-        agent(ELSEWHERE, "Laptop agent", {
-          ownedByMe: true,
-          hostedElsewhere: true,
-        }),
-        agent(THEIRS, "Their agent"),
-      ]),
-    ),
-  ).toBe(false);
-  expect(
-    needsProviderConnections(
-      known([
-        agent(THEIRS, "Their agent"),
-        agent(HERE, "Builder", { ownedByMe: true, grantableHere: true }),
-      ]),
-    ),
-  ).toBe(true);
-  expect(
-    needsProviderConnections({
-      kind: "known",
-      state: {
-        ...agentsState([
-          agent(HERE, "Builder", { ownedByMe: true, grantableHere: true }),
-        ]),
-        status: "no_project",
-        projectId: null,
+/** This device's connections as the main process sends them. */
+function connectionList(
+  overrides: Partial<ProviderConnectionListView> = {},
+): ProviderConnectionListView {
+  return {
+    status: "ready",
+    revision: 1,
+    connections: [
+      {
+        id: CONNECTION,
+        kind: "claude",
+        label: "Work laptop",
+        createdAt: AT,
+        status: "accepted",
+        model: "claude-opus-5-5",
+        checkedAt: AT,
       },
-    }),
-  ).toBe(false);
+    ],
+    ...overrides,
+  } as ProviderConnectionListView;
+}
+
+test("the provider connections follow the main process's list: after a failed read the form offers them as soon as the list is read again, with what the person chose", () => {
+  const listeners: ((list: ProviderConnectionListView) => void)[] = [];
+  let ended = 0;
+  let view: ConnectionsPanelView = { kind: "pending" };
+  const stop = followGrantConnections(
+    {
+      subscribeState: (listener) => {
+        listeners.push(listener);
+        return () => {
+          ended += 1;
+        };
+      },
+    },
+    (next) => {
+      view = next;
+    },
+  );
+  const chosen: GrantFormState = {
+    ...INITIAL_GRANT_FORM,
+    agentId: SECOND,
+    capability: "provider.use",
+    expiryId: "week",
+  };
+  const form = () =>
+    formOf(describeGrantSection(input({ connections: view, form: chosen })));
+  const send = (list: ProviderConnectionListView) => listeners[0]!(list);
+
+  send(connectionList({ status: "loading", connections: [] }));
+  expect(form().scopeNote).toBe(GRANT_MESSAGES.connectionsPending);
+  for (const problem of ["unavailable", "rate_limited"] as const) {
+    send(connectionList({ status: "unavailable", problem, connections: [] }));
+    expect(form()).toMatchObject({
+      scopes: [],
+      scopeNote: CONNECTION_PROBLEM_MESSAGES[problem],
+    });
+
+    send(connectionList());
+    expect(form()).toMatchObject({
+      agentId: SECOND,
+      capability: "provider.use",
+      expiryId: "week",
+      scopes: [{ id: CONNECTION, label: "Work laptop (Claude)" }],
+      scopeNote: undefined,
+    });
+  }
+  expect(listeners).toHaveLength(1);
+  stop();
+  expect(ended).toBe(1);
+});
+
+test("a later read of the provider connections that fails keeps the connections and the one that the person chose", () => {
+  const chosen: GrantFormState = {
+    ...INITIAL_GRANT_FORM,
+    capability: "provider.use",
+    scopeId: CONNECTION,
+  };
+  const form = formOf(
+    describeGrantSection(
+      input({
+        connections: grantConnectionsView(
+          connectionList({ status: "unavailable", problem: "unavailable" }),
+        ),
+        form: chosen,
+      }),
+    ),
+  );
+  expect(form).toMatchObject({
+    scopeId: CONNECTION,
+    scopeNote: undefined,
+    ready: true,
+  });
+});
+
+test("a refused subscription to the provider connections says that they could not be read", () => {
+  const views: ConnectionsPanelView[] = [];
+  followGrantConnections(
+    {
+      subscribeState: (_listener, onError) => {
+        onError?.();
+        return () => {};
+      },
+    },
+    (view) => views.push(view),
+  );
+  expect(views).toEqual([
+    { kind: "known", result: { outcome: "refused", reason: "failed" } },
+  ]);
 });
 
 test("when the agents could not be read, the section says that it cannot check now, not that no agent is hosted here", () => {
@@ -1913,6 +1989,10 @@ test("the grants of an agent that another device hosts come from its own read, e
     );
     expect(AGENT_GRANTS_PROBLEM_MESSAGES[reason], reason).toMatch(/\.$/);
   }
+  // As a grant's sentence: a paused device answers `unavailable` too.
+  expect(AGENT_GRANTS_PROBLEM_MESSAGES.unavailable).toBe(
+    "The permissions of this agent cannot be read now: the server could not be reached, or this device is busy with the account.",
+  );
   // A selected agent without a form ends a confirmation that waits.
   const { state } = confirming(SHELL_FORM);
   const moved = changeGrantForm(state, { agentId: ELSEWHERE });
@@ -2329,6 +2409,167 @@ test("a rejected read of an agent's grants, or a bridge that throws, is failed, 
   await settled();
   expect(gone.changes()).toBe(changes);
   expect(gone.view()).toEqual({ kind: "pending", agentId: ELSEWHERE });
+});
+
+/** A connection to the cloud API whose status the test changes. */
+function connectionHarness(state: ConnectionStatus["state"]) {
+  const listeners = new Set<(status: ConnectionStatus) => void>();
+  let current = state;
+  const status = () => ({ state: current, revision: 1 }) as ConnectionStatus;
+  return {
+    connection: {
+      subscribeStatus: (listener: (status: ConnectionStatus) => void) => {
+        listeners.add(listener);
+        listener(status());
+        return () => listeners.delete(listener);
+      },
+    },
+    listeners,
+    /** Every state that the connection goes through. */
+    go: (...states: readonly ConnectionStatus["state"][]) => {
+      for (const next of states) {
+        current = next;
+        for (const listener of listeners) {
+          listener(status());
+        }
+      }
+    },
+  };
+}
+
+const RETURNING = ["connecting", "authenticating", "connected"] as const;
+
+test("after a failed read, the grants of an agent on another device are read again once the connection is back, once for each return", async () => {
+  const harness = agentGrantsHarness();
+  const { connection, go } = connectionHarness("waiting");
+  followAgentGrants(harness.bridge, ELSEWHERE, 0, harness.onView, connection);
+  const failed = { outcome: "refused", reason: "unavailable" } as const;
+  harness.reads[0]!.resolve(failed);
+  await settled();
+  // The connection is still away: nothing is read.
+  go("connecting", "waiting");
+  expect(harness.reads).toHaveLength(1);
+
+  go(...RETURNING);
+  expect(harness.reads.map((read) => read.agentId)).toEqual([
+    ELSEWHERE,
+    ELSEWHERE,
+  ]);
+  // The sentence of the failed read stays until the answer.
+  expect(harness.view()).toEqual({
+    kind: "known",
+    agentId: ELSEWHERE,
+    refresh: 0,
+    result: failed,
+  });
+  // That read fails as well: only the next return reads once more.
+  harness.reads[1]!.resolve(failed);
+  await settled();
+  go("connected");
+  expect(harness.reads).toHaveLength(2);
+  go("waiting", ...RETURNING);
+  expect(harness.reads).toHaveLength(3);
+
+  const listed = okRead(ELSEWHERE, [grant(GRANT_1, { agentId: ELSEWHERE })]);
+  harness.reads[2]!.resolve(listed);
+  await settled();
+  expect(harness.view()).toEqual({
+    kind: "known",
+    agentId: ELSEWHERE,
+    refresh: 0,
+    result: listed,
+  });
+  // A read that worked is not repeated.
+  go("waiting", ...RETURNING);
+  expect(harness.reads).toHaveLength(3);
+});
+
+test("a read that fails after the connection came back during it is made again at once, and only once", async () => {
+  const harness = agentGrantsHarness();
+  const { connection, go } = connectionHarness("waiting");
+  followAgentGrants(harness.bridge, ELSEWHERE, 0, harness.onView, connection);
+  go(...RETURNING);
+  expect(harness.reads).toHaveLength(1);
+  harness.reads[0]!.resolve({ outcome: "refused", reason: "unavailable" });
+  await settled();
+  expect(harness.reads).toHaveLength(2);
+  harness.reads[1]!.resolve({ outcome: "refused", reason: "unavailable" });
+  await settled();
+  expect(harness.reads).toHaveLength(2);
+});
+
+test("after the server asked to wait, the grants of an agent on another device are read again once the wait is over, not when the connection returns before", async () => {
+  vi.useFakeTimers();
+  try {
+    const harness = agentGrantsHarness();
+    const { connection, go } = connectionHarness("connected");
+    const limited = { outcome: "refused", reason: "rate_limited" } as const;
+    followAgentGrants(harness.bridge, ELSEWHERE, 0, harness.onView, connection);
+    harness.reads[0]!.resolve(limited);
+    await settled();
+    go("waiting", ...RETURNING);
+    await vi.advanceTimersByTimeAsync(AGENT_GRANTS_WAIT_MS - 1);
+    expect(harness.reads).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.reads).toHaveLength(2);
+
+    // Each wait of the server is followed by one read.
+    harness.reads[1]!.resolve(limited);
+    await vi.advanceTimersByTimeAsync(AGENT_GRANTS_WAIT_MS);
+    expect(harness.reads).toHaveLength(3);
+    harness.reads[2]!.resolve(okRead(ELSEWHERE, []));
+    await vi.advanceTimersByTimeAsync(10 * AGENT_GRANTS_WAIT_MS);
+    expect(harness.reads).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("once another agent is selected or the section is gone, neither the connection's return nor the end of a wait reads again", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const reason of ["unavailable", "rate_limited"] as const) {
+      const harness = agentGrantsHarness();
+      const { connection, go, listeners } = connectionHarness("waiting");
+      const stop = followAgentGrants(
+        harness.bridge,
+        ELSEWHERE,
+        0,
+        harness.onView,
+        connection,
+      );
+      harness.reads[0]!.resolve({ outcome: "refused", reason });
+      await settled();
+      stop();
+      expect(listeners.size, reason).toBe(0);
+      go(...RETURNING);
+      await vi.advanceTimersByTimeAsync(2 * AGENT_GRANTS_WAIT_MS);
+      expect(harness.reads, reason).toHaveLength(1);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an answer that says why this device does not show an agent's grants is not a failed read: it is not read again", async () => {
+  for (const reason of [
+    "invalid",
+    "not_open",
+    "not_owner",
+    "hosted_here",
+    "host_unknown",
+    "disabled",
+    "not_found",
+  ] as const) {
+    const harness = agentGrantsHarness();
+    const { connection, go } = connectionHarness("waiting");
+    followAgentGrants(harness.bridge, ELSEWHERE, 0, harness.onView, connection);
+    harness.reads[0]!.resolve({ outcome: "refused", reason });
+    await settled();
+    go(...RETURNING);
+    expect(harness.reads, reason).toHaveLength(1);
+  }
 });
 
 test("the section renders again at the next expiry of a grant of an agent on another device, and not for a grant without one or already expired", () => {
