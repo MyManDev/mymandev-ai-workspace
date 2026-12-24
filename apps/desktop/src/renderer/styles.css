@@ -990,9 +990,13 @@ textarea:disabled {
 
 /* Dialogs */
 
+/*
+ * A narrow window leaves room at both sides. The browser leaves room above
+ * and below a modal dialog, which scrolls inside.
+ */
 .people-dialog,
 .switch-question {
-  width: 100%;
+  width: calc(100% - 2 * var(--space-4));
   max-width: var(--size-dialog);
   padding: var(--space-5);
   border: var(--border-width) solid var(--color-border);
@@ -2275,12 +2279,29 @@ textarea:disabled {
   }
 
   /*
-   * Forced colors replace the dot's background, so the dot opts out and
-   * takes the system color of a button's text, like the label beside it.
+   * Forced colors replace the background of a dot or a square, so it opts out
+   * and takes the system color of the text beside it: a button's text, or the
+   * page's.
    */
-  .nav-marker {
+  .nav-marker,
+  [data-tint] > button::before {
     forced-color-adjust: none;
     background: ButtonText;
+  }
+
+  .shell-header::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+
+  /* Over the color of each state, which only the text says here. */
+  .runtime-status-dot,
+  .connection-status-dot,
+  .person-presence-dot,
+  .agent-run-dot,
+  .decision-dot {
+    forced-color-adjust: none;
+    background: CanvasText !important;
   }
 
   /*

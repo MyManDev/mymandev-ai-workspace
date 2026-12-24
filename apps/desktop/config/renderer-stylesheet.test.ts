@@ -136,6 +136,11 @@ test("colors are written only in color tokens, so the visual design can replace 
   expect(literals).toEqual([]);
 });
 
+/** The rule of a status dot in forced colors, over the color of any state. */
+const FORCED_DOT: unknown = expect.stringMatching(
+  /^\s*forced-color-adjust: none;\s*background: CanvasText !important;\s*$/,
+);
+
 test("the dot of each of the six run states has the status color of its state", () => {
   const tokens: Readonly<Record<AgentRunStateView, string>> = {
     queued: "--color-status-transition",
@@ -148,6 +153,7 @@ test("the dot of each of the six run states has the status color of its state", 
 
   expect(rulesWith(".agent-run-dot")).toEqual([
     expect.stringContaining("background: var(--color-status-neutral);"),
+    FORCED_DOT,
   ]);
   for (const state of AGENT_RUN_STATES) {
     const rules = rulesWith(`.agent-run[data-state="${state}"] .agent-run-dot`);
@@ -171,6 +177,7 @@ test("the dot of each of the six run states has the status color of its state", 
 test("a person's presence dot has the status colors, neutral and green while online, beside its text (#29)", () => {
   expect(rulesWith(".person-presence-dot")).toEqual([
     expect.stringContaining("background: var(--color-status-neutral);"),
+    FORCED_DOT,
   ]);
   const online = rulesWith(
     '.person-presence[data-presence="online"] .person-presence-dot',
@@ -265,6 +272,56 @@ test("the sidebar's dot of unseen claims has the accent color, and in forced col
       /^\s*forced-color-adjust: none;\s*background: ButtonText;\s*$/,
     ),
   ]);
+});
+
+test("in forced colors every dot, each project's square, and the product's mark keep a ground, in the system color of the text beside them", () => {
+  const start = CSS.indexOf("@media (forced-colors: active)");
+  // Every part of the size of a dot, so that a new one is not forgotten.
+  const dots = [...CSS.slice(0, start).matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , declarations]) =>
+      /(^|\s)width: var\(--size-dot\);/.test(declarations ?? ""),
+    )
+    .flatMap(([, selectors]) => (selectors ?? "").split(","))
+    .map((selector) => selector.trim());
+  expect(dots).toEqual([
+    ".runtime-status-dot",
+    ".connection-status-dot",
+    ".person-presence-dot",
+    ".agent-run-dot",
+    ".decision-dot",
+    "[data-tint] > button::before",
+    ".nav-marker",
+  ]);
+  for (const selector of [...dots, ".shell-header::before"]) {
+    expect(rulesWith(selector).at(-1), selector).toMatch(
+      /^\s*forced-color-adjust: none;\s*background: (?:CanvasText(?: !important)?|ButtonText);\s*$/,
+    );
+  }
+  // The rule of a state is more specific than the one of its dot.
+  for (const selector of dots.slice(0, 5)) {
+    expect(rulesWith(selector).at(-1), selector).toEqual(FORCED_DOT);
+  }
+  // A tint's rule is as specific as the squares' one, so the later one wins.
+  expect(CSS.lastIndexOf("[data-tint] > button::before")).toBeGreaterThan(
+    CSS.lastIndexOf("background: var(--color-tint-"),
+  );
+  // Nothing outside forced colors is stronger than the color of a state.
+  expect(CSS.slice(0, start)).not.toContain("!important");
+});
+
+test("a dialog keeps a margin at both sides of a narrow window, and the browser's own margin above and below it, where it scrolls inside", () => {
+  for (const selector of [".people-dialog", ".switch-question"]) {
+    const rules = rulesWith(selector);
+    expect(rules, selector).toHaveLength(1);
+    expect(rules[0], selector).toContain(
+      "width: calc(100% - 2 * var(--space-4));",
+    );
+    expect(rules[0], selector).toContain("max-width: var(--size-dialog);");
+    // The browser gives a modal dialog a largest height and lets it scroll.
+    expect(rules[0], selector).not.toMatch(
+      /(^|[;{\s])(?:(?:max-)?height|(?:max-)?block-size|margin|inset|overflow(?:-y|-block)?)\s*:/,
+    );
+  }
 });
 
 test("a quiet button stays without a box while it does nothing, also under the pointer", () => {
