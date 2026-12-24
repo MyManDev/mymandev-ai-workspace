@@ -33,6 +33,7 @@ createRoot(container).render(
       shell={window.desktop?.shell}
       grants={window.desktop?.grants}
       chat={window.desktop?.chat}
+      decisions={window.desktop?.decisions}
       devices={window.desktop?.devices}
       providerConnections={window.desktop?.providerConnections}
     />

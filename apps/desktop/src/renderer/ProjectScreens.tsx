@@ -15,10 +15,11 @@ import {
 } from "./permission-view.ts";
 import { StatementText } from "./StatementText.tsx";
 
-// The other screens of the open project. Tasks and decisions show
-// placeholder content only, and come in later milestones. The permission
-// screen grants and revokes permissions (#342) and shows what each
-// permission allows. The chat screen is in ChatScreen.tsx.
+// The other screens of the open project. Tasks show placeholder content
+// only, and come in a later milestone. The permission screen grants and
+// revokes permissions (#342) and shows what each permission allows. The chat
+// screen is in ChatScreen.tsx, and the decisions screen in
+// DecisionsScreen.tsx.
 
 export function TasksScreen() {
   return (
@@ -29,20 +30,6 @@ export function TasksScreen() {
       <p>No tasks yet.</p>
       <p className="placeholder-note">
         The tasks of this project, for people and agents, appear here.
-      </p>
-    </section>
-  );
-}
-
-export function DecisionsScreen() {
-  return (
-    <section aria-labelledby="decisions-title">
-      <h2 id="decisions-title" tabIndex={-1}>
-        Decisions
-      </h2>
-      <p>No decisions yet.</p>
-      <p className="placeholder-note">
-        The decisions made in this project appear here.
       </p>
     </section>
   );
