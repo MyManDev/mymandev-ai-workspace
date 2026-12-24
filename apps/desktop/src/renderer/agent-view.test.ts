@@ -43,6 +43,7 @@ import {
   NO_RUN_STOPS,
   runStopControls,
   runStopOf,
+  runStopsAfter,
   startRunStop,
   type AgentPanelView,
   type RunStops,
@@ -925,6 +926,8 @@ test("a stop sends the run ID once, shows that it waits, and its answer's senten
     projectId: PROJECT,
     pending: new Set([RUN_A]),
     sentence: RUN_STOP_MESSAGES.stopping,
+    sentenceRunId: RUN_A,
+    runsInProgress: null,
   });
   // While it waits, another press sends nothing.
   expect(startRunStop(fake.agents, waiting!, RUN_A)).toEqual({
@@ -937,6 +940,8 @@ test("a stop sends the run ID once, shows that it waits, and its answer's senten
     projectId: PROJECT,
     pending: new Set(),
     sentence: RUN_STOP_MESSAGES.done,
+    sentenceRunId: RUN_A,
+    runsInProgress: null,
   });
   // The answer for the stops of another project changes nothing.
   const other = idleRunStop(OTHER_PROJECT);
@@ -951,6 +956,8 @@ test("a stop sends the run ID once, shows that it waits, and its answer's senten
     projectId: PROJECT,
     pending: new Set(),
     sentence: `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES.ending}`,
+    sentenceRunId: RUN_A,
+    runsInProgress: null,
   });
   const failing = fakeStop(() => Promise.reject(new Error("secret")));
   const failed = startRunStop(failing.agents, idle, RUN_A);
@@ -958,6 +965,8 @@ test("a stop sends the run ID once, shows that it waits, and its answer's senten
     projectId: PROJECT,
     pending: new Set(),
     sentence: RUN_STOP_MESSAGES.notSent,
+    sentenceRunId: RUN_A,
+    runsInProgress: null,
   });
 });
 
@@ -991,6 +1000,8 @@ test("the stop controls keep each project's stops, and two stops at once each en
     projectId: PROJECT,
     pending: new Set([RUN_B]),
     sentence: RUN_STOP_MESSAGES.done,
+    sentenceRunId: RUN_A,
+    runsInProgress: null,
   });
   answers[1]?.({ outcome: "refused", reason: "not_found" });
   await Promise.resolve();
@@ -1002,4 +1013,247 @@ test("the stop controls keep each project's stops, and two stops at once each en
   );
   // Another project has its own, untouched stops.
   expect(runStopOf(stops, OTHER_PROJECT)).toEqual(idleRunStop(OTHER_PROJECT));
+});
+
+// The sentence of a stop belongs to its run (#560).
+
+/**
+ * The stops as `AgentPanel` holds them: each press goes through
+ * `runStopControls` over the stops as they are then, each answer comes
+ * when the test gives it, and each agent activity that the panel shows
+ * goes through `runStopsAfter`.
+ */
+function panelStops() {
+  const answers: {
+    readonly resolve: (result: RunStopResult) => void;
+    readonly reject: (error: Error) => void;
+  }[] = [];
+  const fake = fakeStop(
+    () =>
+      new Promise<RunStopResult>((resolve, reject) => {
+        answers.push({ resolve, reject });
+      }),
+  );
+  let stops: RunStops = NO_RUN_STOPS;
+  const update = (change: (current: RunStops) => RunStops) => {
+    stops = change(stops);
+  };
+  return {
+    calls: fake.calls,
+    press: (runId: string, projectId = PROJECT) => {
+      runStopControls(fake.agents, projectId, stops, update).onStop(runId);
+    },
+    /** Answers the stop that was sent as the `index`th, or fails its call. */
+    answer: async (index: number, result: RunStopResult | Error) => {
+      if (result instanceof Error) {
+        answers[index]?.reject(result);
+      } else {
+        answers[index]?.resolve(result);
+      }
+      await new Promise((done) => setTimeout(done, 0));
+    },
+    show: (view: AgentPanelView) => {
+      stops = runStopsAfter(stops, view);
+    },
+    view: (projectId = PROJECT) => runStopOf(stops, projectId),
+    stops: () => stops,
+  };
+}
+
+/** The activity of `PROJECT` with these runs in progress and finished. */
+function withRuns(
+  unfinishedRuns: readonly AgentRunView[],
+  finishedRuns: readonly AgentRunView[] = [],
+): AgentPanelView {
+  return known({ unfinishedRuns, finishedRuns });
+}
+
+test("a stop's sentence ends once its run has left the runs in progress, so that it never stands under the next run", async () => {
+  const stopped = run("d101", BUILDER, "running");
+  const next = run("d102", BUILDER, "running");
+  const cases: [RunStopResult, AgentRunView][] = [
+    [{ outcome: "ok" }, run("d101", BUILDER, "cancelled", "stopped_on_host")],
+    [
+      { outcome: "refused", reason: "ending" },
+      run("d101", BUILDER, "completed"),
+    ],
+  ];
+  for (const [result, ended] of cases) {
+    const panel = panelStops();
+    panel.show(withRuns([stopped]));
+    panel.press(stopped.id);
+    await panel.answer(0, result);
+    const sentence = describeRunStopResult(result);
+    expect(panel.view().sentence).toBe(sentence);
+    // While the run is in progress, a reload and a new run keep it.
+    panel.show(withRuns([stopped]));
+    panel.show(withRuns([next, stopped]));
+    expect(panel.view().sentence).toBe(sentence);
+
+    // The run has ended, and another run is running: no sentence.
+    panel.show(withRuns([next], [ended]));
+    expect(panel.view()).toEqual({
+      ...idleRunStop(PROJECT),
+      runsInProgress: [next.id],
+    });
+    // Nor once a third run starts.
+    panel.show(withRuns([run("d103", BUILDER, "queued"), next], [ended]));
+    expect(panel.view().sentence).toBe("");
+  }
+});
+
+test("an answer for a run that had already left the runs in progress shows until they change next, or until the next stop", async () => {
+  const pressed = run("d101", BUILDER, "running");
+  const other = run("d102", BUILDER, "running");
+  const completed = run("d101", BUILDER, "completed");
+  const panel = panelStops();
+  panel.show(withRuns([other, pressed]));
+  panel.press(pressed.id);
+  expect(panel.view().sentence).toBe(RUN_STOP_MESSAGES.stopping);
+
+  // The run finishes before the answer: the sentence that its stop waits
+  // ends with it, and the stop still waits.
+  panel.show(withRuns([other], [completed]));
+  expect(panel.view().sentence).toBe("");
+  expect(panel.view().pending).toEqual(new Set([pressed.id]));
+  // The refusal that comes then shows.
+  await panel.answer(0, { outcome: "refused", reason: "not_found" });
+  const notFound = `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES.not_found}`;
+  expect(panel.view().sentence).toBe(notFound);
+  expect(panel.view().pending).toEqual(new Set());
+  // Activities with the same runs in progress keep it: a reload, and one
+  // more finished run.
+  const shown = panel.stops();
+  panel.show(withRuns([other], [completed]));
+  panel.show(withRuns([other], [run("e101", BUILDER, "failed"), completed]));
+  expect(panel.stops()).toBe(shown);
+  // A run that starts ends it.
+  const started = run("d103", BUILDER, "queued");
+  panel.show(withRuns([started, other], [completed]));
+  expect(panel.view().sentence).toBe("");
+
+  // A call that failed on its way, for a run that had left meanwhile, stays
+  // until the next stop, which says that it waits.
+  panel.press(started.id);
+  panel.show(withRuns([other], [run("d103", BUILDER, "cancelled"), completed]));
+  await panel.answer(1, new Error("lost on its way"));
+  expect(panel.view().sentence).toBe(RUN_STOP_MESSAGES.notSent);
+  panel.press(other.id);
+  expect(panel.view()).toMatchObject({
+    sentence: RUN_STOP_MESSAGES.stopping,
+    sentenceRunId: other.id,
+  });
+  expect(panel.calls).toEqual([pressed.id, started.id, other.id]);
+});
+
+test("with two runs in progress, the sentence follows the run that it is about, and the pending stops stay as they are", async () => {
+  const first = run("d101", BUILDER, "running");
+  const second = run("d102", BUILDER, "running");
+  const cancelled = run("d101", BUILDER, "cancelled", "stopped_on_host");
+  const panel = panelStops();
+  panel.show(withRuns([second, first]));
+  panel.press(first.id);
+  panel.press(second.id);
+  expect(panel.calls).toEqual([first.id, second.id]);
+
+  // The first is stopped while the second's stop still waits.
+  await panel.answer(0, { outcome: "ok" });
+  expect(panel.view().sentence).toBe(RUN_STOP_MESSAGES.done);
+  expect(panel.view().sentenceRunId).toBe(first.id);
+  // The first is cancelled: no sentence stands under the second, whose
+  // stop still waits.
+  panel.show(withRuns([second], [cancelled]));
+  expect(panel.view().sentence).toBe("");
+  expect(panel.view().pending).toEqual(new Set([second.id]));
+
+  // The second's own refusal stays while its run is in progress, also
+  // while it waits for input, and ends once it has left.
+  await panel.answer(1, { outcome: "refused", reason: "not_active" });
+  const notActive = describeRunStopResult({
+    outcome: "refused",
+    reason: "not_active",
+  });
+  expect(panel.view().sentence).toBe(notActive);
+  panel.show(withRuns([run("d102", BUILDER, "awaiting_input")], [cancelled]));
+  expect(panel.view().sentence).toBe(notActive);
+  panel.show(withRuns([], [run("d102", BUILDER, "failed"), cancelled]));
+  expect(panel.view().sentence).toBe("");
+});
+
+test("only an activity that lists a project's runs changes that project's sentence, which outlasts a visit to another project while its runs stay the same", async () => {
+  const pressed = run("d101", BUILDER, "running");
+  const other = run("d102", BUILDER, "running");
+  const completed = run("d101", BUILDER, "completed");
+  const panel = panelStops();
+  panel.show(withRuns([other, pressed]));
+  panel.press(pressed.id);
+  panel.show(withRuns([other], [completed]));
+  await panel.answer(0, { outcome: "refused", reason: "not_found" });
+  const notFound = describeRunStopResult({
+    outcome: "refused",
+    reason: "not_found",
+  });
+  const shown = panel.stops();
+
+  // Without the bridge, before the first activity, without a project,
+  // while loading, and while unavailable with nothing loaded, nothing is
+  // listed, and nothing changes.
+  const unlisted: AgentPanelView[] = [
+    { kind: "unavailable" },
+    { kind: "pending" },
+    known({
+      status: "no_project",
+      workspaceId: null,
+      projectId: null,
+      ...EMPTY_LISTS,
+    }),
+    known({ status: "loading", ...EMPTY_LISTS }),
+    known({
+      status: "unavailable",
+      problem: "failed",
+      ...EMPTY_LISTS,
+    } as Partial<AgentActivityView>),
+  ];
+  for (const view of unlisted) {
+    expect(runStopsAfter(shown, view)).toBe(shown);
+  }
+
+  // Another project loads and lists its own runs: its stops note them, and
+  // this project's stay as they are.
+  const elsewhere = run("d109", REVIEWER, "running");
+  panel.show(
+    known({ projectId: OTHER_PROJECT, status: "loading", ...EMPTY_LISTS }),
+  );
+  panel.show(known({ projectId: OTHER_PROJECT, unfinishedRuns: [elsewhere] }));
+  expect(panel.view()).toBe(shown.get(PROJECT));
+  expect(panel.view(OTHER_PROJECT)).toEqual({
+    ...idleRunStop(OTHER_PROJECT),
+    runsInProgress: [elsewhere.id],
+  });
+
+  // Back with the same runs in progress, the sentence is still there; once
+  // they change, it ends.
+  panel.show(known({ status: "loading", ...EMPTY_LISTS }));
+  panel.show(withRuns([other], [completed]));
+  expect(panel.view().sentence).toBe(notFound);
+  panel.show(withRuns([], [run("d102", BUILDER, "completed"), completed]));
+  expect(panel.view().sentence).toBe("");
+});
+
+test("an answer that comes while another project is shown shows on the return while its run is in progress, and not once it has left", async () => {
+  const stopped = run("d101", BUILDER, "running");
+  const cancelled = run("d101", BUILDER, "cancelled", "stopped_on_host");
+  for (const [back, sentence] of [
+    [withRuns([stopped]), RUN_STOP_MESSAGES.done],
+    [withRuns([], [cancelled]), ""],
+  ] as const) {
+    const panel = panelStops();
+    panel.show(withRuns([stopped]));
+    panel.press(stopped.id);
+    panel.show(known({ projectId: OTHER_PROJECT, ...EMPTY_LISTS }));
+    await panel.answer(0, { outcome: "ok" });
+    expect(panel.view(OTHER_PROJECT).sentence).toBe("");
+    panel.show(back);
+    expect(panel.view().sentence).toBe(sentence);
+  }
 });
