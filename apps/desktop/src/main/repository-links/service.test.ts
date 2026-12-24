@@ -683,7 +683,7 @@ test("a load that the account service held back is no failure: what was shown st
   expect(harness.timers.map((timer) => timer.delayMs)).toEqual([2_000]);
 });
 
-test("a load that was held back goes only for the project that is still open, and not after a lost connection or a sign-out", async () => {
+test("a load that was held back goes only for the project that is still open, and not after a sign-out or, for a list that is ready, a lost connection", async () => {
   const harness = new Harness();
   await harness.ready(repository(REPO_1));
   harness.deliver(subscribed());
@@ -694,16 +694,86 @@ test("a load that was held back goes only for the project that is still open, an
     expect.objectContaining({ params: { projectId: PROJECT_2 } }),
   ]);
 
+  // Its repositories are missing, so they are asked for again, once.
   await harness.answerRead(workspaceReadHeldBack());
   harness.disconnect();
   await harness.resumeReads();
-  expect(harness.reads).toHaveLength(3);
+  expect(harness.reads).toHaveLength(4);
+  await harness.answerRead({ ok: true, value: list() });
+  expect(harness.state.status).toBe("ready");
+
+  harness.connect();
+  harness.deliver(subscribed());
+  await harness.answerRead(workspaceReadHeldBack());
+  harness.disconnect();
+  await harness.resumeReads();
+  expect(harness.reads).toHaveLength(5);
   harness.connect();
   harness.deliver(subscribed());
   await harness.answerRead(workspaceReadHeldBack());
   harness.setAccount(accountStatus(false));
   await harness.resumeReads();
+  expect(harness.reads).toHaveLength(6);
+});
+
+test("a first load on its way when the connection ends for good is read again, as for a project opened while offline", async () => {
+  const harness = new Harness();
+  await settle();
+  harness.connect();
+  harness.open(WS_A, null);
+  harness.deliver(subscribed());
+  harness.open(WS_A, PROJECT_1);
+  harness.disconnect();
+  // One load at a time: the next one waits for the answer that is dropped.
+  expect(harness.reads).toHaveLength(1);
+  await harness.answerRead({ ok: true, value: list(repository(REPO_2)) });
+  expect(harness.state.status).toBe("loading");
+  expect(harness.reads).toHaveLength(2);
+  await harness.answerRead({ ok: true, value: list(repository(REPO_1)) });
+  expect(harness.state).toMatchObject({
+    status: "ready",
+    repositories: [{ repositoryId: REPO_1 }],
+  });
+  expect(harness.reads).toHaveLength(2);
+  expect(harness.timers).toEqual([]);
+});
+
+test("after a lost connection, a list that shows a failure still tries again, and one that is ready waits for the next subscription", async () => {
+  const harness = new Harness();
+  await harness.ready(repository(REPO_1));
+  harness.deliver(subscribed());
+  harness.disconnect();
+  await harness.answerRead({ ok: true, value: list() });
+  expect(harness.reads).toHaveLength(2);
+  expect(harness.state).toMatchObject({
+    status: "ready",
+    repositories: [{ repositoryId: REPO_1 }],
+  });
+
+  harness.connect();
+  harness.deliver(subscribed());
+  await harness.answerRead({ ok: false, reason: "unavailable" });
+  harness.disconnect();
+  expect(harness.reads).toHaveLength(3);
+  expect(harness.timers.map((timer) => timer.delayMs)).toEqual([2_000]);
+  harness.runTimers();
   expect(harness.reads).toHaveLength(4);
+  // The retry's own read is dropped with the next connection, and goes again.
+  harness.connect();
+  harness.disconnect();
+  await harness.answerRead({ ok: true, value: list() });
+  expect(harness.state.status).toBe("unavailable");
+  expect(harness.reads).toHaveLength(5);
+  // Without a connection, the backoff goes on.
+  await harness.answerRead({ ok: false, reason: "unavailable" });
+  expect(harness.timers.map((timer) => timer.delayMs)).toEqual([4_000]);
+  harness.runTimers();
+  await harness.answerRead({ ok: true, value: list(repository(REPO_2)) });
+  expect(harness.state).toMatchObject({
+    status: "ready",
+    repositories: [{ repositoryId: REPO_2 }],
+  });
+  expect(harness.timers).toEqual([]);
 });
 
 test("a registered event adds the repository and a removed event drops it, after the reload when they arrive during it", async () => {
