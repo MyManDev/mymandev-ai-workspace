@@ -3813,6 +3813,289 @@ export const CHAT_LOAD_OLDER_RESULTS = Object.freeze([
 export const ChatLoadOlderResultSchema = z.enum(CHAT_LOAD_OLDER_RESULTS);
 export type ChatLoadOlderResultView = z.infer<typeof ChatLoadOlderResultSchema>;
 
+// The decisions of the open project (#43): the questions that agent runs ask,
+// and their answers.
+
+/**
+ * Limits of the decision messages:
+ *
+ * - `open` and `closed`: the number of open and of closed decisions in one
+ *   view, what the server holds and sends at most (the protocol's
+ *   `DECISION_COUNT_LIMITS.openPerProject` and `RECENT_CLOSED_DECISIONS`).
+ * - `question`, `choices`, `choice`, and `answer`: the protocol's
+ *   `LIMITS.decisionQuestion`, `DECISION_CHOICES.max`,
+ *   `LIMITS.decisionChoice`, and `LIMITS.decisionAnswer`, in characters
+ *   (code points).
+ * - `agentName`, `personName`, and `repositoryName`: the protocol's
+ *   `LIMITS.agentName`, `LIMITS.displayName`, and `LIMITS.name`.
+ * - `messageText`: how much of the message that started the run is shown.
+ * - `text`: the budget of a view's texts (questions, choices, messages, and
+ *   answers), in UTF-16 code units, as for the chat (`CHAT_LIMITS.text`).
+ *   The open decisions that this device may answer take from it first, then
+ *   the other open ones, then the closed ones; what does not fit is left
+ *   out and counted.
+ * - `answerText`: the length of the text that the renderer sends as an
+ *   answer. The main process prepares the answer with the protocol's rules
+ *   and answers `too_long` above `answer`; this limit only bounds the
+ *   message.
+ *
+ * The shared contract does not import the protocol package, so the main
+ * process's tests check that the values match.
+ */
+export const DECISION_LIMITS = Object.freeze({
+  open: 100,
+  closed: 50,
+  question: 2_000,
+  choices: 4,
+  choice: 200,
+  answer: 4_000,
+  agentName: 64,
+  personName: 64,
+  repositoryName: 100,
+  messageText: 1_000,
+  text: 500_000,
+  answerText: 16_000,
+});
+
+/**
+ * The states of the decision service: `no_project` while no project is open,
+ * `loading` until the open project's decisions loaded once, `ready`, and
+ * `unavailable` after a failed load, until a load succeeds.
+ */
+export const DECISION_STATUSES = Object.freeze([
+  "no_project",
+  "loading",
+  "ready",
+  "unavailable",
+] as const);
+export type DecisionStatusView = (typeof DECISION_STATUSES)[number];
+
+/** Why the decisions are `unavailable`: the failure of the last load. */
+export const DECISION_PROBLEMS = Object.freeze([
+  "not_signed_in",
+  "not_found",
+  "rate_limited",
+  "unavailable",
+  "failed",
+] as const);
+export type DecisionProblem = (typeof DECISION_PROBLEMS)[number];
+
+/**
+ * The states of a decision, like the protocol's `DECISION_STATES`: `open`,
+ * `answered`, `expired` (its time ended without an answer), and `ended` (its
+ * run finished first).
+ */
+export const DECISION_STATE_VIEWS = Object.freeze([
+  "open",
+  "answered",
+  "expired",
+  "ended",
+] as const);
+export type DecisionStateView = (typeof DECISION_STATE_VIEWS)[number];
+
+/**
+ * A decision of the open project. The question and the choices are an
+ * agent's text, and the message and the answer a person's: show them as
+ * plain text, never as markup or as links. People and the agent cross as
+ * the names that the main process resolved, never as IDs, and nothing names
+ * a device. The texts are bounded in length only, because the main process
+ * checked them with the protocol's rules before it held them.
+ */
+export const DecisionViewSchema = z.object({
+  id: ProtocolIdSchema,
+  state: z.enum(DECISION_STATE_VIEWS),
+  question: z.string().min(1).max(DECISION_LIMITS.question),
+  /**
+   * Empty, or the texts that the question offers. To pick one, send its
+   * text as the answer; any other text is an answer too.
+   */
+  choices: z
+    .array(z.string().min(1).max(DECISION_LIMITS.choice))
+    .max(DECISION_LIMITS.choices)
+    .readonly(),
+  createdAt: TimestampSchema,
+  /**
+   * When the server closes an open decision without an answer, by its own
+   * clock: a time to show. `state` alone says whether the decision is open,
+   * also when this device's clock is past the time.
+   */
+  expiresAt: TimestampSchema,
+  /** Null exactly while the decision is open. */
+  closedAt: TimestampSchema.nullable(),
+  agentName: z.string().min(1).max(DECISION_LIMITS.agentName),
+  /** Whether the signed-in account's own person owns the agent. */
+  agentOwnedByMe: z.boolean(),
+  /** The one person who may answer: the agent's owner. */
+  answererName: z.string().min(1).max(DECISION_LIMITS.personName),
+  /**
+   * Whether this device may answer the decision now: it is open, the
+   * account owns the agent, and this device hosts it. While it is open and
+   * `agentOwnedByMe` holds without this, another device hosts the agent, or
+   * it is not known yet which one does. The main process checks it again
+   * for each answer, and the server decides.
+   */
+  answerableHere: z.boolean(),
+  /**
+   * The name of the run's repository. Null when the run has none, and also
+   * when this device does not know it, so null never says that the run
+   * works without a repository.
+   */
+  repositoryName: z
+    .string()
+    .min(1)
+    .max(DECISION_LIMITS.repositoryName)
+    .nullable(),
+  /**
+   * The chat message that started the run: its author's name and its text,
+   * of which `cut` says that only the beginning is here. Null when the
+   * chat that this device holds does not have it, for example because it is
+   * older than the loaded messages.
+   */
+  message: z
+    .object({
+      authorName: z.string().min(1).max(DECISION_LIMITS.personName),
+      text: z.string().min(1).max(DECISION_LIMITS.messageText),
+      cut: z.boolean(),
+    })
+    .nullable(),
+  /** Set exactly when the decision is `answered`. */
+  answer: z
+    .object({
+      authorName: z.string().min(1).max(DECISION_LIMITS.personName),
+      text: z.string().min(1).max(DECISION_LIMITS.answer),
+      answeredAt: TimestampSchema,
+    })
+    .nullable(),
+});
+export type DecisionView = z.infer<typeof DecisionViewSchema>;
+
+const DecisionsViewFields = {
+  /**
+   * Grows by one with every change, also when only a name changed. A
+   * receiver keeps the view with the highest revision, like the runtime
+   * status.
+   */
+  revision: z.int().nonnegative(),
+  /** The selected workspace while a project is open, else null. */
+  workspaceId: ProtocolIdSchema.nullable(),
+  projectId: ProtocolIdSchema.nullable(),
+  /** The open decisions, the most recently created first. */
+  openDecisions: z
+    .array(DecisionViewSchema)
+    .max(DECISION_LIMITS.open)
+    .readonly(),
+  /** How many open decisions `openDecisions` leaves out. */
+  moreOpenDecisions: z.int().nonnegative(),
+  /** The most recently closed decisions, the last closed first. */
+  closedDecisions: z
+    .array(DecisionViewSchema)
+    .max(DECISION_LIMITS.closed)
+    .readonly(),
+  /** How many held closed decisions `closedDecisions` leaves out. */
+  moreClosedDecisions: z.int().nonnegative(),
+  /**
+   * How many open decisions of the open project this device may answer
+   * (`answerableHere`), also those that `openDecisions` leaves out: the
+   * number for the project's navigation.
+   */
+  waitingForMe: z.int().nonnegative(),
+};
+
+/**
+ * What the renderer may know of the open project's decisions: `{ revision,
+ * status, problem?, workspaceId, projectId, openDecisions,
+ * moreOpenDecisions, closedDecisions, moreClosedDecisions, waitingForMe }`,
+ * with a problem only while `unavailable`; what was loaded before stays
+ * then. It holds the IDs of the workspace, the project, and the decisions,
+ * names, texts, and times: no run ID, agent ID, member ID, or device ID.
+ */
+export const DecisionsViewSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.enum(["no_project", "loading", "ready"]),
+    ...DecisionsViewFields,
+  }),
+  z.object({
+    status: z.literal("unavailable"),
+    problem: z.enum(DECISION_PROBLEMS),
+    ...DecisionsViewFields,
+  }),
+]);
+export type DecisionsView = z.infer<typeof DecisionsViewSchema>;
+
+/** The text that the renderer sends as the answer of a decision. */
+export const DecisionAnswerTextSchema = z
+  .string()
+  .max(DECISION_LIMITS.answerText);
+
+/**
+ * Why an answer was refused; it is not stored then. The first ones are the
+ * main process's own checks, and nothing was sent:
+ *
+ * - `invalid`: an ID is not one.
+ * - `blank`, `too_long`, `invalid_characters`: the text is one that the
+ *   protocol refuses, as for a chat message; `too_long` is above
+ *   `DECISION_LIMITS.answer` characters.
+ * - `not_open`: the project is not the open one.
+ * - `closed`: the decision is not open any more: answered, its time ended,
+ *   or its run finished, as the server reported it. This device's own clock
+ *   is no reason.
+ * - `not_owner`: the account does not own the agent.
+ * - `not_hosted_here`: this device does not host the agent, or it is not
+ *   known which device does.
+ * - `disabled`: the agent is disabled.
+ * - `busy`: an answer to the decision is on its way already, so that a
+ *   second press never sends a second answer.
+ *
+ * Then what the server or the connection to it answers:
+ *
+ * - `not_found`: the open project has no such decision, as this device
+ *   holds it or as the server says, or the account is no longer a member.
+ * - `forbidden`: the server found that the account does not own the agent
+ *   or that this device is not its host device.
+ * - `conflict`: the server found that the decision is not open any more,
+ *   that the agent is disabled, or that the project or its workspace is
+ *   archived. The list is read again.
+ * - `not_signed_in`, `unavailable`, `too_soon`, `rate_limited`, `failed`: as
+ *   for the other writes; `unavailable` also without a connection to the
+ *   server, because a run does not wait past a lost connection.
+ */
+export const ANSWER_DECISION_REFUSALS = Object.freeze([
+  "invalid",
+  "blank",
+  "too_long",
+  "invalid_characters",
+  "not_open",
+  "closed",
+  "not_owner",
+  "not_hosted_here",
+  "disabled",
+  "busy",
+  "not_found",
+  "forbidden",
+  "conflict",
+  "not_signed_in",
+  "unavailable",
+  "too_soon",
+  "rate_limited",
+  "failed",
+] as const);
+export type AnswerDecisionRefusal = (typeof ANSWER_DECISION_REFUSALS)[number];
+
+/**
+ * The result of answering a decision: `ok` when the server stored the
+ * answer, which the view then shows; `refused` with a reason, and
+ * `retryAfterMs` for `too_soon` and `rate_limited` only, null otherwise; or
+ * `unknown` when it is not known whether the server stored it, also after
+ * the main process sent the same answer again. The view shows it as
+ * answered if it was stored. No text of the server and no answer crosses.
+ */
+export const AnswerDecisionResultSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("ok") }),
+  createRefusedSchema(ANSWER_DECISION_REFUSALS),
+  CreateUnknownSchema,
+]);
+export type AnswerDecisionResult = z.infer<typeof AnswerDecisionResultSchema>;
+
 // The account's devices (#95, decisions D4 and D5b of 2026-11-06).
 
 /**
@@ -5020,6 +5303,23 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: NoArgumentsSchema,
     result: ChatLoadOlderResultSchema,
   }),
+  [INVOKE_CHANNELS.getDecisionState]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: DecisionsViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeDecisionState]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: DecisionsViewSchema,
+  }),
+  [INVOKE_CHANNELS.answerDecision]: Object.freeze({
+    /** The open project's ID, the decision's ID, and the answer's text. */
+    args: z.tuple([
+      ProtocolIdSchema,
+      ProtocolIdSchema,
+      DecisionAnswerTextSchema,
+    ]),
+    result: AnswerDecisionResultSchema,
+  }),
   [INVOKE_CHANNELS.getDeviceList]: Object.freeze({
     args: NoArgumentsSchema,
     result: DeviceListViewSchema,
@@ -5111,6 +5411,7 @@ export const EVENT_CONTRACT = Object.freeze({
   [EVENT_CHANNELS.shellActivityChanged]: ShellActivityViewSchema,
   [EVENT_CHANNELS.grantStateChanged]: GrantsViewSchema,
   [EVENT_CHANNELS.chatStateChanged]: ChatViewSchema,
+  [EVENT_CHANNELS.decisionStateChanged]: DecisionsViewSchema,
   [EVENT_CHANNELS.deviceListChanged]: DeviceListViewSchema,
   [EVENT_CHANNELS.providerConnectionsChanged]: ProviderConnectionListViewSchema,
 });

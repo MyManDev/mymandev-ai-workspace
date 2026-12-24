@@ -4,11 +4,15 @@ import {
   AGENT_ROUTE_ERRORS,
   AGENT_ROUTES,
   API_ERROR_CODES,
+  AnswerDecisionRequestSchema,
+  AnswerDecisionResponseSchema,
   type ApiErrorCode,
   ApproveJoinRequestRequestSchema,
   ApproveJoinRequestResponseSchema,
   CreateAgentRequestSchema,
   CreateAgentResponseSchema,
+  CreateDecisionRequestSchema,
+  CreateDecisionResponseSchema,
   CreateInvitationRequestSchema,
   CreateInvitationResponseSchema,
   CreateJoinRequestRequestSchema,
@@ -21,6 +25,8 @@ import {
   PostRunAnswerResponseSchema,
   CreateWorkspaceRequestSchema,
   CreateWorkspaceResponseSchema,
+  DECISION_ROUTE_ERRORS,
+  DECISION_ROUTES,
   DefineMemberRequestSchema,
   DefineMemberResponseSchema,
   GRANT_ROUTE_ERRORS,
@@ -52,6 +58,7 @@ import { expect, test } from "vitest";
 import {
   ACTION_RATE_LIMITED_WAIT_MS,
   AGENT_CREATION_FAILURES,
+  DECISION_CREATION_FAILURES,
   RUN_CREATION_FAILURES,
   RUN_DAILY_LIMIT_WAIT_MS,
   WORKSPACE_ACTION_BUDGET,
@@ -84,6 +91,11 @@ const GRANT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819351";
 const CONNECTION_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819361";
 const MESSAGE_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819371";
 const RUN_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819381";
+const DECISION_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819391";
+const EVENT_ID = "0192f2a0-7c3e-7a1b-8c4d-5e6f708193a1";
+/** The bodies of a run's question and of a person's answer (#43). */
+const QUESTION = { clientEventId: EVENT_ID, question: "Which branch?" };
+const ANSWER = { clientEventId: EVENT_ID, answer: "main" };
 /** The body of a run creation (#35). */
 const RUN = {
   agentId: AGENT_ID,
@@ -94,6 +106,7 @@ const OF_AGENT = { agentId: AGENT_ID };
 const OF_GRANT = { agentId: AGENT_ID, grantId: GRANT_ID };
 const IN_PROJECT = { projectId: PROJECT_ID };
 const OF_RUN = { projectId: PROJECT_ID, runId: RUN_ID };
+const OF_DECISION = { projectId: PROJECT_ID, decisionId: DECISION_ID };
 const OF_REPOSITORY = { projectId: PROJECT_ID, repositoryId: REPOSITORY_ID };
 /** An invitation code of the protocol's format, as a person pastes it. */
 const CODE = `mmdi_${"Q7x-_9kPz2".repeat(4)}Lmw`;
@@ -361,6 +374,29 @@ const ACTIONS: [
     `/projects/${PROJECT_ID}/runs/${RUN_ID}/answer`,
     { body: "The build fails in\n\tsrc/main.ts." },
   ],
+  [
+    "createDecision",
+    OF_RUN,
+    // The question of a run (#43), with its line breaks and its choices.
+    {
+      clientEventId: EVENT_ID,
+      question: "Which branch?\n\tSay its name.",
+      choices: ["main", "develop"],
+    },
+    `/projects/${PROJECT_ID}/runs/${RUN_ID}/decisions`,
+    {
+      clientEventId: EVENT_ID,
+      question: "Which branch?\n\tSay its name.",
+      choices: ["main", "develop"],
+    },
+  ],
+  [
+    "answerDecision",
+    OF_DECISION,
+    { clientEventId: EVENT_ID, answer: "main,\nplease" },
+    `/projects/${PROJECT_ID}/decisions/${DECISION_ID}/answer`,
+    { clientEventId: EVENT_ID, answer: "main,\nplease" },
+  ],
 ];
 
 /** The `:name` parameters of a route path, in order. */
@@ -370,7 +406,7 @@ function pathParams(path: string): string[] {
   );
 }
 
-test("the allowlist holds exactly the 33 POST writes of the screens, the repositories, the grants, the provider connections, the run creation, the agent creation, and the run answer, frozen, each the protocol's route with its path parameters", () => {
+test("the allowlist holds exactly the 35 POST writes of the screens, the repositories, the grants, the provider connections, the run creation, the agent creation, the run answer, and the decisions, frozen, each the protocol's route with its path parameters", () => {
   expect(Object.keys(WORKSPACE_ACTIONS)).toEqual(ACTIONS.map(([name]) => name));
   expect(Object.isFrozen(WORKSPACE_ACTIONS)).toBe(true);
   for (const [name, entry] of Object.entries(WORKSPACE_ACTIONS)) {
@@ -392,7 +428,9 @@ test("the allowlist holds exactly the 33 POST writes of the screens, the reposit
                 ? RUN_ROUTES[name]
                 : name === "createAgent"
                   ? AGENT_ROUTES.createAgent
-                  : MEMBERSHIP_ROUTES[name as keyof typeof MEMBERSHIP_ROUTES];
+                  : name === "createDecision" || name === "answerDecision"
+                    ? DECISION_ROUTES[name]
+                    : MEMBERSHIP_ROUTES[name as keyof typeof MEMBERSHIP_ROUTES];
     expect(entry.route, name).toBe(protocol);
   }
   // Left out: the owner's limit of unclaimed people and project renames,
@@ -496,6 +534,8 @@ test("each write's request and answer schemas are the protocol's", () => {
     createRun: [CreateRunRequestSchema, CreateRunResponseSchema],
     createAgent: [CreateAgentRequestSchema, CreateAgentResponseSchema],
     postRunAnswer: [PostRunAnswerRequestSchema, PostRunAnswerResponseSchema],
+    createDecision: [CreateDecisionRequestSchema, CreateDecisionResponseSchema],
+    answerDecision: [AnswerDecisionRequestSchema, AnswerDecisionResponseSchema],
   };
   expect(Object.keys(WORKSPACE_ACTIONS).sort()).toEqual(
     Object.keys(schemas).sort(),
@@ -813,6 +853,33 @@ test("a name off the allowlist, a missing, extra, or invalid path parameter, or 
     ["postRunAnswer", OF_RUN, { body: "a\u202eb" }],
     ["postRunAnswer", OF_RUN, { body: "x".repeat(16_001) }],
     ["postRunAnswer", OF_RUN, { body: "Done.", agentId: AGENT_ID }],
+    // The question of a run (#43): a text and choices within the
+    // protocol's rules, and no agent, answerer, or time beside them.
+    ["createDecision", IN_PROJECT, QUESTION],
+    ["createDecision", { ...OF_RUN, runId: upper }, QUESTION],
+    ["createDecision", { ...OF_RUN, decisionId: DECISION_ID }, QUESTION],
+    ["createDecision", OF_RUN, undefined],
+    ["createDecision", OF_RUN, { question: "Which branch?" }],
+    ["createDecision", OF_RUN, { ...QUESTION, clientEventId: v4 }],
+    ["createDecision", OF_RUN, { ...QUESTION, question: "  " }],
+    ["createDecision", OF_RUN, { ...QUESTION, question: "a\r\nb" }],
+    ["createDecision", OF_RUN, { ...QUESTION, question: "a\u202eb" }],
+    ["createDecision", OF_RUN, { ...QUESTION, question: "x".repeat(2_001) }],
+    ["createDecision", OF_RUN, { ...QUESTION, choices: ["one"] }],
+    ["createDecision", OF_RUN, { ...QUESTION, choices: ["a", "a"] }],
+    ["createDecision", OF_RUN, { ...QUESTION, choices: ["a", "b\nc"] }],
+    ["createDecision", OF_RUN, { ...QUESTION, agentId: AGENT_ID }],
+    // The answer of a person: a text only.
+    ["answerDecision", IN_PROJECT, ANSWER],
+    ["answerDecision", { ...OF_DECISION, decisionId: upper }, ANSWER],
+    ["answerDecision", { decisionId: DECISION_ID }, ANSWER],
+    ["answerDecision", OF_DECISION, undefined],
+    ["answerDecision", OF_DECISION, { answer: "Yes" }],
+    ["answerDecision", OF_DECISION, { ...ANSWER, answer: "" }],
+    ["answerDecision", OF_DECISION, { ...ANSWER, answer: "a\r\nb" }],
+    ["answerDecision", OF_DECISION, { ...ANSWER, answer: "a\u200bb" }],
+    ["answerDecision", OF_DECISION, { ...ANSWER, answer: "x".repeat(4_001) }],
+    ["answerDecision", OF_DECISION, { ...ANSWER, memberId: MEMBER_ID }],
   ];
   for (const [name, params, body] of refused) {
     expect(
@@ -952,7 +1019,9 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     // `failed`.
     run_limit: "failed",
     run_daily_limit: "failed",
-    // Only a question of a run answers it (#43), which is no write yet.
+    // Only a run's question shows the count limits of decisions (#43); every
+    // other write, and a failure mapped without a write's name, answers them
+    // as `failed`.
     decision_limit: "failed",
     // A registration in a full project (#286, decision of 2026-11-14).
     repository_limit: "repository_limit",
@@ -995,6 +1064,8 @@ test("each code of the API maps to its fixed failure, and every code that a writ
     createRun: RUN_ROUTE_ERRORS.createRun,
     createAgent: AGENT_ROUTE_ERRORS.createAgent,
     postRunAnswer: RUN_ROUTE_ERRORS.postRunAnswer,
+    createDecision: DECISION_ROUTE_ERRORS.createDecision,
+    answerDecision: DECISION_ROUTE_ERRORS.answerDecision,
   };
   for (const name of Object.keys(WORKSPACE_ACTIONS)) {
     expect(routeErrors[name], name).toBeDefined();
@@ -1016,7 +1087,8 @@ test("each code of the API maps to its fixed failure, and every code that a writ
 
 test("a run creation keeps the API's two run limits, and every other write answers them as failed (#35)", () => {
   // With the name of the write, every code maps as without one, except the
-  // two limits of a run, which only `createRun` keeps.
+  // two limits of a run, which only `createRun` keeps, and the limits of an
+  // agent creation and of a run's question, which only theirs keep.
   for (const name of Object.keys(WORKSPACE_ACTIONS) as WorkspaceActionName[]) {
     for (const code of API_ERROR_CODES) {
       const failure = { ok: false as const, reason: "refused" as const, code };
@@ -1024,7 +1096,8 @@ test("a run creation keeps the API's two run limits, and every other write answe
       if (
         (name === "createRun" &&
           (code === "run_limit" || code === "run_daily_limit")) ||
-        (name === "createAgent" && code === "agent_limit")
+        (name === "createAgent" && code === "agent_limit") ||
+        (name === "createDecision" && code === "decision_limit")
       ) {
         expect(named, `${name} ${code}`).toBe(code);
       } else {
@@ -1166,6 +1239,44 @@ test("an agent creation keeps the API's agent limit without a wait, and every ot
   expect(Object.isFrozen(AGENT_CREATION_FAILURES)).toBe(true);
   expect(WORKSPACE_ACTION_FAILURES).not.toContain("agent_limit");
   expect(RUN_CREATION_FAILURES).not.toContain("agent_limit");
+});
+
+test("a run's question keeps the API's decision limit without a wait, and every other write answers it as failed (#43)", () => {
+  const refused = {
+    ok: false as const,
+    reason: "refused" as const,
+    code: "decision_limit" as const,
+    retryAfterSeconds: 120,
+  };
+  expect(workspaceActionFailedFor(refused, "createDecision")).toEqual({
+    ok: false,
+    reason: "decision_limit",
+  });
+  for (const failed of [
+    workspaceActionFailedFor(refused, "answerDecision"),
+    workspaceActionFailedFor(refused, "createAgent"),
+    workspaceActionFailedFor(refused),
+  ]) {
+    expect(failed).toEqual({ ok: false, reason: "failed" });
+  }
+  // The other limits are not a question's.
+  expect(
+    workspaceActionFailureOf(
+      { ok: false, reason: "refused", code: "run_limit" },
+      "createDecision",
+    ),
+  ).toBe("failed");
+  expect([...DECISION_CREATION_FAILURES].sort()).toEqual(
+    [...WORKSPACE_ACTION_FAILURES, "decision_limit"].sort(),
+  );
+  expect(Object.isFrozen(DECISION_CREATION_FAILURES)).toBe(true);
+  for (const others of [
+    WORKSPACE_ACTION_FAILURES,
+    RUN_CREATION_FAILURES,
+    AGENT_CREATION_FAILURES,
+  ]) {
+    expect(others).not.toContain("decision_limit");
+  }
 });
 
 test("rate_limited waits as long as the API's Retry-After, or a fixed minute without one", () => {

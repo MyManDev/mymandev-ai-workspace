@@ -435,9 +435,9 @@ export const WorkspaceAgentDisabledEventSchema = z
 // the commit, with a `system` actor and `deviceId: null`, like the agent
 // events (see `actorAllowed`). The payload is the decision as the decision
 // list shows it, which names no account and no device. A decision that
-// expires sends no event: a receiver closes an open decision at its
-// `expiresAt`. Neither does one whose run finished: the run's own
-// `agent.run.state_changed` reports it.
+// expires sends no event: a receiver reads the list again when its own clock
+// passes the `expiresAt`, because that clock can be wrong. Neither does one
+// whose run finished: the run's own `agent.run.state_changed` reports it.
 
 /**
  * An agent's host device stored a question of a run. The device stores the

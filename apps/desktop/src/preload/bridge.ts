@@ -5,6 +5,7 @@ import type {
   ClaimMarksBridge,
   ClaimsBridge,
   ConnectionBridge,
+  DecisionBridge,
   DesktopBridge,
   DeviceListBridge,
   GrantBridge,
@@ -35,6 +36,7 @@ import type {
   AccountStatus,
   AgentActivityView,
   AgentGrantsResult,
+  AnswerDecisionResult,
   ApproveJoinRequestResult,
   ChatLoadOlderResultView,
   ChatSendResultView,
@@ -51,6 +53,7 @@ import type {
   CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DecisionsView,
   DefinePersonResult,
   DeviceListLoadResult,
   DeviceListView,
@@ -1061,6 +1064,41 @@ export function createDesktopBridge(
       ) as Promise<ChatLoadOlderResultView>,
   });
 
+  // The two IDs and the text go to the main process only; the error names no
+  // value.
+  const decisions: DecisionBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(INVOKE_CHANNELS.getDecisionState) as Promise<DecisionsView>,
+    subscribeState: (
+      listener: (state: DecisionsView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeDecisionState,
+        EVENT_CHANNELS.decisionStateChanged,
+        "A decision state callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    answer: (projectId: string, decisionId: string, text: string) =>
+      typeof projectId === "string" &&
+      typeof decisionId === "string" &&
+      typeof text === "string"
+        ? (ipc.invoke(
+            INVOKE_CHANNELS.answerDecision,
+            projectId,
+            decisionId,
+            text,
+          ) as Promise<AnswerDecisionResult>)
+        : Promise.reject(
+            new TypeError(
+              "answer needs a project ID, a decision ID, and a text string.",
+            ),
+          ),
+  });
+
   const devices: DeviceListBridge = Object.freeze({
     getState: () =>
       ipc.invoke(INVOKE_CHANNELS.getDeviceList) as Promise<DeviceListView>,
@@ -1228,6 +1266,7 @@ export function createDesktopBridge(
     shell,
     grants,
     chat,
+    decisions,
     devices,
     providerConnections,
   });
