@@ -433,8 +433,8 @@ export function createClaimMarkService(
       return;
     }
     if (isHeldBack(result)) {
-      // Never sent: no failure. It is still the next one to read, and reads
-      // go on now.
+      // Held back or overtaken: no failure. It is still the next one to
+      // read, and reads go on now.
       queue = [workspaceId, ...queue.filter((id) => id !== workspaceId)];
       pump();
       return;

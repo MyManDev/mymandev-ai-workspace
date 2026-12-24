@@ -11,6 +11,10 @@
 // meanwhile, all as for a slow read. The held-back answer then tells the
 // service to read again, by its own rules: only when what it read is still
 // selected, and once.
+//
+// A read that was on its way when such an action began did not fail either:
+// the server answered, and the account service dropped the answer
+// (`overtaken`). Nothing is known of it, so it is treated as a held-back one.
 import type { AccountService } from "./account.ts";
 import type { WorkspaceReadResult } from "./api-reads.ts";
 
@@ -21,13 +25,18 @@ export type ReadingAccount = Pick<
 >;
 
 /**
- * Whether the account service held the read back, so that it was never sent.
+ * Whether the account service held the read back, so that it was never sent,
+ * or dropped its answer for an account action, which comes to the same here.
  * Null stands for a read that was not asked for.
  */
 export function isHeldBack(
   result: WorkspaceReadResult<unknown> | null,
 ): boolean {
-  return result !== null && !result.ok && result.heldBack === true;
+  return (
+    result !== null &&
+    !result.ok &&
+    (result.heldBack === true || result.overtaken === true)
+  );
 }
 
 /**

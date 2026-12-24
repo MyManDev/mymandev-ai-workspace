@@ -11,10 +11,10 @@
 //   offline are lost. One load at a time; a trigger during a load makes its
 //   answer stale and loads again. A failed load is retried with a backoff.
 //   A load that the account service held back without sending it, because an
-//   account action or a sign-in is open (`heldBack`), is no failed load: it
-//   changes nothing that is shown, and goes as soon as reads go on
-//   (`onReadsResumed`). The reload of the selected workspace follows the
-//   same rule.
+//   account action or a sign-in is open (`heldBack`), or whose answer such
+//   an action overtook (`overtaken`), is no failed load: it changes nothing
+//   that is shown, and goes as soon as reads go on (`onReadsResumed`). The
+//   reload of the selected workspace follows the same rule.
 // - The selection is kept in memory only. It defaults to the first workspace
 //   of the list, the most recently claimed (decided on #27 on 2026-11-05).
 //   Only the selected workspace is subscribed.
@@ -68,6 +68,7 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { isHeldBack } from "../held-back-reads.ts";
 import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "./resync.ts";
@@ -446,11 +447,6 @@ function scheduleWithSetTimeout(
   return () => clearTimeout(handle);
 }
 
-/** Whether the account service held the read back and never sent it. */
-function isHeldBack(result: WorkspaceReadResult<unknown>): boolean {
-  return !result.ok && result.heldBack === true;
-}
-
 const NO_WORKSPACES: readonly WorkspaceSummary[] = Object.freeze([]);
 const NO_PROJECTS: readonly ProjectSummary[] = Object.freeze([]);
 const NO_PEOPLE: readonly PersonState[] = Object.freeze([]);
@@ -789,8 +785,8 @@ export function createWorkspaceService(
       return;
     }
     if (isHeldBack(result)) {
-      // Never sent: not a failed load. Offline, the next `connected` loads
-      // anyway.
+      // Held back or overtaken: not a failed load. Offline, the next
+      // `connected` loads anyway.
       listHeldBack = connected;
       if (resumes !== resumesBefore) {
         loadHeldBack();
@@ -905,7 +901,8 @@ export function createWorkspaceService(
     }
     const failed = [view, list].filter((result) => !result.ok);
     if (failed.length > 0 && failed.every(isHeldBack)) {
-      // Never sent, as for the list. The events keep waiting in the gate.
+      // Held back or overtaken, as for the list. The events keep waiting in
+      // the gate.
       if (gate.reloadFailed(generation)) {
         viewHeldBack = true;
         if (resumes !== resumesBefore) {
@@ -920,7 +917,8 @@ export function createWorkspaceService(
       view.value.workspace.id !== workspaceId ||
       list.value.projects.some((project) => project.workspaceId !== workspaceId)
     ) {
-      // A read that was held back beside one that failed gives no reason.
+      // A read that was held back or overtaken beside one that failed gives
+      // no reason.
       const reason =
         !view.ok && !isHeldBack(view)
           ? view.reason
