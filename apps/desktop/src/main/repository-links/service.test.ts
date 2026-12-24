@@ -1973,6 +1973,38 @@ test("link refuses a folder inside, or around, a folder that the account linked 
   expect(harness.state.repositories[1]).toMatchObject({ linked: false });
 });
 
+test.each([
+  ["the same folder", FOLDER_2, "folder_linked"],
+  ["a folder inside it", `${FOLDER_2}/lib`, "nested_link"],
+])(
+  "after a repository of another project was removed while this device did not hear of it, a link of %s is refused until that project was opened once",
+  async (_which, folder, reason) => {
+    const harness = new Harness({
+      read: () =>
+        Promise.resolve({
+          kind: "links",
+          links: [linkOf(REPO_2, FOLDER_2, { projectId: PROJECT_2 })],
+        }),
+    });
+    await harness.ready(repository(REPO_1));
+    harness.folders.add(folder);
+    harness.mount(MOUNT_1, folder);
+    await expect(harness.service.link(REPO_1, MOUNT_1)).resolves.toEqual({
+      outcome: "refused",
+      reason,
+    });
+
+    harness.open(WS_A, PROJECT_2);
+    await harness.answerRead({ ok: true, value: list() });
+    harness.open(WS_A, PROJECT_1);
+    await harness.answerRead({ ok: true, value: list(repository(REPO_1)) });
+
+    await expect(harness.service.link(REPO_1, MOUNT_1)).resolves.toEqual({
+      outcome: "linked",
+    });
+  },
+);
+
 test("a nested folder that another account or a former person linked is no obstacle, nor is a sibling folder whose name begins with the linked one's", async () => {
   const otherAccount = linkOf(REPO_3, "/home/shared/web", {
     ownMemberId: OTHER_OWN as never,

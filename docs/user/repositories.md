@@ -61,7 +61,7 @@ One thing can still show the others something from your repository: **an agent's
 
 ## When a folder cannot be linked or used
 
-- **It is linked already.** A folder can belong to one registered repository only, also across your projects. A folder inside another linked folder, or around it, is refused as well. Unlink the other one first.
+- **It is linked already.** A folder can belong to one registered repository only, also across your projects. A folder inside another linked folder, or around it, is refused as well. Unlink the other one first. If its repository was removed, open that project once, then try again.
 - **The folder is a symbolic link or a junction.** Add the repository from its real folder.
 - **The folder was replaced.** If you delete the folder and clone the repository again at the same place, the old link usually no longer works. Link it again.
 - **The panel says that the linked folder is not in the list.** Choose "Add a repository" and select it again. This is normal after a start of the application.
