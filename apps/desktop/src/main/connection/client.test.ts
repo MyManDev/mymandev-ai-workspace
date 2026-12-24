@@ -251,6 +251,8 @@ function harness(
     random: options.random ?? 0,
     sign: async (): Promise<ChallengeAnswer> => ({ ok: true, frame: RESPONSE }),
     openFails: false,
+    /** What the account service answers to a refusal. */
+    refused: undefined as "still_signed_in" | undefined,
   };
   const client: ConnectionClient = createConnectionClient({
     apiOrigin: options.apiOrigin ?? { ok: true, origin: ORIGIN },
@@ -268,6 +270,7 @@ function harness(
       },
       deviceRefused: async (code, deviceId) => {
         refusals.push([code, deviceId]);
+        return state.refused;
       },
     },
     openSocket: (url, events) => {
@@ -655,6 +658,46 @@ test("the close reasons that refuse the device stop the client and reach the ses
       `The connection to the API closed with code ${String(code)}.`,
     );
   }
+});
+
+test("a refusal after which the device is still signed in connects again as after key_replaced", async () => {
+  for (const [code, reason] of [
+    [4000, "auth_failed"],
+    [4003, "sign_in_required"],
+  ] as const) {
+    const h = harness();
+    h.state.refused = "still_signed_in";
+    // The server refuses the signature before `auth.ok`.
+    h.last().open();
+    h.last().receiveJson(CHALLENGE);
+    await flush();
+    h.last().closed(code, reason);
+    await flush();
+    expect(h.refusals, reason).toEqual([[reason, DEVICE_ID]]);
+    expect(h.sockets, reason).toHaveLength(2);
+    expect(h.client.status().state, reason).toBe("connecting");
+
+    // Again before the connection was stable: it waits, and never loops.
+    await h.authenticate();
+    h.last().closed(code, reason);
+    await flush();
+    expect(h.sockets, reason).toHaveLength(2);
+    expect(h.client.status(), reason).toMatchObject({
+      state: "waiting",
+      reason: "key_replaced",
+    });
+  }
+
+  const revoked = harness();
+  revoked.state.refused = "still_signed_in";
+  await revoked.authenticate();
+  revoked.last().closed(4002, "device_revoked");
+  await flush();
+  expect(revoked.sockets).toHaveLength(1);
+  expect(revoked.client.status()).toMatchObject({
+    state: "stopped",
+    reason: "device_revoked",
+  });
 });
 
 test("a refusal before auth.ok also reaches the session, and a close before the response does not", async () => {
