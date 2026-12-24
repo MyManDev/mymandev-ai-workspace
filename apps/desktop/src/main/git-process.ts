@@ -408,7 +408,8 @@ export type GitFailure =
   | "exit"
   /**
    * The process could not be started, for example in a folder that is gone,
-   * or its output could not be read to the end.
+   * its output could not be read to the end, or a signal that the runner did
+   * not send ended it.
    */
   | "spawn";
 

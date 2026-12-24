@@ -705,11 +705,12 @@ function start(): void {
   // desktop, whose environment allows no protocol at all, and the one of the
   // push alone, which allows a transport (`createSystemGitPushRunner`). The
   // file list of a context asks Git with the first of the two, and walks the
-  // folder only where there is no Git repository to ask. The shell tool gets
-  // the one shell runner created above, which the account service's
-  // `stopLocalExecution` stops, and the one shell activity, which shows the
-  // person the commands that run and carries the stop of one of them. They
-  // hold nothing that closes.
+  // folder only where Git cannot be asked: there is no Git repository, or
+  // Git cannot be started in the folder. The shell tool gets the one shell
+  // runner created above, which the account service's `stopLocalExecution`
+  // stops, and the one shell activity, which shows the person the commands
+  // that run and carries the stop of one of them. They hold nothing that
+  // closes.
   // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();

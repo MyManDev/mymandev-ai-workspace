@@ -47,10 +47,12 @@
 // either; they are not listed, and the list says `truncated: true`.
 //
 // Where there is no Git to ask, the walk answers instead (Project Manager
-// decision of 2026-12-23): when no usable `git` is found, and when the
-// folder is not the top level of a Git working tree. Every other failure
-// fails the list, as a refused listing of the walk does.
-import type { GitLimits, GitRunner } from "../git-process.ts";
+// decisions of 2026-12-23 and 2026-12-24): when no usable `git` is found,
+// when Git cannot be started in the folder, as on Windows in one whose path
+// has 259 characters or more, and when the folder is not the top level of a
+// Git working tree. Every other failure fails the list, as a refused listing
+// of the walk does.
+import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import {
   outcomeFailure,
   resolveGitFolder,
@@ -115,7 +117,7 @@ const FAILED: RepositoryFileListOutcome = Object.freeze({
   reason: "failed",
 });
 
-/** There is no Git repository to ask: the walk answers. */
+/** Git cannot be asked: the walk answers. */
 const NO_REPOSITORY: unique symbol = Symbol("no repository");
 
 /** An entry of `ls-files --stage -z`, up to its path: mode, object, stage. */
@@ -271,12 +273,21 @@ function noRepository(
   );
 }
 
+/**
+ * Whether Git could not be started in the folder. The runner answers the
+ * same when it could not read the output to its end, and when a signal from
+ * outside ended Git (macOS, Linux).
+ */
+function notStarted(outcome: GitOutcome | undefined): boolean {
+  return outcome?.ok === false && outcome.failure === "spawn";
+}
+
 export interface TrackedFilesOptions {
   /** The runner of every Git command but the push (`createSystemGitRunner`). */
   readonly runner: GitRunner;
   /** Reads the repository's folder, to hold it to its recorded identity. */
   readonly files: GitToolFileSystem;
-  /** The lister where there is no Git repository to ask: the walk. */
+  /** The lister where Git cannot be asked: the walk. */
   readonly fallback: RepositoryFileLister;
 }
 
@@ -292,12 +303,20 @@ export function createTrackedFilesLister(
   async function tracked(
     context: ToolRunContext,
   ): Promise<RepositoryFileListOutcome | typeof NO_REPOSITORY> {
-    const folder = await resolveGitFolder(runner, files, context);
+    // The codes of the Git tools do not tell a start that failed from other
+    // failures of a command, so the runner's last answer is kept beside them.
+    const last: { outcome?: GitOutcome } = {};
+    const asked: GitRunner = {
+      run: async (...command) => (last.outcome = await runner.run(...command)),
+    };
+    const folder = await resolveGitFolder(asked, files, context);
     if (!("root" in folder)) {
-      return noRepository(folder) ? NO_REPOSITORY : FAILED;
+      return notStarted(last.outcome) || noRepository(folder)
+        ? NO_REPOSITORY
+        : FAILED;
     }
     const list = (args: readonly string[]) =>
-      runner.run(folder.root, args, TRACKED_FILES_GIT_LIMITS, context.signal);
+      asked.run(folder.root, args, TRACKED_FILES_GIT_LIMITS, context.signal);
     let listed = await list(TRACKED_FILES_ARGS);
     if (
       !listed.ok &&
@@ -308,7 +327,9 @@ export function createTrackedFilesLister(
     }
     const cut = !listed.ok && listed.failure === "too-large";
     if (!listed.ok && !cut) {
-      return noRepository(outcomeFailure(listed)) ? NO_REPOSITORY : FAILED;
+      return notStarted(listed) || noRepository(outcomeFailure(listed))
+        ? NO_REPOSITORY
+        : FAILED;
     }
     const after = await resolveRepositoryRoot(files, context);
     if (!("root" in after) || after.root !== folder.root) {

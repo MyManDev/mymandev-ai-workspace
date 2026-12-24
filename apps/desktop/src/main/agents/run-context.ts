@@ -176,7 +176,8 @@ export interface RunContextBuilderOptions {
   ) => Promise<RepositoryFolderResolution>;
   /**
    * The file list: `createTrackedFilesLister`, the files that Git tracks,
-   * with `createRepositoryWalkLister` where there is no Git repository.
+   * with `createRepositoryWalkLister` where there is no Git repository or
+   * Git cannot be started in its folder.
    */
   readonly listFiles: RepositoryFileLister;
   /**

@@ -221,6 +221,17 @@ test.each([
   expect(harness.calls).toHaveLength(1);
 });
 
+test("the walk answers when Git cannot be started in the folder, at the check and at the listing", async () => {
+  const atCheck = setup({ top: broke("spawn") });
+  expect(await atCheck.list()).toBe(WALKED);
+  expect(atCheck.walks).toEqual([atCheck.context]);
+  expect(atCheck.calls).toHaveLength(1);
+  const atListing = setup({ listed: broke("spawn") });
+  expect(await atListing.list()).toBe(WALKED);
+  expect(atListing.walks).toEqual([atListing.context]);
+  expect(atListing.calls).toHaveLength(2);
+});
+
 test("the walk answers when the repository is gone between the check and the listing", async () => {
   const harness = setup({
     listed: broke("exit", "", "fatal: not a git repository"),
@@ -234,7 +245,6 @@ test.each([
   ["another user's repository", broke("exit", "", UNTRUSTED)],
   ["another exit", broke("exit", "", "fatal: index file corrupt")],
   ["a timeout", broke("timeout")],
-  ["a process that did not start", broke("spawn")],
   ["an abort of another call", broke("aborted")],
 ])(
   "%s fails the list and never walks, at the check and at the listing",
