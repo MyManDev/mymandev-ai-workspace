@@ -1,5 +1,5 @@
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,6 +30,13 @@ import {
   type DeviceRecord,
   type DeviceRecordStore,
 } from "../device-record.ts";
+import { deletingProviderKeys } from "../provider-keys/device-removal.ts";
+import { ProviderKeyError } from "../provider-keys/errors.ts";
+import {
+  createProviderKeyStore,
+  PROVIDER_KEY_FOLDER,
+  type ProviderKeyStore,
+} from "../provider-keys/store.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   createSignInFlow,
@@ -130,6 +137,7 @@ interface Harness {
   readonly keyStore: DeviceKeyStore;
   readonly records: DeviceRecordStore;
   readonly markers: RegistrationMarkerStore;
+  readonly providerKeys: ProviderKeyStore;
   readonly opened: string[];
   readonly requests: { url: string; init: RequestInit; body: SignInRequest }[];
   readonly errors: string[];
@@ -140,11 +148,21 @@ interface Harness {
 }
 
 function harness(overrides: Partial<SignInFlowDependencies> = {}): Harness {
-  const keyStore = createDeviceKeyStore({
-    folder,
+  const providerKeys = createProviderKeyStore({
+    folder: () => folder,
     platform: "win32",
     systemProtection: fakeSafeStorage,
   });
+  // As in production: deleting the device key deletes the provider keys.
+  const keyStore = deletingProviderKeys(
+    createDeviceKeyStore({
+      folder,
+      platform: "win32",
+      systemProtection: fakeSafeStorage,
+    }),
+    providerKeys,
+    (message) => state.errors.push(message),
+  );
   const records = createDeviceRecordStore({ folder, platform: "win32" });
   const markers = createRegistrationMarkerStore({ folder, platform: "win32" });
   const timers: Harness["timers"] = [];
@@ -162,6 +180,7 @@ function harness(overrides: Partial<SignInFlowDependencies> = {}): Harness {
     keyStore,
     records,
     markers,
+    providerKeys,
     opened: [],
     requests: [],
     errors: [],
@@ -175,6 +194,7 @@ function harness(overrides: Partial<SignInFlowDependencies> = {}): Harness {
     keyStore,
     deviceRecords: records,
     registrationMarkers: markers,
+    providerKeys,
     openExternal: (url) => {
       state.opened.push(url);
       return state.openResult();
@@ -1083,6 +1103,124 @@ describe("a new device's registration without a clear answer (#153)", () => {
     await signIn(h);
     expect(lastNewDevice(h).publicKey).not.toBe(key);
   }, 30_000);
+});
+
+describe("the provider keys of a device whose key was lost (#33)", () => {
+  const CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-000000000101";
+
+  /** Stores a provider key of the device of `RECORD`. */
+  async function storeProviderKey(h: Harness): Promise<void> {
+    await h.providerKeys.save(
+      { deviceId: DEVICE_ID, providerConnectionId: CONNECTION_ID },
+      "FAKE-PROVIDER-KEY-0123456789",
+      null,
+    );
+    expect(await providerKeyFiles()).toEqual([`${CONNECTION_ID}.json`]);
+  }
+
+  function providerKeyFiles(): Promise<string[]> {
+    return readdir(path.join(folder, PROVIDER_KEY_FOLDER));
+  }
+
+  test("a sign-in that registers a new device deletes them, and not before the API registered it", async () => {
+    const h = harness();
+    await h.records.write(RECORD);
+    await storeProviderKey(h);
+    let atRequest: string[] = [];
+    h.answer = async () => {
+      atRequest = await providerKeyFiles();
+      return json(200, { ...ANSWER, deviceId: OTHER_DEVICE_ID });
+    };
+
+    expect((await signIn(h)).outcome).toMatchObject({
+      kind: "signed_in",
+      newDevice: true,
+    });
+
+    expect(atRequest).toEqual([`${CONNECTION_ID}.json`]);
+    expect(await providerKeyFiles()).toEqual([]);
+    expect(h.errors).toEqual([]);
+  }, 20_000);
+
+  test("a sign-in cancelled before the code and one without an answer keep them, and the next one that registers the device deletes them", async () => {
+    const h = harness();
+    await h.records.write(RECORD);
+    await storeProviderKey(h);
+
+    const cancelled = started(await h.flow.start());
+    cancelled.cancel();
+    expect(await cancelled.outcome).toEqual({ kind: "cancelled" });
+    expect(await providerKeyFiles()).toEqual([`${CONNECTION_ID}.json`]);
+
+    h.answer = () => {
+      throw new TypeError("fetch failed");
+    };
+    expect((await signIn(h)).outcome).toEqual({
+      kind: "failed",
+      reason: "no_answer",
+    });
+    expect(await providerKeyFiles()).toEqual([`${CONNECTION_ID}.json`]);
+
+    h.answer = () => json(200, { ...ANSWER, deviceId: OTHER_DEVICE_ID });
+    expect((await signIn(h)).outcome).toMatchObject({ kind: "signed_in" });
+    expect(await providerKeyFiles()).toEqual([]);
+  }, 30_000);
+
+  test("they are deleted also when the new device's record cannot be saved", async () => {
+    const records = createDeviceRecordStore({ folder, platform: "win32" });
+    await records.write(RECORD);
+    const h = harness({
+      deviceRecords: {
+        read: records.read,
+        delete: records.delete,
+        write: () => Promise.reject(new Error("disk full")),
+      },
+    });
+    await storeProviderKey(h);
+    h.answer = () => json(200, { ...ANSWER, deviceId: OTHER_DEVICE_ID });
+
+    expect((await signIn(h)).outcome).toEqual({
+      kind: "failed",
+      reason: "record_not_saved",
+    });
+
+    expect(await providerKeyFiles()).toEqual([]);
+  }, 20_000);
+
+  test("one that cannot be deleted is reported and does not fail the sign-in", async () => {
+    const h = harness({
+      providerKeys: {
+        removeAll: () => Promise.reject(new ProviderKeyError("delete_failed")),
+      },
+    });
+    await h.records.write(RECORD);
+    h.answer = () => json(200, { ...ANSWER, deviceId: OTHER_DEVICE_ID });
+
+    expect((await signIn(h)).outcome).toMatchObject({
+      kind: "signed_in",
+      newDevice: true,
+    });
+
+    expect(await h.records.read()).toMatchObject({
+      record: { deviceId: OTHER_DEVICE_ID },
+    });
+    expect(h.errors).toEqual([
+      "The provider keys could not be deleted with the device key.",
+    ]);
+  }, 20_000);
+
+  test("a device that renews its sign-in keeps them", async () => {
+    const h = harness();
+    await existingDevice(h);
+    await storeProviderKey(h);
+
+    expect((await signIn(h)).outcome).toMatchObject({
+      kind: "signed_in",
+      newDevice: false,
+    });
+
+    expect(await providerKeyFiles()).toEqual([`${CONNECTION_ID}.json`]);
+  }, 20_000);
 });
 
 describe("an existing device", () => {

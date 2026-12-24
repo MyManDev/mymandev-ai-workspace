@@ -183,6 +183,11 @@ function register(service: AccountPart) {
   return { handlers, call, errors };
 }
 
+/** The provider keys of an installation that stored none. */
+const NO_PROVIDER_KEYS = Object.freeze({
+  removeAll: () => Promise.resolve(),
+});
+
 /** A connection that stays offline and receives nothing. */
 const OFFLINE_CONNECTION: DeviceListConnection = Object.freeze({
   status: (): ConnectionStatus => ({ state: "offline", revision: 0 }),
@@ -555,6 +560,7 @@ test("a new and a repeated sign-in through IPC send no code, verifier, signature
             folder,
             platform: "win32",
           }),
+          providerKeys: NO_PROVIDER_KEYS,
           // The browser does not open, so the URL to copy is sent too.
           openExternal: async () => false,
           fetch: async (_url, init) => {
@@ -760,6 +766,7 @@ test("a This is not me whose key delete fails after an unsaved record never brin
             folder,
             platform: "win32",
           }),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -883,6 +890,7 @@ test("This is not me deletes the registration marker, so a key whose delete fail
           keyStore,
           deviceRecords: records,
           registrationMarkers: markers,
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -1245,6 +1253,7 @@ test("sign in, list the devices, sign out, sign in again, and remove this device
             folder,
             platform: "win32",
           }),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -1613,6 +1622,7 @@ test("renew the sign-in of a signed-in device through IPC with the real flow and
           keyStore,
           deviceRecords: records,
           registrationMarkers: markers(),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -1820,6 +1830,7 @@ function keyReplacements() {
           keyStore,
           deviceRecords: records,
           registrationMarkers: markers(),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -2028,6 +2039,7 @@ test("a read on its way when the code of a renewal arrives, with the real flow a
           keyStore,
           deviceRecords: records,
           registrationMarkers: markers(),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -2266,6 +2278,7 @@ test("revoke another device as lost and lift the registration lock through IPC w
             folder,
             platform: "win32",
           }),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async (url) => {
             opened.push(url);
             return true;
@@ -2492,6 +2505,7 @@ test("This is not me during a sign-out report of the startup refresh never write
             folder,
             platform: "win32",
           }),
+          providerKeys: NO_PROVIDER_KEYS,
           openExternal: async () => true,
           fetch,
           platform: "win32",
