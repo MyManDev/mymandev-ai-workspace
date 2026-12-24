@@ -1,6 +1,6 @@
 # Account and devices
 
-You sign in to MyManDev with your GitHub account. Each computer where you sign in becomes a device of your account. Everything on this page happens on the "Account" screen. Its part "This device" is about this computer, and its part "Devices" lists every device of your account.
+You sign in to MyManDev with your GitHub account. Each computer where you sign in becomes a device of your account. Everything on this page happens on the "Account" screen. Its part "This device" is about this computer, its part "Devices" lists every device of your account, and its part "AI providers" holds the connections that your agents on this computer use.
 
 ## Keep your GitHub account safe
 
@@ -89,3 +89,17 @@ When a new device registers on your account, your other devices that are open an
 
 - If it was you, choose "Dismiss the notices".
 - If it was not you, choose "This was not me: revoke as lost". This revokes that device as lost and starts the registration lock. Then follow the advice after a lost device.
+
+## AI providers
+
+An agent that runs on this computer works with an AI provider, Claude or Codex, and with your own API key for it. You can add a connection in the "AI providers" part once this device is signed in.
+
+1. Under "Add an AI provider connection", choose the provider, enter a label, for example "Work account", and choose "Add the connection".
+2. At the new connection, choose "Enter an API key", choose a model, enter the key, and choose "Store the key".
+3. Choose "Check the connection". The application then asks the provider whether it accepts the key and the model, and shows the answer as the status of the connection.
+
+The key is encrypted and stays on this computer. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
+
+- "Replace the API key" and "Change the model" change what this computer uses. Check the connection again afterwards.
+- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again.
+- "Remove" removes the connection. Every permission that lets an agent use it is revoked, and its key is deleted from this computer. Nothing changes at the provider: to make a key useless, revoke it there.
