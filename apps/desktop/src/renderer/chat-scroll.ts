@@ -6,8 +6,14 @@ import type { ChatComposer, ChatLists } from "./chat-view.ts";
  */
 export const NEAR_END = 40;
 
-/** The scrolled page, in CSS pixels. A test replaces it. */
+/**
+ * The scrolled page, in CSS pixels. A test replaces it. In this file, the
+ * page is whatever scrolls the chat (`screenScroller`), which is the middle
+ * column in a wide window.
+ */
 export interface ChatPage {
+  /** What scrolls the chat; another size of the window can change it. */
+  readonly scroller: () => unknown;
   /** How far the page is scrolled. */
   readonly top: () => number;
   /** The scroll position of the chat's end (`chatEnd`). */
@@ -30,8 +36,9 @@ export interface ChatPage {
 export function chatEnd(page: {
   /** How far the page is scrolled. */
   readonly top: number;
-  /** Where the foot of the chat stands in the window. */
+  /** Where the foot of the chat stands, from the top of what shows the page. */
   readonly chatBottom: number;
+  /** The height of what shows the page: the window or the column. */
   readonly windowHeight: number;
   readonly pageHeight: number;
 }): number {
@@ -90,6 +97,10 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  *   the page, where "Load older messages" is.
  * - A person below the chat, at the side panel of a narrow window, keeps
  *   their place there when the chat gets longer or shorter.
+ * - When another size of the window changes what scrolls, from the column to
+ *   the page or back, the browser begins the other one at its top, or where
+ *   the column was before. The chat then goes to its end again, or to the
+ *   message that the person read.
  */
 export function createChatScroll(
   page: ChatPage,
@@ -103,6 +114,18 @@ export function createChatScroll(
   /** The scroll position and the way to the end when they were last read. */
   let top = 0;
   let distance = 0;
+  /** What scrolled the chat then. */
+  let scroller: unknown;
+  /** The first message in the window then, for a person away from the end. */
+  let reading:
+    | {
+        readonly id: string;
+        /** How far below the window's top it started, or 0. */
+        readonly below: number;
+        /** Which part of it was above the window's top, from 0 to 1. */
+        readonly above: number;
+      }
+    | undefined;
   /** Where the first message in the window stood before the next change. */
   let place:
     | {
@@ -115,11 +138,33 @@ export function createChatScroll(
   let changing = false;
 
   const distanceNow = () => page.end() - page.top();
+  const firstInWindow = () => {
+    for (const { id } of lists?.messages ?? []) {
+      const box = page.message(id);
+      if (box !== undefined && box.bottom > 0) {
+        return { id, top: box.top, bottom: box.bottom };
+      }
+    }
+    return undefined;
+  };
+  const readMessage = () => {
+    const first = firstInWindow();
+    if (first === undefined) {
+      return undefined;
+    }
+    const { id, top: start, bottom } = first;
+    return start < 0
+      ? { id, below: 0, above: -start / (bottom - start) }
+      : { id, below: start, above: 0 };
+  };
   const read = () => {
+    scroller = page.scroller();
     top = page.top();
     distance = distanceNow();
     const near = Math.abs(distance) <= NEAR_END;
     atEnd = near && !formOpen;
+    // Below the chat there is no message to come back to.
+    reading = atEnd || distance < -NEAR_END ? undefined : readMessage();
     if (near) {
       onNewMessages(false);
     }
@@ -128,7 +173,25 @@ export function createChatScroll(
     page.scrollTo(page.end());
     read();
   };
+  /** Another part of the window scrolls the chat now, from its own top. */
+  const scrollerChanged = () => {
+    const box = reading === undefined ? undefined : page.message(reading.id);
+    if (reading === undefined || box === undefined) {
+      goToEnd();
+    } else {
+      // The other width has other lines, so a long message has another height.
+      const height = box.bottom - box.top;
+      page.scrollTo(
+        page.top() + box.top + reading.above * height - reading.below,
+      );
+      read();
+    }
+  };
   const resized = () => {
+    if (page.scroller() !== scroller) {
+      scrollerChanged();
+      return;
+    }
     // The person can have scrolled up, and the event that says so comes only
     // later. A page that got shorter has another end as well.
     const left = page.top() < top - 1 && page.end() >= top + distance - 1;
@@ -143,14 +206,11 @@ export function createChatScroll(
     }
   };
   const readPlace = () => {
-    place = undefined;
-    for (const { id } of lists?.messages ?? []) {
-      const box = page.message(id);
-      if (box !== undefined && box.bottom > 0) {
-        place = { id, top: box.top, page: page.top() };
-        return;
-      }
-    }
+    const first = firstInWindow();
+    place =
+      first === undefined
+        ? undefined
+        : { id: first.id, top: first.top, page: page.top() };
   };
   /** Follows something that moved, unless the browser did so already. */
   const moveBy = (pixels: number) => {

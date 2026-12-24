@@ -63,6 +63,12 @@ import {
   type RunRepositoriesSource,
   type RunRequestState,
 } from "./run-request-view.ts";
+import {
+  followScreenScroll,
+  screenScroller,
+  scrollerTop,
+  scrollScreen,
+} from "./screen-scroll.ts";
 import { useFocusAfterLeave, type FocusHandlers } from "./AgentPanel.tsx";
 
 /** The IDs of the elements that take the focus once a button has left. */
@@ -980,26 +986,31 @@ function useRunRequest(
 /** The page as `createChatScroll` reads and scrolls it. */
 function chatPage(section: RefObject<HTMLElement | null>): ChatPage {
   return {
-    top: () => window.scrollY,
-    end: () =>
-      chatEnd({
-        top: window.scrollY,
-        chatBottom: section.current?.getBoundingClientRect().bottom ?? 0,
-        windowHeight: document.documentElement.clientHeight,
-        pageHeight: document.documentElement.scrollHeight,
-      }),
+    scroller: () => screenScroller(document),
+    top: () => screenScroller(document).scrollTop,
+    end: () => {
+      const { scrollTop, clientHeight, scrollHeight } =
+        screenScroller(document);
+      const bottom = section.current?.getBoundingClientRect().bottom ?? 0;
+      return chatEnd({
+        top: scrollTop,
+        chatBottom: bottom - scrollerTop(document),
+        windowHeight: clientHeight,
+        pageHeight: scrollHeight,
+      });
+    },
     message: (messageId) =>
       document
         .getElementById(messageBodyId(messageId))
         ?.getBoundingClientRect(),
-    scrollTo: (top) => window.scrollTo({ top, behavior: "instant" }),
+    scrollTo: (top) => scrollScreen(document, top),
   };
 }
 
 /**
  * Keeps the newest messages, or what the person reads, in view
- * (`createChatScroll`), and follows the page's scrolling and size while the
- * screen is shown.
+ * (`createChatScroll`), and follows the scrolling and the size of the chat
+ * while the screen is shown.
  */
 function useChatScroll(): {
   readonly scroll: ChatScroll;
@@ -1012,15 +1023,19 @@ function useChatScroll(): {
   );
   useEffect(() => {
     // The page's height changes with the chat, the composer, and the
-    // commands above the chat.
+    // commands above the chat. The column keeps its height, so the chat's
+    // own height counts there.
     const sizes = new ResizeObserver(scroll.resized);
     sizes.observe(document.body);
+    if (section.current !== null) {
+      sizes.observe(section.current);
+    }
     window.addEventListener("resize", scroll.resized);
-    window.addEventListener("scroll", scroll.scrolled, { passive: true });
+    const stop = followScreenScroll(document, scroll.scrolled);
     return () => {
       sizes.disconnect();
       window.removeEventListener("resize", scroll.resized);
-      window.removeEventListener("scroll", scroll.scrolled);
+      stop();
     };
   }, [scroll]);
   return {

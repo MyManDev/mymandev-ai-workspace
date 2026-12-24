@@ -99,7 +99,6 @@
   font-size: 100%;
   line-height: var(--line-height);
   scrollbar-color: var(--color-border-field) transparent;
-  scrollbar-width: thin;
 }
 
 :root[data-theme="light"] {
@@ -188,11 +187,17 @@
   box-sizing: border-box;
 }
 
+/* Every part that scrolls has the same scrollbar; its width is not inherited. */
+* {
+  scrollbar-width: thin;
+}
+
 /*
- * A screen shows from its start until the page is scrolled (`holdScreenStart`
- * in App.tsx): the browser does not move the page when the lists come.
+ * A screen shows from its start until it is scrolled (`holdScreenStart` in
+ * screen-scroll.ts): the browser does not move it when the lists come.
  */
-:root[data-screen-start] {
+:root[data-screen-start],
+:root[data-screen-start] .shell-main {
   overflow-anchor: none;
 }
 
@@ -453,7 +458,7 @@ textarea:disabled {
   grid-template-rows: auto 1fr;
 }
 
-/* The sidebar stays in view while the page scrolls; its lists scroll inside. */
+/* The sidebar stays in view while a screen scrolls; its lists scroll inside. */
 .shell-side {
   position: sticky;
   inset-block-start: 0;
@@ -714,27 +719,20 @@ textarea:disabled {
 
 /*
  * A control of a screen that gets the focus scrolls clear of what stays in
- * view over the page: the bar of a project, the commands that run, which take
- * at most a third of the window, and the chat's form at the foot. The space
- * is on these controls and not on the page (`scroll-padding`): a control that
- * is always in view, such as the chat's text area, could never leave the
- * space of the page, so the page would scroll at each key.
+ * view over the screen: the commands that run, which take at most a third of
+ * the window, the chat's form at the foot, and the bar of a project where the
+ * page scrolls. The space is on these controls and not on what scrolls
+ * (`scroll-padding`): a control that is always in view, such as the chat's
+ * text area, could never leave that space, so the screen would scroll at each
+ * key.
  */
 .shell-main {
   --covered-start: 0px;
   --covered-end: 0px;
 }
 
-.shell-project .shell-main {
-  --covered-start: calc(var(--size-bar) + var(--space-4));
-}
-
 .shell-main:has(> .agent-commands) {
   --covered-start: calc(33vh + var(--space-4));
-}
-
-.shell-project .shell-main:has(> .agent-commands) {
-  --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
 }
 
 .shell-main:has(.composer) {
@@ -1926,6 +1924,7 @@ textarea:disabled {
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
+  flex: none;
   max-block-size: 33vh;
   margin-block: calc(-1 * var(--space-3)) var(--space-5);
   margin-inline: calc(-1 * var(--space-2));
@@ -1933,11 +1932,6 @@ textarea:disabled {
   overflow-y: auto;
   border-block-end: var(--border-width) solid var(--color-divider);
   background: var(--color-background);
-}
-
-/* In a project it stops below the bar with the project's screens. */
-.shell-project .agent-commands {
-  inset-block-start: var(--size-bar);
 }
 
 /*
@@ -2082,7 +2076,41 @@ textarea:disabled {
   }
 }
 
-/* Narrower windows: the side panel moves below the screen. */
+/*
+ * Wide windows: the screen, the sidebar, and the side panel stand side by
+ * side, and each scrolls by itself, with its scrollbar at its own edge. The
+ * page does not scroll. `screenScroller` in screen-scroll.ts reads this.
+ */
+@media (width > 64rem) {
+  .shell {
+    grid-template-rows: minmax(0, 1fr);
+    height: 100vh;
+  }
+
+  .shell-project {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  /* The space keeps the outline of a control with the focus in the column. */
+  .shell-main {
+    --covered-start: var(--space-4);
+
+    position: relative;
+    overflow-y: auto;
+  }
+
+  /* A sticky part stops inside the padding of the part that scrolls it. */
+  .agent-commands {
+    inset-block-start: calc(-1 * var(--space-6));
+  }
+
+  /* An outline outside the column would be cut off. */
+  .shell-main:focus-visible {
+    outline-offset: calc(-1 * var(--focus-width));
+  }
+}
+
+/* Narrower windows: the side panel moves below the screen, and the page scrolls. */
 @media (max-width: 64rem) {
   .shell-project {
     grid-template-areas:
@@ -2114,6 +2142,21 @@ textarea:disabled {
   .person > .account-actions {
     justify-content: flex-start;
     margin-block-start: var(--space-2);
+  }
+}
+
+/* Beside the sidebar, the bar of a project stays in view over the page. */
+@media (44rem < width <= 64rem) {
+  .shell-project .agent-commands {
+    inset-block-start: var(--size-bar);
+  }
+
+  .shell-project .shell-main {
+    --covered-start: calc(var(--size-bar) + var(--space-4));
+  }
+
+  .shell-project .shell-main:has(> .agent-commands) {
+    --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
   }
 }
 
@@ -2153,18 +2196,6 @@ textarea:disabled {
   .project-nav,
   .project-nav-list {
     flex-wrap: wrap;
-  }
-
-  .shell-project .agent-commands {
-    inset-block-start: 0;
-  }
-
-  .shell-project .shell-main {
-    --covered-start: 0px;
-  }
-
-  .shell-project .shell-main:has(> .agent-commands) {
-    --covered-start: calc(33vh + var(--space-4));
   }
 
   .project-panel :is(a, button, input, select, textarea, [tabindex]) {
