@@ -327,18 +327,39 @@ function lists(overrides: Partial<ChatLists> = {}): ChatLists {
   };
 }
 
-test("the note about older messages follows the older state and the left-out count", () => {
+test("the note about older messages follows the older state and counts every message above the first shown one", () => {
   expect(describeOlder(lists())).toBe(CHAT_MESSAGES.startOfChat);
   expect(describeOlder(lists({ messages: [] }))).toBeUndefined();
   expect(describeOlder(lists({ older: "available" }))).toBeUndefined();
   expect(describeOlder(lists({ older: "loading" }))).toBeUndefined();
-  expect(describeOlder(lists({ older: "not_shown" }))).toBe(
+  // The view leaves out 9 held messages, and the server holds 450 more.
+  const from = (seq: number) => ({ messages: [{ ...MESSAGE, seq }] });
+  const left = { older: "not_shown", moreMessages: 9 } as const;
+  expect(describeOlder(lists({ ...left, ...from(460) }))).toBe(
+    "459 older messages are not shown.",
+  );
+  // A full view that leaves out none of the held messages.
+  expect(describeOlder(lists({ older: "not_shown", ...from(1_101) }))).toBe(
+    describeMoreMessages(1_100),
+  );
+  // New messages can fill the view while an older page is on its way.
+  expect(describeOlder(lists({ ...left, older: "loading", ...from(2) }))).toBe(
+    "1 older message is not shown.",
+  );
+  // Without a shown message, only the held ones are known.
+  expect(describeOlder(lists({ ...left, messages: [] }))).toBe(
+    "9 older messages are not shown.",
+  );
+  expect(describeOlder(lists({ older: "not_shown", messages: [] }))).toBe(
     CHAT_MESSAGES.olderNotShown,
   );
-  expect(describeOlder(lists({ older: "not_shown", moreMessages: 3 }))).toBe(
-    "3 older messages are not shown.",
-  );
   expect(describeMoreMessages(1)).toBe("1 older message is not shown.");
+  expect(describeMoreMessages(1_100, new Intl.NumberFormat("en-US"))).toBe(
+    "1,100 older messages are not shown.",
+  );
+  expect(describeMoreMessages(1_100, new Intl.NumberFormat("de-DE"))).toBe(
+    "1.100 older messages are not shown.",
+  );
   expect(describeMorePending(1)).toBe("1 more waiting message is not shown.");
   expect(describeMorePending(2)).toBe("2 more waiting messages are not shown.");
 });

@@ -489,9 +489,18 @@ test("Load older messages is offered while available, does nothing while loading
     '<p class="chat-note" id="chat-older-note" tabindex="-1">Older messages are not shown.</p>',
   );
   expect(
-    render({ view: known({ older: "not_shown", moreMessages: 1 }) }),
+    render({
+      view: known({
+        older: "not_shown",
+        moreMessages: 1,
+        messages: READY.messages.map((message) => ({
+          ...message,
+          seq: message.seq + 40,
+        })),
+      }),
+    }),
   ).toContain(
-    '<p class="chat-note" id="chat-older-note" tabindex="-1">1 older message is not shown.</p>',
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">40 older messages are not shown.</p>',
   );
 });
 
