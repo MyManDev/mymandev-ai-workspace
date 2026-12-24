@@ -5,9 +5,10 @@
 // of this device's grant records for the grant store (#55), of this
 // device's provider connections for the permission screen (#342), and of the
 // grants of one of the account's agents that another device hosts (#345),
-// and of one chat message, the instruction of a run's context (#34): a
-// frozen allowlist of fifteen `GET` routes, each with the protocol's
-// response schema and a fixed cap on the size of its answer.
+// of one chat message, the instruction of a run's context (#34), and of a
+// project's decisions (#43): a frozen allowlist of sixteen `GET` routes,
+// each with the protocol's response schema and a fixed cap on the size of
+// its answer.
 // The account service sends them with the device session
 // (`readWorkspaceData`); no IPC channel and no bridge member reach them.
 // Chat messages are sent over the connection, never here.
@@ -30,6 +31,9 @@ import {
   ChatMessageResponseSchema,
   type ClaimListResponse,
   ClaimListResponseSchema,
+  DECISION_ROUTES,
+  type DecisionListResponse,
+  DecisionListResponseSchema,
   GRANT_ROUTES,
   type GrantRecordListResponse,
   GrantRecordListResponseSchema,
@@ -111,7 +115,8 @@ function read<T>(
  * device holds 10. For #345, the 100 grants of an agent
  * (`GRANT_COUNT_LIMITS.perAgent`), each with every field set, are about
  * 25 KB. For #34, one message with a body of 16,000 four-byte characters
- * (`LIMITS.messageBody`) is about 64 KB.
+ * (`LIMITS.messageBody`) is about 64 KB. For #43, 100 open and 50 closed
+ * decisions with every text at its limit are about 2.6 MB.
  */
 export const WORKSPACE_READS = Object.freeze({
   /** `GET /workspaces`: the account's workspaces. */
@@ -246,6 +251,17 @@ export const WORKSPACE_READS = Object.freeze({
     ChatMessageResponseSchema,
     128 * KIB,
   ),
+  /**
+   * `GET /projects/:projectId/decisions`: the project's open decisions and
+   * the last closed ones (#43). The caller checks that each one names the
+   * project that it asked for, which the schema cannot see.
+   */
+  listDecisions: read(
+    DECISION_ROUTES.listDecisions,
+    ["projectId"],
+    DecisionListResponseSchema,
+    4 * MIB,
+  ),
 });
 export type WorkspaceReadName = keyof typeof WORKSPACE_READS;
 
@@ -272,6 +288,7 @@ export interface WorkspaceReadParams {
     readonly projectId: ProjectId;
     readonly messageId: MessageId;
   };
+  readonly listDecisions: { readonly projectId: ProjectId };
 }
 
 /**
@@ -300,6 +317,7 @@ export interface WorkspaceReadQuery {
   readonly listProviderConnections: never;
   readonly listAgentGrants: never;
   readonly getMessage: never;
+  readonly listDecisions: never;
 }
 
 /** The answer of each read, as its response schema parsed it. */
@@ -319,6 +337,7 @@ export interface WorkspaceReadAnswer {
   readonly listProviderConnections: ProviderConnectionListResponse;
   readonly listAgentGrants: AgentGrantListResponse;
   readonly getMessage: ChatMessageResponse;
+  readonly listDecisions: DecisionListResponse;
 }
 
 /**

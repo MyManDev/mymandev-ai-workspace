@@ -7,6 +7,7 @@ import type {
   ChatPendingView,
   ClaimView,
   ConnectionStatus,
+  DecisionView,
   DeviceView,
   GrantView,
   InvitationView,
@@ -37,6 +38,8 @@ export interface SampleProject {
   readonly repositories: readonly ProjectRepositoryView[];
   /** The grants of all agents, also of those on another device. */
   readonly grants: readonly GrantView[];
+  /** The newest first, the open ones and the closed ones. */
+  readonly decisions: readonly DecisionView[];
 }
 
 export interface SampleWorkspace {
@@ -176,5 +179,6 @@ export function emptyProject(name: string): SampleProject {
     finishedRuns: [],
     repositories: [],
     grants: [],
+    decisions: [],
   };
 }

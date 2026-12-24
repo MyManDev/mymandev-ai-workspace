@@ -5,6 +5,7 @@ import type {
   RunningCommandView,
 } from "../src/shared/ipc-contract.ts";
 import { CONNECTION_IDS } from "./sample-account.ts";
+import { sampleDecisions } from "./sample-decisions.ts";
 import {
   emptyProject,
   inDays,
@@ -214,6 +215,7 @@ const REPOSITORIES = {
 export function websiteProject(): SampleProject {
   return {
     ...emptyProject("Website"),
+    decisions: sampleDecisions(),
     olderMessages: messages(1, OLDER_LINES),
     messages: messages(1 + OLDER_LINES.length, LINES),
     agents: [

@@ -163,9 +163,10 @@ export type DecisionAnswer = z.infer<typeof DecisionAnswerSchema>;
  * `closedAt` is null exactly while the decision is `open`. Otherwise it is
  * the time of the answer (`answered`), the time that the run finished
  * (`ended`, before `expiresAt`), or `expiresAt` (`expired`). An open decision
- * closes without a decision event at its `expiresAt`, and when an
- * `agent.run.state_changed` reports that its run finished before that; the
- * reader changes the state itself.
+ * closes without a decision event at its `expiresAt`, and when its run
+ * finishes before that. The reader reads the list again for the first,
+ * because its own clock can be wrong. For the second, it closes the decision
+ * itself when `agent.run.state_changed` reports the end of the run.
  */
 export const DecisionSchema = z
   .object({
