@@ -77,6 +77,7 @@ import {
   describeCapability,
   HIGHEST_RISK_CONFIRMATIONS,
   REPOSITORY_PROVIDER_STATEMENT,
+  REPOSITORY_READ_STATEMENT,
   RISK_LABELS,
   SHELL_PROPOSED_LIFETIME_SECONDS,
   SHELL_STATEMENTS,
@@ -287,7 +288,7 @@ test("the form offers every capability, the standard ones first and terminal.exe
     riskLabel: "Highest risk",
     meaning: "Run a shell that starts in the repository.",
     details: SHELL_STATEMENTS,
-    statements: [],
+    statements: [REPOSITORY_READ_STATEMENT],
     scopeKind: "repository",
     needsConfirmation: true,
     confirmation: undefined,
@@ -874,7 +875,7 @@ test("an active shell grant in the list says that the shell can still commit and
   ).toEqual({ [GRANT_1]: [] });
 });
 
-test("the form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, as a statement and not a check", () => {
+test("the form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, and that every other permission on a repository needs repo.read, as a statement and not a check", () => {
   for (const capability of CAPABILITIES) {
     const form = formOf(
       describeGrantSection(
@@ -884,7 +885,7 @@ test("the form says that repo.read with provider.use sends the repository's cont
     expect(form.statements, capability).toEqual(
       capability === "repo.read" || capability === "provider.use"
         ? [REPOSITORY_PROVIDER_STATEMENT]
-        : [],
+        : [REPOSITORY_READ_STATEMENT],
     );
   }
   // Whatever the agent holds: it is said, never checked.
