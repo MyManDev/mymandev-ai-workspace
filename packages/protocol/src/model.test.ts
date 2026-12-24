@@ -8,6 +8,7 @@ import {
   canTransition,
   CHAT_HISTORY_PAGE,
   CLAIM_VIAS,
+  DECISION_STATES,
   DEVICE_KEY_ALGORITHMS,
   DEVICE_PLATFORMS,
   DEVICE_REVOCATION_REASONS,
@@ -236,6 +237,7 @@ test("every API error code has its fixed HTTP status", () => {
     unclaimed_limit: 409,
     project_limit: 409,
     run_limit: 409,
+    decision_limit: 409,
     repository_limit: 409,
     grant_limit: 409,
     agent_limit: 409,
@@ -345,6 +347,7 @@ test("the exported constants are frozen, nested values included", () => {
     ["WORKSPACE_SUBSCRIBE_REFUSAL_CODES", WORKSPACE_SUBSCRIBE_REFUSAL_CODES],
     ["WORKSPACE_UNSUBSCRIBE_REASONS", WORKSPACE_UNSUBSCRIBE_REASONS],
     ["EVENT_REFUSAL_CODES", EVENT_REFUSAL_CODES],
+    ["DECISION_STATES", DECISION_STATES],
     ["API_ERROR_CODES", API_ERROR_CODES],
     ...RUN_STATES.map((state): [string, readonly unknown[]] => [
       `RUN_TRANSITIONS.${state}`,
@@ -361,7 +364,7 @@ test("the exported constants are frozen, nested values included", () => {
     ["CHAT_HISTORY_PAGE", CHAT_HISTORY_PAGE],
     ["WS_CLOSE_CODES", WS_CLOSE_CODES],
   ];
-  assert.equal(arrays.length, 24);
+  assert.equal(arrays.length, 25);
   assert.equal(objects.length, 8);
 
   // Modules run in strict mode, so a write to a frozen value throws.

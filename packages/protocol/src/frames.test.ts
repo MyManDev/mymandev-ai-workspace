@@ -992,8 +992,8 @@ test("membership events come only from the server, with a system actor and no de
   }
   // The project events are tested in `project-api.test.ts`, the repository
   // events in `repository-api.test.ts`, the agent events in
-  // `agent-api.test.ts`, and the join request events in
-  // `membership-api.test.ts`.
+  // `agent-api.test.ts`, the decision events in `decision-api.test.ts`, and
+  // the join request events in `membership-api.test.ts`.
   assert.deepEqual(
     [...SERVER_ONLY_EVENT_TYPES].sort(),
     [...membershipEvents(), chatCreated()]
@@ -1005,6 +1005,8 @@ test("membership events come only from the server, with a system actor and no de
         "workspace.repository.removed",
         "workspace.agent.created",
         "workspace.agent.disabled",
+        "workspace.decision.created",
+        "workspace.decision.answered",
         "workspace.join_request.created",
         "workspace.join_request.resolved",
         "workspace.join_request.unblocked",

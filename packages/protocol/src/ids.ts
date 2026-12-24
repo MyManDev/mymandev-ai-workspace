@@ -81,6 +81,14 @@ export type ConnectionId = z.infer<typeof ConnectionIdSchema>;
 export const MessageIdSchema = uuidV7String().brand<"MessageId">();
 export type MessageId = z.infer<typeof MessageIdSchema>;
 
+/**
+ * One decision: a question of an agent's run that one person answers (#43).
+ * The server generates it when it stores the question; the device's event ID
+ * in the request is only the idempotency key.
+ */
+export const DecisionIdSchema = uuidV7String().brand<"DecisionId">();
+export type DecisionId = z.infer<typeof DecisionIdSchema>;
+
 /** Every branded ID kind. */
 export type AnyId =
   | UserId
@@ -98,7 +106,8 @@ export type AnyId =
   | InvitationId
   | JoinRequestId
   | ConnectionId
-  | MessageId;
+  | MessageId
+  | DecisionId;
 
 /**
  * Generates a new lowercase UUIDv7 string, for IDs that have no branded kind
