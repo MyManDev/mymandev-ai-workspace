@@ -235,6 +235,20 @@ function fakeInvitations() {
   };
 }
 
+/** The own join request service's reloads after an action. */
+function fakeOwnJoinRequests() {
+  let reloads = 0;
+  return {
+    reloads: () => reloads,
+    ownJoinRequests: {
+      reload: () => {
+        reloads += 1;
+        return true;
+      },
+    },
+  };
+}
+
 function frame(url: string, parent: IpcFrame | null = null): IpcFrame {
   return { url, parent, detached: false, isDestroyed: () => false };
 }
@@ -261,6 +275,7 @@ function register(
   const handlers = new Map<string, IpcInvokeListener>();
   // Every argument of every report, so that an error passed on shows.
   const errors: unknown[][] = [];
+  const ownJoinRequests = fakeOwnJoinRequests();
   registerInvitationActionsIpc(
     { handle: (channel, listener) => handlers.set(channel, listener) },
     appUrl,
@@ -268,6 +283,7 @@ function register(
       account: account.account,
       workspaces: workspaces.workspaces,
       invitations: invitations.invitations,
+      ownJoinRequests: ownJoinRequests.ownJoinRequests,
       onError: (...args: unknown[]) => errors.push(args),
     },
   );
@@ -278,7 +294,15 @@ function register(
     }
     return handler(event(frame(appUrl)), ...args) as Promise<unknown>;
   };
-  return { handlers, call, errors, account, workspaces, invitations };
+  return {
+    handlers,
+    call,
+    errors,
+    account,
+    workspaces,
+    invitations,
+    ownJoinRequests,
+  };
 }
 
 /**
@@ -503,6 +527,7 @@ test("the main process checks the IDs and the code again with the protocol's sch
           account: account.account,
           workspaces: workspaces.workspaces,
           invitations: fakeInvitations().invitations,
+          ownJoinRequests: fakeOwnJoinRequests().ownJoinRequests,
         });
         const args = withArgument(entry, index, value);
         await expect(direct(actions, entry)(...args)).resolves.toEqual({
@@ -523,6 +548,7 @@ test("the main process checks the IDs and the code again with the protocol's sch
       account: account.account,
       workspaces: fakeWorkspaces().workspaces,
       invitations: fakeInvitations().invitations,
+      ownJoinRequests: fakeOwnJoinRequests().ownJoinRequests,
     });
     await expect(actions.create(WORKSPACE, MEMBER, lifetime)).resolves.toEqual({
       outcome: "refused",
@@ -983,6 +1009,30 @@ test("an accept loads the workspace list again after ok, unknown, already_member
   }
 });
 
+test("a preview and an accept load the own join requests again after already_member, once, and nothing else does", async () => {
+  for (const entry of CASES) {
+    for (const answer of [
+      null,
+      ...WORKSPACE_ACTION_FAILURES,
+      "throws" as const,
+    ]) {
+      const { call, ownJoinRequests } = register(
+        fakeAccount((name) =>
+          answer === null
+            ? confirmed(name)
+            : answer === "throws"
+              ? Promise.reject(new Error("no answer"))
+              : failed(answer),
+        ),
+      );
+      await call(entry.channel, ...entry.args);
+      expect(ownJoinRequests.reloads(), `${entry.name} ${String(answer)}`).toBe(
+        !manages(entry) && answer === "already_member" ? 1 : 0,
+      );
+    }
+  }
+});
+
 // The code (D2), end to end.
 
 const SIGNED_IN = Object.freeze({
@@ -1222,6 +1272,7 @@ test("an invitation code appears in exactly one create answer, and never in a pu
     account: account.account,
     workspaces,
     invitations,
+    ownJoinRequests: fakeOwnJoinRequests().ownJoinRequests,
   });
   const call = (channel: string, ...args: unknown[]) =>
     handlers.get(channel)?.(

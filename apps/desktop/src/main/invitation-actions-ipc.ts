@@ -27,6 +27,7 @@ import type {
 } from "./api-actions.ts";
 import type { InvitationService } from "./invitations/service.ts";
 import { createInvokeHandler, type IpcRegistry } from "./ipc.ts";
+import type { OwnJoinRequestService } from "./own-join-requests/service.ts";
 import type { WorkspaceService } from "./workspace/service.ts";
 
 /**
@@ -155,7 +156,8 @@ function reloadsAfter(
  * Whether the answer says that the account is a member of the code's
  * workspace already. The shown workspace list may not hold it: no account
  * frame reports a workspace that the account created or joined with an
- * invitation on another device.
+ * invitation on another device. An own join request for it may still show
+ * as pending, when it was approved without word of it.
  */
 function alreadyMember(
   result: PreviewInvitationResult | AcceptInvitationResult,
@@ -185,6 +187,7 @@ export interface InvitationActionsOptions {
     "selectedWorkspaceId" | "reloadList"
   >;
   readonly invitations: Pick<InvitationService, "reload">;
+  readonly ownJoinRequests: Pick<OwnJoinRequestService, "reload">;
   /**
    * Receives a fixed message when a write throws, which the account
    * service never does. Defaults to `console.error`.
@@ -209,7 +212,8 @@ export interface InvitationActionsOptions {
  *   protocol's `InvitationCodeSchema` exactly, without trimming it. After an
  *   accept that the API confirmed, or whose answer is `unknown`, and after
  *   either of the two that answers `already_member`, the workspace list
- *   loads again, so that the workspace appears in it.
+ *   loads again, so that the workspace appears in it. After
+ *   `already_member`, the own join requests load again too.
  *
  * The code (D2) crosses into the main process only in a preview's or an
  * accept's argument and goes on in the body of its write, and comes back
@@ -220,7 +224,7 @@ export interface InvitationActionsOptions {
 export function createInvitationActions(
   options: InvitationActionsOptions,
 ): InvitationActions {
-  const { account, workspaces, invitations } = options;
+  const { account, workspaces, invitations, ownJoinRequests } = options;
   const onError =
     options.onError ?? ((message: string) => console.error(message));
 
@@ -366,6 +370,7 @@ export function createInvitationActions(
       );
       if (alreadyMember(result)) {
         workspaces.reloadList();
+        ownJoinRequests.reload();
       }
       return result;
     },
@@ -396,6 +401,9 @@ export function createInvitationActions(
       ) {
         // No account frame reports the new membership.
         workspaces.reloadList();
+      }
+      if (alreadyMember(result)) {
+        ownJoinRequests.reload();
       }
       return result;
     },

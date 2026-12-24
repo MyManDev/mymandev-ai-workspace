@@ -613,14 +613,14 @@ test("each action is sent once: an uncertain answer and one that throws are unkn
   }
 });
 
-test("a create loads the own join requests again after ok, unknown, and a throw; a withdrawal also after not_found and conflict; nothing else reloads", async () => {
+test("a create loads the own join requests again after ok, unknown, already_member, and a throw; a withdrawal after ok, unknown, not_found, conflict, and a throw; nothing else reloads", async () => {
   const all: readonly (WorkspaceActionFailure | "ok" | "throw")[] = [
     "ok",
     "throw",
     ...WORKSPACE_ACTION_FAILURES,
   ];
   const reloading: Readonly<Record<Case["name"], ReadonlySet<string>>> = {
-    createJoinRequest: new Set(["ok", "unknown", "throw"]),
+    createJoinRequest: new Set(["ok", "unknown", "throw", "already_member"]),
     withdrawJoinRequest: new Set([
       "ok",
       "unknown",
