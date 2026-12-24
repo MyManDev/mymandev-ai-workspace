@@ -15,6 +15,7 @@ import type { ChatBridge } from "../shared/desktop-bridge.ts";
 import {
   ChatScreen,
   ChatScreenContent,
+  focusAfterNewMessages,
   focusAfterOlderMessages,
   focusAfterWaitingMessage,
   type ChatRunProps,
@@ -123,6 +124,14 @@ function props(
     actions: recorder().actions,
     ...overrides,
   };
+}
+
+/** The end of the chat, whose "New messages" calls `showNewest`. */
+function endProps(
+  newMessages: boolean,
+  showNewest: () => void = () => undefined,
+): NonNullable<ChatScreenContentProps["end"]> {
+  return { section: { current: null }, newMessages, showNewest };
 }
 
 function render(overrides: Partial<ChatScreenContentProps> = {}): string {
@@ -410,33 +419,36 @@ test("Load older messages is offered while available, does nothing while loading
   );
 });
 
-test("Retry, Discard, and Load older messages report their focus, and so do the heading and the note that take it once they left", () => {
+test("Retry, Discard, Load older messages, and New messages report their focus, and so do the heading and the note that take it once they left", () => {
   const reports: string[] = [];
   const handlers = (part: string) => ({
     onFocus: () => reports.push(`${part} focus`),
     onBlur: () => reports.push(`${part} blur`),
   });
   /** What reports to each part, by its text, in the order of the page. */
-  const reporters = (overrides: Partial<ChatView>) => {
+  const reporters = (overrides: Partial<ChatView>, newMessages = false) => {
     const keepFocus = {
       pending: handlers("pending"),
       older: handlers("older"),
+      newest: handlers("newest"),
     } as unknown as NonNullable<ChatScreenContentProps["keepFocus"]>;
-    return elements({ view: known(overrides), keepFocus }).flatMap(
-      (element) => {
-        const { onFocus, onBlur } = element.props as {
-          onFocus?: () => void;
-          onBlur?: () => void;
-        };
-        if (onFocus === undefined) {
-          return [];
-        }
-        reports.length = 0;
-        onFocus();
-        onBlur?.();
-        return [[textOf(element.props.children), ...reports]];
-      },
-    );
+    return elements({
+      view: known(overrides),
+      end: endProps(newMessages),
+      keepFocus,
+    }).flatMap((element) => {
+      const { onFocus, onBlur } = element.props as {
+        onFocus?: () => void;
+        onBlur?: () => void;
+      };
+      if (onFocus === undefined) {
+        return [];
+      }
+      reports.length = 0;
+      onFocus();
+      onBlur?.();
+      return [[textOf(element.props.children), ...reports]];
+    });
   };
   const waiting = ["pending focus", "pending blur"];
   const older = ["older focus", "older blur"];
@@ -453,9 +465,13 @@ test("Retry, Discard, and Load older messages report their focus, and so do the 
   expect(reporters({ older: "none" })).toEqual([
     [CHAT_MESSAGES.startOfChat, ...older],
   ]);
+  expect(reporters({ older: "none" }, true)).toEqual([
+    [CHAT_MESSAGES.startOfChat, ...older],
+    [CHAT_MESSAGES.newMessages, "newest focus", "newest blur"],
+  ]);
 });
 
-test("once Retry or Discard has left, the focus goes to the waiting messages' heading, or without one to the composer's form, not into its text; once Load older messages has left, to the note in its place, or without one to the chat's title", () => {
+test("once Retry or Discard has left, the focus goes to the waiting messages' heading, or without one to the composer's form, not into its text; once Load older messages has left, to the note in its place, or without one to the chat's title; once New messages has left, to the composer's form", () => {
   const page = (...ids: string[]) => ({
     getElementById: (id: string) =>
       ids.includes(id) ? ({ id } as HTMLElement) : null,
@@ -466,6 +482,7 @@ test("once Retry or Discard has left, the focus goes to the waiting messages' he
   expect(focusAfterWaitingMessage(page(...always))?.id).toBe("composer");
   expect(focusAfterOlderMessages(page(...all))?.id).toBe("chat-older-note");
   expect(focusAfterOlderMessages(page(...always))?.id).toBe("chat-title");
+  expect(focusAfterNewMessages(page(...all))?.id).toBe("composer");
 
   // The page has them under these IDs, and each can take the focus.
   const focusable = (view: ChatScreenView) =>
@@ -492,9 +509,45 @@ test("the screen decides about the focus with every new state of the chat", () =
   for (const part of [
     "pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),",
     "older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),",
+    "newest: useFocusAfterLeave(end.newMessages, focusAfterNewMessages),",
   ]) {
     expect(code).toContain(part);
   }
+});
+
+test("the screen reads the page before a new state of the chat is rendered, and tells the scroll in layout effects what the page shows", () => {
+  const code = (SOURCES["./ChatScreen.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "beforeChange(); setView(next);",
+    "useLayoutEffect( () => scroll.changed(describeChatScreen(view, projectId).lists), [scroll, view, projectId], );",
+    "useLayoutEffect(() => scroll.composerChanged(composer), [scroll, composer]);",
+    "const formShown = formMessageId != null && describeChatScreen(view, projectId).lists?.messages.some( ({ id }) => id === formMessageId, ) === true;",
+    "useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);",
+    "sizes.observe(document.body);",
+    'window.addEventListener("resize", scroll.resized);',
+    'window.addEventListener("scroll", scroll.scrolled, { passive: true });',
+  ]) {
+    expect(code).toContain(part);
+  }
+  // Nothing scrolls with an animation.
+  expect(code.match(/behavior: "\w+"/g)).toEqual(['behavior: "instant"']);
+});
+
+test("New messages shows only while there are some, goes to them, and is announced by no live region", () => {
+  const button =
+    '<button type="button" class="composer-newest">New messages</button>';
+  expect(render({ end: endProps(false) })).toBe(render());
+  expect(render()).not.toContain(CHAT_MESSAGES.newMessages);
+
+  const html = render({ end: endProps(true) });
+  expect(html).toContain(`aria-label="New message">${button}`);
+  expect(html.replace(button, "")).toBe(render());
+
+  const showNewest = vi.fn();
+  elements({ end: endProps(true, showNewest) })
+    .find((element) => element.props.className === "composer-newest")
+    ?.props.onClick?.();
+  expect(showNewest).toHaveBeenCalledOnce();
 });
 
 test("why the last older page did not load and the answer to Load older messages share one status paragraph", () => {

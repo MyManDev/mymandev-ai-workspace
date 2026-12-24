@@ -189,6 +189,10 @@ test("a GitHub login on the people screen and a workspace ID on the join screen 
   expect(rule(".people-workspace")).toContain("overflow-wrap: anywhere;");
 });
 
+test("no scrolling is animated (#575)", () => {
+  expect(CSS).not.toMatch(/scroll-behavior/);
+});
+
 test("the selected navigation item and tab keep a mark in forced colors", () => {
   expect(CSS).toMatch(
     /@media \(forced-colors: active\) \{\s*\.nav-item\[aria-current\],\s*\.panel-tab\[aria-selected="true"\] \{\s*text-decoration: underline;/,
@@ -459,6 +463,14 @@ test("an invitation's code, a pairing code, and a sign-in address are monospace,
     );
     expect(weighing).toMatch(/^[\sa-z,]+$/);
   }
+});
+
+test("the browser moves the page with its content, except while a screen holds its start", () => {
+  expect(CSS.match(/[^{}]+\{[^{}]*overflow-anchor[^{}]*\}/g)).toEqual([
+    expect.stringMatching(
+      /:root\[data-screen-start\] \{\s*overflow-anchor: none;\s*\}$/,
+    ),
+  ]);
 });
 
 test("the space of the parts that cover the page is on the controls that scroll with it, not on the page", () => {
