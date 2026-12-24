@@ -310,11 +310,18 @@ export function describeChatScreen(
   }
 }
 
-/** The note above the messages when older held messages are left out. */
-export function describeMoreMessages(count: number): string {
+/**
+ * The note above the messages when older ones are not shown, with the
+ * count's digits grouped as `format` groups them, by default in the person's
+ * locale ("1,200" in English).
+ */
+export function describeMoreMessages(
+  count: number,
+  format: Intl.NumberFormat = new Intl.NumberFormat(),
+): string {
   return count === 1
     ? "1 older message is not shown."
-    : `${count} older messages are not shown.`;
+    : `${format.format(count)} older messages are not shown.`;
 }
 
 /** The note below the waiting messages when later ones are left out. */
@@ -326,13 +333,18 @@ export function describeMorePending(count: number): string {
 
 /**
  * The note about older messages, or undefined: `none` marks the start of
- * the chat, and `not_shown` says that older messages exist, unless the
- * count of the left-out messages says so already. `available` and
- * `loading` show the button instead.
+ * the chat, and `available` and `loading` show the button instead. When the
+ * view leaves out held messages, or is full (`not_shown`), the note counts
+ * every older message of the chat. `moreMessages` counts only those that the
+ * main process holds, and the server can hold more. The server numbers a
+ * project's messages from 1 without gaps, so the number of the first shown
+ * message tells how many are above it.
  */
 export function describeOlder(lists: ChatLists): string | undefined {
-  if (lists.moreMessages > 0) {
-    return describeMoreMessages(lists.moreMessages);
+  const first = lists.messages[0];
+  const above = first === undefined ? lists.moreMessages : first.seq - 1;
+  if (above > 0 && (lists.moreMessages > 0 || lists.older === "not_shown")) {
+    return describeMoreMessages(above);
   }
   switch (lists.older) {
     case "none":
