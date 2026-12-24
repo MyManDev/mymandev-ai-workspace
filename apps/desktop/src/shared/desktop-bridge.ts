@@ -340,7 +340,7 @@ export interface WorkspaceBridge {
    * lowercase UUIDv7.
    *
    * While chat messages wait to be sent, nothing changes and it resolves to
-   * `waiting` with their count: the renderer asks the person, and repeats
+   * `waiting` with their counts: the renderer asks the person, and repeats
    * the switch with `{ discardWaiting: true }` to drop them. The bridge
    * passes on only that fixed option of its own, nothing else from the
    * renderer.
@@ -985,9 +985,9 @@ export interface GrantBridge {
 /**
  * The chat of the open project, which the main process holds. The renderer
  * gets the newest messages that fit the view's limits, each author as a
- * display name, never as a member ID, and the person's messages that the
- * server has not stored yet, by their event IDs. It can send a message,
- * retry or discard one that waits, and load older messages.
+ * display name, never as a member ID, and the person's messages that are
+ * not known to be stored, by their event IDs. It can send a message, retry
+ * or discard one that waits, and load older messages.
  */
 export interface ChatBridge {
   /** The current chat state. */

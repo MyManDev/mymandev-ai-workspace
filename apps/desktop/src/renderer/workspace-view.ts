@@ -9,6 +9,7 @@ import type {
   WorkspaceSwitchOptions,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
+import { describeWaitingMessages } from "../shared/waiting-messages.ts";
 import {
   ACTION_MESSAGES,
   canStartSignIn,
@@ -279,6 +280,8 @@ export interface SwitchQuestion {
   readonly kind: "workspace" | "project" | "close";
   /** How many chat messages wait to be sent, from 1. */
   readonly count: number;
+  /** How many of them the server may have stored already. */
+  readonly mayBeStoredCount: number;
 }
 
 /** The texts of the question before a switch. */
@@ -304,21 +307,39 @@ const SWITCH_ACTIONS = Object.freeze({
   },
 });
 
-/** The texts of a question: what waits, what the switch does, and the two answers. */
+/**
+ * The texts of a question: what waits, what the switch does, and the two
+ * answers. They mean the same as the main process's dialog before the window
+ * closes (`closeWithWaitingTexts` in `src/main/workspace-ipc.ts`): messages
+ * that may have been sent are not called unsent, and discarding does not
+ * take them back.
+ */
 export function describeSwitchQuestion(
   question: SwitchQuestion,
 ): SwitchQuestionTexts {
   const one = question.count === 1;
   const action = SWITCH_ACTIONS[question.kind];
+  const waits = describeWaitingMessages(question);
+  const discards = `${action.text} ${one ? "it" : "them"}`;
+  const answers = {
+    keep: one ? "Keep the message" : "Keep the messages",
+    discard: action.discard,
+  };
+  if (question.mayBeStoredCount > 0) {
+    return {
+      title: one
+        ? "Discard the waiting message?"
+        : "Discard the waiting messages?",
+      text: `${waits} ${discards}, but does not take back a message that was already sent.`,
+      ...answers,
+    };
+  }
   return {
     title: one
       ? "Discard the message that was not sent?"
       : "Discard the messages that were not sent?",
-    text: one
-      ? `1 message has not been sent yet. ${action.text} it.`
-      : `${question.count} messages have not been sent yet. ${action.text} them.`,
-    keep: one ? "Keep the message" : "Keep the messages",
-    discard: action.discard,
+    text: `${waits} ${discards}.`,
+    ...answers,
   };
 }
 
@@ -332,14 +353,18 @@ export type SwitchAnswer =
   /** Done or refused, with the message to show, or undefined. */
   | { readonly kind: "done"; readonly message: string | undefined }
   /** Nothing changed, because `count` chat messages wait to be sent. */
-  | { readonly kind: "waiting"; readonly count: number };
+  | {
+      readonly kind: "waiting";
+      readonly count: number;
+      readonly mayBeStoredCount: number;
+    };
 
 /**
  * Switches to another workspace and resolves to its answer. Every switch of
  * the shell goes through here. The main process closes the open project,
  * and its next state brings the new workspace's projects. While chat
  * messages wait to be sent, nothing changes and the answer is `waiting`
- * with their count; `{ discardWaiting: true }` repeats the switch and
+ * with their counts; `{ discardWaiting: true }` repeats the switch and
  * drops them.
  */
 export async function switchWorkspace(
@@ -356,7 +381,11 @@ export async function switchWorkspace(
       case "ok":
         return { kind: "done", message: undefined };
       case "waiting":
-        return { kind: "waiting", count: result.count };
+        return {
+          kind: "waiting",
+          count: result.count,
+          mayBeStoredCount: result.mayBeStoredCount,
+        };
       case "refused":
         return {
           kind: "done",
@@ -416,8 +445,8 @@ type WaitingSwitch =
  *   had not changed the shell. Discarding them repeats the switch with
  *   `{ discardWaiting: true }`. A newer switch or report replaces the
  *   question.
- * - The question follows the chat state while it is open, so its count is
- *   the number of messages that still wait. Once none does, because the
+ * - The question follows the chat state while it is open, so its counts are
+ *   those of the messages that still wait. Once none does, because the
  *   server stored them or the main process dropped them, the question
  *   closes and the switch is repeated without the option, so it goes on
  *   and can drop nothing. A sign-out, and a workspace that left the list,
@@ -454,18 +483,22 @@ export function createWorkspaceSidebar(
     onMessage(message);
   };
 
-  /** Asks again whenever the number of waiting messages changes. */
+  /** Asks again whenever a count of the waiting messages changes. */
   const followWaiting = (asked: WaitingSwitch, question: SwitchQuestion) => {
-    let shown = question.count;
+    let shown = question;
     stopFollowing?.();
     stopFollowing = chat?.subscribeState((state) => {
       const count = state.pending.length + state.morePending;
-      if (waiting !== asked || count === shown) {
+      const { mayBeStoredCount } = state;
+      if (
+        waiting !== asked ||
+        (count === shown.count && mayBeStoredCount === shown.mayBeStoredCount)
+      ) {
         return;
       }
-      shown = count;
       if (count > 0) {
-        onQuestion({ ...question, count });
+        shown = { ...question, count, mayBeStoredCount };
+        onQuestion(shown);
         return;
       }
       closeQuestion();
@@ -477,7 +510,13 @@ export function createWorkspaceSidebar(
     });
   };
 
-  const ask = (next: WaitingSwitch, count: number) => {
+  const ask = (
+    next: WaitingSwitch,
+    {
+      count,
+      mayBeStoredCount,
+    }: Pick<SwitchQuestion, "count" | "mayBeStoredCount">,
+  ) => {
     waiting = next;
     const question: SwitchQuestion = {
       kind:
@@ -487,6 +526,7 @@ export function createWorkspaceSidebar(
             ? "close"
             : "project",
       count,
+      mayBeStoredCount,
     };
     onQuestion(question);
     followWaiting(next, question);
@@ -523,7 +563,7 @@ export function createWorkspaceSidebar(
           return;
         }
         if (result.outcome === "waiting") {
-          ask({ kind: "open", projectId }, result.count);
+          ask({ kind: "open", projectId }, result);
         } else if (
           projectId !== null &&
           result.outcome === "refused" &&
@@ -545,7 +585,7 @@ export function createWorkspaceSidebar(
         return;
       }
       if (answer.kind === "waiting") {
-        ask({ kind: "select", workspaceId }, answer.count);
+        ask({ kind: "select", workspaceId }, answer);
       } else {
         setMessage(answer.message);
       }

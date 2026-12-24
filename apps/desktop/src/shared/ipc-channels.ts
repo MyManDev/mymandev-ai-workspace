@@ -420,7 +420,7 @@ export const INVOKE_CHANNELS = Object.freeze({
   /**
    * What the renderer may know of the open project's chat: the newest
    * messages that fit the view's limits, with their authors' names, and the
-   * person's messages that the server has not stored yet.
+   * person's messages that are not known to be stored.
    */
   getChatState: "chat:get-state",
   /**

@@ -56,7 +56,7 @@ import {
   createAppProtocolHandler,
 } from "./app-protocol.ts";
 import { registerChatIpc } from "./chat-ipc.ts";
-import { createChatService } from "./chat/service.ts";
+import { countWaitingMessages, createChatService } from "./chat/service.ts";
 import { registerClaimIpc } from "./claim-ipc.ts";
 import { registerClaimMarksIpc } from "./claim-marks-ipc.ts";
 import { createClaimMarkService } from "./claims/marks.ts";
@@ -162,7 +162,7 @@ import {
   CLOSE_WITH_WAITING_CONFIRMATION,
   closeProjectWithPage,
   closeWithWaitingConfirmed,
-  closeWithWaitingMessage,
+  closeWithWaitingTexts,
   followQuitRequests,
   registerWorkspaceIpc,
 } from "./workspace-ipc.ts";
@@ -1122,13 +1122,13 @@ function start(): void {
     // a native dialog (the Project Manager's decision of 2026-11-06 on #27).
     askBeforeClosingWithWaitingMessages(
       window,
-      () => chat.state().pending.length,
-      async (count) =>
+      () => countWaitingMessages(chat.state().pending),
+      async (waiting) =>
         closeWithWaitingConfirmed(
           await dialog.showMessageBox(window, {
             ...CLOSE_WITH_WAITING_CONFIRMATION,
             buttons: [...CLOSE_WITH_WAITING_CONFIRMATION.buttons],
-            message: closeWithWaitingMessage(count),
+            ...closeWithWaitingTexts(waiting),
           }),
         ),
       quits,

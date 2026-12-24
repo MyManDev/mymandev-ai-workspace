@@ -700,7 +700,7 @@ test("a confirmed workspace create adds the workspace with the account's own per
 test("a confirmed workspace create is not selected while chat messages wait to be sent, nor after another workspace was selected meanwhile, nor without a signed-in device in the workspace service", async () => {
   // Chat messages wait: the switch answers so, and nothing is dropped.
   const waiting = fakeWorkspaces(WORKSPACE, {
-    switch: { kind: "waiting", count: 2 },
+    switch: { kind: "waiting", count: 2, mayBeStoredCount: 0 },
   });
   await expect(
     register(fakeAccount(), waiting).call(

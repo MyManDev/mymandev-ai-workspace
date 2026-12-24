@@ -56,7 +56,12 @@ export function workspaceParts(
         ),
       );
     } else {
-      return answer({ outcome: "waiting", count });
+      return answer({
+        outcome: "waiting",
+        count,
+        mayBeStoredCount: open.pending.filter(({ mayBeStored }) => mayBeStored)
+          .length,
+      });
     }
     return answer(OK);
   }

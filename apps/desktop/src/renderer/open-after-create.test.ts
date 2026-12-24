@@ -257,7 +257,7 @@ function fakeWorkspaces(createResult: CreateWorkspaceResult) {
       return Promise.resolve(
         args[1]?.discardWaiting === true
           ? { outcome: "ok" as const }
-          : { outcome: "waiting" as const, count: 2 },
+          : { outcome: "waiting" as const, count: 2, mayBeStoredCount: 0 },
       );
     },
     openProject: (...args: Parameters<WorkspaceBridge["openProject"]>) => {
@@ -265,7 +265,7 @@ function fakeWorkspaces(createResult: CreateWorkspaceResult) {
       return Promise.resolve(
         args[0] === null || args[1]?.discardWaiting === true
           ? { outcome: "ok" as const }
-          : { outcome: "waiting" as const, count: 1 },
+          : { outcome: "waiting" as const, count: 1, mayBeStoredCount: 0 },
       );
     },
     create: (name) => {
@@ -487,7 +487,11 @@ test("App offers Open this workspace for an unselected new workspace, selects it
   app.render();
   // The sidebar's switch, with the ID alone: messages wait, so it asks.
   expect(fake.calls.slice(before)).toEqual([`select ["${NEW_WORKSPACE}"]`]);
-  expect(app.question().question).toEqual({ kind: "workspace", count: 2 });
+  expect(app.question().question).toEqual({
+    kind: "workspace",
+    count: 2,
+    mayBeStoredCount: 0,
+  });
   expect(focused).toEqual([]);
 
   // Only the person's answer drops the waiting messages.
@@ -563,7 +567,11 @@ test("App offers Open this project once its event lists it, and opens it through
   // The report of the open project, without a discard: messages wait, so
   // the shell asks.
   expect(fake.calls.slice(before)).toEqual([`openProject ["${NEW_PROJECT}"]`]);
-  expect(app.question().question).toEqual({ kind: "project", count: 1 });
+  expect(app.question().question).toEqual({
+    kind: "project",
+    count: 1,
+    mayBeStoredCount: 0,
+  });
   expect(focused).toEqual([]);
 
   // Only the person's answer drops the waiting messages.

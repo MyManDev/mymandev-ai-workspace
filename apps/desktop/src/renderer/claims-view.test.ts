@@ -537,7 +537,11 @@ test("PM decision of 2026-11-13: the screen reports the unseen rows in view only
 });
 
 test("a modal dialog of the shell is the question before a switch or the dialog of a create", () => {
-  const question = { kind: "workspace", count: 1 } as const;
+  const question = {
+    kind: "workspace",
+    count: 1,
+    mayBeStoredCount: 0,
+  } as const;
   expect(isShellDialogOpen(undefined, undefined)).toBe(false);
   expect(isShellDialogOpen(undefined, IDLE_CREATION)).toBe(false);
   expect(isShellDialogOpen(question, undefined)).toBe(true);

@@ -25,7 +25,7 @@ Select a workspace, then choose "New project" in the sidebar, below its projects
 - A new workspace is usually selected at once. When it is not, for example because chat messages still wait to be sent, the screen says "The workspace was created." and offers "Open this workspace".
 - A new project shows in the list of projects once the server reports it. Then the screen says "The project was created." and offers "Open this project".
 
-You can also select a workspace or open a project in the sidebar at any time. If chat messages still wait to be sent, the application asks first whether to keep them or to discard them and switch.
+You can also select a workspace or open a project in the sidebar at any time. If chat messages still wait to be sent, the application asks first whether to keep them or to discard them and switch. Discarding a message does not take it back if it was already sent.
 
 ## Not available yet
 

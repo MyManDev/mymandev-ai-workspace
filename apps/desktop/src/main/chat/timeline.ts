@@ -1,8 +1,8 @@
 // The chat timeline of one project (#27): the messages that the desktop
-// holds, oldest first, and the person's own messages that the server has not
-// stored yet. A pure model: no I/O, no timers, and no IPC. The chat service
-// of the main process (`service.ts`) loads the history, sends and resends
-// the messages, and uses this model.
+// holds, oldest first, and the person's own messages that are not known to be
+// stored. A pure model: no I/O, no timers, and no IPC. The chat service of
+// the main process (`service.ts`) loads the history, sends and resends the
+// messages, and uses this model.
 //
 // Every function returns frozen values and never changes its arguments. A
 // function that changes nothing returns the same timeline object, so a
@@ -63,10 +63,10 @@ export type PreparedMessageBody =
   | { readonly kind: "refused"; readonly reason: MessageBodyProblem };
 
 /**
- * A message that the person wrote and the server has not stored yet.
- * `waiting`: it waits for the connection. `sending`: it was sent and waits
- * for `chat.message.created`. `refused`: the server answered
- * `event.refused` with `code`.
+ * A message that the person wrote and that is not known to be stored.
+ * `waiting`: it waits for the connection, also after a send whose answer was
+ * lost. `sending`: it was sent and waits for `chat.message.created`.
+ * `refused`: the server answered `event.refused` with `code`.
  */
 export type PendingChatMessage =
   | {
