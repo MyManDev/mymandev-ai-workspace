@@ -66,6 +66,8 @@ export const SIGN_IN_OUTCOME_MESSAGES: Readonly<
   system_protection_unavailable:
     "The system cannot protect the device key, so the sign-in did not start. On Windows and macOS, make the system's key storage available, for example by unlocking the keychain. On Linux, a secret service such as GNOME Keyring or KDE Wallet is needed for now.",
   key_store_failed: "The device key could not be created or changed.",
+  key_file_held:
+    "Another program, for example a backup or a virus scanner, holds a file of the application, so the sign-in was stopped. Start it again in a moment.",
   record_unreadable:
     "The device record of this installation cannot be read, so the sign-in was stopped and the device key is kept.",
   listener_unavailable:
@@ -435,6 +437,7 @@ const START_AGAIN_OUTCOMES: ReadonlySet<SignInOutcomeCode> =
     "server_error",
     "unexpected_response",
     "uncertain_refusal",
+    "key_file_held",
     "key_changed",
     "record_not_saved",
   ]);

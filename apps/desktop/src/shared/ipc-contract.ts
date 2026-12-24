@@ -316,6 +316,7 @@ export const SIGN_IN_OUTCOME_CODES = Object.freeze([
   "replacement_pending",
   "system_protection_unavailable",
   "key_store_failed",
+  "key_file_held",
   "record_unreadable",
   "listener_unavailable",
   "no_answer",

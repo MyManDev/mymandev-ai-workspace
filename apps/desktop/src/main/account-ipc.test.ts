@@ -1905,7 +1905,7 @@ test("a renewal whose previous key file another program holds, with the real key
   await expect(h.service.readDeviceList()).resolves.toMatchObject({ ok: true });
   await expect(h.start()).resolves.toEqual({
     outcome: "failed",
-    code: "key_store_failed",
+    code: "key_file_held",
   });
   expect(h.service.status().replacementPending).toBe(false);
 
@@ -1937,7 +1937,7 @@ test("a renewal whose answer was lost, with the real key store, flow, and sessio
   // The key is confirmed, but the previous one cannot be deleted yet.
   await expect(h.start()).resolves.toEqual({
     outcome: "failed",
-    code: "key_store_failed",
+    code: "key_file_held",
   });
   expect(h.service.status()).toMatchObject({
     device: "signed_in",
