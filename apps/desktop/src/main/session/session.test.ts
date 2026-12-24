@@ -27,8 +27,9 @@ import {
   SignInRequestSchema,
   type UserId,
 } from "@mymandev/protocol";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as z from "zod";
+import { BACKOFF_MAX_MS, backoffDelayMs } from "../connection/client.ts";
 import {
   type KeyFileHandle,
   type KeyFileSystem,
@@ -46,6 +47,7 @@ import {
   createDeviceRecordStore,
   DEVICE_RECORD_FILE,
   type DeviceRecord,
+  type DeviceRecordRead,
   type DeviceRecordStore,
 } from "../device-record.ts";
 import { deletingProviderKeys } from "../provider-keys/device-removal.ts";
@@ -69,7 +71,10 @@ import {
   DEVICE_LIST_MAX_ANSWER_BYTES,
   KEYS_REFUSED_MAX_AGE_MS,
   LOST_KEY_WAIT_MS,
+  RECORD_RETRY_BASE_MS,
+  RECORD_RETRY_MAX_MS,
   REPLACEMENT_GRACE_MS,
+  REPLACEMENT_ASK_INTERVAL_MS,
   type DeviceSession,
   type DeviceSessionDependencies,
   type DeviceSessionState,
@@ -372,6 +377,14 @@ const unflushedFileSystem: KeyFileSystem = Object.freeze({
 });
 
 /**
+ * The time limit of a test on the real file system. On a busy machine a
+ * single file operation can take seconds, where nothing is wrong, and such a
+ * test then passes Vitest's default of five seconds. This limit is generous
+ * enough that only a test that hangs reaches it.
+ */
+const REAL_FILE_SYSTEM_TEST = Object.freeze({ timeout: 30_000 });
+
+/**
  * Runs the tests of the calling `describe` on the real file system, in a new
  * temporary folder, so that the session's files also go through the disk
  * here: written, renamed, and read back after a restart.
@@ -620,6 +633,8 @@ interface Harness {
   /** The order of state changes, key store changes, and record changes. */
   readonly calls: string[];
   failRecordWrites: boolean;
+  /** Reads the record for the session; a test may let it reject. */
+  readRecord: () => Promise<DeviceRecordRead>;
 }
 
 function harness(
@@ -667,6 +682,7 @@ function harness(
     states: [] as DeviceSessionState[],
     calls,
     failRecordWrites: false,
+    readRecord: () => records.read(),
     session: undefined as unknown as DeviceSession,
   };
   const loggedKeyStore: SessionKeyStore = {
@@ -686,7 +702,7 @@ function harness(
     },
   };
   const loggedRecords: DeviceRecordStore = {
-    read: () => records.read(),
+    read: () => h.readRecord(),
     write: async (record) => {
       calls.push("record.write");
       if (h.failRecordWrites) {
@@ -887,6 +903,27 @@ function waitForRequest(
     h.api.arrivals.add(check);
     check();
   });
+}
+
+/**
+ * Holds the requests to `route`, from the `first`-th one of all on, until
+ * the returned function lets the API answer them. Later ones get through.
+ */
+function holdRequests(h: Harness, route: string, first = 1): () => void {
+  let answer: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  h.api.intercept = (request) =>
+    request.path === route && count(h, request.method, route) >= first
+      ? gate.then(() => answerApi(h.api, request))
+      : undefined;
+  return answer;
+}
+
+/** Waits until `check` no longer throws, bounded by real time. */
+function eventually(check: () => void | Promise<void>): Promise<void> {
+  return vi.waitFor(check, { timeout: 10_000, interval: 5 });
 }
 
 /** Posts the sign-in code to the flow's loopback listener, as the API's page does. */
@@ -2239,16 +2276,90 @@ describe("device states", () => {
     expect(h.session.state().kind).toBe("signed_in");
   });
 
-  test("auth_failed keeps the key", async () => {
+  test("auth_failed in two rounds keeps the key and asks nothing more", async () => {
     const h = harness();
     await existingDevice(h);
     h.api.deviceState = "disabled";
 
-    expect(await h.session.authenticate()).toMatchObject({
-      code: "auth_failed",
-    });
+    expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
     expect(h.session.state().kind).toBe("auth_failed");
     expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+    // Each round has its own challenge, and no third one follows.
+    expect(h.api.requests.map((r) => r.path)).toEqual([
+      "/auth/challenge",
+      "/auth/access-token",
+      "/auth/challenge",
+      "/auth/access-token",
+    ]);
+
+    expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+    expect(h.api.requests).toHaveLength(4);
+  });
+
+  // The API answers `auth_failed` for both, although it holds the key.
+  test.each([
+    [
+      "for a challenge that the API lost",
+      (api: FakeApi) => {
+        api.nonces.clear();
+      },
+    ],
+    [
+      "to a repeated copy of a request that the API already answered",
+      (api: FakeApi, request: ApiRequest) => {
+        expect(answerApi(api, request).status).toBe(200);
+      },
+    ],
+  ])(
+    "one auth_failed %s leaves the device signed in",
+    async (_when, before) => {
+      const h = harness();
+      const key = await existingDevice(h);
+      h.api.intercept = (request) => {
+        if (request.path === "/auth/access-token" && mints(h) === 1) {
+          before(h.api, request);
+          const answer = answerApi(h.api, request);
+          expect(answer.status).toBe(API_ERROR_STATUS.auth_failed);
+          return Promise.resolve(answer);
+        }
+        return undefined;
+      };
+      h.states.length = 0;
+
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(mints(h)).toBe(2);
+      expect(signerOf(h.api, tokenRequests(h.api)[1], [key])).toBe(key);
+      expect(
+        (await h.session.signWebSocketChallenge(challengeFrame())).ok,
+      ).toBe(true);
+    },
+  );
+
+  test("an answer to the second round that is not certain changes nothing, and the next request asks again", async () => {
+    const h = harness();
+    await existingDevice(h);
+    h.api.intercept = (request) => {
+      if (request.path !== "/auth/access-token") {
+        return undefined;
+      }
+      return mints(h) === 1
+        ? Promise.resolve(errorAnswer("auth_failed"))
+        : Promise.reject(new TypeError("offline"));
+    };
+    h.states.length = 0;
+
+    expect(await h.session.listDevices()).toEqual({
+      ok: false,
+      reason: "no_answer",
+    });
+    expect(h.states).toEqual([]);
+    expect(mints(h)).toBe(2);
+
+    h.api.intercept = null;
+    expect((await h.session.listDevices()).ok).toBe(true);
   });
 
   test("device_account_mismatch after a sign-in reports the login that the installation holds", async () => {
@@ -2400,6 +2511,381 @@ describe("device states", () => {
   });
 });
 
+describe("a device record that cannot be read for a moment", () => {
+  /** A folder of its own for the next harness of a test. */
+  function nextFolder(): void {
+    memory = memoryFileSystem();
+    fileSystem = memory;
+  }
+
+  /** Another program holds the file. */
+  function recordHeld(): Promise<DeviceRecordRead> {
+    return Promise.reject(fileError("EBUSY", "open", DEVICE_RECORD_FILE));
+  }
+
+  /**
+   * Lets the wait for the next read of the record pass, and that read end.
+   * Returns how long the wait was; there is exactly one.
+   */
+  async function nextTry(h: Harness): Promise<number> {
+    const [timer, ...others] = h.timers.splice(0);
+    if (timer === undefined) {
+      throw new Error("Nothing waits to read the record again.");
+    }
+    expect(others).toEqual([]);
+    advance(timer.delayMs);
+    timer.callback();
+    await idle();
+    return timer.delayMs;
+  }
+
+  /** A signed-in device whose record cannot be read since the last read. */
+  async function unreadRecord(h: Harness): Promise<string> {
+    const publicKey = await existingDevice(h);
+    h.readRecord = recordHeld;
+    await h.session.refresh();
+    expect(h.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "record_unreadable",
+    });
+    h.states.length = 0;
+    return publicKey;
+  }
+
+  test("a renewal of the token during which any one read of the record fails leaves the device signed in, after the next read at the latest", async () => {
+    /** Renews the token while read number `failing` of the record fails. */
+    async function renewal(failing: number | null): Promise<{
+      readonly h: Harness;
+      readonly reads: number;
+    }> {
+      nextFolder();
+      const h = harness();
+      await existingDevice(h);
+      await h.session.listDevices();
+      advance(ACCESS_TOKEN_LIFETIME_MS);
+      let reads = 0;
+      h.readRecord = () => {
+        reads += 1;
+        return reads === failing ? recordHeld() : h.records.read();
+      };
+      await h.session.listDevices();
+      await idle();
+      return { h, reads };
+    }
+
+    const { reads } = await renewal(null);
+    expect(reads).toBeGreaterThan(0);
+    const unavailable: number[] = [];
+    for (let failing = 1; failing <= reads; failing += 1) {
+      const { h } = await renewal(failing);
+      if (h.session.state().kind === "unavailable") {
+        unavailable.push(failing);
+        const requests = h.api.requests.length;
+        expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+        // The files were read again; the API was not asked.
+        expect(h.api.requests).toHaveLength(requests);
+      }
+      expect(h.session.state(), `read ${failing}`).toMatchObject({
+        kind: "signed_in",
+        account: { deviceId: DEVICE_ID, login: "octocat" },
+      });
+      expect(h.timers).toEqual([]);
+      expect((await h.session.listDevices()).ok).toBe(true);
+    }
+    // The state says so while the record is not known.
+    expect(unavailable).not.toEqual([]);
+  });
+
+  test("the wait doubles up to its longest while the record cannot be read, the state stays unavailable, and the next failure starts with the first wait again", async () => {
+    const h = harness();
+    await unreadRecord(h);
+
+    const waits: number[] = [];
+    for (let read = 0; read < 9; read += 1) {
+      waits.push(await nextTry(h));
+    }
+
+    expect(waits[0]).toBe(RECORD_RETRY_BASE_MS);
+    waits.slice(1).forEach((wait, index) => {
+      expect(wait).toBe(
+        Math.min(RECORD_RETRY_MAX_MS, 2 * (waits[index] as number)),
+      );
+    });
+    expect(waits.at(-1)).toBe(RECORD_RETRY_MAX_MS);
+    expect(h.states).toEqual([]);
+    expect(h.session.state().kind).toBe("unavailable");
+    expect(h.api.requests).toEqual([]);
+
+    h.readRecord = () => h.records.read();
+    await nextTry(h);
+    expect(h.states.map((state) => state.kind)).toEqual(["signed_in"]);
+    expect(h.timers).toEqual([]);
+
+    h.readRecord = recordHeld;
+    await h.session.refresh();
+    expect(await nextTry(h)).toBe(RECORD_RETRY_BASE_MS);
+  });
+
+  test("a corrupt record, no record, and a key store that fails start no further read", async () => {
+    const corrupt = harness();
+    await existingDevice(corrupt);
+    await writeText(DEVICE_RECORD_FILE, "{");
+    await corrupt.session.refresh();
+    expect(corrupt.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "record_unreadable",
+    });
+    expect(corrupt.timers).toEqual([]);
+
+    await corrupt.records.delete();
+    await corrupt.session.refresh();
+    expect(corrupt.session.state()).toEqual({ kind: "no_device" });
+    expect(corrupt.timers).toEqual([]);
+
+    nextFolder();
+    const failing = harness(fakeApi(), {}, (store) => ({
+      ...store,
+      keys: () => null,
+      hasKey: () => Promise.reject(new Error("disk")),
+    }));
+    await failing.records.write(deviceRecord(FOREIGN_PUBLIC_KEY));
+    await failing.session.refresh();
+    expect(failing.session.state()).toEqual({
+      kind: "unavailable",
+      reason: "key_store_failed",
+    });
+    expect(failing.timers).toEqual([]);
+  });
+
+  test("a record that turns out corrupt or gone ends the reads", async () => {
+    for (const [read, state] of [
+      [{ kind: "corrupt" }, "unavailable"],
+      [{ kind: "none" }, "no_device"],
+    ] as const) {
+      nextFolder();
+      const h = harness();
+      await unreadRecord(h);
+
+      h.readRecord = () => Promise.resolve(read);
+      await nextTry(h);
+
+      expect(h.session.state().kind).toBe(state);
+      expect(h.timers).toEqual([]);
+    }
+  });
+
+  test("the read that succeeds brings back what the session knew: a refusal of the API, a removal that waits, or a sign-out", async () => {
+    const refusedDevice = harness();
+    await existingDevice(refusedDevice);
+    refusedDevice.api.deviceState = "sign_in_required";
+    // The record cannot be read again once the API refused the key.
+    refusedDevice.api.intercept = (request) => {
+      if (request.path === "/auth/access-token") {
+        refusedDevice.readRecord = recordHeld;
+      }
+      return undefined;
+    };
+    await refusedDevice.session.listDevices();
+    expect(refusedDevice.session.state().kind).toBe("unavailable");
+    refusedDevice.readRecord = () => refusedDevice.records.read();
+    await nextTry(refusedDevice);
+    expect(refusedDevice.session.state().kind).toBe("sign_in_required");
+
+    nextFolder();
+    const removed = harness();
+    await existingDevice(removed);
+    removed.api.intercept = () => Promise.reject(new Error("offline"));
+    await removed.session.removeDevice();
+    removed.readRecord = recordHeld;
+    await removed.session.refresh();
+    expect(removed.session.state().kind).toBe("unavailable");
+    removed.readRecord = () => removed.records.read();
+    await nextTry(removed);
+    expect(removed.session.state().kind).toBe("removal_pending");
+
+    nextFolder();
+    const signedOut = harness();
+    await existingDevice(signedOut);
+    await signedOut.session.signOut();
+    signedOut.readRecord = recordHeld;
+    await signedOut.session.refresh();
+    expect(signedOut.session.state().kind).toBe("unavailable");
+    signedOut.readRecord = () => signedOut.records.read();
+    await nextTry(signedOut);
+    expect(signedOut.session.state().kind).toBe("signed_out");
+    for (const h of [refusedDevice, removed, signedOut]) {
+      expect(h.timers).toEqual([]);
+    }
+  });
+
+  test("a sign-out while the next read waits holds, and that read does not run", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    const [waiting] = h.timers;
+    h.readRecord = () => h.records.read();
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "reported" });
+
+    expect(h.timers).toEqual([]);
+    // Also when the timer had run already and the read waited for the key.
+    waiting?.callback();
+    await idle();
+    expect(h.states.map((state) => state.kind)).toEqual([
+      "signed_out",
+      "signed_out",
+    ]);
+    expect(h.session.state()).toMatchObject({
+      kind: "signed_out",
+      reportPending: false,
+    });
+  });
+
+  test("a device that the API revoked while its record cannot be read stays revoked, and nothing is read again", async () => {
+    const h = harness();
+    await existingDevice(h);
+    h.api.deviceState = "revoked";
+    h.api.intercept = (request) => {
+      if (request.path === "/auth/access-token") {
+        h.readRecord = recordHeld;
+      }
+      return undefined;
+    };
+
+    await h.session.listDevices();
+
+    expect(h.session.state()).toEqual({ kind: "revoked" });
+    expect(h.timers).toEqual([]);
+    h.readRecord = () => Promise.reject(new Error("read again"));
+    await h.session.readRecordAgain();
+    expect(h.session.state()).toEqual({ kind: "revoked" });
+  });
+
+  test("a read asked for runs at once in place of the one that waits, callers share it, and it does nothing while the record is known", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    let reads = 0;
+    h.readRecord = () => {
+      reads += 1;
+      return h.records.read();
+    };
+
+    await Promise.all([
+      h.session.readRecordAgain(),
+      h.session.readRecordAgain(),
+    ]);
+    expect(h.session.state().kind).toBe("signed_in");
+    expect(h.timers).toEqual([]);
+    expect(reads).toBe(1);
+
+    await h.session.readRecordAgain();
+    expect(reads).toBe(1);
+    expect(h.api.requests).toEqual([]);
+  });
+
+  test("a read that waits for a token request finds the record known and does not run", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    h.readRecord = () => h.records.read();
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    h.api.intercept = (request) =>
+      request.path === "/auth/challenge"
+        ? answered.then(() => answerApi(h.api, request))
+        : undefined;
+    const list = h.session.listDevices();
+    await waitForRequest(h, "POST", "/auth/challenge");
+    let reads = 0;
+    h.readRecord = () => {
+      reads += 1;
+      return h.records.read();
+    };
+
+    const again = h.session.readRecordAgain();
+    await idle();
+    expect(reads).toBe(0);
+
+    answer();
+    expect((await list).ok).toBe(true);
+    const readsOfTheRequest = reads;
+    await again;
+
+    expect(reads).toBe(readsOfTheRequest);
+    expect(h.session.state().kind).toBe("signed_in");
+    expect(h.timers).toEqual([]);
+  });
+
+  test("the start of a sign-in reads the record again, and a device found signed in stays so when the API refuses the sign-in for another GitHub account", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    h.readRecord = () => h.records.read();
+
+    h.session.signInStarted();
+    await idle();
+    expect(h.session.state().kind).toBe("signed_in");
+    expect(h.timers).toEqual([]);
+
+    const state = await h.session.signInFinished({
+      kind: "refused",
+      code: "device_account_mismatch",
+    });
+    expect(state.kind).toBe("signed_in");
+  });
+
+  test("a device found signed out during a sign-in still moves to account_mismatch after such a refusal", async () => {
+    const h = harness();
+    await existingDevice(h);
+    await h.session.signOut();
+    h.readRecord = recordHeld;
+    await h.session.refresh();
+    h.readRecord = () => h.records.read();
+
+    h.session.signInStarted();
+    await idle();
+    expect(h.session.state().kind).toBe("signed_out");
+
+    const state = await h.session.signInFinished({
+      kind: "refused",
+      code: "device_account_mismatch",
+    });
+    expect(state).toMatchObject({ kind: "account_mismatch", signedOut: true });
+  });
+
+  test("close ends the wait, and a read on its way starts no other", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    expect(h.timers).toHaveLength(1);
+    let fail: (error: Error) => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      h.readRecord = () => {
+        resolve();
+        return new Promise((_resolve, reject) => {
+          fail = reject;
+        });
+      };
+    });
+    const again = h.session.readRecordAgain();
+    await started;
+
+    h.session.close();
+    expect(h.timers).toEqual([]);
+
+    fail(fileError("EBUSY", "open", DEVICE_RECORD_FILE));
+    await again;
+    expect(h.session.state().kind).toBe("unavailable");
+    expect(h.timers).toEqual([]);
+  });
+
+  test("no message names the file", async () => {
+    const h = harness();
+    await unreadRecord(h);
+    await nextTry(h);
+
+    expect(h.errors.join("\n")).not.toContain(DEVICE_RECORD_FILE);
+  });
+});
+
 describe("sign-out", () => {
   test("reports to the API with the valid token, drops it, keeps the key, and does not use it again", async () => {
     const h = harness();
@@ -2516,7 +3002,7 @@ describe("sign-out", () => {
     offlineSignOut,
   );
 
-  describe("on the real file system", () => {
+  describe("on the real file system", REAL_FILE_SYSTEM_TEST, () => {
     onRealFileSystem();
 
     test(
@@ -2602,6 +3088,109 @@ describe("sign-out", () => {
 
     expect((await h.session.refresh()).kind).toBe("signed_in");
     expect((await h.session.listDevices()).ok).toBe(true);
+  });
+
+  describe("while the file of the previous key cannot be deleted", () => {
+    /** Whether another program holds the file of the previous key. */
+    let held = true;
+
+    beforeEach(() => {
+      held = true;
+      fileSystem = {
+        ...memory,
+        unlink: (file) =>
+          held && path.basename(file) === PREVIOUS_KEY_FILE
+            ? Promise.reject(fileError("EBUSY", "unlink", file))
+            : memory.unlink(file),
+      };
+    });
+
+    /**
+     * What the sign-in flow does on a `200`: it replaces the key, writes the
+     * record with the new key, and confirms, which fails here.
+     */
+    async function signInAgain(h: Harness): Promise<string> {
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      h.api.publicKey = keys.current.publicKey;
+      h.api.signedOut = false;
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await expect(h.keyStore.confirmReplacement()).rejects.toThrow("EBUSY");
+      return keys.current.publicKey;
+    }
+
+    test("the next GitHub sign-in still ends the sign-out, and a sign-out after it holds", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      const current = await signInAgain(h);
+
+      const state = await h.session.signInFinished({ kind: "signed_in" });
+
+      expect(state.kind).toBe("signed_in");
+      expect(heldKeys(h)).toEqual({ current, previous });
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      expect(await h.session.signOut()).toEqual({
+        ok: true,
+        value: "reported",
+      });
+      expect(h.session.state().kind).toBe("signed_out");
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+
+      // The next read deletes the previous key, and the sign-out stays.
+      held = false;
+      expect((await h.session.refresh()).kind).toBe("signed_out");
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a stop before the outcome of the sign-in was recorded ends the sign-out too", async () => {
+      const h = harness();
+      await existingDevice(h);
+      await h.session.signOut();
+      await signInAgain(h);
+
+      expect((await restart(h)).session.state().kind).toBe("signed_in");
+    });
+
+    test("a sign-out made while the sign-in ran holds after it, also across a restart", async () => {
+      const h = harness();
+      await existingDevice(h);
+      h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      await h.session.signOut();
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await expect(h.keyStore.confirmReplacement()).rejects.toThrow("EBUSY");
+
+      expect((await h.session.signInFinished({ kind: "signed_in" })).kind).toBe(
+        "signed_out",
+      );
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a sign-in that did not finish leaves the device signed out, also across a restart", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      expect(await recordKey(h)).toBe(previous);
+
+      // A stop before any answer, and an outcome that proves nothing.
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+      const noAnswer: SignInOutcome = { kind: "failed", reason: "no_answer" };
+      expect((await h.session.signInFinished(noAnswer)).kind).toBe(
+        "signed_out",
+      );
+      expect(heldKeys(h)).toEqual({
+        current: keys.current.publicKey,
+        previous,
+      });
+      expect((await h.markers.read()).kind).toBe("marker");
+    });
   });
 
   test("a sign-in after a sign-out that got no answer: a new key that authenticates ends the sign-out", async () => {
@@ -2711,7 +3300,7 @@ describe("sign-out", () => {
 
     expect(await failing.session.signOut()).toEqual({
       ok: true,
-      value: "pending",
+      value: "not_saved",
     });
     expect(failing.session.state().kind).toBe("signed_out");
     expect(failing.errors).toContain(
@@ -2720,6 +3309,715 @@ describe("sign-out", () => {
     expect(await failing.session.listDevices()).toEqual({
       ok: false,
       reason: "signed_out",
+    });
+  });
+
+  /** The markers of `h`, whose writes wait until `write` is called. */
+  function heldMarkerWrite(h: Harness): {
+    readonly store: SignOutMarkerStore;
+    readonly writing: () => boolean;
+    readonly write: () => void;
+  } {
+    let writing = false;
+    let write: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      write = resolve;
+    });
+    return {
+      store: {
+        ...h.markers,
+        write: async (marker) => {
+          writing = true;
+          await gate;
+          await h.markers.write(marker);
+        },
+      },
+      writing: () => writing,
+      write: () => write(),
+    };
+  }
+
+  /** A signed-in device whose first `failures` writes of the marker fail. */
+  async function failingMarkerWrites(failures: number): Promise<Harness> {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    let writes = 0;
+    const failing = harness(api, {
+      signOutMarkers: {
+        read: () => h.markers.read(),
+        write: (marker) => {
+          writes += 1;
+          return writes <= failures
+            ? Promise.reject(new Error("disk full"))
+            : h.markers.write(marker);
+        },
+        delete: () => h.markers.delete(),
+      },
+    });
+    await failing.keyStore.load();
+    await failing.session.refresh();
+    return failing;
+  }
+
+  test("a sign-out that the API confirmed but that is not on the disk is not called saved", async () => {
+    const h = await failingMarkerWrites(Number.POSITIVE_INFINITY);
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+
+    // Shares the report of the sign-out, which still runs.
+    expect(await h.session.reportSignOut()).toEqual({
+      ok: true,
+      value: "reported",
+    });
+    expect(count(h, "POST", "/auth/sign-out")).toBe(1);
+    expect(h.api.signedOut).toBe(true);
+    expect(h.session.state().kind).toBe("signed_out");
+    expect(await h.markers.read()).toEqual({ kind: "none" });
+  });
+
+  test.each([
+    ["online", "reported"],
+    ["offline", "pending"],
+  ] as const)(
+    "a marker whose first write fails is written again at once, %s",
+    async (network, value) => {
+      const h = await failingMarkerWrites(1);
+      if (network === "offline") {
+        h.api.intercept = () => Promise.reject(new TypeError("offline"));
+      }
+
+      expect(await h.session.signOut()).toEqual({ ok: true, value });
+
+      expect(await h.markers.read()).toMatchObject({
+        kind: "marker",
+        marker: { reported: value === "reported" },
+      });
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    },
+  );
+
+  test("a marker whose first write fails is on the disk while the network does not answer", async () => {
+    const h = await failingMarkerWrites(1);
+    h.api.intercept = hang;
+
+    const result = h.session.signOut();
+    await waitForRequest(h, "POST", "/auth/challenge");
+
+    // As after a quit at this moment.
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { reported: false },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+    expect(h.errors).toEqual([]);
+
+    h.timers.at(-1)?.callback();
+    expect(await result).toEqual({ ok: true, value: "pending" });
+  });
+
+  test("a sign-out that cannot be saved says so before the network answers, and is tried once more after the report", async () => {
+    const h = await failingMarkerWrites(2);
+    h.api.intercept = hang;
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+
+    expect(h.session.state()).toMatchObject({
+      kind: "signed_out",
+      reportPending: true,
+    });
+    expect(await h.markers.read()).toEqual({ kind: "none" });
+
+    // The report has no answer until its time limit ends it.
+    await waitForRequest(h, "POST", "/auth/challenge");
+    const report = h.session.reportSignOut();
+    h.timers.at(-1)?.callback();
+    expect(await report).toEqual({ ok: false, reason: "no_answer" });
+    expect(count(h, "POST", "/auth/challenge")).toBe(1);
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { reported: false },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  test("a second sign-out that cannot be saved holds in memory over the marker of the first", async () => {
+    const h = await failingMarkerWrites(Number.POSITIVE_INFINITY);
+    const previous = h.keyStore.keys()?.current.publicKey ?? "";
+    await h.markers.write({ publicKeys: [previous], reported: true });
+    // The answer of the sign-in after it was lost, and the API committed it.
+    const keys = await h.keyStore.replace();
+    h.api.publicKey = keys.current.publicKey;
+    await h.session.refresh();
+    h.api.intercept = () => Promise.reject(new TypeError("offline"));
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "not_saved" });
+    expect((await h.session.reportSignOut()).ok).toBe(false);
+
+    h.api.intercept = null;
+    expect(await h.session.authenticate()).toEqual({
+      ok: false,
+      reason: "signed_out",
+    });
+    expect(h.session.state().kind).toBe("signed_out");
+  });
+
+  test("a read that finds the marker of an earlier sign-out ended does not delete the marker of a later one", async () => {
+    const api = fakeApi();
+    const first = harness(api);
+    const key = await existingDevice(first);
+    // A marker that a sign-in ended: it names no key of this device.
+    await first.markers.write({
+      publicKeys: [FOREIGN_PUBLIC_KEY],
+      reported: true,
+    });
+    let deliver: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      deliver = resolve;
+    });
+    let reads = 0;
+    const h = harness(api, {
+      signOutMarkers: {
+        ...first.markers,
+        read: async () => {
+          reads += 1;
+          const held = reads === 1;
+          const read = await first.markers.read();
+          if (held) {
+            await gate;
+          }
+          return read;
+        },
+      },
+    });
+    await h.keyStore.load();
+    const refreshed = h.session.refresh();
+    await eventually(() => expect(reads).toBe(1));
+
+    expect(await h.session.signOut()).toEqual({ ok: true, value: "reported" });
+    deliver();
+    await refreshed;
+
+    expect(await h.markers.read()).toEqual({
+      kind: "marker",
+      marker: { publicKeys: [key], reported: true },
+    });
+    expect(h.session.state().kind).toBe("signed_out");
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  test("while the marker is being written the state does not say signed out yet, and nothing uses the key", async () => {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    const marker = heldMarkerWrite(h);
+    const slow = harness(api, { signOutMarkers: marker.store });
+    await slow.keyStore.load();
+    await slow.session.refresh();
+    api.intercept = () => Promise.reject(new TypeError("offline"));
+
+    // One signature whose read of the files began before the sign-out.
+    let readFiles: () => void = () => undefined;
+    const files = new Promise<void>((resolve) => {
+      readFiles = resolve;
+    });
+    const readRecord = slow.readRecord;
+    slow.readRecord = async () => {
+      slow.readRecord = readRecord;
+      await files;
+      return readRecord();
+    };
+    const earlier = slow.session.signWebSocketChallenge(challengeFrame());
+    await eventually(() => expect(slow.readRecord).toBe(readRecord));
+
+    const signedOut = slow.session.signOut();
+    await eventually(() => expect(marker.writing()).toBe(true));
+    readFiles();
+    const read = slow.session.listDevices();
+    const signature = slow.session.signWebSocketChallenge(challengeFrame());
+    await idle();
+
+    // The sign-out is not on the disk yet.
+    expect(slow.session.state().kind).toBe("signed_in");
+    marker.write();
+    const refused = { ok: false, reason: "signed_out" };
+    expect(await earlier).toEqual(refused);
+    expect(await signature).toEqual(refused);
+    expect(await read).toEqual(refused);
+    expect(await signedOut).toEqual({ ok: true, value: "pending" });
+    expect(slow.session.state().kind).toBe("signed_out");
+    // Only the report asked the API.
+    expect(count(slow, "POST", "/auth/challenge")).toBe(1);
+  });
+
+  test("a removal that is not confirmed stays noted on the disk until the sign-out is written", async () => {
+    const api = fakeApi();
+    const h = harness(api);
+    await existingDevice(h);
+    api.intercept = () => Promise.reject(new TypeError("offline"));
+    expect(await h.session.removeDevice()).toEqual({
+      ok: true,
+      value: "pending",
+    });
+    const marker = heldMarkerWrite(h);
+    const slow = harness(api, { signOutMarkers: marker.store });
+    await slow.keyStore.load();
+    await slow.session.refresh();
+
+    const signedOut = slow.session.signOut();
+    await eventually(() => expect(marker.writing()).toBe(true));
+    await idle();
+
+    // A quit now finds the removal, not a device that is just signed in.
+    expect(await notesFile()).toMatchObject({
+      removal: { deviceId: DEVICE_ID },
+    });
+    marker.write();
+    expect(await signedOut).toEqual({ ok: true, value: "pending" });
+    expect(await notesFile()).toBeNull();
+  });
+
+  test("a sign-out while a finished sign-in reads the corrupt marker that it ends keeps its own marker", async () => {
+    const api = fakeApi();
+    const first = harness(api);
+    const key = await existingDevice(first);
+    await writeText(SIGN_OUT_MARKER_FILE, "{not json");
+    let deliver: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      deliver = resolve;
+    });
+    let reads = 0;
+    const h = harness(api, {
+      signOutMarkers: {
+        ...first.markers,
+        read: async () => {
+          reads += 1;
+          const held = reads === 1;
+          const read = await first.markers.read();
+          if (held) {
+            await gate;
+          }
+          return read;
+        },
+      },
+    });
+    await h.keyStore.load();
+    const finished = h.session.signInFinished({ kind: "signed_in" });
+    await eventually(() => expect(reads).toBe(1));
+
+    expect((await h.session.signOut()).ok).toBe(true);
+    deliver();
+
+    expect((await finished).kind).toBe("signed_out");
+    expect(await h.markers.read()).toMatchObject({
+      kind: "marker",
+      marker: { publicKeys: [key] },
+    });
+    expect((await restart(h)).session.state().kind).toBe("signed_out");
+  });
+
+  describe("while a token request has no answer", () => {
+    /** Presses "Sign out" and waits until the state says it. */
+    async function signOutHeld(
+      h: Harness,
+    ): Promise<{ readonly result: ReturnType<DeviceSession["signOut"]> }> {
+      const result = h.session.signOut();
+      await eventually(() =>
+        expect(h.session.state()).toMatchObject({
+          kind: "signed_out",
+          reportPending: true,
+        }),
+      );
+      h.states.length = 0;
+      return { result };
+    }
+
+    /** Every state since `signOutHeld` said that the person signed out. */
+    function expectStillSignedOut(h: Harness): void {
+      expect(h.states.map((state) => state.kind)).toEqual(
+        h.states.map(() => "signed_out"),
+      );
+      expect(h.session.state()).toMatchObject({
+        kind: "signed_out",
+        reportPending: false,
+      });
+    }
+
+    test.each(["/auth/challenge", "/auth/access-token"])(
+      "the sign-out is on the disk and in the state at once, and the API learns it after the answer (%s)",
+      async (route) => {
+        const h = harness();
+        const key = await existingDevice(h);
+        const answer = holdRequests(h, route);
+        const read = h.session.listDevices();
+        const connection = h.session.authenticate();
+        await waitForRequest(h, "POST", route);
+
+        const { result } = await signOutHeld(h);
+
+        // As after a quit at this moment.
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys: [key], reported: false },
+        });
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+        const refused = { ok: false, reason: "signed_out" };
+        expect(
+          await h.session.signWebSocketChallenge(challengeFrame()),
+        ).toEqual(refused);
+        expect(count(h, "POST", "/auth/sign-out")).toBe(0);
+
+        answer();
+        expect(await read).toEqual(refused);
+        expect(await connection).toEqual(refused);
+        expect(await result).toEqual({ ok: true, value: "reported" });
+        expect(count(h, "GET", "/devices")).toBe(0);
+        // The key signed once, and that token only reported the sign-out.
+        expect(mints(h)).toBe(1);
+        expect(h.api.signedOut).toBe(true);
+        expectStillSignedOut(h);
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+      },
+    );
+
+    test("the sign-out holds when the request never gets an answer", async () => {
+      const h = harness();
+      await existingDevice(h);
+      h.api.intercept = hang;
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/challenge");
+
+      const { result } = await signOutHeld(h);
+
+      // The time limit of the read's request ends it, and then the report's.
+      h.timers.at(-1)?.callback();
+      expect(await read).toEqual({ ok: false, reason: "no_answer" });
+      await waitForRequest(h, "POST", "/auth/challenge", 2);
+      h.timers.at(-1)?.callback();
+      expect(await result).toEqual({ ok: true, value: "pending" });
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_out");
+    });
+
+    test("a sign-out after the token arrived, while the session still reads its files, keeps the request back", async () => {
+      const h = harness();
+      await existingDevice(h);
+      let read: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        read = resolve;
+      });
+      let held = false;
+      const readRecord = h.readRecord;
+      h.readRecord = async () => {
+        // The first read after the record was read for the token's answer.
+        if (h.api.issued.length > 0 && !held) {
+          held = true;
+          const record = await readRecord();
+          h.readRecord = async () => {
+            h.readRecord = readRecord;
+            const last = await readRecord();
+            await gate;
+            return last;
+          };
+          return record;
+        }
+        return readRecord();
+      };
+      const devices = h.session.listDevices();
+      await eventually(() => {
+        expect(held).toBe(true);
+        expect(h.readRecord).toBe(readRecord);
+      });
+
+      const { result } = await signOutHeld(h);
+      read();
+
+      expect(await devices).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(count(h, "GET", "/devices")).toBe(0);
+      expectStillSignedOut(h);
+    });
+
+    test.each(["current", "previous"] as const)(
+      "the sign-out holds when the answer shows that the API holds the %s key of a pending replacement",
+      async (accepted) => {
+        const h = harness();
+        const keys = await pendingReplacement(h);
+        h.api.publicKey = keys[accepted];
+        const answer = holdRequests(h, "/auth/access-token");
+        const read = h.session.listDevices();
+        await waitForRequest(h, "POST", "/auth/access-token");
+
+        const { result } = await signOutHeld(h);
+        answer();
+
+        expect(await read).toEqual({ ok: false, reason: "signed_out" });
+        expect(await result).toEqual({ ok: true, value: "reported" });
+        expect(heldKeys(h)).toEqual({
+          current: keys[accepted],
+          previous: null,
+        });
+        expect(await recordKey(h)).toBe(keys[accepted]);
+        expectStillSignedOut(h);
+        expect(await h.session.authenticate()).toEqual({
+          ok: false,
+          reason: "signed_out",
+        });
+        expect((await restart(h)).session.state().kind).toBe("signed_out");
+      },
+    );
+
+    test("a second sign-out holds when the answer accepts the key of a sign-in that came between the two", async () => {
+      const h = harness();
+      const previous = await existingDevice(h);
+      await h.session.signOut();
+      // The sign-in replaced the key, its answer was lost, and the API
+      // committed it.
+      const keys = await h.keyStore.replace();
+      const current = keys.current.publicKey;
+      h.api.publicKey = current;
+      h.api.signedOut = false;
+      await h.session.refresh();
+      const answer = holdRequests(h, "/auth/access-token", mints(h) + 1);
+      const resolving = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", mints(h) + 1);
+
+      const result = h.session.signOut();
+      await eventually(async () =>
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys: [current, previous], reported: false },
+        }),
+      );
+      h.states.length = 0;
+      answer();
+
+      expect(await resolving).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(h.api.signedOut).toBe(true);
+      expectStillSignedOut(h);
+      expect((await restart(h)).session.state().kind).toBe("signed_out");
+    });
+
+    test("a second sign-out keeps its keys when the answer reports the first one", async () => {
+      const api = fakeApi();
+      const h = harness(api);
+      const previous = await existingDevice(h);
+      api.intercept = () => Promise.reject(new TypeError("offline"));
+      await h.session.signOut();
+      api.intercept = null;
+      // The sign-in replaced the key, and the API may still commit it.
+      const keys = await h.keyStore.replace();
+      const current = keys.current.publicKey;
+      await h.session.refresh();
+      api.deviceState = "sign_in_required";
+      // The new key is refused, and the answer for the previous key waits.
+      const second = mints(h) + 2;
+      const answer = holdRequests(h, "/auth/access-token", second);
+      const resolving = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", second);
+
+      const result = h.session.signOut();
+      const publicKeys = [current, previous];
+      await eventually(async () =>
+        expect(await h.markers.read()).toEqual({
+          kind: "marker",
+          marker: { publicKeys, reported: false },
+        }),
+      );
+      answer();
+
+      expect((await resolving).ok).toBe(false);
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(heldKeys(h)).toEqual({ current, previous });
+      expect(await h.markers.read()).toEqual({
+        kind: "marker",
+        marker: { publicKeys, reported: true },
+      });
+
+      // The API commits the sign-in from between the two sign-outs.
+      api.publicKey = current;
+      api.deviceState = "ok";
+      expect(await h.session.authenticate()).toEqual({
+        ok: false,
+        reason: "signed_out",
+      });
+      expect(h.session.state().kind).toBe("signed_out");
+    });
+
+    test("a second sign-out while the first waits for its report changes nothing", async () => {
+      const h = harness();
+      const key = await existingDevice(h);
+      const answer = holdRequests(h, "/auth/challenge");
+      const first = await signOutHeld(h);
+      await waitForRequest(h, "POST", "/auth/challenge");
+      const second = h.session.signOut();
+      await idle();
+      expect(await h.markers.read()).toEqual({
+        kind: "marker",
+        marker: { publicKeys: [key], reported: false },
+      });
+      answer();
+
+      const reported = { ok: true, value: "reported" };
+      expect(await second).toEqual(reported);
+      expect((await first.result).ok).toBe(true);
+      expect(count(h, "POST", "/auth/sign-out")).toBe(1);
+      expectStillSignedOut(h);
+    });
+
+    test("a removal of this device that waits for its token ends with the sign-out, and the API is not asked to remove it", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/challenge");
+      const removal = h.session.removeDevice();
+      await waitForRequest(h, "POST", "/auth/challenge");
+
+      const { result } = await signOutHeld(h);
+      expect(await notesFile()).toBeNull();
+      answer();
+
+      expect(await removal).toEqual({ ok: false, reason: "signed_out" });
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(h.api.revokedReason).toBeNull();
+      expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+      expectStillSignedOut(h);
+    });
+
+    test("a device that the answer calls revoked ends as revoked, without a marker", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+
+      const { result } = await signOutHeld(h);
+      h.api.deviceState = "revoked";
+      answer();
+
+      expect(await read).toMatchObject({ code: "device_revoked" });
+      expect((await result).ok).toBe(false);
+      expect(h.session.state().kind).toBe("revoked");
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+    });
+
+    test("both keys of a pending replacement that the answer makes count as lost still say that the person signed out", async () => {
+      const h = harness();
+      await pendingReplacement(h);
+      h.api.publicKey = FOREIGN_PUBLIC_KEY;
+      expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+      advance(LOST_KEY_WAIT_MS);
+      // The token request of the second key in the second round.
+      const last = mints(h) + 2;
+      const answer = holdRequests(h, "/auth/access-token", last);
+      const round = h.session.authenticate();
+      await waitForRequest(h, "POST", "/auth/access-token", last);
+
+      const { result } = await signOutHeld(h);
+      answer();
+
+      expect(await round).toEqual({ ok: false, reason: "key_lost" });
+      expect(await result).toEqual({ ok: true, value: "pending" });
+      expect(h.states).toMatchObject([{ kind: "key_lost", signedOut: true }]);
+      expect((await restart(h)).session.state()).toMatchObject({
+        kind: "key_lost",
+        signedOut: true,
+      });
+    });
+
+    test("both keys that count as lost while the marker is being written say that the person signed out", async () => {
+      const api = fakeApi();
+      const h = harness(api);
+      await pendingReplacement(h);
+      api.publicKey = FOREIGN_PUBLIC_KEY;
+      expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
+      advance(LOST_KEY_WAIT_MS);
+      const marker = heldMarkerWrite(h);
+      const slow = harness(api, { signOutMarkers: marker.store });
+      await slow.keyStore.load();
+      await slow.session.refresh();
+      const last = mints(slow) + 2;
+      const answer = holdRequests(slow, "/auth/access-token", last);
+      const round = slow.session.authenticate();
+      await waitForRequest(slow, "POST", "/auth/access-token", last);
+
+      const result = slow.session.signOut();
+      await eventually(() => expect(marker.writing()).toBe(true));
+      slow.states.length = 0;
+      answer();
+      await idle();
+      marker.write();
+
+      expect(await round).toEqual({ ok: false, reason: "key_lost" });
+      expect((await result).ok).toBe(true);
+      const lost = slow.states.filter((state) => state.kind === "key_lost");
+      expect(lost).not.toEqual([]);
+      expect(lost).toMatchObject(lost.map(() => ({ signedOut: true })));
+    });
+
+    test("a sign-out whose read of the record was overtaken by the answer that confirms the new key holds", async () => {
+      const h = harness();
+      const { current } = await pendingReplacement(h);
+      h.api.publicKey = current;
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+
+      let deliver: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        deliver = resolve;
+      });
+      let record: DeviceRecordRead | null = null;
+      const readRecord = h.readRecord;
+      h.readRecord = async () => {
+        h.readRecord = readRecord;
+        record = await readRecord();
+        await gate;
+        return record;
+      };
+      const result = h.session.signOut();
+      await eventually(() => expect(record).not.toBeNull());
+      answer();
+      expect((await read).ok).toBe(true);
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      // The record that the sign-out read still names the previous key.
+      deliver();
+
+      expect(await result).toEqual({ ok: true, value: "reported" });
+      expect(h.session.state().kind).toBe("signed_out");
+      expect(await h.markers.read()).toMatchObject({
+        kind: "marker",
+        marker: { publicKeys: [current] },
+      });
+    });
+
+    test("a GitHub sign-in right after the sign-out ends it, and neither the late answer nor the report signs the device out again", async () => {
+      const h = harness();
+      await existingDevice(h);
+      const answer = holdRequests(h, "/auth/access-token");
+      const read = h.session.listDevices();
+      await waitForRequest(h, "POST", "/auth/access-token");
+      const { result } = await signOutHeld(h);
+
+      h.session.signInStarted();
+      const keys = await h.keyStore.replace();
+      h.api.publicKey = keys.current.publicKey;
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await h.keyStore.confirmReplacement();
+      expect((await h.session.signInFinished({ kind: "signed_in" })).kind).toBe(
+        "signed_in",
+      );
+      h.states.length = 0;
+      answer();
+
+      expect((await read).ok).toBe(false);
+      await result;
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(count(h, "POST", "/auth/sign-out")).toBe(0);
+      expect(await h.markers.read()).toEqual({ kind: "none" });
+      expect((await h.session.listDevices()).ok).toBe(true);
     });
   });
 
@@ -2739,7 +4037,7 @@ describe("sign-out", () => {
     api.intercept = () => Promise.reject(new TypeError("offline"));
     expect(await failing.session.signOut()).toEqual({
       ok: true,
-      value: "pending",
+      value: "not_saved",
     });
     expect(await h.markers.read()).toEqual({ kind: "none" });
 
@@ -3170,6 +4468,246 @@ describe("the grace period of an uncertain sign-in", () => {
     expect(heldKeys(h)).toEqual({ current: previous, previous: null });
   });
 
+  describe("while the previous key's token is cached", () => {
+    /**
+     * Whether the challenge of a connection gets signed, as the account
+     * service asks for it: once more after an authentication when a
+     * replacement is pending.
+     */
+    async function connects(h: Harness): Promise<boolean> {
+      const first = await h.session.signWebSocketChallenge(challengeFrame());
+      if (first.ok || first.reason !== "replacement_pending") {
+        return first.ok;
+      }
+      return (
+        (await h.session.authenticate()).ok &&
+        (await h.session.signWebSocketChallenge(challengeFrame())).ok
+      );
+    }
+
+    /** An uncertain sign-in, and a read that cached the previous key's token. */
+    async function cachedPreviousToken(
+      h: Harness,
+    ): Promise<{ previous: string; current: string }> {
+      const keys = await uncertainSignIn(h);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(
+        signerOf(h.api, tokenRequests(h.api).at(-1), [
+          keys.previous,
+          keys.current,
+        ]),
+      ).toBe(keys.previous);
+      return keys;
+    }
+
+    test("a connection after a late commit of the sign-in confirms the new key and is signed at once", async () => {
+      const h = harness();
+      const { current } = await cachedPreviousToken(h);
+      // The API commits, ends the tokens of the previous key, and closes the
+      // connection.
+      advance(5_000);
+      h.api.publicKey = current;
+      h.api.tokens.clear();
+
+      expect(await connects(h)).toBe(true);
+
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(await recordKey(h)).toBe(current);
+      // The token of the new key serves the requests from then on.
+      const minted = mints(h);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(mints(h)).toBe(minted);
+    });
+
+    test("a commit of the sign-in between the tries of the two keys confirms the new key and is signed at once, without a refusal", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      h.states.length = 0;
+      const minted = mints(h);
+      // The API refuses the new key, then commits the sign-in, and so refuses
+      // the previous key as well.
+      h.api.intercept = (request) => {
+        if (
+          request.path !== "/auth/access-token" ||
+          h.api.publicKey !== previous
+        ) {
+          return undefined;
+        }
+        const answer = answerApi(h.api, request);
+        h.api.publicKey = current;
+        h.api.tokens.clear();
+        return Promise.resolve(answer);
+      };
+
+      expect(await connects(h)).toBe(true);
+
+      expect(
+        tokenRequests(h.api)
+          .slice(minted)
+          .map((request) => signerOf(h.api, request, [previous, current])),
+      ).toEqual([current, previous, current]);
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(await recordKey(h)).toBe(current);
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+    });
+
+    test("when the API still refuses the new key after it refused both, the refusal is noted, and nothing is asked during the wait", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      const minted = mints(h);
+      h.api.publicKey = FOREIGN_PUBLIC_KEY;
+
+      expect(await connects(h)).toBe(false);
+
+      expect(h.session.state().kind).toBe("auth_failed");
+      expect(mints(h)).toBe(minted + 3);
+      expect(heldKeys(h)).toEqual({ current, previous });
+
+      advance(LOST_KEY_WAIT_MS - 1);
+      expect(await connects(h)).toBe(false);
+      expect((await h.session.authenticate()).ok).toBe(false);
+      expect(mints(h)).toBe(minted + 3);
+    });
+
+    test("a connection that drops during the grace period without a commit is signed soon after it ends", async () => {
+      const h = harness();
+      const { previous } = await uncertainSignIn(h);
+      const started = mono.now;
+      advance(REPLACEMENT_GRACE_MS - 60_000);
+      expect((await h.session.listDevices()).ok).toBe(true);
+
+      // The client waits its longest delays between the attempts.
+      for (let attempt = 0; !(await connects(h)); attempt += 1) {
+        expect(attempt).toBeLessThan(20);
+        advance(backoffDelayMs(attempt));
+      }
+
+      const elapsed = mono.now - started;
+      expect(elapsed).toBeGreaterThanOrEqual(REPLACEMENT_GRACE_MS);
+      expect(elapsed).toBeLessThanOrEqual(
+        REPLACEMENT_GRACE_MS + 2 * BACKOFF_MAX_MS,
+      );
+      expect(heldKeys(h)).toEqual({ current: previous, previous: null });
+    });
+
+    test("connections ask the API about the keys at most once in each interval, and requests keep using the cached token", async () => {
+      const h = harness();
+      await cachedPreviousToken(h);
+      const cachedToken = h.api.issued.at(-1);
+
+      // A request does not ask.
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toEqual([cachedToken]);
+
+      expect(await connects(h)).toBe(false);
+      expect(h.api.issued).toHaveLength(2);
+
+      advance(REPLACEMENT_ASK_INTERVAL_MS - 1);
+      expect(await connects(h)).toBe(false);
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toHaveLength(2);
+      expect(h.api.requests.at(-1)?.authorization).toBe(
+        `Bearer ${h.api.issued[1]}`,
+      );
+
+      advance(1);
+      expect(await connects(h)).toBe(false);
+      expect(h.api.issued).toHaveLength(3);
+      expect(h.session.state().kind).toBe("signed_in");
+    });
+
+    test("a connection that tries every second for as long as the replacement stays pending keeps within the API's limits", async () => {
+      // The limits of apps/api/src/auth/device-routes.ts: the access tokens
+      // of a device, and the requests of an address for each of the two
+      // routes.
+      const tokensPerDevice = { max: 30, windowMs: 15 * 60_000 };
+      const requestsPerAddress = { max: 60, windowMs: 10 * 60_000 };
+      // The new key cannot be discarded, so the replacement also stays
+      // pending after the grace period.
+      const h = harness(fakeApi(), {}, (store) => ({
+        ...store,
+        abandonReplacement: () => Promise.reject(new Error("disk full")),
+      }));
+      const tokensAt: number[] = [];
+      const challengesAt: number[] = [];
+      /** Notes the time of each token and challenge that `run` costs. */
+      async function counted(run: () => Promise<void>): Promise<void> {
+        const tokens = h.api.issued.length;
+        const challenges = count(h, "POST", "/auth/challenge");
+        await run();
+        for (let i = tokens; i < h.api.issued.length; i += 1) {
+          tokensAt.push(mono.now);
+        }
+        const asked = count(h, "POST", "/auth/challenge");
+        expect(mints(h)).toBe(asked);
+        for (let i = challenges; i < asked; i += 1) {
+          challengesAt.push(mono.now);
+        }
+      }
+
+      // The request that caches the token asks about both keys too.
+      await counted(async () => {
+        await cachedPreviousToken(h);
+      });
+      expect(tokensAt).toHaveLength(1);
+      expect(challengesAt).toHaveLength(2);
+      for (let second = 0; second < 32 * 60; second += 1) {
+        await counted(async () => {
+          expect(await connects(h)).toBe(false);
+        });
+        advance(1_000);
+      }
+
+      /** The most of `times` in any window of the limit. */
+      const most = (times: number[], windowMs: number): number =>
+        Math.max(
+          ...times.map(
+            (start) =>
+              times.filter((at) => at >= start && at < start + windowMs).length,
+          ),
+        );
+      // One ask in each minute, and the request that cached the token. The
+      // rest of each limit is left for the other requests of the device and
+      // for the other devices of the address.
+      const tokens = most(tokensAt, tokensPerDevice.windowMs);
+      expect(tokens).toBeLessThanOrEqual(16);
+      expect(tokens).toBeLessThan(tokensPerDevice.max);
+      const challenges = most(challengesAt, requestsPerAddress.windowMs);
+      expect(challenges).toBeLessThanOrEqual(22);
+      expect(challenges).toBeLessThan(requestsPerAddress.max);
+      expect(tokensAt.length).toBeGreaterThan(1);
+    });
+
+    test("an ask that gets no answer keeps the cached token for the requests", async () => {
+      const h = harness();
+      const { previous, current } = await cachedPreviousToken(h);
+      h.api.intercept = (request) =>
+        request.path === "/auth/challenge"
+          ? Promise.reject(new Error("offline"))
+          : undefined;
+
+      expect(await h.session.authenticate()).toEqual({
+        ok: false,
+        reason: "no_answer",
+      });
+
+      expect((await h.session.listDevices()).ok).toBe(true);
+      expect(h.api.issued).toHaveLength(1);
+      expect(heldKeys(h)).toEqual({ current, previous });
+    });
+
+    test("no ask runs while a sign-in runs, which may still register the new key", async () => {
+      const h = harness();
+      await cachedPreviousToken(h);
+      h.session.signInStarted();
+
+      expect((await h.session.authenticate()).ok).toBe(true);
+
+      expect(h.api.issued).toHaveLength(1);
+    });
+  });
+
   async function holdsAcrossRestart(): Promise<void> {
     const h = harness();
     const { previous, current } = await uncertainSignIn(h);
@@ -3187,7 +4725,7 @@ describe("the grace period of an uncertain sign-in", () => {
 
   test("it holds across a restart", holdsAcrossRestart);
 
-  describe("on the real file system", () => {
+  describe("on the real file system", REAL_FILE_SYSTEM_TEST, () => {
     onRealFileSystem();
 
     test("it holds across a restart", holdsAcrossRestart);
@@ -3774,6 +5312,39 @@ describe("tokens, clocks, and late refusals", () => {
     };
     return () => release();
   }
+
+  test("requests that start after a renewal share a new token of the new key while the previous key's token request is on its way", async () => {
+    const h = harness();
+    await existingDevice(h);
+    h.session.signInStarted();
+    const release = holdTokenAnswer(h.api, () => errorAnswer("auth_failed"));
+    const before = h.session.listDevices();
+    await waitForRequest(h, "POST", "/auth/access-token");
+
+    // The code arrives: the flow replaces the key and the API commits it.
+    const keys = await h.keyStore.replace();
+    h.api.publicKey = keys.current.publicKey;
+    await h.records.write(deviceRecord(keys.current.publicKey));
+    await h.keyStore.confirmReplacement();
+    await h.session.signInFinished({ kind: "signed_in" });
+    const read = h.session.listDevices();
+    const write = h.session.liftRegistrationLock();
+    release();
+
+    expect(await before).toEqual({ ok: false, reason: "no_device" });
+    expect((await read).ok).toBe(true);
+    // The fake API does not have this route, so it answered the write itself.
+    expect(await write).toEqual({
+      ok: false,
+      reason: "refused",
+      code: "not_found",
+    });
+    expect(mints(h)).toBe(2);
+    expect(
+      signerOf(h.api, tokenRequests(h.api).at(-1), [keys.current.publicKey]),
+    ).toBe(keys.current.publicKey);
+    expect(h.session.state().kind).toBe("signed_in");
+  });
 
   test("a late device_revoked of the previous key still revokes the device after the key was replaced", async () => {
     // A revocation names the device, not the key.

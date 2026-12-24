@@ -2358,9 +2358,10 @@ test("a workspace read refused by its own token request answers not_signed_in, a
     ).resolves.toEqual({ ok: false, reason: "not_signed_in" });
     // The session published the refusal while the read was on its way.
     expect(service.status().device, name).toBe(refusalCode);
-    expect(api.routes, name).toEqual([
-      "POST /auth/challenge",
-      "POST /auth/access-token",
-    ]);
+    const round = ["POST /auth/challenge", "POST /auth/access-token"];
+    // `auth_failed` counts only after a second round.
+    expect(api.routes, name).toEqual(
+      refusalCode === "auth_failed" ? [...round, ...round] : round,
+    );
   }
 }, 20_000);

@@ -1234,6 +1234,70 @@ test("load removes temporary files that a stopped write left, and nothing else",
   );
 });
 
+test("a temporary file that cannot be deleted does not stop the load of the key, and the next load deletes it", async () => {
+  const fake = fakeSafeStorage();
+  const key = await storeWith(fake).create({ kind: "system" });
+  const leftover = `${CURRENT_KEY_FILE}.0123456789abcdef.tmp`;
+  await writeFile(path.join(folder, leftover), "partial");
+  const refused = () =>
+    Promise.reject(
+      Object.assign(new Error("EPERM: operation not permitted"), {
+        code: "EPERM",
+      }),
+    );
+
+  for (const failing of [
+    { ...nodeKeyFileSystem, unlink: refused },
+    { ...nodeKeyFileSystem, readdir: refused },
+  ] satisfies KeyFileSystem[]) {
+    const messages: string[] = [];
+    const loaded = await storeWith(fake, {
+      fileSystem: failing,
+      onError: (message) => messages.push(message),
+    }).load();
+
+    expect(loaded?.current.publicKey).toBe(key.publicKey);
+    expect(messages).toEqual([
+      "The temporary files of the device key could not be deleted.",
+    ]);
+    expect(await readdir(folder)).toContain(leftover);
+  }
+
+  await storeWith(fake).load();
+  expect(await readdir(folder)).toEqual([CURRENT_KEY_FILE]);
+});
+
+test("a key file that cannot be read for a moment fails the load before anything is decrypted, and a later load opens the key", async () => {
+  for (const name of [CURRENT_KEY_FILE, PREVIOUS_KEY_FILE]) {
+    const fake = fakeSafeStorage();
+    const setup = storeWith(fake);
+    await setup.create({ kind: "system" });
+    const { current } = await setup.replace();
+    let held = true;
+    const store = storeWith(fake, {
+      fileSystem: {
+        ...nodeKeyFileSystem,
+        readFile: async (file) => {
+          if (held && path.basename(file) === name) {
+            throw Object.assign(new Error("EBUSY: resource busy or locked"), {
+              code: "EBUSY",
+            });
+          }
+          return nodeKeyFileSystem.readFile(file);
+        },
+      },
+    });
+
+    // No prompt of the system can come up, so the load can be tried again.
+    await expect(store.load()).rejects.toMatchObject({ code: "EBUSY" });
+    expect(fake.calls).not.toContain("decryptStringAsync");
+
+    held = false;
+    expect((await store.load())?.current.publicKey).toBe(current.publicKey);
+    await store.delete();
+  }
+});
+
 test("a second key is never created over an existing one", async () => {
   const fake = fakeSafeStorage();
   const store = storeWith(fake);

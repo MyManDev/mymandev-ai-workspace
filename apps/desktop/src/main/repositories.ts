@@ -45,12 +45,15 @@ export const SYSTEM_TIMERS: Timers = Object.freeze({
 /**
  * The wait before a status read that failed is tried again. It doubles with
  * each failed read in a row. After `STATUS_RETRY_LIMIT` retries the next read
- * waits for a file change: a repository whose status always takes too long
- * must not be read for as long as it is mounted. Defaults until the Project
- * Manager decides (#450).
+ * waits for a file change, or, when the repository is not watched, for a
+ * window that gets the focus: a repository whose status always takes too long
+ * must not be read without end while nobody looks at it. Defaults until the
+ * Project Manager decides (#450).
  */
 export const STATUS_RETRY_BASE_MS = 10_000;
 export const STATUS_RETRY_LIMIT = 5;
+
+export type FolderIdentity = string | null | undefined;
 
 export interface RepositoryServiceOptions {
   readonly inspector: GitInspector;
@@ -59,6 +62,12 @@ export interface RepositoryServiceOptions {
   /** True where two paths that differ only in case are the same folder (Windows). */
   readonly caseInsensitivePaths: boolean;
   readonly newMountId: () => string;
+  /**
+   * What tells a folder from another one at the same path, null when there is
+   * no folder, or undefined when that cannot be told now, as with a network
+   * drive that does not answer. Never rejects.
+   */
+  readonly identityOf: (folder: string) => Promise<FolderIdentity>;
   readonly timers?: Timers;
   /** A file change refreshes the status after this many quiet milliseconds... */
   readonly quietMs?: number;
@@ -103,6 +112,16 @@ export interface RepositoryService {
    * on Windows), or undefined when none is.
    */
   mountOf(folder: string): string | undefined;
+  /**
+   * Checks that the folder at each mount's path is still the one that was
+   * mounted. On Windows a watcher stays with a folder that is moved away, on
+   * Linux it ends without an error, and no event tells of another folder at
+   * the path. When it is another one or gone, the mount is no longer watched,
+   * on every system, and its status is read again. A mount that is not
+   * watched, or that was missing at the last read, is read at every check
+   * while there is a folder at its path, unless a read runs or is due.
+   */
+  checkFolders(): Promise<void>;
   /** Calls `listener` with the list after every change. Returns a function that removes it. */
   onChange(listener: (list: RepositoryList) => void): () => void;
   /**
@@ -116,6 +135,8 @@ export interface RepositoryService {
 interface Mount {
   readonly id: string;
   readonly location: RepositoryLocation;
+  /** The identity of the top-level folder when it could last be told. */
+  identity: FolderIdentity;
   /** The top-level folder compared for duplicates. */
   readonly key: string;
   readonly name: string;
@@ -170,6 +191,7 @@ export function createRepositoryService(
   const listeners = new Set<(list: RepositoryList) => void>();
   const closing = new AbortController();
   let revision = 0;
+  let checkingFolders = false;
 
   const snapshot = (mount: Mount): MountedRepository => ({
     mountId: mount.id,
@@ -259,6 +281,18 @@ export function createRepositoryService(
     }
   };
 
+  /** Ends a watch that no longer tells of the folder, and reads the status. */
+  const endWatching = (mount: Mount) => {
+    const watched = mount.watch !== undefined;
+    stopWatching(mount);
+    if (watched) {
+      publish();
+    }
+    // No file change starts the retries again from here on.
+    mount.failedReads = 0;
+    void refresh(mount);
+  };
+
   const scheduleRefresh = (mount: Mount) => {
     if (!isMounted(mount)) {
       return;
@@ -314,6 +348,7 @@ export function createRepositoryService(
     if (location.topLevel.length > REPOSITORY_LIMITS.path) {
       return { outcome: "refused", reason: "unsupported-path" };
     }
+    const identity = await options.identityOf(location.topLevel);
     // Checked again: another mount may have finished meanwhile.
     if (closing.signal.aborted) {
       return { outcome: "refused", reason: "failed" };
@@ -332,6 +367,7 @@ export function createRepositoryService(
     const entry: Mount = {
       id: options.newMountId(),
       location,
+      identity,
       key,
       name: displayText(
         pathApi.basename(location.topLevel) || location.topLevel,
@@ -356,12 +392,8 @@ export function createRepositoryService(
           if (!isMounted(entry)) {
             return;
           }
-          stopWatching(entry);
-          publish();
-          // The folder may be gone; the next status says so. No file change
-          // starts the retries again from here on, so this read gets all.
-          entry.failedReads = 0;
-          void refresh(entry);
+          // The folder may be gone; the next status says so.
+          endWatching(entry);
         },
       });
     } catch (error) {
@@ -409,6 +441,46 @@ export function createRepositoryService(
     return undefined;
   };
 
+  const checkFolder = async (mount: Mount): Promise<void> => {
+    const identity = await options.identityOf(mount.location.topLevel);
+    if (!isMounted(mount) || identity === undefined) {
+      return;
+    }
+    const before = mount.identity;
+    mount.identity = identity;
+    // One that could not be told at the mount is compared from now on.
+    if (identity !== before && (before !== undefined || identity === null)) {
+      endWatching(mount);
+      return;
+    }
+    // Nothing else tells of a change in a folder that is not watched, or of
+    // a repository that is back in one where the last read found none.
+    const missing =
+      mount.state.kind === "unavailable" && mount.state.problem === "missing";
+    const due = mount.refreshing || mount.timer !== undefined;
+    if (identity !== null && !due && (mount.watch === undefined || missing)) {
+      void refresh(mount);
+    }
+  };
+
+  const checkFolders = async (): Promise<void> => {
+    if (checkingFolders) {
+      return;
+    }
+    checkingFolders = true;
+    try {
+      // One after another: a drive that answers slowly must not hold up the
+      // other file work of the process.
+      for (const mount of [...mounts.values()]) {
+        if (isMounted(mount)) {
+          await checkFolder(mount);
+        }
+      }
+    } finally {
+      checkingFolders = false;
+    }
+  };
+
   const onChange = (listener: (list: RepositoryList) => void) => {
     listeners.add(listener);
     return () => {
@@ -432,6 +504,7 @@ export function createRepositoryService(
     unmount,
     folderOf,
     mountOf,
+    checkFolders,
     onChange,
     close,
   });

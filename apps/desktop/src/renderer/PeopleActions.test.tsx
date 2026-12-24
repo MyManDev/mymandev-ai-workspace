@@ -279,13 +279,24 @@ test("each person's button starts its action on that person and gets the button;
   expect(calls).toEqual([`leave ${WORKSPACE} leave button`]);
 });
 
-test("each person's buttons are described by the name, whose ID is the person's place, never its member ID", () => {
+test("each person's buttons are described by the name and the GitHub login, whose IDs are the person's place, never its member ID", () => {
   const html = render();
   expect(html).toContain(
     '<p class="person-name"><span dir="auto" id="people-title-person-1">Grace</span></p>',
   );
   expect(html).toContain(
-    '<button type="button" class="panel-action" aria-describedby="people-title-person-1">Make member</button>',
+    '<span class="person-login" translate="no" id="people-title-person-1-login">octocat</span>',
+  );
+  expect(html).toContain(
+    '<button type="button" class="panel-action" aria-describedby="people-title-person-1 people-title-person-1-login">Make member</button>',
+  );
+  // "Make admin" asks nothing, so its description is all that says who it is.
+  expect(html).toContain(
+    '<button type="button" class="panel-action" aria-describedby="people-title-person-2 people-title-person-2-login">Make admin</button>',
+  );
+  // A person whom nobody claimed has no login.
+  expect(html).toContain(
+    '<button type="button" class="panel-action" aria-describedby="people-title-person-3">Rename</button>',
   );
   // The own person has no action, and its name no ID.
   expect(html).toContain(
@@ -419,14 +430,14 @@ test("the sentence of the last action sits in its own status paragraph, always r
   );
 });
 
-test("the owner sees the live offer with its target's name as text and its withdrawal; the target sees it with its acceptance; nobody sees it after it ends", () => {
+test("the owner sees the live offer with its target's name and GitHub login as text and its withdrawal; the target sees it with its acceptance; nobody sees it after it ends", () => {
   const offered = {
     ownershipOffer: { memberId: MEMBER, expiresAt: EXPIRES_AT },
   };
   const time = offerTimeFormat(ISTANBUL).format(new Date(EXPIRES_AT));
   const owner = render({ view: known(offered) });
   expect(owner).toContain(
-    `<div class="people-offer"><p id="ownership-offer-line">Ownership offered to <span dir="auto">Linus</span> until <time dateTime="${EXPIRES_AT}">${time}</time>.</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="ownership-offer-line">Withdraw the offer</button></div></div>`,
+    `<div class="people-offer"><p id="ownership-offer-line">Ownership offered to <span dir="auto">Linus</span> <span class="person-login" translate="no">octocat</span> until <time dateTime="${EXPIRES_AT}">${time}</time>.</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="ownership-offer-line">Withdraw the offer</button></div></div>`,
   );
   // No second offer while one is live.
   expect(owner).not.toContain("Offer ownership");
@@ -476,7 +487,12 @@ function dialogOf(
   return { request, draft: "", problem: undefined, ...overrides };
 }
 
-const TARGET = { workspaceId: WORKSPACE, memberId: MEMBER, name: "Linus" };
+const TARGET = {
+  workspaceId: WORKSPACE,
+  memberId: MEMBER,
+  name: "Linus",
+  login: "octocat",
+};
 
 test("an open question is a dialog with its title, the name as text, its sentence, Cancel first, and its confirming button", () => {
   const { handlers } = recorder();
@@ -489,7 +505,7 @@ test("an open question is a dialog with its title, the name as text, its sentenc
     />,
   );
   expect(html).toBe(
-    '<dialog class="people-dialog" aria-labelledby="people-dialog-title" aria-describedby="people-dialog-name people-dialog-text"><form><h2 id="people-dialog-title">Remove this person?</h2><p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Linus</span></p><p id="people-dialog-text">They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Remove</button></div></form></dialog>',
+    '<dialog class="people-dialog" aria-labelledby="people-dialog-title" aria-describedby="people-dialog-name people-dialog-text"><form><h2 id="people-dialog-title">Remove this person?</h2><p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Linus</span> <span class="person-login" translate="no">octocat</span></p><p id="people-dialog-text">They lose access to the workspace at once. Their agents in its projects are disabled, the permissions on them are revoked, their unfinished runs are cancelled, and the invitations that they created and that are still open are revoked. Their messages stay, and they are listed as a former member. To come back, they need a new invitation or join request.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Remove</button></div></form></dialog>',
   );
   // Without a question, the dialog stays in the page, closed and empty.
   expect(
@@ -502,6 +518,39 @@ test("an open question is a dialog with its title, the name as text, its sentenc
       />,
     ),
   ).toBe('<dialog class="people-dialog"></dialog>');
+});
+
+test("the question about a claimed person shows the GitHub login after the name, inside what describes the dialog, and the name alone without a login", () => {
+  const { handlers } = recorder();
+  const question = (request: PeopleActionRequest) =>
+    renderToString(
+      <PeopleActionDialogContent
+        dialog={dialogOf(request)}
+        onConfirm={handlers.onConfirm}
+        onCancel={handlers.onCancel}
+        onDraft={handlers.onDialogDraft}
+      />,
+    );
+  const alice = { ...TARGET, name: "Alice Smith", login: "a1ice<b>" };
+  const requests: PeopleActionRequest[] = [
+    { kind: "offer", ...alice },
+    { kind: "demote", ...alice },
+    { kind: "remove", ...alice, claimed: true },
+  ];
+  for (const request of requests) {
+    const html = question(request);
+    expect(html, request.kind).toContain(
+      'aria-describedby="people-dialog-name people-dialog-text"',
+    );
+    expect(html, request.kind).toContain(
+      '<p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Alice Smith</span> <span class="person-login" translate="no">a1ice&lt;b&gt;</span></p>',
+    );
+  }
+  expect(
+    question({ kind: "remove", ...alice, login: null, claimed: false }),
+  ).toContain(
+    '<p class="people-dialog-name" id="people-dialog-name"><span dir="auto">Alice Smith</span></p>',
+  );
 });
 
 test("the dialog is described by the name before its sentence, and by the sentence alone without a name", () => {
@@ -649,6 +698,7 @@ test("names are rendered as text with their own direction in the rows, the offer
           workspaceId: WORKSPACE,
           memberId: UNCLAIMED,
           name: rtl,
+          login: null,
         },
         { draft: rtl },
       ),
@@ -660,7 +710,7 @@ test("names are rendered as text with their own direction in the rows, the offer
     `<span dir="auto" id="people-title-person-1">${escapedMarkup}</span>`,
   );
   expect(html).toContain(
-    `Ownership offered to <span dir="auto">${escapedMarkup}</span> until`,
+    `Ownership offered to <span dir="auto">${escapedMarkup}</span> <span class="person-login" translate="no">octocat</span> until`,
   );
   expect(html).toContain(
     '<p class="people-dialog-name" id="people-dialog-name"><span dir="auto">\u05e9\u05dc\u05d5\u05dd &lt;b&gt;</span></p>',
@@ -694,6 +744,7 @@ test("the screen with its actions shows no ID, its element IDs are unique, every
         workspaceId: WORKSPACE,
         memberId: UNCLAIMED,
         name: "Margaret",
+        login: null,
       },
       { draft: "M" },
     ),

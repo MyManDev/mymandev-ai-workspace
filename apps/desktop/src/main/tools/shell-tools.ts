@@ -24,7 +24,8 @@
 //   the run's repository, immediately before the tool runs. The enforcement
 //   point writes one `shell_start_allowed` record for the allowed start,
 //   because that check's purpose is a start (`check`, not `recheck` and not
-//   `offer`), and refuses the start when the record cannot be written
+//   `offer`), with the ID of the call that the dispatcher made before the
+//   check, and refuses the start when the record cannot be written
 //   (`record_failed`, ADR 0015, P-70). The tool never calls the check
 //   itself and starts exactly one process per allowed call.
 //

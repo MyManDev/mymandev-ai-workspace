@@ -432,6 +432,7 @@ test("the host run supervisor registers the Claude and Codex executors, which ge
       "keys: providerKeys,",
       "deviceId: () => signedInDevice(account.status()),",
       "connectionKind: (id) => providerConnections.connectionKind(id),",
+      "listKnown: () => providerConnections.listKnown(),",
     ]);
   }
   expect(ENTRY).toMatch(

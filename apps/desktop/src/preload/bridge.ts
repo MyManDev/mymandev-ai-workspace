@@ -219,38 +219,15 @@ function subscribeRevisions<T extends { readonly revision: number }>(
 
 /**
  * The object the preload script exposes as `window.desktop`. Every function
- * calls one fixed channel of the IPC contract and passes no argument from
- * the renderer on to it, except the mount ID of `repositories.unmount`, the
- * project IDs, repository IDs, mount IDs, and names of the
- * `projectRepositories`, each a string, the passphrase of
- * `account.unlockDeviceKey`, the IDs of `workspaces.select`
- * and `workspaces.openProject`, the name of `workspaces.create`, the ID and
- * the name of `workspaces.createProject`, the ID of `workspaces.copyId`,
- * the text of `chat.send`, and the event IDs
- * of `chat.retry` and `chat.discard`, which must be strings (or null to
- * close a project) and which the main process validates, the device IDs
- * of `devices.dismissNewDevices`, an array of strings that it copies, the
- * device ID of `devices.revokeDevice`, a string, with one of its own two
- * reasons, the workspace IDs, member IDs, and display names of the
- * `peopleActions`, each a string, and the IDs and pasted codes of the
- * `invitationActions`, each a string, with the lifetime of `create`, a
- * whole number or null, the IDs of the `joinRequestActions`, each a
- * string, with the display name of `approve`, a string or null, and the
- * workspace ID and request ID of the `ownJoinRequestActions`, each a
- * string, with the display name of `create`, a string or null, and the
- * workspace ID of `claims.markSeen`, a string, with its member IDs, an array
- * of strings that it copies, and the kind and the label of
- * `providerConnections.register`, two strings in a new object of its own,
- * the ID of `providerConnections.remove`, a string, the ID and the API key
- * of `providerConnections.saveKey`, two strings in a new object of its own,
- * the ID of `providerConnections.removeKey`, a string, the ID of
- * `providerConnections.check`, a string, the four IDs of
- * `agents.requestRun`, each a string, and its repository ID, a string or
- * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, the run ID of `agents.stopRun`, a string, the project ID and the name of `agents.createAgent`, two strings, and the handle of `shell.stopCommand`, a string.
- * `account.startSignIn` passes on a fixed option of its own when the
- * renderer asks for another browser, and `workspaces.select` and
- * `workspaces.openProject` when it asks to discard the chat messages that
- * wait. Event objects, which hold `ipcRenderer`, never reach the renderer.
+ * calls one fixed channel of the IPC contract and passes on only the
+ * arguments of that channel, which the main process validates: a string, a
+ * number, or null as it is, and an array or an object as a new one with only
+ * the values checked here. A value of another type is refused without a
+ * call. `account.startSignIn` passes on a fixed option of its own when the
+ * renderer asks for another browser, `workspaces.select` and
+ * `workspaces.openProject` one when it asks to discard the chat messages
+ * that wait, and `devices.revokeDevice` one of its own two reasons. Event
+ * objects, which hold `ipcRenderer`, never reach the renderer.
  * The object and its parts are frozen. An error that a renderer callback
  * throws goes to `reportError` and stops nothing else.
  */

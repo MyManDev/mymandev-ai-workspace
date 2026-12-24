@@ -38,6 +38,7 @@ import {
   joinRequestDialogsOpen,
   type JoinRequestActionKind,
   type JoinRequestActionRequest,
+  type JoinRequestActions,
   type JoinRequestActionsView,
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
@@ -1165,6 +1166,71 @@ test("Deny and invite instead stops at a switch: an answer after it sends no nex
   deny.resolve({ outcome: "ok" });
   expect(await denying).toBe(false);
   expect(fourth.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+});
+
+test("Deny and invite instead sends no denial once the person left the screen, and says so when the screen shows its workspace again, unless the session ended", async () => {
+  /** An invitation on its way as the person leaves the screen. */
+  async function left() {
+    const create = pending<CreateInvitationResult>();
+    const setup = controllerWith({ create: create.answer, deny: OK });
+    await setup.actions.start(INVITE);
+    setup.actions.choose(UNCLAIMED);
+    const creating = setup.actions.confirm();
+    setup.actions.screenLeft();
+    return { ...setup, create, creating };
+  }
+  /** The screen opens again: first without people, then with them. */
+  function reopen(actions: JoinRequestActions, people = known()) {
+    actions.listChanged({ kind: "pending" }, { kind: "pending" });
+    actions.listChanged(people, listed());
+  }
+  const unseen = {
+    ...IDLE_JOIN_REQUEST_ACTIONS,
+    message: INVITE_INSTEAD_MESSAGES.unseen,
+  };
+
+  // The answer comes while the screen is not shown. Another workspace that
+  // the screen shows first says nothing, and leaving it changes nothing.
+  const away = await left();
+  away.create.resolve(CREATED);
+  expect(await away.creating).toBe(false);
+  expect(away.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+  reopen(away.actions, known({ workspaceId: OTHER_WORKSPACE }));
+  expect(away.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+  away.actions.screenLeft();
+  reopen(away.actions);
+  expect(away.last()).toEqual(unseen);
+
+  // The answer comes after the screen is shown again: nothing else starts
+  // before it.
+  const back = await left();
+  reopen(back.actions);
+  expect(back.last()).toEqual({ ...IDLE_JOIN_REQUEST_ACTIONS, running: true });
+  await back.actions.start(DENY);
+  expect(back.last().dialog).toBeUndefined();
+  back.create.resolve(CREATED);
+  expect(await back.creating).toBe(false);
+  expect(back.last()).toEqual(unseen);
+
+  // A sign-out while the screen is not shown: nothing in the next session.
+  const ended = await left();
+  ended.actions.sessionEnded();
+  ended.create.resolve(CREATED);
+  expect(await ended.creating).toBe(false);
+  reopen(ended.actions);
+  expect(ended.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+
+  // A create that did not happen says nothing, as after a switch.
+  const refused = await left();
+  refused.create.resolve({ outcome: "unknown" });
+  expect(await refused.creating).toBe(false);
+  reopen(refused.actions);
+  expect(refused.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+
+  for (const { calls, views } of [away, back, ended, refused]) {
+    expect(calls.map((call) => call.name)).toEqual(["create"]);
+    expect(JSON.stringify(views)).not.toContain(CODE);
+  }
 });
 
 test("a sign-out while the code of Deny and invite instead shows drops the code, also while the denial is on its way", async () => {

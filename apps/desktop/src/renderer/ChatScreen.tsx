@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref,
+} from "react";
 import type {
   AgentBridge,
   ChatBridge,
@@ -13,15 +20,16 @@ import type {
 import {
   AUTHOR_KIND_LABELS,
   CHAT_MESSAGES,
+  chatTimeFormat,
   composerKeyAction,
   createChatScreen,
   describeChatScreen,
   describeMorePending,
   describeOlder,
-  EMPTY_COMPOSER,
   formatChatTime,
   initialChatScreenView,
   type ChatComposer,
+  type ChatDrafts,
   type ChatLists,
   type ChatScreenController,
   type ChatScreenView,
@@ -49,6 +57,7 @@ import {
 export function ChatScreen({
   chat,
   projectId,
+  drafts,
   agents,
   providerConnections,
   projectRepositories,
@@ -57,6 +66,8 @@ export function ChatScreen({
   readonly chat: ChatBridge | undefined;
   /** The project that the shell shows. */
   readonly projectId: string;
+  /** The composer of each project, which the shell keeps. */
+  readonly drafts: ChatDrafts;
   /**
    * The agent activity and the run request (#35); without it, no message
    * offers "Run with agent".
@@ -72,7 +83,7 @@ export function ChatScreen({
 }) {
   return (
     <ChatScreenContent
-      {...useChatScreen(chat)}
+      {...useChatScreen(chat, projectId, drafts)}
       run={useRunRequest(
         agents,
         providerConnections,
@@ -213,6 +224,7 @@ function Timeline({
   readonly runs: TimelineRuns | undefined;
 }) {
   const olderNote = describeOlder(lists);
+  const format = chatTimeFormat();
   const olderStatus = [lists.olderProblem, olderNotice].filter(
     (text) => text !== undefined,
   );
@@ -235,7 +247,12 @@ function Timeline({
       {lists.messages.length > 0 ? (
         <ol className="message-list" aria-label="Messages">
           {lists.messages.map((message) => (
-            <MessageItem key={message.id} message={message} runs={runs} />
+            <MessageItem
+              key={message.id}
+              message={message}
+              format={format}
+              runs={runs}
+            />
           ))}
         </ol>
       ) : lists.pending.length === 0 && lists.morePending === 0 ? (
@@ -295,9 +312,11 @@ export function runFormId(messageId: string): string {
 
 function MessageItem({
   message,
+  format,
   runs,
 }: {
   readonly message: ChatMessageView;
+  readonly format: Intl.DateTimeFormat;
   readonly runs: TimelineRuns | undefined;
 }) {
   const bodyId = messageBodyId(message.id);
@@ -314,7 +333,7 @@ function MessageItem({
           {AUTHOR_KIND_LABELS[message.authorKind]}
         </span>
         <time className="message-time" dateTime={message.createdAt}>
-          {formatChatTime(message.createdAt)}
+          {formatChatTime(message.createdAt, format)}
         </time>
       </p>
       <p className="message-body" id={bodyId} dir="auto">
@@ -729,18 +748,21 @@ function useRunRequest(
 /** Follows the chat while the screen is shown, and carries out the person's actions. */
 function useChatScreen(
   chat: ChatBridge | undefined,
+  projectId: string,
+  drafts: ChatDrafts,
 ): Omit<ChatScreenContentProps, "projectId"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
   );
-  const [composer, setComposer] = useState(EMPTY_COMPOSER);
+  const kept = () => drafts.composer(projectId);
+  const composer = useSyncExternalStore(drafts.subscribe, kept, kept);
   const [olderNotice, setOlderNotice] = useState<string | undefined>(undefined);
   const controller = useMemo(
     () =>
       chat === undefined
         ? undefined
-        : createChatScreen(chat, setView, setComposer, setOlderNotice),
-    [chat],
+        : createChatScreen(chat, projectId, drafts, setView, setOlderNotice),
+    [chat, projectId, drafts],
   );
   useEffect(() => controller?.start(), [controller]);
   return { view, composer, olderNotice, actions: controller };

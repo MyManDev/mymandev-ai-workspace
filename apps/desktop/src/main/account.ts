@@ -65,6 +65,7 @@ import {
   type WorkspaceActionResult,
   workspaceActionFailed,
   workspaceActionFailedFor,
+  workspaceActionHeldBack,
   workspaceActionRequest,
   workspaceActionSent,
 } from "./api-actions.ts";
@@ -83,6 +84,7 @@ import {
 import { isDeviceKeyError } from "./device-key/errors.ts";
 import type { DeviceKeyStore } from "./device-key/store.ts";
 import type { DeviceRecordStore } from "./device-record.ts";
+import type { ScheduleTimer } from "./runtime.ts";
 import type {
   SignedInAccount,
   SignInFailureReason,
@@ -106,6 +108,8 @@ export type AccountSession = Pick<
   | "state"
   | "onChange"
   | "refresh"
+  | "readRecordAgain"
+  | "close"
   | "signInStarted"
   | "signInFinished"
   | "authenticate"
@@ -229,6 +233,8 @@ export interface AccountServiceOptions {
   readonly stopLocalExecution?: () => void;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
   readonly now?: () => number;
+  /** Defaults to `setTimeout`. */
+  readonly scheduleTimer?: ScheduleTimer;
   /** Receives a fixed message, never a value. An error that it throws is ignored. */
   readonly onError?: (message: string) => void;
 }
@@ -254,6 +260,13 @@ export interface AccountService {
    * Runs once; a later call resolves with the first one. Never rejects.
    */
   readonly initialize: () => Promise<void>;
+  /**
+   * The system woke up (`powerMonitor` `resume`): when the device record
+   * could not be read, the session reads it again now, not after its wait.
+   */
+  readonly systemResumed: () => void;
+  /** Ends the waits for another read of the key or the record, for the quit. */
+  readonly close: () => void;
   /**
    * Starts a sign-in after the person's action: one at a time, only with a
    * key that is ready, and not within `SIGN_IN_START_COOLDOWN_MS` of the
@@ -397,6 +410,14 @@ export interface AccountService {
    */
   readonly onReadsResumed: (listener: () => void) => () => void;
   /**
+   * The same for writes: calls `listener` once writes go on after a write was
+   * held back (`heldBack` of `sendWorkspaceAction`). It is apart from
+   * `onReadsResumed`, whose listeners read again when they are told, so that
+   * a held-back write makes nobody read. The poster of a run's answer sends
+   * the answer again then.
+   */
+  readonly onWritesResumed: (listener: () => void) => () => void;
+  /**
    * Reads the account's devices and the end of a registration lock in force
    * (`GET /devices`, the session's `listDevices`; D4 and D5b of #95), for
    * the device list service of the main process only; never for the
@@ -417,7 +438,10 @@ export interface AccountService {
    * sign-out, "This is not me", a device removal, or an unlock runs (also
    * while a device action of the device list holds the lock), but not
    * during the browser part of a renewal (#233), as a read; and it waits
-   * for the startup refresh and a background refresh, as a read does.
+   * for the startup refresh and a background refresh, as a read does. That
+   * `unavailable`, and the one while the key loads, carries
+   * `heldBack: true`, because the write was never sent, and
+   * `onWritesResumed` tells when writes go on.
    * It is sent once: an uncertain answer is never sent again and answers
    * `unknown`, as does a successful answer when the account or the device
    * changed while it was on its way, or when such an action or the code of
@@ -442,6 +466,16 @@ export interface AccountService {
 // The cooldown lives in a shared module, so that the renderer's delay for
 // "Use another browser" follows it.
 export { SIGN_IN_START_COOLDOWN_MS };
+
+/**
+ * The wait before the startup reads the files of the device key again after
+ * a file error, for example while another program holds one. It doubles with
+ * each failed read in a row. After `KEY_LOAD_RETRY_LIMIT` retries, 15
+ * seconds in all, the key state is `failed` until the next start. Defaults
+ * until the Project Manager decides (#450).
+ */
+export const KEY_LOAD_RETRY_BASE_MS = 1_000;
+export const KEY_LOAD_RETRY_LIMIT = 4;
 
 /** The delay after the first wrong passphrase; it doubles with each one after. */
 export const UNLOCK_DELAY_FIRST_MS = 1_000;
@@ -673,6 +707,28 @@ function signedIn(
   });
 }
 
+/**
+ * Whether `load` rejected because of a file and not because of the key: the
+ * store passes the errors of the file system on, which carry a code. It
+ * reads its files before it decrypts anything, so another try never repeats
+ * a prompt of the operating system.
+ */
+function isKeyFileError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    !isDeviceKeyError(error) &&
+    typeof (error as NodeJS.ErrnoException).code === "string"
+  );
+}
+
+function scheduleWithSetTimeout(
+  callback: () => void,
+  delayMs: number,
+): () => void {
+  const handle = setTimeout(callback, delayMs);
+  return () => clearTimeout(handle);
+}
+
 /** The state of the key after `load` rejected with `error`. */
 function keyStateAfter(error: unknown): DeviceKeyState {
   if (!isDeviceKeyError(error)) {
@@ -753,17 +809,24 @@ export function createAccountService(
   };
   const apiOrigin = apiOriginState(options.apiOrigin);
   const now = options.now ?? (() => performance.now());
+  const scheduleTimer = options.scheduleTimer ?? scheduleWithSetTimeout;
   const listeners = new Set<(status: AccountStatus) => void>();
   const deviceActionListeners = new Set<() => void>();
   const readsResumedListeners = new Set<() => void>();
+  const writesResumedListeners = new Set<() => void>();
   /** A read was held back since the listeners of `onReadsResumed` were told. */
   let readsHeldBack = false;
-  /** A check for `onReadsResumed` waits in a microtask. */
+  /** A write was held back since the listeners of `onWritesResumed` were told. */
+  let writesHeldBack = false;
+  /** A check for `onReadsResumed` and `onWritesResumed` waits in a microtask. */
   let readsResumeQueued = false;
 
   let system: AccountSystem | null = null;
   let flow: Pick<SignInFlow, "start" | "reset"> | null = null;
   let session: AccountSession | null = null;
+  let closed = false;
+  /** Ends the wait before the key's files are read again, while it runs. */
+  let endKeyLoadWait: (() => void) | null = null;
   let initializing: Promise<void> | null = null;
   /** The action that runs; at most one at a time, besides an open attempt. */
   let operation:
@@ -777,10 +840,11 @@ export function createAccountService(
     | null = null;
   /**
    * The work that runs in the background: the startup (from the key's load
-   * until its session refresh has ended) and the refresh after an unlock.
-   * A refresh may report a sign-out or retry a removal, which use the key
-   * and may write the record, so every action of the person waits until
-   * none runs (`backgroundSettled`). Each run never rejects.
+   * until its session refresh has ended), the refresh after an unlock, and
+   * the report of a sign-out that could not be saved. A refresh may report
+   * a sign-out or retry a removal, which use the key and may write the
+   * record, so every action of the person waits until none runs
+   * (`backgroundSettled`). Each run never rejects.
    */
   const background = new Set<Promise<void>>();
   let attempt: OpenAttempt | null = null;
@@ -900,29 +964,37 @@ export function createAccountService(
 
   /**
    * Tells the listeners of `onReadsResumed`, in a microtask, when a read was
-   * held back and none would be any more. It runs on each publish and each
-   * release of the `operation` lock, which are the only ways that
-   * `readsPaused` and the key's load end.
+   * held back and none would be any more, and those of `onWritesResumed` when
+   * a write was. It runs on each publish and each release of the `operation`
+   * lock, which are the only ways that `readsPaused` and the key's load end.
    */
   function readsMayResume(): void {
-    if (!readsHeldBack || readsResumeQueued) {
+    if (!(readsHeldBack || writesHeldBack) || readsResumeQueued) {
       return;
     }
     readsResumeQueued = true;
     queueMicrotask(() => {
       readsResumeQueued = false;
-      if (!readsHeldBack || readsPaused() || deviceKey === "loading") {
+      if (readsPaused() || deviceKey === "loading") {
         return;
       }
+      const reads = readsHeldBack ? [...readsResumedListeners] : [];
+      const writes = writesHeldBack ? [...writesResumedListeners] : [];
       readsHeldBack = false;
-      for (const listener of [...readsResumedListeners]) {
-        try {
-          listener();
-        } catch {
-          report("A read listener failed.");
-        }
-      }
+      writesHeldBack = false;
+      tellResumed(reads, "A read listener failed.");
+      tellResumed(writes, "A write listener failed.");
     });
+  }
+
+  function tellResumed(told: readonly (() => void)[], failure: string): void {
+    for (const listener of told) {
+      try {
+        listener();
+      } catch {
+        report(failure);
+      }
+    }
   }
 
   /** Releases the `operation` lock. */
@@ -939,7 +1011,11 @@ export function createAccountService(
       return read.kind === "record" ? signedIn(read.record) : SIGNED_OUT;
     } catch {
       report("The device record could not be read.");
-      return SIGNED_OUT;
+      // The session holds the device as signed in only after it read the same
+      // record. Nothing would read the account again then, so the signed-in
+      // device would stay offline until the next start.
+      const state = session?.state();
+      return state?.kind === "signed_in" ? signedIn(state.account) : SIGNED_OUT;
     }
   }
 
@@ -1095,6 +1171,15 @@ export function createAccountService(
     await inBackground(refreshSessionNow());
   }
 
+  /** Waits for the report that the session's `signOut` left running. */
+  async function signOutReported(held: AccountSession): Promise<void> {
+    try {
+      await held.reportSignOut();
+    } catch {
+      report("The sign-out could not be reported.");
+    }
+  }
+
   /** Counts `run` as background work until it has settled. */
   function inBackground(run: Promise<void>): Promise<void> {
     background.add(run);
@@ -1135,6 +1220,48 @@ export function createAccountService(
     }
   }
 
+  /** Waits for `delayMs` milliseconds, or until `close`. */
+  async function waitForKeyLoad(delayMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const cancel = scheduleTimer(resolve, delayMs);
+      endKeyLoadWait = () => {
+        cancel();
+        resolve();
+      };
+    });
+    endKeyLoadWait = null;
+  }
+
+  /**
+   * Loads the key at startup and returns its state. After a file error it
+   * tries again (`KEY_LOAD_RETRY_BASE_MS`); the state stays `loading`
+   * meanwhile, so that no action runs with a key that may still open, and
+   * "This is not me" does not delete it. Returns `loading` when the service
+   * closed before the key was read.
+   */
+  async function loadDeviceKey(opened: AccountSystem): Promise<DeviceKeyState> {
+    for (let retries = 0; ; retries += 1) {
+      try {
+        await opened.keyStore.load();
+        return "ready";
+      } catch (error) {
+        const state = keyStateAfter(error);
+        if (state !== "passphrase_required") {
+          report("The device key could not be loaded.");
+        }
+        if (!isKeyFileError(error) || retries >= KEY_LOAD_RETRY_LIMIT) {
+          return state;
+        }
+      }
+      if (!closed) {
+        await waitForKeyLoad(KEY_LOAD_RETRY_BASE_MS * 2 ** retries);
+      }
+      if (closed) {
+        return "loading";
+      }
+    }
+  }
+
   async function initialize(): Promise<void> {
     let opened: AccountSystem;
     try {
@@ -1153,20 +1280,18 @@ export function createAccountService(
     // ADR 0014: the key is decrypted once at startup, before any connection
     // to the API opens, so that no prompt of the operating system runs
     // inside the WebSocket handshake.
-    try {
-      await opened.keyStore.load();
-      deviceKey = "ready";
-    } catch (error) {
-      deviceKey = keyStateAfter(error);
-      if (deviceKey !== "passphrase_required") {
-        report("The device key could not be loaded.");
-      }
+    deviceKey = await loadDeviceKey(opened);
+    if (deviceKey === "loading") {
+      return;
     }
     // The session needs the key's load to have settled; with a key that
     // waits for its passphrase it reports `key_not_loaded` until then.
     try {
       const created = opened.createSession();
       session = created;
+      if (closed) {
+        created.close();
+      }
       created.onChange(sessionChanged);
       const state = created.state();
       device = deviceStateOf(state);
@@ -1567,7 +1692,9 @@ export function createAccountService(
           reason: "passphrase_invalid",
         });
       }
-      const next = keyStateAfter(error);
+      // After a file error the key still waits for its passphrase, which is
+      // not kept for another try: the person can enter it again.
+      const next = isKeyFileError(error) ? deviceKey : keyStateAfter(error);
       if (next !== deviceKey) {
         deviceKey = next;
         publish();
@@ -1767,9 +1894,17 @@ export function createAccountService(
       if (!result.ok) {
         return actionFailed(result);
       }
-      return result.value === "reported"
-        ? Object.freeze({ outcome: "signed_out" })
-        : Object.freeze({ outcome: "pending" });
+      switch (result.value) {
+        case "reported":
+          return Object.freeze({ outcome: "signed_out" });
+        case "pending":
+          return Object.freeze({ outcome: "pending" });
+        case "not_saved":
+          // Signed out now, but a restart would not know it. The person
+          // learns it at once, and the next action waits for the report.
+          void inBackground(signOutReported(held));
+          return ACTION_FAILED;
+      }
     } catch {
       report("The sign-out failed.");
       return ACTION_FAILED;
@@ -2217,11 +2352,13 @@ export function createAccountService(
       // person or a sign-in may change the account, and none during a
       // background refresh that uses the key.
       if (readsPaused()) {
-        return workspaceActionFailed("unavailable");
+        writesHeldBack = true;
+        return workspaceActionHeldBack();
       }
       await backgroundSettled();
       if (readsPaused() || deviceKey === "loading") {
-        return workspaceActionFailed("unavailable");
+        writesHeldBack = true;
+        return workspaceActionHeldBack();
       }
       const held = session;
       if (system === null || held === null || account.kind !== "signed_in") {
@@ -2305,6 +2442,14 @@ export function createAccountService(
       );
       return initializing;
     },
+    systemResumed: () => {
+      void session?.readRecordAgain();
+    },
+    close: () => {
+      closed = true;
+      endKeyLoadWait?.();
+      session?.close();
+    },
     startSignIn,
     cancelSignIn,
     unlockDeviceKey,
@@ -2325,6 +2470,13 @@ export function createAccountService(
       readsResumedListeners.add(entry);
       return () => {
         readsResumedListeners.delete(entry);
+      };
+    },
+    onWritesResumed: (listener: () => void) => {
+      const entry = () => listener();
+      writesResumedListeners.add(entry);
+      return () => {
+        writesResumedListeners.delete(entry);
       };
     },
     signWebSocketChallenge,

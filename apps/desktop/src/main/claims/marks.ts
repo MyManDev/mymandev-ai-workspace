@@ -33,7 +33,9 @@
 //   A successful read starts the backoff again. A waiting retry holds back
 //   the reads of a newer answer of the list as well. An answer of any kind
 //   for a workspace that was selected while its read was on its way is
-//   ignored: the claim service holds that workspace's claims.
+//   ignored, also when it was left again before the answer: the claims that
+//   the claim service loaded, or the read that follows a load still owed,
+//   are newer.
 // - When the selection leaves a workspace while the claim service still owed
 //   a load of its claims (`leftUnloaded`), it is read once after the others,
 //   unless its claims were refused since the list's last answer; offline,
@@ -71,10 +73,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 import { MAX_SEEN_CLAIMS_PER_ENTRY } from "./seen-store.ts";
@@ -100,7 +106,7 @@ export interface ClaimMarkState {
 }
 
 export interface ClaimMarkServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: Pick<ConnectionClient, "status" | "onStatusChange">;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -198,6 +204,8 @@ export function createClaimMarkService(
   let queue: WorkspaceId[] = [];
   /** The workspace whose read is on its way, or null. */
   let inFlight: WorkspaceId | null = null;
+  /** Whether `inFlight` was selected at any moment since its read started. */
+  let visited = false;
   /** The failed reads in a row, for the backoff. */
   let attempt = 0;
   let cancelRetry: (() => void) | null = null;
@@ -391,10 +399,12 @@ export function createClaimMarkService(
       return;
     }
     inFlight = workspaceId;
+    visited = false;
     lastStart = now();
     const sent = epoch;
-    void account
-      .readWorkspaceData("listClaims", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listClaims", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -414,10 +424,18 @@ export function createClaimMarkService(
       return;
     }
     inFlight = null;
-    if (sent !== epoch || workspaceId === selected) {
+    if (sent !== epoch || visited) {
       // A newer answer of the list came meanwhile, and its own reads
       // follow; or the workspace was selected meanwhile, and the claim
-      // service holds its claims: nothing is held, dropped, or retried.
+      // service's claims of it, or the read that `readLeft` asked for, are
+      // newer: nothing is held, dropped, or retried.
+      pump();
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Never sent: no failure. It is still the next one to read, and reads
+      // go on now.
+      queue = [workspaceId, ...queue.filter((id) => id !== workspaceId)];
       pump();
       return;
     }
@@ -444,8 +462,6 @@ export function createClaimMarkService(
     reason: WorkspaceReadFailure,
   ): void {
     log(`The claims of another workspace did not load (${reason}).`);
-    // The selection may have left it during this read, so that it waits again.
-    queue = queue.filter((id) => id !== workspaceId);
     if (!RETRIED.has(reason)) {
       // Not read again until the list loads again; a member's `forbidden`
       // after a demotion ends here.
@@ -500,6 +516,7 @@ export function createClaimMarkService(
     const state = workspaces.state();
     const left = selected;
     selected = state.status === "signed_out" ? null : state.selectedWorkspaceId;
+    visited ||= inFlight !== null && inFlight === selected;
     const next = workspaces.listGeneration();
     if (next !== generation) {
       generation = next;

@@ -3,7 +3,7 @@
 // returned elements and invoke their event handlers.
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type {
   AgentActivityView,
   ChatPendingView,
@@ -11,7 +11,9 @@ import type {
   ProjectRepositoriesView,
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
+import type { ChatBridge } from "../shared/desktop-bridge.ts";
 import {
+  ChatScreen,
   ChatScreenContent,
   type ChatRunProps,
   type ChatScreenActions,
@@ -26,7 +28,9 @@ import {
 } from "./run-request-view.ts";
 import {
   CHAT_MESSAGES,
+  chatTimeFormat,
   CHAT_PROBLEM_MESSAGES,
+  createChatDrafts,
   EMPTY_COMPOSER,
   formatChatTime,
   LOAD_OLDER_MESSAGES,
@@ -267,7 +271,7 @@ test("each message shows its author's name and kind, its time, and its body as t
     '<li class="message" data-author-kind="member"><p class="message-meta">' +
       '<span class="message-author" dir="auto">Ada</span>' +
       '<span class="message-kind">Person</span>' +
-      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT)}</time>` +
+      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT, chatTimeFormat())}</time>` +
       '</p><p class="message-body" id="message-body-0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" dir="auto">Hello</p></li>',
   );
   expect(html).toContain(
@@ -275,6 +279,23 @@ test("each message shows its author's name and kind, its time, and its body as t
   );
   // The oldest first, in the main process's order.
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
+});
+
+test("the times follow the system's time zone, also when it changes while the application is open", () => {
+  try {
+    for (const timeZone of ["Asia/Tokyo", "America/New_York"]) {
+      vi.stubEnv("TZ", timeZone);
+      const system = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+      expect(render()).toContain(
+        `dateTime="${CREATED_AT}">${system.format(new Date(CREATED_AT))}</time>`,
+      );
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("markup in a name or a body is text, and a body keeps its line breaks", () => {
@@ -467,6 +488,37 @@ test("the form's submit sends instead of reloading the page, and a disabled comp
     keyEvent("Enter"),
   );
   expect(calls).toEqual(["send"]);
+});
+
+test("a chat screen that opens shows the text and the sentence kept for its project, and no other project's", () => {
+  const drafts = createChatDrafts();
+  drafts.setComposer(PROJECT, {
+    text: "A text for this project",
+    sending: false,
+    notice: SEND_REFUSAL_MESSAGES.too_many_pending,
+  });
+  const notCalled = () => Promise.reject(new Error("not called"));
+  const chat: ChatBridge = {
+    getState: notCalled,
+    subscribeState: () => () => undefined,
+    send: notCalled,
+    retry: notCalled,
+    discard: notCalled,
+    loadOlder: notCalled,
+  };
+  const screen = (projectId: string) =>
+    renderToString(
+      <ChatScreen chat={chat} projectId={projectId} drafts={drafts} />,
+    );
+
+  const html = screen(PROJECT);
+  expect(html).toContain(">A text for this project</textarea>");
+  expect(html).toContain(
+    `<p class="composer-status" id="composer-status" role="status">${SEND_REFUSAL_MESSAGES.too_many_pending}</p>`,
+  );
+  const other = screen(OTHER_PROJECT);
+  expect(other).toContain("></textarea>");
+  expect(other).not.toContain(SEND_REFUSAL_MESSAGES.too_many_pending);
 });
 
 test("the composer shows its text, is read-only while a send waits, and shows a refusal as a fixed text", () => {

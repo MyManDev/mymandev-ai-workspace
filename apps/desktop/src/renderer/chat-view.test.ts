@@ -15,6 +15,7 @@ import {
   CHAT_MESSAGES,
   CHAT_PROBLEM_MESSAGES,
   composerKeyAction,
+  createChatDrafts,
   createChatScreen,
   describeChatScreen,
   describeMoreMessages,
@@ -289,8 +290,11 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** A chat bridge that the test drives, and a screen controller on it. */
-function harness() {
+/**
+ * A chat bridge that the test drives, and the screen controller of a project
+ * on it, with drafts that a test can share between screens.
+ */
+function harness(projectId = PROJECT, drafts = createChatDrafts()) {
   const fake = {
     listener: undefined as ((state: ChatView) => void) | undefined,
     onError: undefined as (() => void) | undefined,
@@ -345,10 +349,12 @@ function harness() {
   };
   const controller = createChatScreen(
     bridge,
+    projectId,
+    drafts,
     (view) => screen.views.push(view),
-    (composer) => screen.composers.push(composer),
     (notice) => screen.notices.push(notice),
   );
+  drafts.subscribe(() => screen.composers.push(drafts.composer(projectId)));
   return { fake, screen, controller };
 }
 
@@ -420,9 +426,9 @@ test("a refused send keeps the text and shows the refusal's fixed text until the
   }
 });
 
-test("a failed send keeps the text, and an answer after the end of the subscription changes nothing", async () => {
+test("a failed send keeps the text", async () => {
   const { fake, screen, controller } = harness();
-  const stop = controller.start();
+  controller.start();
 
   controller.textChanged("Hello");
   controller.send();
@@ -433,13 +439,170 @@ test("a failed send keeps the text, and an answer after the end of the subscript
     sending: false,
     notice: CHAT_MESSAGES.sendFailed,
   });
+});
 
-  controller.send();
-  const count = screen.composers.length;
+test("a project's text outlives its screen: the next screen of the project starts with it, and another project's does not", () => {
+  const drafts = createChatDrafts();
+  const first = harness(PROJECT, drafts);
+  const stop = first.controller.start();
+  first.controller.textChanged("A long message");
   stop();
-  fake.sends[1]?.answer.resolve({ outcome: "accepted", eventId: EVENT_A });
+
+  const other = harness(OTHER_PROJECT, drafts);
+  const stopOther = other.controller.start();
+  expect(drafts.composer(OTHER_PROJECT)).toBe(EMPTY_COMPOSER);
+  other.controller.textChanged("For the other project");
+  stopOther();
+
+  const again = harness(PROJECT, drafts);
+  again.controller.start();
+  expect(drafts.composer(PROJECT)).toEqual({
+    text: "A long message",
+    sending: false,
+    notice: undefined,
+  });
+  again.controller.send();
+  expect(again.fake.sends.map((call) => call.text)).toEqual(["A long message"]);
+  expect(drafts.composer(OTHER_PROJECT).text).toBe("For the other project");
+});
+
+test("an answer that comes after the person left the chat changes the composer of the project that the message was for: an accepted message leaves it, and a refused or failed one is back with its sentence", async () => {
+  const answers: readonly [
+    (answer: Deferred<ChatSendResultView>) => void,
+    ChatComposer,
+  ][] = [
+    [
+      (answer) => answer.resolve({ outcome: "accepted", eventId: EVENT_A }),
+      EMPTY_COMPOSER,
+    ],
+    [
+      (answer) =>
+        answer.resolve({ outcome: "refused", reason: "too_many_pending" }),
+      {
+        text: "Hello",
+        sending: false,
+        notice: SEND_REFUSAL_MESSAGES.too_many_pending,
+      },
+    ],
+    [
+      (answer) => answer.reject(new Error("The main process did not answer.")),
+      { text: "Hello", sending: false, notice: CHAT_MESSAGES.sendFailed },
+    ],
+  ];
+  for (const [answer, expected] of answers) {
+    const drafts = createChatDrafts();
+    const left = harness(PROJECT, drafts);
+    const stop = left.controller.start();
+    left.controller.textChanged("Hello");
+    left.controller.send();
+    stop();
+
+    const other = harness(OTHER_PROJECT, drafts);
+    other.controller.start();
+    other.controller.textChanged("Typed meanwhile");
+    const [sent] = left.fake.sends;
+    if (sent === undefined) {
+      throw new Error("The message was not sent.");
+    }
+    answer(sent.answer);
+    await settle();
+    expect(drafts.composer(PROJECT)).toEqual(expected);
+    expect(drafts.composer(OTHER_PROJECT).text).toBe("Typed meanwhile");
+  }
+});
+
+test("a person who comes back before the answer finds the text unchangeable, sends nothing twice, and gets the answer there", async () => {
+  const drafts = createChatDrafts();
+  const left = harness(PROJECT, drafts);
+  const stop = left.controller.start();
+  left.controller.textChanged("Hello");
+  left.controller.send();
+  stop();
+
+  const back = harness(PROJECT, drafts);
+  back.controller.start();
+  back.controller.textChanged("Another text");
+  back.controller.send();
+  expect(back.fake.sends).toEqual([]);
+  expect(drafts.composer(PROJECT)).toEqual({
+    text: "Hello",
+    sending: true,
+    notice: undefined,
+  });
+
+  left.fake.sends[0]?.answer.resolve({ outcome: "refused", reason: "blank" });
   await settle();
-  expect(screen.composers).toHaveLength(count);
+  expect(back.screen.composers.at(-1)).toEqual({
+    text: "Hello",
+    sending: false,
+    notice: SEND_REFUSAL_MESSAGES.blank,
+  });
+});
+
+test("messages of two projects that wait for their answers at once each keep their own answer", async () => {
+  const drafts = createChatDrafts();
+  const first = harness(PROJECT, drafts);
+  const stop = first.controller.start();
+  first.controller.textChanged("First");
+  first.controller.send();
+  stop();
+  const second = harness(OTHER_PROJECT, drafts);
+  second.controller.start();
+  second.controller.textChanged("Second");
+  second.controller.send();
+
+  second.fake.sends[0]?.answer.resolve({
+    outcome: "accepted",
+    eventId: EVENT_B,
+  });
+  await settle();
+  expect(drafts.composer(OTHER_PROJECT)).toBe(EMPTY_COMPOSER);
+  expect(drafts.composer(PROJECT).sending).toBe(true);
+
+  first.fake.sends[0]?.answer.resolve({
+    outcome: "refused",
+    reason: "too_many_pending",
+  });
+  await settle();
+  expect(drafts.composer(PROJECT).text).toBe("First");
+  expect(drafts.composer(OTHER_PROJECT)).toBe(EMPTY_COMPOSER);
+});
+
+test("the end of the account's session forgets the texts of every project, and an answer that comes later brings none back and overwrites nothing", async () => {
+  const drafts = createChatDrafts();
+  const { fake, screen, controller } = harness(PROJECT, drafts);
+  controller.start();
+  harness(OTHER_PROJECT, drafts).controller.textChanged("Another draft");
+  controller.textChanged("Hello");
+  controller.send();
+
+  drafts.sessionEnded();
+  expect(screen.composers.at(-1)).toBe(EMPTY_COMPOSER);
+  expect(drafts.composer(OTHER_PROJECT)).toBe(EMPTY_COMPOSER);
+
+  // Another account can see the same project, with the same ID.
+  controller.textChanged("The next account's text");
+  fake.sends[0]?.answer.resolve({ outcome: "refused", reason: "no_project" });
+  await settle();
+  expect(drafts.composer(PROJECT)).toEqual({
+    text: "The next account's text",
+    sending: false,
+    notice: undefined,
+  });
+});
+
+test("a listener of the drafts hears every change until it ends its subscription", () => {
+  const drafts = createChatDrafts();
+  let heard = 0;
+  const stop = drafts.subscribe(() => {
+    heard += 1;
+  });
+  harness(PROJECT, drafts).controller.textChanged("Hello");
+  drafts.sessionEnded();
+  expect(heard).toBe(2);
+  stop();
+  harness(PROJECT, drafts).controller.textChanged("Hello");
+  expect(heard).toBe(2);
 });
 
 test("retry and discard pass the event ID on, and a refused call is swallowed", async () => {

@@ -21,10 +21,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type {
   ConnectionIdentity,
@@ -341,6 +342,7 @@ class Harness {
   /** When set, `sendAs` answers it after building the event. */
   forcedOutcome: SendOutcome | null = null;
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaces = new FakeWorkspaces();
@@ -364,6 +366,10 @@ class Harness {
       onStatusChange: (listener) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name, params, query) =>
         new Promise((resolve) => {
@@ -449,6 +455,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(
@@ -728,6 +742,117 @@ test("a failed newest page is retried with the workspace service's backoff, and 
   await h.answer(ok(page([1])));
   expect(h.state.status).toBe("ready");
   expect(h.state.problem).toBeUndefined();
+});
+
+test("a newest page that the account service held back is no failure: the events keep waiting, and it loads once reads go on", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.receive(subscribed());
+  h.workspaces.change(WS_A, PROJECT_1);
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("loading");
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.receive(created(2));
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  await h.answer(ok(page([1])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+
+  // A later load keeps the messages. Another one that starts meanwhile
+  // waits as well, and only one goes.
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("ready");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  // The first failure in a row: no held-back load counts.
+  await h.answer(failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  expect(h.openTimers().map((timer) => timer.delayMs)).toEqual([
+    WORKSPACE_RETRY_BASE_MS,
+  ]);
+});
+
+test("a newest page that was held back loads only for the project that is still open, and not after a lost connection or a sign-out", async () => {
+  const h = await withChat();
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.workspaces.change(WS_A, PROJECT_2);
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_2 },
+  ]);
+
+  await h.answer(workspaceReadHeldBack());
+  h.disconnect();
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("an older page that the account service held back stays on its way, and loads once reads go on, unless a reload began", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.loadingOlder).toBe(true);
+  expect(h.state).not.toHaveProperty("olderProblem");
+  expect(h.service.loadOlder()).toBe("busy");
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  await g.answer(workspaceReadHeldBack());
+  g.receive(subscribed());
+  await g.answer(ok(page(range(51, 100))));
+  await g.resumeReads();
+  expect(g.reads).toEqual([]);
+  expect(g.state.loadingOlder).toBe(false);
+});
+
+test("an older page asked for while the newest page is held back loads too once reads go on, as for two slow reads", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  h.receive(subscribed());
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.reads).toEqual([]);
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { limit: 50 },
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(51, 100))));
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  // The other way round, the reload drops the older page.
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  g.receive(subscribed());
+  await g.answer(workspaceReadHeldBack());
+  await g.answer(workspaceReadHeldBack());
+  await g.resumeReads();
+  expect(g.reads.map((read) => read.query)).toEqual([{ limit: 50 }]);
+  expect(g.state.loadingOlder).toBe(false);
 });
 
 test("older pages load with beforeSeq, and a late answer is dropped by generation or project", async () => {
@@ -1604,6 +1729,7 @@ test("authorName without an agent activity shows every agent as unknown", () => 
     account: {
       status: () => accountStatus(),
       onStatusChange: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readWorkspaceData: () => new Promise(() => undefined),
     },
     connection: {

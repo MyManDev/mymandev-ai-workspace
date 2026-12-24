@@ -53,6 +53,7 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { workspaceRetryDelayMs } from "../workspace/service.ts";
 
@@ -129,7 +130,7 @@ export type OwnJoinRequestLoadOutcome =
 /** The part of the account service that the service uses. */
 export type OwnJoinRequestAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the service uses: no way to send. */
@@ -490,8 +491,9 @@ export function createOwnJoinRequestService(
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listOwnJoinRequests", {})
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listOwnJoinRequests", {}),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -508,8 +510,9 @@ export function createOwnJoinRequestService(
       return;
     }
     inFlight = false;
-    if (again) {
+    if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
+      // Or it was never sent, and reads go on now.
       // The server's wait after `rate_limited` still holds for this account
       // and device, so the newer load goes at its end.
       again = false;

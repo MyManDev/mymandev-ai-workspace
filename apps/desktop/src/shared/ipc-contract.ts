@@ -628,6 +628,8 @@ const DeviceActionFailedSchema = z.object({
 /**
  * The result of a sign-out: `signed_out` when the API confirmed it,
  * `pending` when the device is signed out and the API learns it later.
+ * `failed` with the reason `failed` also means that the device is signed out
+ * but that this could not be saved: it holds only until the application quits.
  */
 export const SignOutResultSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("signed_out") }),

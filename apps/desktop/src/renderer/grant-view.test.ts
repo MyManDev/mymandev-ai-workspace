@@ -1340,6 +1340,97 @@ test("the list holds the selected agent's grants with their scope and expiry, an
   }
 });
 
+test("the list of grants calls a repository or a connection no longer listed only when its own list was read", () => {
+  const scopeOf = (
+    listed: GrantView,
+    overrides: Partial<GrantSectionInput>,
+  ): string | undefined => {
+    const view = describeGrantSection(
+      input({ grants: grantsOf(listed), ...overrides }),
+    );
+    return view.kind === "form" ? view.grants[0]?.scope : undefined;
+  };
+  const onConnection = grant(GRANT_1, {
+    capability: "provider.use",
+    repositoryId: null,
+    providerConnectionId: CONNECTION,
+  });
+
+  // The connections: not read yet, refused for any reason, and read.
+  expect(scopeOf(onConnection, { connections: { kind: "pending" } })).toBe(
+    "An AI provider connection whose name is not known yet",
+  );
+  for (const reason of Object.keys(CONNECTION_PROBLEM_MESSAGES) as (
+    "not_signed_in" | "rate_limited" | "unavailable" | "failed"
+  )[]) {
+    expect(
+      scopeOf(onConnection, {
+        connections: { kind: "known", result: { outcome: "refused", reason } },
+      }),
+      reason,
+    ).toBe("An AI provider connection whose name could not be read");
+  }
+  expect(
+    scopeOf(onConnection, {
+      connections: {
+        kind: "known",
+        result: { outcome: "ok", connections: [] },
+      },
+    }),
+  ).toBe("An AI provider connection that is no longer listed");
+  expect(scopeOf(onConnection, {})).toBe("Work laptop");
+
+  // The repositories: without a state, with a state that is not ready, and
+  // ready. The names of an earlier state still count.
+  const unavailable = {
+    ...REPOSITORIES,
+    status: "unavailable",
+    problem: "unavailable",
+  } as const;
+  const elsewhereScopeOf = (
+    repositories: GrantSectionInput["repositories"],
+  ): string | undefined => {
+    const view = describeGrantSection(
+      input({
+        repositories,
+        form: { ...INITIAL_GRANT_FORM, agentId: ELSEWHERE },
+        agentGrants: readOf(ELSEWHERE, [
+          grant(GRANT_1, { agentId: ELSEWHERE }),
+        ]),
+      }),
+    );
+    return view.kind === "form" ? view.grants[0]?.scope : undefined;
+  };
+  const cases: readonly (readonly [
+    GrantSectionInput["repositories"],
+    string,
+  ])[] = [
+    [{ kind: "pending" }, "A repository whose name is not known yet"],
+    [{ kind: "unavailable" }, "A repository whose name is not known yet"],
+    [
+      {
+        kind: "known",
+        state: { ...REPOSITORIES, status: "loading", repositories: [] },
+      },
+      "A repository whose name is not known yet",
+    ],
+    [
+      { kind: "known", state: { ...unavailable, repositories: [] } },
+      "A repository whose name is not known yet",
+    ],
+    [{ kind: "known", state: unavailable }, "web"],
+    [
+      { kind: "known", state: { ...REPOSITORIES, repositories: [] } },
+      "A repository that is no longer listed",
+    ],
+  ];
+  for (const [repositories, scope] of cases) {
+    expect(scopeOf(grant(GRANT_1), { repositories })).toBe(scope);
+    // The same for the grants of an agent that another device hosts.
+    expect(elsewhereScopeOf(repositories)).toBe(scope);
+  }
+});
+
 /** A read of the grants of `agentId`, which another device hosts. */
 function readOf(
   agentId: string,

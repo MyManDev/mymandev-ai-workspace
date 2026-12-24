@@ -49,6 +49,7 @@ import {
   endingOtherSentences,
   PeopleScreen,
   PeopleScreenContent,
+  useHeldPeopleActions,
   type PeopleScreenActionParts,
 } from "./PeopleScreen.tsx";
 import {
@@ -443,6 +444,7 @@ const PROMOTE: PeopleActionRequest = {
   workspaceId: WORKSPACE,
   memberId: MEMBER,
   name: "Linus",
+  login: "octocat",
 };
 
 const REVOKE: InvitationActionRequest = {
@@ -802,23 +804,28 @@ test("the hooks give the end of their sentence with their bridges, and none with
       view,
       0,
     ).clearMessage;
+    const held = useHeldPeopleActions(
+      bridges
+        ? {
+            invitations: {} as InvitationsBridge,
+            invitationActions: {} as InvitationActionsBridge,
+            joinRequests: {} as JoinRequestsBridge,
+            joinRequestActions: {} as JoinRequestActionsBridge,
+          }
+        : {},
+      true,
+      { kind: "unavailable" },
+    );
     ends["invitations"] = useInvitationActions(
-      bridges ? ({} as InvitationActionsBridge) : undefined,
-      bridges ? ({} as InvitationsBridge) : undefined,
+      held.invitations,
+      held.invitationsView,
       view,
       { kind: "unavailable" },
       0,
     ).clearMessage;
     ends["joinRequests"] = useJoinRequestActions(
-      {
-        joinRequestActions: bridges
-          ? ({} as JoinRequestActionsBridge)
-          : undefined,
-        joinRequests: bridges ? ({} as JoinRequestsBridge) : undefined,
-        invitationActions: bridges
-          ? ({} as InvitationActionsBridge)
-          : undefined,
-      },
+      held.joinRequests,
+      held.joinRequestsView,
       view,
       { kind: "unavailable" },
     ).clearMessage;
@@ -839,4 +846,37 @@ test("the hooks give the end of their sentence with their bridges, and none with
   for (const [kind, end] of Object.entries(ends)) {
     expect(typeof end, kind).toBe("function");
   }
+});
+
+// The sources of the shell and of the screen, to check how the shell holds
+// the invitation and the join request actions.
+const SOURCES = import.meta.glob<string>(["./App.tsx", "./PeopleScreen.tsx"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+/** `source` without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
+function wiringOf(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+}
+
+test("the shell holds the invitation and the join request actions while it is mounted, and tells them when it no longer shows the people screen and when the session ends", () => {
+  const shell = wiringOf(SOURCES["./App.tsx"] ?? "");
+  expect(shell).toContain(
+    'const heldPeopleActions = useHeldPeopleActions({ invitations, invitationActions, joinRequests, joinRequestActions }, state.view.screen === "people", workspaceSidebar.view);',
+  );
+  expect(shell).toContain("heldActions={heldPeopleActions}");
+  const code = wiringOf(SOURCES["./PeopleScreen.tsx"] ?? "");
+  expect(code).toContain(
+    "useEffect(() => { if (!shown) { invitations?.screenLeft(); joinRequests?.screenLeft(); } }, [shown, invitations, joinRequests]);",
+  );
+  expect(code).toContain(
+    'const signedOut = workspaces.kind === "known" && workspaces.state.status === "signed_out"; useEffect(() => { if (signedOut) { invitations?.sessionEnded(); joinRequests?.sessionEnded(); } }, [signedOut, invitations, joinRequests]);',
+  );
 });

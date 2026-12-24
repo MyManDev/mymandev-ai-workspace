@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import OpenAI, { type APIError } from "openai";
 import { afterEach, expect, test, vi } from "vitest";
 import {
@@ -811,6 +812,358 @@ test("a run's request is still waiting after CODEX_KEY_CHECK_TIMEOUT_MS: the key
     controller.abort();
     const error = await waiting;
     expect(codexFailureOf(error, controller.signal)).toBe("aborted");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// The time limit of a request covers its answer's body as well: an answer
+// that sends its status and headers and then stalls would otherwise hold a
+// key check, or a run, for as long as the connection stays open.
+
+/**
+ * An answer whose body starts and then stalls. As the body of every
+ * `fetch`, it fails once the request's signal aborts.
+ */
+function stalledAnswer(status: number, init: RequestInit | undefined) {
+  const signal = init?.signal;
+  return new Response(
+    new ReadableStream({
+      start: (controller) => {
+        controller.enqueue(new TextEncoder().encode("{"));
+        signal?.addEventListener("abort", () => {
+          controller.error(signal.reason);
+        });
+      },
+    }),
+    {
+      status,
+      headers: { "content-type": "application/json", "retry-after-ms": "1" },
+    },
+  );
+}
+
+/** What `promise` rejected with, or null, and whether it settled yet. */
+function outcomeOf(promise: Promise<unknown>) {
+  const outcome = {
+    settled: false,
+    error: promise
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      )
+      .finally(() => {
+        outcome.settled = true;
+      }),
+  };
+  return outcome;
+}
+
+test("readModel ends an answer whose body stalls after CODEX_KEY_CHECK_TIMEOUT_MS, as provider_timeout, whatever its status is", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const status of [200, 401, 500]) {
+      let calls = 0;
+      const fetch: CodexFetch = async (_input, init) => {
+        calls += 1;
+        return stalledAnswer(status, init);
+      };
+      const controller = new AbortController();
+      const waiting = outcomeOf(
+        createOpenAIClientFactory({ fetch })(API_KEY).readModel(CHECKED_MODEL, {
+          signal: controller.signal,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(CODEX_KEY_CHECK_TIMEOUT_MS - 1);
+      expect(waiting.settled, String(status)).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const inTime = waiting.settled;
+      // Ends a request without the limit, so that the test fails below
+      // instead of hanging.
+      controller.abort();
+      const error = await waiting.error;
+      expect(inTime, String(status)).toBe(true);
+      expect(error, String(status)).toBeInstanceOf(
+        OpenAI.APIConnectionTimeoutError,
+      );
+      expect(codexFailureOf(error, new AbortController().signal)).toBe(
+        "provider_timeout",
+      );
+      expect(calls, String(status)).toBe(1);
+      expect(vi.getTimerCount(), String(status)).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the time limit of a run's request holds for each attempt with its answer's body, and an attempt that stalls is sent again as one that never answers", async () => {
+  vi.useFakeTimers();
+  try {
+    // The first attempt stalls, and the second one answers within its own
+    // time, which starts anew.
+    let calls = 0;
+    const slow: CodexFetch = async (_input, init) => {
+      calls += 1;
+      if (calls === 1) {
+        return stalledAnswer(200, init);
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, CODEX_REQUEST_TIMEOUT_MS - 1);
+      });
+      return new Response(JSON.stringify(RESPONSE), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const signal = new AbortController().signal;
+    const answered = createOpenAIClientFactory({ fetch: slow })(API_KEY).create(
+      PARAMS,
+      { signal },
+    );
+    const answering = outcomeOf(answered);
+    await vi.advanceTimersByTimeAsync(CODEX_REQUEST_TIMEOUT_MS - 1);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(CODEX_REQUEST_TIMEOUT_MS);
+    expect(answering.settled).toBe(true);
+    await expect(answered).resolves.toMatchObject({ id: RESPONSE.id });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Every attempt stalls, be it an answer or a refusal that is sent again.
+    for (const status of [200, 503]) {
+      let stalls = 0;
+      const stalled: CodexFetch = async (_input, init) => {
+        stalls += 1;
+        return stalledAnswer(status, init);
+      };
+      const controller = new AbortController();
+      const waiting = outcomeOf(
+        createOpenAIClientFactory({ fetch: stalled })(API_KEY).create(PARAMS, {
+          signal: controller.signal,
+        }),
+      );
+      // The SDK waits at most 8 seconds before an attempt.
+      await vi.advanceTimersByTimeAsync(
+        (CODEX_MAX_RETRIES + 1) * (CODEX_REQUEST_TIMEOUT_MS + 8_000),
+      );
+      const inTime = waiting.settled;
+      controller.abort();
+      const error = await waiting.error;
+      expect(inTime, String(status)).toBe(true);
+      expect(stalls, String(status)).toBe(CODEX_MAX_RETRIES + 1);
+      expect(codexFailureOf(error, signal), String(status)).toBe(
+        "provider_timeout",
+      );
+      expect(vi.getTimerCount(), String(status)).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an abort ends a request whose answer's body stalls at once, and no request leaves a timer or a listener behind", async () => {
+  vi.useFakeTimers();
+  try {
+    const json = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    for (const [answer, failure] of [
+      [() => json(200, RESPONSE), null],
+      [() => json(401, { error: { message: "no" } }), "provider_auth_failed"],
+      [(init: RequestInit | undefined) => stalledAnswer(200, init), "aborted"],
+      [(init: RequestInit | undefined) => stalledAnswer(401, init), "aborted"],
+    ] as const) {
+      for (const send of ["readModel", "create"] as const) {
+        const name = `${send} ${String(failure)}`;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const client = createOpenAIClientFactory({
+          fetch: async (_input, init) => answer(init),
+        })(API_KEY);
+        const waiting = outcomeOf(
+          send === "create"
+            ? client.create(PARAMS, { signal })
+            : client.readModel(CHECKED_MODEL, { signal }),
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(waiting.settled, name).toBe(failure !== "aborted");
+        if (failure === "aborted") {
+          controller.abort();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(waiting.settled, name).toBe(true);
+        }
+        const error = await waiting.error;
+        if (failure === null) {
+          expect(error, name).toBeNull();
+        } else {
+          expect(codexFailureOf(error, signal), name).toBe(failure);
+        }
+        expect(vi.getTimerCount(), name).toBe(0);
+        expect(getEventListeners(signal, "abort"), name).toEqual([]);
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/**
+ * An answer whose body breaks off with `lost` once it is read, without an
+ * abort, as when its connection is lost after the headers.
+ */
+function brokenAnswer(
+  status: number,
+  lost: Error = new TypeError("terminated"),
+  headers: Record<string, string> = {},
+) {
+  let started = false;
+  return new Response(
+    new ReadableStream({
+      pull: (controller) => {
+        if (started) {
+          controller.error(lost);
+          return;
+        }
+        started = true;
+        controller.enqueue(new TextEncoder().encode("{"));
+      },
+    }),
+    {
+      status,
+      headers: {
+        "content-type": "application/json",
+        "retry-after-ms": "1",
+        ...headers,
+      },
+    },
+  );
+}
+
+test("a refusal whose body breaks off counts by its status: a run's request is sent again after a 429 or a 503, and a 401 is final", async () => {
+  const signal = new AbortController().signal;
+  for (const status of [429, 503]) {
+    let calls = 0;
+    const once: CodexFetch = async () => {
+      calls += 1;
+      return calls === 1
+        ? brokenAnswer(status)
+        : new Response(JSON.stringify(RESPONSE), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+    };
+    await expect(
+      createOpenAIClientFactory({ fetch: once })(API_KEY).create(PARAMS, {
+        signal,
+      }),
+      String(status),
+    ).resolves.toMatchObject({ id: RESPONSE.id });
+    expect(calls, String(status)).toBe(2);
+  }
+  for (const [status, failure, attempts] of [
+    [429, "provider_rate_limited", CODEX_MAX_RETRIES + 1],
+    [503, "provider_unavailable", CODEX_MAX_RETRIES + 1],
+    [401, "provider_auth_failed", 1],
+  ] as const) {
+    let calls = 0;
+    const always: CodexFetch = async () => {
+      calls += 1;
+      return brokenAnswer(status);
+    };
+    const error = await outcomeOf(
+      createOpenAIClientFactory({ fetch: always })(API_KEY).create(PARAMS, {
+        signal,
+      }),
+    ).error;
+    expect(codexFailureOf(error, signal), String(status)).toBe(failure);
+    expect(calls, String(status)).toBe(attempts);
+  }
+});
+
+/**
+ * How a lost connection fails the body of an answer: as the global `fetch`
+ * reports it, and as the `fetch` of an Electron session does.
+ */
+const LOST_CONNECTIONS = [
+  new TypeError("terminated"),
+  new Error("net::ERR_CONNECTION_RESET"),
+];
+
+test("a run's request whose good answer breaks off is sent again as after any lost connection, and when no attempt brings a whole answer, the provider could not be reached", async () => {
+  vi.useFakeTimers();
+  try {
+    const { signal } = new AbortController();
+    for (const lost of LOST_CONNECTIONS) {
+      for (const [send, broken, attempts, failure] of [
+        ["create", 1, 2, null],
+        ["create", Infinity, CODEX_MAX_RETRIES + 1, "provider_unreachable"],
+        // The key check is not sent again after any failure.
+        ["readModel", Infinity, 1, "provider_unreachable"],
+      ] as const) {
+        const name = `${lost.name} ${send} ${String(broken)}`;
+        let calls = 0;
+        const fetch: CodexFetch = async () => {
+          calls += 1;
+          return calls <= broken
+            ? brokenAnswer(200, lost)
+            : new Response(JSON.stringify(RESPONSE), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+        };
+        const client = createOpenAIClientFactory({ fetch })(API_KEY);
+        const waiting = outcomeOf(
+          send === "create"
+            ? client.create(PARAMS, { signal }).then((answer) => {
+                expect(answer, name).toMatchObject({ id: RESPONSE.id });
+              })
+            : client.readModel("gpt-6-luna", { signal }),
+        );
+        // The SDK waits at most 8 seconds before an attempt.
+        await vi.advanceTimersByTimeAsync(CODEX_MAX_RETRIES * 8_000);
+        const error = await waiting.error;
+        expect(
+          error === null ? null : codexFailureOf(error, signal),
+          name,
+        ).toBe(failure);
+        expect(calls, name).toBe(attempts);
+        expect(vi.getTimerCount(), name).toBe(0);
+        expect(getEventListeners(signal, "abort"), name).toEqual([]);
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a good answer that breaks off and says that the request must not be sent again is not asked for again", async () => {
+  vi.useFakeTimers();
+  try {
+    const { signal } = new AbortController();
+    const failures: string[] = [];
+    for (const lost of LOST_CONNECTIONS) {
+      let calls = 0;
+      const fetch: CodexFetch = async () => {
+        calls += 1;
+        return brokenAnswer(200, lost, { "x-should-retry": "false" });
+      };
+      const waiting = outcomeOf(
+        createOpenAIClientFactory({ fetch })(API_KEY).create(PARAMS, {
+          signal,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(CODEX_MAX_RETRIES * 8_000);
+      const error = await waiting.error;
+      expect(error, lost.name).not.toBeNull();
+      failures.push(codexFailureOf(error, signal));
+      expect(calls, lost.name).toBe(1);
+    }
+    // The SDK counts neither error as a lost connection.
+    expect(failures).toEqual(["provider_failed", "provider_failed"]);
   } finally {
     vi.useRealTimers();
   }

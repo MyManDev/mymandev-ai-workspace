@@ -328,6 +328,7 @@ test("D9: Remove is the people list's own removal, offered as the roles table al
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   });
   // Without the people actions, no Remove.
@@ -452,6 +453,7 @@ test("PM decision of 2026-11-13: the screen reports the unseen rows in view only
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   } as const;
   const code = { name: "Ada", code: "code", expiresAt: "2026-11-20T00:00:00Z" };
@@ -561,6 +563,7 @@ test("a modal dialog of the shell or the people screen covers the claims", () =>
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   } as const;
   const cases: Parameters<typeof claimsCovered>[0][] = [

@@ -12,9 +12,10 @@ import type {
   LiftRegistrationLockResult,
   RevokeOtherDeviceResult,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import type { DeviceList } from "../session/session.ts";
@@ -166,6 +167,7 @@ class Harness {
   });
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
   readonly actionListeners = new Set<() => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   /** The reads that wait for an answer, the oldest first. */
@@ -195,6 +197,10 @@ class Harness {
       onDeviceAction: (listener) => {
         this.actionListeners.add(listener);
         return () => this.actionListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readDeviceList: () =>
         new Promise((resolve) => {
@@ -242,6 +248,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(state: ConnectionStatus["state"]): void {
@@ -549,6 +563,73 @@ test("while a sign-in runs, a load waits for its end, also when the status alrea
   expect(h.sent).toBe(3);
   h.setAccount(accountStatus());
   expect(h.sent).toBe(4);
+});
+
+test("a load that the account service held back, for example during a sign-out or an unlock, is no failure: what was shown stays, and one load goes once reads go on", async () => {
+  const h = new Harness();
+  h.service.load();
+  await h.answer(workspaceReadHeldBack());
+  expect(h.service.state().status).toBe("loading");
+  expect(h.service.state()).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  // The triggers that come meanwhile merge into the load that waits.
+  h.receive(registered());
+  h.deviceAction();
+  expect(h.sent).toBe(1);
+  await h.resumeReads();
+  expect(h.sent).toBe(2);
+  await h.answer(ok(OWN_LIST));
+
+  h.receive(revoked(OTHER_DEVICE_ID));
+  await h.answer(workspaceReadHeldBack());
+  expect(h.service.state().status).toBe("ready");
+  await h.resumeReads();
+  // The first failure in a row: the held-back load does not count.
+  await h.answer(failure("unavailable"));
+  expect(h.service.state().status).toBe("unavailable");
+  expect(h.openTimers().map((timer) => timer.delayMs)).toEqual([
+    WORKSPACE_RETRY_BASE_MS,
+  ]);
+
+  // A sign-out ends the wait.
+  h.fire();
+  await h.answer(workspaceReadHeldBack());
+  const { sent } = h;
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.sent).toBe(sent);
+});
+
+test("a load that an own device action held back goes once after the action, whether the action or its answer comes first", async () => {
+  for (const outcome of ["revoked", "cancelled"] as const) {
+    const h = new Harness();
+    await h.loaded(ACTION_LIST);
+    let release: (result: RevokeOtherDeviceResult) => void = () => undefined;
+    h.revokeAnswer = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    // The load was asked for just before the action took the lock.
+    h.receive(registered(OTHER_DEVICE_ID));
+    const revoking = h.service.revokeDevice(NEW_DEVICE_ID, "removed");
+    await h.answer(workspaceReadHeldBack());
+    expect(h.sent, outcome).toBe(2);
+    if (outcome === "revoked") {
+      h.deviceAction();
+    }
+    await h.resumeReads();
+    release(
+      outcome === "revoked"
+        ? { outcome, reason: "removed" }
+        : { outcome: "cancelled" },
+    );
+    await revoking;
+    await settle();
+    expect(h.sent, outcome).toBe(3);
+    await h.answer(ok(OWN_LIST));
+    expect(h.sent, outcome).toBe(3);
+    expect(h.service.state().status, outcome).toBe("ready");
+  }
 });
 
 test("a failed load keeps what was loaded, shows its problem, and is retried with the backoff while connected; offline, the next connection loads", async () => {
@@ -1124,6 +1205,7 @@ test("a read that rejects counts as unavailable", async () => {
       status: () => accountStatus(),
       onStatusChange: () => () => undefined,
       onDeviceAction: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readDeviceList: () => Promise.reject(new Error("broken")),
       revokeOtherDevice: () => Promise.reject(new Error("broken")),
       liftRegistrationLock: () => Promise.reject(new Error("broken")),

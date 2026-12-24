@@ -15,6 +15,7 @@
 // ready, when `net.WebSocket` can be used. Call `followSystemResume` once
 // the application is ready, because `powerMonitor` needs it.
 import { app, net, powerMonitor, session } from "electron";
+import type { AccountService } from "../account.ts";
 import { resolveApiOrigin } from "../api-origin.ts";
 import {
   createConnectionClient,
@@ -65,7 +66,16 @@ export function createSystemConnectionClient(
   });
 }
 
-/** Reconnects early when the system wakes up. Call it when the application is ready. */
-export function followSystemResume(client: ConnectionClient): void {
-  powerMonitor.on("resume", () => client.systemResumed());
+/**
+ * When the system wakes up, reads a device record again that could not be
+ * read, and reconnects early. Call it when the application is ready.
+ */
+export function followSystemResume(
+  account: Pick<AccountService, "systemResumed">,
+  client: ConnectionClient,
+): void {
+  powerMonitor.on("resume", () => {
+    account.systemResumed();
+    client.systemResumed();
+  });
 }

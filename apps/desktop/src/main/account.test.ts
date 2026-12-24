@@ -11,10 +11,11 @@ import {
   type MessageId,
   type ProjectId,
   type ProviderConnectionId,
+  type RunId,
   type UserId,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import {
   ACCOUNT_LIMITS,
   AccountStatusSchema,
@@ -34,6 +35,8 @@ import {
   forgetConfirmationMessage,
   type ForgetRemoval,
   forgetConfirmed,
+  KEY_LOAD_RETRY_BASE_MS,
+  KEY_LOAD_RETRY_LIMIT,
   SIGN_IN_START_COOLDOWN_MS,
   signInOutcomeView,
   UNLOCK_DELAY_MAX_MS,
@@ -50,6 +53,7 @@ import {
   revokeDeviceConfirmationMessage,
   revokeDeviceConfirmed,
 } from "./account-session.ts";
+import { createRunAnswerPoster } from "./agents/run-answer.ts";
 import {
   DeviceKeyError,
   type DeviceKeyErrorCode,
@@ -111,6 +115,12 @@ const SESSION_SIGNED_IN: DeviceSessionState = Object.freeze({
   account: SESSION_ACCOUNT,
 });
 
+/** The device record could not be read, so nothing is known of the device. */
+const UNREAD_RECORD: DeviceSessionState = Object.freeze({
+  kind: "unavailable",
+  reason: "record_unreadable",
+});
+
 const DEVICE_ITEM = Object.freeze({
   id: DEVICE_ID,
   label: "Mac",
@@ -144,7 +154,7 @@ const AUTH_RESPONSE: AuthResponseFrame = Object.freeze({
 } as AuthResponseFrame);
 
 const WORKSPACE_LIST = Object.freeze({ workspaces: [] });
-/** The answer of a read that the service held back without sending it (#318). */
+/** The answer of a read or a write that the service held back without sending it (#318). */
 const HELD_BACK = Object.freeze({
   ok: false,
   reason: "unavailable",
@@ -222,6 +232,11 @@ interface Harness {
   confirm: (login: string, removal: ForgetRemoval) => Promise<boolean>;
   /** The service's clock in milliseconds. */
   clock: number;
+  /** The service's timers that wait, in the order in which it started them. */
+  readonly timers: {
+    readonly delayMs: number;
+    readonly callback: () => void;
+  }[];
   recordDelete: () => Promise<void>;
   markerDelete: () => Promise<void>;
   keyDelete: () => Promise<void>;
@@ -261,7 +276,7 @@ interface Harness {
   /** Sets the session's state and calls its listeners, as the session does. */
   emit: (state: DeviceSessionState) => void;
   authenticate: () => Promise<SessionResult<SessionAccount>>;
-  signOut: () => Promise<SessionResult<"reported" | "pending">>;
+  signOut: () => Promise<SessionResult<"reported" | "pending" | "not_saved">>;
   reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
   removeDevice: () => Promise<SessionResult<"removed" | "pending">>;
   listDevices: () => Promise<SessionResult<DeviceList>>;
@@ -308,6 +323,7 @@ function harness(
     callback: undefined,
     confirm: async () => true,
     clock: 0,
+    timers: [],
     recordDelete: async () => undefined,
     markerDelete: async () => undefined,
     keyDelete: async () => undefined,
@@ -362,6 +378,12 @@ function harness(
           state.sessionState = state.refreshTo;
         }
         return state.sessionState;
+      },
+      readRecordAgain: async () => {
+        state.log.push("session readRecordAgain");
+      },
+      close: () => {
+        state.log.push("session close");
       },
       signInStarted: () => {
         state.log.push("session signInStarted");
@@ -515,6 +537,16 @@ function harness(
       state.log.push("stop local execution");
     },
     now: () => state.clock,
+    scheduleTimer: (callback, delayMs) => {
+      const timer = { delayMs, callback };
+      state.timers.push(timer);
+      return () => {
+        const index = state.timers.indexOf(timer);
+        if (index >= 0) {
+          state.timers.splice(index, 1);
+        }
+      };
+    },
     onError: (message) => state.errors.push(message),
     ...overrides,
   });
@@ -642,6 +674,10 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
   ] as const) {
     const h = harness();
     h.record = record;
+    if (record instanceof Error) {
+      // The session reads the same file.
+      h.sessionState = UNREAD_RECORD;
+    }
 
     await h.service.initialize();
 
@@ -649,6 +685,54 @@ test("without a record, with a corrupt one, or with one that cannot be read, the
     expect(h.service.status().deviceKey).toBe("ready");
     expect(h.errors).toEqual(errors);
   }
+});
+
+test("a read of the record that fails after the session read it keeps the account of the device that is signed in", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const { account } = h.service.status();
+  expect(account.kind).toBe("signed_in");
+
+  h.record = new Error("EBUSY");
+  h.emit(UNREAD_RECORD);
+  await settle();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "unavailable",
+  });
+
+  h.emit(SESSION_SIGNED_IN);
+  await settle();
+  expect(h.service.status()).toMatchObject({ account, device: "signed_in" });
+
+  // Any other state asks the person for a sign-in, so nothing is claimed.
+  h.emit({ kind: "sign_in_required", account: SESSION_ACCOUNT });
+  await settle();
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "sign_in_required",
+  });
+});
+
+test("a system resume lets the session read an unread record again, and the close ends its waits, also of a session that is created later", async () => {
+  const h = harness();
+  // Before the session exists, there is nothing to read again.
+  h.service.systemResumed();
+  await h.service.initialize();
+  h.log.length = 0;
+
+  h.service.systemResumed();
+  h.service.close();
+  expect(h.log).toEqual(["session readRecordAgain", "session close"]);
+
+  const early = harness();
+  early.service.close();
+  await early.service.initialize();
+  expect(early.log.slice(0, 3)).toEqual([
+    "load",
+    "session create",
+    "session close",
+  ]);
 });
 
 test("a pending key replacement and the API origin reach the status", async () => {
@@ -695,6 +779,172 @@ test("a key that cannot be loaded shows why, and the sign-in is refused", async 
     });
     expect(h.flows).toBe(0);
   }
+});
+
+describe("a device key file that cannot be read for a moment", () => {
+  /** The error of Windows for a file that another program holds. */
+  const heldFile = () =>
+    Object.assign(new Error("EBUSY: resource busy or locked"), {
+      code: "EBUSY",
+    });
+  const loads = (h: Harness) => h.log.filter((step) => step === "load").length;
+  /** Ends the one wait that runs, and returns how long it was. */
+  const endWait = async (h: Harness): Promise<number> => {
+    expect(h.timers).toHaveLength(1);
+    const [timer] = h.timers.splice(0);
+    timer?.callback();
+    await settle();
+    return timer?.delayMs ?? 0;
+  };
+
+  test("is read again after a growing wait, and the device then goes on by itself", async () => {
+    const h = harness();
+    const results = [heldFile(), heldFile(), null];
+    h.load = async () => {
+      const error = results.shift();
+      if (error) {
+        throw error;
+      }
+    };
+
+    const initialized = h.service.initialize();
+    await settle();
+
+    // Nothing is claimed about the key or the account, and no action runs
+    // between two tries.
+    expect(h.service.status()).toMatchObject({
+      deviceKey: "loading",
+      device: "starting",
+      revision: 0,
+    });
+    await expect(h.service.forgetAccount()).resolves.toEqual({
+      outcome: "refused",
+      reason: "busy",
+    });
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "refused",
+      reason: "busy",
+    });
+    expect(await endWait(h)).toBe(KEY_LOAD_RETRY_BASE_MS);
+    expect(h.service.status().deviceKey).toBe("loading");
+    expect(await endWait(h)).toBe(KEY_LOAD_RETRY_BASE_MS * 2);
+    await initialized;
+
+    expect(h.timers).toEqual([]);
+    expect(h.service.status()).toMatchObject({
+      account: { kind: "signed_in", login: "octocat" },
+      deviceKey: "ready",
+      device: "signed_in",
+    });
+    expect(h.log.filter((step) => step !== "read record")).toEqual([
+      "load",
+      "load",
+      "load",
+      "session create",
+      "status idle",
+      "session refresh",
+    ]);
+    await expect(h.service.startSignIn()).resolves.toEqual({
+      outcome: "started",
+    });
+  });
+
+  test("shows why after the last try", async () => {
+    const h = harness();
+    h.load = () => Promise.reject(heldFile());
+
+    const initialized = h.service.initialize();
+    await settle();
+    const waits: number[] = [];
+    while (h.service.status().deviceKey === "loading") {
+      waits.push(await endWait(h));
+    }
+    await initialized;
+
+    expect(waits).toEqual([1_000, 2_000, 4_000, 8_000]);
+    expect(waits).toHaveLength(KEY_LOAD_RETRY_LIMIT);
+    expect(loads(h)).toBe(KEY_LOAD_RETRY_LIMIT + 1);
+    expect(h.timers).toEqual([]);
+    expect(h.service.status().deviceKey).toBe("failed");
+  });
+
+  test("an answer about the key itself ends the tries", async () => {
+    for (const code of [
+      "passphrase_required",
+      "unreadable",
+      "corrupt",
+      "newer_format",
+    ] as const) {
+      const h = harness();
+      const results = [heldFile(), new DeviceKeyError(code)];
+      h.load = () => Promise.reject(results.shift());
+
+      const initialized = h.service.initialize();
+      await settle();
+      await endWait(h);
+      await initialized;
+
+      expect(h.service.status().deviceKey).toBe(code);
+      expect(loads(h)).toBe(2);
+      expect(h.timers).toEqual([]);
+    }
+  });
+
+  test("the quit ends the wait, and the key is not loaded any more", async () => {
+    const waiting = harness();
+    waiting.load = () => Promise.reject(heldFile());
+    const initialized = waiting.service.initialize();
+    await settle();
+    expect(waiting.timers).toHaveLength(1);
+
+    waiting.service.close();
+    await initialized;
+    expect(waiting.timers).toEqual([]);
+    expect(waiting.log).toEqual(["load"]);
+
+    // A quit while the first try still runs.
+    const loading = harness();
+    let fail: () => void = () => undefined;
+    loading.load = () =>
+      new Promise((_resolve, reject) => {
+        fail = () => reject(heldFile());
+      });
+    const started = loading.service.initialize();
+    await settle();
+    loading.service.close();
+    fail();
+    await started;
+    expect(loading.timers).toEqual([]);
+    expect(loading.log).toEqual(["load"]);
+  });
+
+  test("during an unlock, the passphrase can be entered again", async () => {
+    const h = harness();
+    let held = true;
+    h.load = async (passphrase) => {
+      if (passphrase === undefined) {
+        throw new DeviceKeyError("passphrase_required");
+      }
+      if (held) {
+        throw heldFile();
+      }
+    };
+    await h.service.initialize();
+
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "failed",
+    });
+    expect(h.service.status().deviceKey).toBe("passphrase_required");
+    // The passphrase is not kept, so nothing tries it again on its own.
+    expect(h.timers).toEqual([]);
+    expect(JSON.stringify([h.statuses, h.errors])).not.toContain(PASSPHRASE);
+
+    held = false;
+    await expect(h.service.unlockDeviceKey(PASSPHRASE)).resolves.toEqual({
+      outcome: "unlocked",
+    });
+    expect(h.service.status().deviceKey).toBe("ready");
+  });
 });
 
 test("a key store that cannot be opened shows why", async () => {
@@ -3548,6 +3798,49 @@ test("onReadsResumed tells once, after the lock that held a read back ends, also
   expect(h.errors).toEqual(["A read listener failed."]);
 });
 
+test("onWritesResumed tells once, after the lock that held a write back ends, and never for a read, as onReadsResumed never does for a write", async () => {
+  const h = harness();
+  await h.service.initialize();
+  const told: string[] = [];
+  h.service.onReadsResumed(() => told.push("reads"));
+  const remove = h.service.onWritesResumed(() => told.push("writes"));
+  /** Holds back what `send` sends while a confirmation is open. */
+  const during = async (send: () => Promise<unknown>) => {
+    let answer: (confirmed: boolean) => void = () => undefined;
+    h.confirmRevoke = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const revoking = h.service.revokeOtherDevice(OTHER_DEVICE, "lost");
+    await settle();
+    await expect(send()).resolves.toEqual(HELD_BACK);
+    await settle();
+    expect(told).toEqual([]);
+    answer(false);
+    await revoking;
+    await settle();
+    return told.splice(0);
+  };
+
+  await expect(during(() => leave(h))).resolves.toEqual(["writes"]);
+  await expect(during(() => readList(h))).resolves.toEqual(["reads"]);
+  expect(h.requests).toEqual([]);
+
+  // Told once: a later action tells nothing until a write is held back again.
+  h.confirmRevoke = async () => false;
+  await h.service.revokeOtherDevice(OTHER_DEVICE, "lost");
+  await settle();
+  expect(told).toEqual([]);
+
+  // A listener that throws is reported; a removed listener is not called.
+  h.service.onWritesResumed(() => {
+    throw new Error("broken");
+  });
+  remove();
+  await expect(during(() => leave(h))).resolves.toEqual([]);
+  expect(h.errors).toEqual(["A write listener failed."]);
+});
+
 test("the device actions of the list ask nothing when the person keeps the confirmation or it fails, and refuse this device and a device that is not signed in", async () => {
   const h = harness();
   await h.service.initialize();
@@ -4151,6 +4444,31 @@ test("a device list read takes no lock: the person's actions run while it is on 
   });
   answer();
   await expect(listing).resolves.toEqual({ ok: false, reason: "unavailable" });
+});
+
+test("a sign-out that could not be saved is not named as done, says so before its report ends, and the next action waits for that report", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.signOut = async () => {
+    h.emit(SIGNED_OUT_PENDING);
+    return { ok: true, value: "not_saved" };
+  };
+  const release = holdReport(h);
+
+  await expect(h.service.signOut()).resolves.toEqual({
+    outcome: "failed",
+    reason: "failed",
+  });
+  expect(h.log.at(-1)).toBe("session reportSignOut");
+
+  const starting = h.service.startSignIn();
+  await settle();
+  expect(h.service.status().signIn).toEqual({ kind: "starting" });
+  expect(h.log).not.toContain("session signInStarted");
+  release();
+  await starting;
+  expect(h.log).toContain("session signInStarted");
+  expect(h.errors).toEqual([]);
 });
 
 test("a cancel while the sign-in waits for the background refresh never opens the browser", async () => {
@@ -5394,7 +5712,7 @@ test("a write is unavailable during This is not me, a sign-out, a device removal
     });
   const forgetting = h.service.forgetAccount();
   await tick();
-  await expect(leave()).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(leave()).resolves.toEqual(HELD_BACK);
   confirm(false);
   await forgetting;
 
@@ -5406,7 +5724,7 @@ test("a write is unavailable during This is not me, a sign-out, a device removal
     });
   const signingOut = h.service.signOut();
   await tick();
-  await expect(leave()).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(leave()).resolves.toEqual(HELD_BACK);
   signedOut({ ok: true, value: "reported" });
   await signingOut;
 
@@ -5416,7 +5734,7 @@ test("a write is unavailable during This is not me, a sign-out, a device removal
     });
   const removing = h.service.removeDevice();
   await tick();
-  await expect(leave()).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(leave()).resolves.toEqual(HELD_BACK);
   confirm(false);
   await removing;
 
@@ -5427,7 +5745,7 @@ test("a write is unavailable during This is not me, a sign-out, a device removal
   });
   // A renewal pauses the writes from its code on (#233).
   h.callback?.();
-  await expect(leave()).resolves.toEqual({ ok: false, reason: "unavailable" });
+  await expect(leave()).resolves.toEqual(HELD_BACK);
   signIn.settle({ kind: "cancelled" });
 
   expect(h.requests).toEqual([]);
@@ -5449,9 +5767,130 @@ test("a write is unavailable during an unlock, and sends nothing", async () => {
   await tick();
   await expect(
     h.service.sendWorkspaceAction("leaveWorkspace", IN_WORKSPACE),
-  ).resolves.toEqual({ ok: false, reason: "unavailable" });
+  ).resolves.toEqual(HELD_BACK);
   release();
   await unlocking;
+  expect(h.requests).toEqual([]);
+});
+
+/** A run's answer, as the executors post it, and the chat message of it. */
+const RUN_ANSWER = Object.freeze({
+  projectId: PROJECT_ID,
+  runId: "0192f2a0-7c3e-7a1b-8c4d-5e6f70819311" as RunId,
+  agentId: "0192f2a0-7c3e-7a1b-8c4d-5e6f70819312" as AgentId,
+  body: "The answer.",
+});
+const STORED_ANSWER = Object.freeze({
+  message: {
+    id: "0192f2a0-7c3e-7a1b-8c4d-5e6f70819313",
+    projectId: PROJECT_ID,
+    seq: 4,
+    author: { kind: "agent", agentId: RUN_ANSWER.agentId },
+    body: RUN_ANSWER.body,
+    createdAt: "2026-11-27T09:00:00.000Z",
+  },
+});
+
+test("the answer of a run that finishes while a confirmation is open is posted once after the person keeps the device", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.request = async () => ({ ok: true, value: STORED_ANSWER });
+  let answer: (confirmed: boolean) => void = () => undefined;
+  h.confirmRevoke = () =>
+    new Promise((resolve) => {
+      answer = resolve;
+    });
+  const revoking = h.service.revokeOtherDevice(OTHER_DEVICE, "lost");
+  await settle();
+
+  const posted = createRunAnswerPoster(h.service)({
+    ...RUN_ANSWER,
+    signal: new AbortController().signal,
+  });
+  await settle();
+  expect(h.requests).toEqual([]);
+
+  answer(false);
+  await expect(revoking).resolves.toEqual({ outcome: "cancelled" });
+  await expect(posted).resolves.toEqual({ ok: true });
+  expect(h.requests).toHaveLength(1);
+});
+
+test("the answer of a run that finishes after the code of a renewal arrived is posted once after the sign-in", async () => {
+  const h = harness();
+  const attempt = await openRenewal(h);
+  h.request = async () => ({ ok: true, value: STORED_ANSWER });
+  h.callback?.();
+  const posted = createRunAnswerPoster(h.service)({
+    ...RUN_ANSWER,
+    signal: new AbortController().signal,
+  });
+  await settle();
+  expect(h.requests).toEqual([]);
+  attempt.settle(RENEWED_OUTCOME);
+  await expect(posted).resolves.toEqual({ ok: true });
+  expect(h.requests).toHaveLength(1);
+});
+
+test("the answer of a run that waits for the startup refresh when a device action starts is posted once after the action", async () => {
+  const h = harness();
+  const refresh = gatedRefresh(h);
+  refresh.hold();
+  h.request = async () => ({ ok: true, value: STORED_ANSWER });
+  const initializing = h.service.initialize();
+  await tick();
+  const posted = createRunAnswerPoster(h.service)({
+    ...RUN_ANSWER,
+    signal: new AbortController().signal,
+  });
+  await tick();
+  let answer: (confirmed: boolean) => void = () => undefined;
+  h.confirmRevoke = () =>
+    new Promise((resolve) => {
+      answer = resolve;
+    });
+  const revoking = h.service.revokeOtherDevice(OTHER_DEVICE, "lost");
+  await tick();
+
+  refresh.release();
+  await initializing;
+  await tick();
+  expect(h.requests).toEqual([]);
+
+  answer(false);
+  await expect(revoking).resolves.toEqual({ outcome: "cancelled" });
+  await expect(posted).resolves.toEqual({ ok: true });
+  expect(h.requests).toHaveLength(1);
+});
+
+test("the answer of a run that finishes while the person removes this device is never sent", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.request = async () => ({ ok: true, value: STORED_ANSWER });
+  let answer: (confirmed: boolean) => void = () => undefined;
+  h.confirmRemoval = () =>
+    new Promise((resolve) => {
+      answer = resolve;
+    });
+  h.removeDevice = async () => {
+    h.record = { kind: "none" };
+    h.emit({ kind: "removed" });
+    return { ok: true, value: "removed" };
+  };
+  const removing = h.service.removeDevice();
+  await settle();
+  const posted = createRunAnswerPoster(h.service)({
+    ...RUN_ANSWER,
+    signal: new AbortController().signal,
+  });
+  await settle();
+
+  answer(true);
+  await expect(removing).resolves.toEqual({ outcome: "removed" });
+  await expect(posted).resolves.toEqual({
+    ok: false,
+    reason: "answer_unavailable",
+  });
   expect(h.requests).toEqual([]);
 });
 
@@ -5484,10 +5923,7 @@ test("a write during the startup waits for the startup refresh, and one that a s
   await tick();
   startRefresh.release();
   await starting;
-  await expect(overtaken).resolves.toEqual({
-    ok: false,
-    reason: "unavailable",
-  });
+  await expect(overtaken).resolves.toEqual(HELD_BACK);
   await expect(signingOut).resolves.toEqual({ outcome: "signed_out" });
   expect(s.requests).toEqual([]);
 });
@@ -5829,7 +6265,7 @@ test("during the browser part of a renewal reads and writes are answered, and du
   await settle();
   expect(h.service.status().signIn).toEqual({ kind: "starting" });
   await expect(readList(h)).resolves.toEqual(HELD_BACK);
-  await expect(leave(h)).resolves.toEqual(UNAVAILABLE);
+  await expect(leave(h)).resolves.toEqual(HELD_BACK);
   expect(h.requests).toEqual([]);
 
   open();
@@ -5853,7 +6289,7 @@ test("during the browser part of a renewal reads and writes are answered, and du
   expect(h.service.status().signIn).toEqual({ kind: "completing" });
   await expect(readList(h)).resolves.toEqual(HELD_BACK);
   await expect(h.service.readDeviceList()).resolves.toEqual(HELD_BACK);
-  await expect(leave(h)).resolves.toEqual(UNAVAILABLE);
+  await expect(leave(h)).resolves.toEqual(HELD_BACK);
   expect(h.requests).toHaveLength(2);
 
   const done = nextStatus(h, (status) => status.signIn.kind === "idle");
@@ -5951,10 +6387,10 @@ test("a first sign-in, and any sign-in of a device that is not signed in, still 
     });
     await expect(readList(h), name).resolves.toEqual(HELD_BACK);
     await expect(h.service.readDeviceList(), name).resolves.toEqual(HELD_BACK);
-    await expect(leave(h), name).resolves.toEqual(UNAVAILABLE);
+    await expect(leave(h), name).resolves.toEqual(HELD_BACK);
     h.callback?.();
     await expect(readList(h), name).resolves.toEqual(HELD_BACK);
-    await expect(leave(h), name).resolves.toEqual(UNAVAILABLE);
+    await expect(leave(h), name).resolves.toEqual(HELD_BACK);
     expect(h.requests, name).toEqual([]);
 
     const done = nextStatus(h, (status) => status.signIn.kind === "idle");

@@ -417,7 +417,10 @@ export const REPLACEMENT_PENDING_ENDED_MESSAGE =
  * status no longer reports the pending replacement, for example when a key
  * authenticated and the device is signed in again (#303). Without a time,
  * the main process did not know when the replacement can be resolved, and
- * the refusal stays as it is.
+ * the refusal stays as it is. The outcome of a sign-in that succeeded is
+ * shown only while the device is signed in (`deviceSignedIn`): the status
+ * keeps it when the device is removed or revoked later, or when the server
+ * asks for a new sign-in, and the panel then says that instead.
  */
 export function describeLastOutcome(
   status: AccountStatus,
@@ -425,6 +428,9 @@ export function describeLastOutcome(
 ): OutcomeMessage | undefined {
   const outcome = status.lastOutcome;
   if (outcome === null || status.signIn.kind !== "idle") {
+    return undefined;
+  }
+  if (outcome.code === "signed_in" && !deviceSignedIn(status)) {
     return undefined;
   }
   if (
@@ -960,6 +966,8 @@ export const DEVICE_ACTION_MESSAGES = Object.freeze({
   busy: "Wait until the sign-in or the current change of the account is finished.",
   notSignedIn: "This installation holds no account.",
   signOutFailed: "The sign-out could not be completed. Try again.",
+  signOutNotSaved:
+    "The sign-out could not be saved on this computer. This device may be signed in again after a restart of the application.",
   removeFailed: "The device could not be removed. Try again.",
   forgottenAtServer:
     "The account was removed from this installation, and the server removed this device from it.",
@@ -993,6 +1001,11 @@ export function signOutMessage(result: SignOutResult): string | undefined {
     case "signed_out":
     case "pending":
       return undefined;
+    case "failed":
+      // The code without a cause of its own: the sign-out is not on the disk.
+      return result.reason === "failed"
+        ? DEVICE_ACTION_MESSAGES.signOutNotSaved
+        : deviceActionMessage(result);
     default:
       return deviceActionMessage(result);
   }

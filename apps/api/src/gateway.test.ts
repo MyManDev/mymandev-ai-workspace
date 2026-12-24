@@ -34,7 +34,9 @@ import type { FastifyInstance } from "fastify";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { type IncomingMessage, request as requestHttp } from "node:http";
 import { connect as connectTcp, type Socket } from "node:net";
+import { text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { buildApp } from "./app.ts";
 import {
@@ -1124,6 +1126,86 @@ test("a connection that closes leaves the registry, before and after authenticat
   );
 });
 
+type Answer = Readonly<{
+  statusCode: number | undefined;
+  headers: Readonly<Record<string, unknown>>;
+  body: string;
+}>;
+
+/** The answer to a GET over a real connection; `inject` never upgrades one. */
+async function getOverTcp(
+  url: string,
+  headers: Readonly<Record<string, string>>,
+): Promise<Answer> {
+  const request = requestHttp(url, { agent: false, headers });
+  request.end();
+  const [response] = (await once(request, "response")) as [IncomingMessage];
+  return {
+    statusCode: response.statusCode,
+    headers: response.headers,
+    body: await text(response),
+  };
+}
+
+function assertNotFound(answer: Answer, label: string): void {
+  assert.equal(answer.statusCode, 404, label);
+  assert.match(
+    String(answer.headers["content-type"]),
+    /^application\/json/u,
+    label,
+  );
+  assert.deepEqual(
+    JSON.parse(answer.body),
+    {
+      statusCode: 404,
+      error: "Not Found",
+      message: "Not Found",
+      code: "not_found",
+    },
+    label,
+  );
+}
+
+test("a request of /ws without a WebSocket handshake gets the same 404 body as an unknown route, and a handshake still connects", async (t) => {
+  const connections = new ConnectionRegistry();
+  const { app } = await gatewayApp(t, { githubId: 3044, connections });
+  const requests = [
+    { method: "GET", url: "/nope" },
+    { method: "GET", url: "/ws" },
+    { method: "GET", url: "/ws?token=1", headers: { origin: ALLOWED_ORIGIN } },
+    { method: "HEAD", url: "/ws" },
+  ] as const;
+  for (const request of requests) {
+    assertNotFound(
+      await app.inject(request),
+      `${request.method} ${request.url}`,
+    );
+  }
+  // What a proxy that drops one of the two headers leaves of a handshake.
+  const url = `${await app.listen({ host: "127.0.0.1", port: 0 })}/ws`;
+  assertNotFound(
+    await getOverTcp(url, { upgrade: "websocket" }),
+    "without Connection: Upgrade",
+  );
+  assertNotFound(
+    await getOverTcp(url, { connection: "Upgrade" }),
+    "without Upgrade",
+  );
+  assert.equal(connections.pendingCount, 0, "no request became a connection");
+
+  // The Origin check comes first, as for a handshake.
+  const foreign = await app.inject({
+    method: "GET",
+    url: "/ws",
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(foreign.statusCode, 403);
+  assert.equal(foreign.json<Json>()["code"], "forbidden");
+
+  await challengeOf(await connect(t, app));
+  assert.equal(connections.pendingCount, 1);
+});
+
 test("without GitHub sign-in or without a database, /ws answers 404", async (t) => {
   const configs = [
     loadConfig({ NODE_ENV: "test" }),
@@ -1753,6 +1835,103 @@ test("the gateway awaits an asynchronous event handler before the next event, an
   for (const line of logLines) {
     assert.equal(line.includes(secret), false, line);
   }
+});
+
+/**
+ * A connection whose event waits in the handler until `release`, so that the
+ * gateway does not read it, and a client that counts the pings and answers
+ * them while `answers` is true. An injectWS client does not answer pings on
+ * its own.
+ */
+async function connectionInHandler(t: TestContext, githubId: number) {
+  const connections = new ConnectionRegistry();
+  const answered = t.mock.method(connections, "answered");
+  const release = Promise.withResolvers<void>();
+  const logLines: string[] = [];
+  const { app, received } = await gatewayApp(t, {
+    githubId,
+    connections,
+    logLines,
+    handle: () => release.promise,
+  });
+  const device = await signInDevice(app);
+  const workspaceId = await workspaceOf(device.userId);
+  const { client, connectionId } = await connected(t, app, device);
+  const peer = { answers: true, pings: 0 };
+  client.ws.on("ping", (data) => {
+    peer.pings += 1;
+    if (peer.answers) {
+      client.ws.pong(data);
+    }
+  });
+  client.send(runEvent(workspaceId, device.deviceId));
+  await until(() => received.length === 1, "the event in the handler");
+  /** One heartbeat; waits until its ping arrived and was answered. */
+  const heartbeat = async () => {
+    const pings = peer.pings;
+    const terminated = connections.heartbeat(app.log);
+    if (terminated === 0) {
+      await until(() => peer.pings === pings + 1, "the ping");
+      await settle();
+    }
+    return terminated;
+  };
+  const terminations = () =>
+    logLines
+      .map((line) => JSON.parse(line) as Json)
+      .filter((entry) => entry.msg === "connection terminated")
+      .map((entry) => [entry.connectionId, entry.reason]);
+  return {
+    client,
+    connectionId,
+    connections,
+    /** Whether the gateway reads the connection. */
+    isRead: () =>
+      Array.from(app.websocketServer.clients).every(
+        (socket) => !socket.isPaused,
+      ),
+    /** How many pongs the gateway read. */
+    answered: () => answered.mock.callCount(),
+    release: release.resolve,
+    peer,
+    heartbeat,
+    terminations,
+  };
+}
+
+test("the heartbeat keeps a connection that answers its pings while the gateway handles its event and does not read it", async (t) => {
+  const { client, connections, answered, release, heartbeat, terminations } =
+    await connectionInHandler(t, 3042);
+  for (let beat = 0; beat < 4; beat += 1) {
+    assert.equal(await heartbeat(), 0);
+  }
+  assert.equal(answered(), 0, "the pongs wait to be read");
+  assert.equal(connections.liveCount, 1);
+
+  release();
+  await until(() => answered() === 4, "the pongs that waited");
+  assert.equal(await heartbeat(), 0);
+  await until(() => answered() === 5, "the next pong");
+  assert.equal(await heartbeat(), 0);
+  assert.equal(client.ws.readyState, client.ws.OPEN);
+  assert.deepEqual(terminations(), []);
+});
+
+test("a peer that vanishes while the gateway handles its event is terminated by the second heartbeat after the event", async (t) => {
+  const fixture = await connectionInHandler(t, 3043);
+  const { connections, connectionId, release, peer, heartbeat, isRead } =
+    fixture;
+  peer.answers = false;
+  assert.equal(await heartbeat(), 0);
+  assert.equal(await heartbeat(), 0);
+  assert.equal(isRead(), false);
+
+  release();
+  await until(isRead, "the gateway to read again");
+  assert.equal(await heartbeat(), 0);
+  assert.equal(await heartbeat(), 1);
+  assert.equal(connections.liveCount, 0);
+  assert.deepEqual(fixture.terminations(), [[connectionId, "no_pong"]]);
 });
 
 /** Runs one sweep of the registry against the database, as the gateway's interval does. */

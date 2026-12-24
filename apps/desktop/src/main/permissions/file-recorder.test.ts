@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { GrantRecordSchema } from "@mymandev/permissions";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
   CONTEXT_WALK_RECORD_RESULTS,
   type ContextWalkRecord,
@@ -116,6 +116,7 @@ const MALFORMED_DENIAL: DenialRecord = Object.freeze({
 
 const START: ShellStartRecord = Object.freeze({
   kind: "shell_start_allowed",
+  callId: CALL_ID,
   runId: RUN_ID,
   agentId: AGENT_ID,
   repositoryId: REPOSITORY_ID,
@@ -148,9 +149,16 @@ const DENIAL_LINE =
   `"providerConnectionId":"${PROVIDER_CONNECTION_ID}","at":"${AT}"}`;
 
 const START_LINE =
-  '{"version":2,"kind":"shell_start_allowed",' +
+  `{"version":2,"kind":"shell_start_allowed","callId":"${CALL_ID}",` +
   `"runId":"${RUN_ID}","agentId":"${AGENT_ID}","repositoryId":"${REPOSITORY_ID}",` +
   `"at":"${AT}"}`;
+
+// Most tests of this file write real files in a temporary folder, and the
+// tests that fill a series rotate its files at almost every record: each
+// rotation flushes and closes a file, creates the next one, and deletes the
+// oldest. On the Windows CI machine under load, two of them took longer than
+// the 5 s default, so the tests of this file have 20 s each.
+vi.setConfig({ testTimeout: 20_000 });
 
 const temporaryFolders: string[] = [];
 const openRecorders: FileEnforcementRecorder[] = [];
@@ -1557,7 +1565,12 @@ const TERMINAL_GRANT = GrantRecordSchema.parse({
 });
 
 function enforcementWith(recorder: FileEnforcementRecorder) {
-  return createPermissionEnforcement({
+  return createPermissionEnforcement(enforcementDependencies(recorder));
+}
+
+/** What `enforcementWith` gives the enforcement point. */
+function enforcementDependencies(recorder: FileEnforcementRecorder) {
+  return {
     now: () => new Date(AT),
     grantStore: { read: () => ({ usable: true, records: [TERMINAL_GRANT] }) },
     sessionState: () =>
@@ -1573,14 +1586,55 @@ function enforcementWith(recorder: FileEnforcementRecorder) {
       }) as never,
     thisDevice: () => DEVICE_ID as never,
     recorder,
-  });
+  };
 }
 
 test("through the enforcement point: a recorded shell start is allowed, and its record is on disk", () => {
   const { recorder, read } = setup();
-  const decision = enforcementWith(recorder).check(HELD_RUN, SHELL_REQUEST);
+  const decision = enforcementWith(recorder).check(
+    HELD_RUN,
+    SHELL_REQUEST,
+    CALL_ID,
+  );
   expect(decision.allowed).toBe(true);
+  // The call's ID that the check got, right after the kind.
   expect(read(1)).toBe(`${START_LINE}\n`);
+});
+
+test("through the enforcement point: a shell start without a call ID of the dispatcher's form is denied with record_failed, and only the denial, without an ID, is on disk", () => {
+  const missing: unknown[] = [
+    undefined,
+    "",
+    CALL_ID.toUpperCase(),
+    ` ${CALL_ID}`,
+    RUN_ID,
+    7,
+    { toString: () => CALL_ID },
+  ];
+  for (const callId of missing) {
+    const { recorder, read } = setup();
+    expect(
+      enforcementWith(recorder).check(
+        HELD_RUN,
+        SHELL_REQUEST,
+        callId as string,
+      ),
+      String(callId),
+    ).toEqual({ allowed: false, reason: "record_failed" });
+    expect(read(1), String(callId)).toBe(`${RECORD_FAILED_LINE}\n`);
+  }
+  // A denial never holds the call's ID, also when the check got one.
+  const { recorder, read } = setup();
+  const denied = createPermissionEnforcement({
+    ...enforcementDependencies(recorder),
+    grantStore: { read: () => ({ usable: true, records: [] }) },
+  });
+  expect(denied.check(HELD_RUN, SHELL_REQUEST, CALL_ID)).toEqual({
+    allowed: false,
+    reason: "no_grant",
+  });
+  expect(read(1)).not.toContain("callId");
+  expect(read(1)).not.toContain(CALL_ID);
 });
 
 test("through the enforcement point: every failure of the recorder denies the shell start with record_failed", () => {
@@ -1625,7 +1679,9 @@ test("through the enforcement point: every failure of the recorder denies the sh
       fileSystem: spy.fileSystem,
       platform: "win32",
     });
-    expect(enforcementWith(recorder).check(HELD_RUN, SHELL_REQUEST)).toEqual({
+    expect(
+      enforcementWith(recorder).check(HELD_RUN, SHELL_REQUEST, CALL_ID),
+    ).toEqual({
       allowed: false,
       reason: "record_failed",
     });
@@ -1635,12 +1691,12 @@ test("through the enforcement point: every failure of the recorder denies the sh
     limits: { ...ENFORCEMENT_RECORD_LIMITS, maxRecordBytes: 50 },
   });
   expect(
-    enforcementWith(tooLarge.recorder).check(HELD_RUN, SHELL_REQUEST),
+    enforcementWith(tooLarge.recorder).check(HELD_RUN, SHELL_REQUEST, CALL_ID),
   ).toEqual({ allowed: false, reason: "record_failed" });
   const closed = setup();
   closed.recorder.close();
   expect(
-    enforcementWith(closed.recorder).check(HELD_RUN, SHELL_REQUEST),
+    enforcementWith(closed.recorder).check(HELD_RUN, SHELL_REQUEST, CALL_ID),
   ).toEqual({ allowed: false, reason: "record_failed" });
 });
 
@@ -1659,7 +1715,9 @@ test("through the enforcement point: a start written but not flushed leaves the 
     fileSystem: spy.fileSystem,
     platform: "win32",
   });
-  expect(enforcementWith(recorder).check(HELD_RUN, SHELL_REQUEST)).toEqual({
+  expect(
+    enforcementWith(recorder).check(HELD_RUN, SHELL_REQUEST, CALL_ID),
+  ).toEqual({
     allowed: false,
     reason: "record_failed",
   });
@@ -1867,7 +1925,11 @@ test("a record folder deleted between the check and the flush of a shell start f
   const checked = deletingOnFlush();
   checked.state.deleteOnFlush = true;
   expect(
-    enforcementWith(checked.run.recorder).check(HELD_RUN, SHELL_REQUEST),
+    enforcementWith(checked.run.recorder).check(
+      HELD_RUN,
+      SHELL_REQUEST,
+      CALL_ID,
+    ),
   ).toEqual({ allowed: false, reason: "record_failed" });
   expect(checked.run.read(1)).toBe(`${RECORD_FAILED_LINE}\n`);
 });
@@ -3138,7 +3200,7 @@ test("the lines of version 1 stay readable beside the lines of version 2, and a 
   expect(enforcementRecordLine(records[0])).toBeNull();
 });
 
-test("a tool call and an action hold the ID of their call: a line of either kind without one, or with one of another form, is refused, and nothing is written", () => {
+test("a tool call, an action, and a shell start hold the ID of their call: a line of these kinds without one, or with one of another form, is refused, and nothing is written", () => {
   const spy = spyFileSystem();
   const { recorder } = setup({ fileSystem: spy.fileSystem });
   const malformed: unknown[] = [
@@ -3160,7 +3222,7 @@ test("a tool call and an action hold the ID of their call: a line of either kind
     "00000000-0000-0000-0000-000000000000",
   ];
   const refused: unknown[] = [];
-  for (const entry of [TOOL_CALL, PATH_ACTION, COMMAND_ACTION]) {
+  for (const entry of [TOOL_CALL, PATH_ACTION, COMMAND_ACTION, START]) {
     refused.push(
       Object.fromEntries(
         Object.entries(entry).filter(([key]) => key !== "callId"),
@@ -3170,8 +3232,9 @@ test("a tool call and an action hold the ID of their call: a line of either kind
       refused.push({ ...entry, callId });
     }
   }
-  // The kinds that belong to no call hold no call ID.
-  for (const entry of [DENIAL, MALFORMED_DENIAL, START, WALK]) {
+  // A denial and a walk hold no call ID: a denied call writes its denial
+  // alone, and a walk belongs to a run's context.
+  for (const entry of [DENIAL, MALFORMED_DENIAL, WALK]) {
     refused.push({ ...entry, callId: CALL_ID });
   }
   for (const entry of refused) {
@@ -3184,19 +3247,26 @@ test("a tool call and an action hold the ID of their call: a line of either kind
   expect(spy.calls).toEqual([]);
 
   // The dispatcher's IDs are taken, each written right after the kind, and
-  // a call's two lines hold the same one.
+  // a call's lines hold the same one, in each of the three series.
   const taken = setup();
   for (let index = 0; index < 20; index += 1) {
     const callId = randomUUID();
     expect(callId).toMatch(TOOL_CALL_ID_PATTERN);
+    expect(
+      taken.recorder.record({ ...START, callId } as ShellStartRecord),
+    ).toBeUndefined();
     expect(
       taken.recorder.record({ ...PATH_ACTION, callId } as ToolActionRecord),
     ).toBeUndefined();
     expect(
       taken.recorder.record({ ...TOOL_CALL, callId } as ToolCallRecord),
     ).toBeUndefined();
+    const start = taken.read(1).trimEnd().split("\n").at(-1) ?? "";
     const action = taken.readActions(1).trimEnd().split("\n").at(-1) ?? "";
     const call = taken.readTools(1).trimEnd().split("\n").at(-1) ?? "";
+    expect(start).toContain(
+      `"kind":"shell_start_allowed","callId":"${callId}","runId":`,
+    );
     expect(action).toContain(
       `"kind":"tool_action_started","callId":"${callId}","tool":`,
     );
@@ -3222,6 +3292,13 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
   expect(enforcementRecordLine(TOOL_CALL)?.line).toContain(
     `"kind":"tool_call_allowed",${field}"tool":`,
   );
+  expect(enforcementRecordLine(START)?.line).toContain(
+    `"kind":"shell_start_allowed",${field}"runId":`,
+  );
+  // A shell start's line without the ID, as development builds wrote it
+  // before the start held one, was 48 bytes shorter.
+  const startWithoutId = `${START_LINE.replace(field, "")}\n`;
+  expect(bytesOf(START) - Buffer.byteLength(startWithoutId, "utf8")).toBe(48);
 
   // The longest path that a tool takes, of one character in the longest
   // segments, and the same path in its escaped form.
@@ -3271,11 +3348,19 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
       result: "repository_unavailable",
     }),
     denial: bytesOf(DENIAL),
+    // The longest denial's line: the longest reason and capability.
+    longestDenial: bytesOf({
+      ...DENIAL,
+      reason: "request_mismatch",
+      capability: "terminal.execute",
+    }),
+    shellStart: bytesOf(START),
   };
   // `ENFORCEMENT_RECORD_LIMITS`, permissions.md, and tool-execution.md give
   // these, rounded: about 470, 1,490, 3,530, 6,620 and 6,670, a path of line
   // separators below the longest command, about 400 and 3,470 for a tool
-  // call and about 3,550 at most, and about 300 for a denial.
+  // call and about 3,550 at most, about 320 to 335 for a denial, and about
+  // 270 for a shell start.
   expect(sizes).toEqual({
     shortAction: 471,
     asciiPath: 1_487,
@@ -3288,6 +3373,8 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
     cjkToolCall: 3_465,
     longestToolCall: 3_547,
     denial: 322,
+    longestDenial: 334,
+    shellStart: 273,
   });
   // The actions that the actions' series keeps: about 89,000 short ones,
   // 28,000 with the longest ASCII paths, 11,900 with the longest CJK paths,
@@ -3301,13 +3388,16 @@ test("the call's ID takes 48 bytes of a line, and the line sizes and the numbers
       sizes.separatorPath,
     ].map(actionsKept),
   ).toEqual([89_040, 28_200, 11_880, 6_320, 6_360]);
-  // A file of the other two series: about 6,500 denials or 5,100 tool
-  // calls.
+  // A file of the other two series: about 6,300 to 6,500 denials, 7,700
+  // shell starts, or 5,100 tool calls.
   expect(
-    [sizes.denial, sizes.shortToolCall].map((bytes) =>
-      perFile(bytes, ENFORCEMENT_RECORD_LIMITS.maxFileBytes),
-    ),
-  ).toEqual([6_512, 5_127]);
+    [
+      sizes.denial,
+      sizes.longestDenial,
+      sizes.shellStart,
+      sizes.shortToolCall,
+    ].map((bytes) => perFile(bytes, ENFORCEMENT_RECORD_LIMITS.maxFileBytes)),
+  ).toEqual([6_512, 6_278, 7_681, 5_127]);
   // The longest line of any kind leaves about 1,500 bytes of the bound.
   expect(Math.max(...Object.values(sizes))).toBe(sizes.longestCommandLongTool);
   expect(

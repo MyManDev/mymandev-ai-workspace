@@ -101,8 +101,21 @@ export interface RunExecution {
    * aborts the run at the first denial, reporting it `cancelled`. Every
    * check after the abort, and every check without an enforcement point,
    * denies with `check_failed`. Never throws.
+   *
+   * `callId` is the ID of the tool call that the check is for, which the
+   * tool dispatcher makes before the check and passes beside the request
+   * (#36, Project Manager decision of 2026-12-23); it is neither part of
+   * the request nor of the held action. The enforcement point writes it in
+   * the record of an allowed shell start, and denies such a start without
+   * a valid one (`record_failed`). A check that no tool call makes, such as
+   * the executor's own check of `provider.use`, passes `undefined`. The
+   * argument is required, so that a wrapper which drops it does not
+   * compile.
    */
-  readonly check: (request: unknown) => RunActionCheck;
+  readonly check: (
+    request: unknown,
+    callId: string | undefined,
+  ) => RunActionCheck;
   /**
    * Decides one request of the run's agent with the enforcement point
    * without acting on it: whether the capability is granted at all, which a

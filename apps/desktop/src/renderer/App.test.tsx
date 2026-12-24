@@ -362,7 +362,7 @@ test("the side panel shows the agents or the repositories, chosen with tabs of w
     '<p class="repository-status" role="status">The project&#x27;s repositories are not available.</p></section>',
   );
   expect(repositories).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><p>Repositories are not available.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><p>Repositories are not available.</p>',
   );
 });
 
@@ -919,7 +919,7 @@ test("with the bridge, the repository panel waits for the first list and offers 
     '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-repositories" tabindex="0"><h2 id="panel-title">Repositories</h2>',
   );
   expect(html).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
   );
   expect(html).not.toContain("Repositories are not available.");
 });
@@ -1072,6 +1072,20 @@ test("the shell renders the project panel once, in one place, and without a key,
   expect(code).toContain(
     "{open === undefined ? null : (<ProjectPanel panel={open.view.panel}",
   );
+});
+
+test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+  const app = code.slice(
+    code.indexOf("export function App("),
+    code.indexOf("function ScreenContent("),
+  );
+  expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
+  expect(app).toContain("chatDrafts={chatDrafts}");
+  expect(code).toContain("drafts={chatDrafts}");
 });
 
 // The entry point's source, to check what it passes from `window.desktop`.
