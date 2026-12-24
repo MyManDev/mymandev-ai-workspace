@@ -1139,12 +1139,13 @@ const CHAT_SOURCES = import.meta.glob<string>("./ChatScreen.tsx", {
   eager: true,
 });
 
-test("the hook moves the focus to the form with the person's own step, and follows the form after every render", () => {
+test("the hook moves the focus to the form with the person's own step and hands on an answer's sentence, and follows the form after every render", () => {
   const code = (CHAT_SOURCES["./ChatScreen.tsx"] ?? "")
     .replace(/\/\/[^\n]*/g, "")
     .replace(/\s+/g, " ");
   for (const part of [
     'useEffect(() => { if (state.focus === "form") { formFocus.move(); } else if',
+    'else if (state.focus === "notice") { formFocus.answered(notice.current, document.activeElement, document.body); }',
     "useEffect(() => { formFocus.changed(document.activeElement, document.body); });",
     "first: formFocus.first, noted: formFocus.noted,",
   ]) {
