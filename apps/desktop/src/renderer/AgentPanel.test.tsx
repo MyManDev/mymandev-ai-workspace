@@ -1393,15 +1393,31 @@ test("no Stop run without the bridge, for runs that this device does not host, o
   expect(elsewhere).toContain(
     '<p class="agent-note" id="run-stop-status" role="status"></p>',
   );
-  // Finished runs and a run that waits for input.
   const finished = renderWithStop(
+    known({
+      agents: READY.agents.map((agent) => ({ ...agent, grantableHere: true })),
+      unfinishedRuns: [],
+    }),
+    stopControls(),
+  );
+  expect(finished).not.toContain("Stop run");
+});
+
+test("a run that waits for input can be stopped, named by its agent and its state", () => {
+  const html = renderWithStop(
     known({
       agents: READY.agents.map((agent) => ({ ...agent, grantableHere: true })),
       unfinishedRuns: [run("d102", REVIEWER, "awaiting_input")],
     }),
     stopControls(),
   );
-  expect(finished).not.toContain("Stop run");
+  expect(html.split("Stop run")).toHaveLength(2);
+  const described = /aria-describedby="([^"]+)"[^>]*>Stop run/u.exec(html);
+  const texts = (described?.[1] ?? "")
+    .split(" ")
+    .map((id) => html.split(`id="${id}"`)[1]?.split("</p>")[0]);
+  expect(texts.join(" ")).toContain("Reviewer");
+  expect(texts.join(" ")).toContain("Waiting for input");
 });
 
 test("the panel hands the stop of the shown project's runs to the bridge, once per press", async () => {

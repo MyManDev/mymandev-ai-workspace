@@ -954,7 +954,7 @@ test("leaving a project closes its dialog and keeps its name, and changes no oth
 
 // Stopping a run on this device (#35, third part).
 
-test("a run's stop is offered only while it is queued or running and its agent is grantable here", () => {
+test("a run's stop is offered while it is queued, running, or waiting for input, and only if its agent is grantable here", () => {
   // The builder is grantable here; the reviewer, disabled, is not.
   const [builder, reviewer] = READY.agents;
   const hosted = { ...builder!, grantableHere: true };
@@ -967,7 +967,8 @@ test("a run's stop is offered only while it is queued or running and its agent i
         run("d103", BUILDER, "awaiting_input"),
         run("d104", REVIEWER, "running"),
         run("d105", REVIEWER, "queued"),
-        run("d106", UNLISTED_AGENT, "running"),
+        run("d106", REVIEWER, "awaiting_input"),
+        run("d107", UNLISTED_AGENT, "running"),
       ],
       finishedRuns: [
         run("e101", BUILDER, "completed"),
@@ -978,6 +979,7 @@ test("a run's stop is offered only while it is queued or running and its agent i
     PROJECT,
   );
   expect(model.lists?.unfinishedRuns.map((row) => row.stoppable)).toEqual([
+    true,
     true,
     true,
     false,

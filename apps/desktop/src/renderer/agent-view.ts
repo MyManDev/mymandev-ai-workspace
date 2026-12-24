@@ -258,8 +258,9 @@ export interface RunRow {
   readonly finishedAt: string | null;
   /**
    * Whether the panel offers to stop the run on this device (#35, third
-   * part): it is queued or running, and its agent is one that the account
-   * owns, that this device hosts, and that is enabled (`grantableHere`).
+   * part): it is queued, running, or waiting for input, and its agent is one
+   * that the account owns, that this device hosts, and that is enabled
+   * (`grantableHere`).
    * The main process decides the stop itself.
    */
   readonly stoppable: boolean;
@@ -346,7 +347,9 @@ function runRows(
       createdAt: run.createdAt,
       finishedAt: run.finishedAt,
       stoppable:
-        (run.state === "queued" || run.state === "running") &&
+        (run.state === "queued" ||
+          run.state === "running" ||
+          run.state === "awaiting_input") &&
         agent?.grantableHere === true,
     };
   });
@@ -533,7 +536,7 @@ export const RUN_STOP_REFUSAL_MESSAGES: Readonly<
   not_hosted_here:
     "This device does not run this agent's runs, so it cannot stop them.",
   not_active:
-    "It is not queued or running on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
+    "It is not queued, running, or waiting for input on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
   ending: "It is already ending on this device.",
 });
 
