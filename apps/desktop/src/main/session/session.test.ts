@@ -1557,6 +1557,57 @@ describe("a pending key replacement", () => {
     expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
   });
 
+  // The API answers `auth_failed` for both, although it holds the new key.
+  test.each([
+    [
+      "for a challenge that the API lost",
+      (api: FakeApi) => {
+        api.nonces.clear();
+      },
+    ],
+    [
+      "to a repeated copy of a request that the API already answered",
+      (api: FakeApi, request: ApiRequest) => {
+        expect(answerApi(api, request).status).toBe(200);
+      },
+    ],
+  ])(
+    "one auth_failed %s, with no access token in memory: the new key is tried once more at once and confirmed, and the device stays signed in",
+    async (_when, before) => {
+      const h = harness();
+      const { previous, current } = await pendingReplacement(h);
+      h.api.publicKey = current;
+      h.api.intercept = (request) => {
+        if (request.path !== "/auth/access-token" || mints(h) !== 1) {
+          return undefined;
+        }
+        before(h.api, request);
+        const answer = answerApi(h.api, request);
+        expect(answer.status).toBe(API_ERROR_STATUS.auth_failed);
+        return Promise.resolve(answer);
+      };
+      h.states.length = 0;
+
+      expect((await h.session.authenticate()).ok).toBe(true);
+
+      const requests = tokenRequests(h.api);
+      expect(
+        requests.map((request) =>
+          signerOf(h.api, request, [current, previous]),
+        ),
+      ).toEqual([current, previous, current]);
+      expect(new Set(requests.map((r) => r.body?.challengeId)).size).toBe(3);
+      expect(h.states).toEqual([]);
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(heldKeys(h)).toEqual({ current, previous: null });
+      expect(await recordKey(h)).toBe(current);
+      expect(await notesFile()).toBeNull();
+      expect(
+        (await h.session.signWebSocketChallenge(challengeFrame())).ok,
+      ).toBe(true);
+    },
+  );
+
   test("both keys refused, and again in a round at least 10 minutes later: key_lost first, both keys deleted, the record kept, and the next sign-in registers a new device that names this one", async () => {
     const h = harness();
     const { previous, current } = await pendingReplacement(h);
@@ -1578,7 +1629,7 @@ describe("a pending key replacement", () => {
     advance(LOST_KEY_WAIT_MS - 1);
     await h.session.refresh();
     expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
-    expect(mints(h)).toBe(4);
+    expect(mints(h)).toBe(6);
     expect(heldKeys(h)).toEqual({ current, previous });
 
     advance(1);
@@ -1586,13 +1637,14 @@ describe("a pending key replacement", () => {
     const result = await h.session.authenticate();
 
     expect(result).toEqual({ ok: false, reason: "key_lost" });
-    // Three rounds, the new key first in each, every request with its own
-    // challenge.
+    // Three rounds, the new key first in each and once more after the
+    // previous one, every request with its own challenge.
     const requests = tokenRequests(h.api);
+    const round = [current, previous, current];
     expect(
       requests.map((request) => signerOf(h.api, request, [current, previous])),
-    ).toEqual([current, previous, current, previous, current, previous]);
-    expect(new Set(requests.map((r) => r.body?.challengeId)).size).toBe(6);
+    ).toEqual([...round, ...round, ...round]);
+    expect(new Set(requests.map((r) => r.body?.challengeId)).size).toBe(9);
     expect(h.calls).toEqual(["state:key_lost", "key.delete"]);
     expect(await notesFile()).toBeNull();
     expect(h.session.state()).toEqual({
@@ -1894,7 +1946,7 @@ describe("a pending key replacement", () => {
     // The first round only got the answers of a short outage.
     h.api.intercept = (request) =>
       request.path === "/auth/access-token" &&
-      count(h, "POST", "/auth/access-token") <= 2
+      count(h, "POST", "/auth/access-token") <= 3
         ? Promise.resolve(errorAnswer("auth_failed"))
         : undefined;
     expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
@@ -1903,7 +1955,7 @@ describe("a pending key replacement", () => {
     await h.session.refresh();
     expect((await h.session.authenticate()).ok).toBe(true);
 
-    expect(mints(h)).toBe(3);
+    expect(mints(h)).toBe(4);
     expect(h.calls.filter((call) => !call.startsWith("state:"))).toEqual([
       "record.write",
       "key.confirm",
@@ -1928,7 +1980,7 @@ describe("a pending key replacement", () => {
     await h.session.refresh();
     expect((await h.session.authenticate()).ok).toBe(true);
 
-    expect(mints(h)).toBe(4);
+    expect(mints(h)).toBe(5);
     expect(h.calls.filter((call) => !call.startsWith("state:"))).toEqual([
       "key.abandon",
     ]);
@@ -1944,7 +1996,7 @@ describe("a pending key replacement", () => {
     advance(LOST_KEY_WAIT_MS);
     required.api.intercept = (request) =>
       request.path === "/auth/access-token" &&
-      count(required, "POST", "/auth/access-token") === 3
+      count(required, "POST", "/auth/access-token") === 4
         ? Promise.resolve(errorAnswer("sign_in_required"))
         : undefined;
     expect(await required.session.authenticate()).toMatchObject({
@@ -1965,7 +2017,7 @@ describe("a pending key replacement", () => {
     revoked.calls.length = 0;
     revoked.api.intercept = (request) =>
       request.path === "/auth/access-token" &&
-      count(revoked, "POST", "/auth/access-token") === 4
+      count(revoked, "POST", "/auth/access-token") === 5
         ? Promise.resolve(errorAnswer("device_revoked"))
         : undefined;
     expect(await revoked.session.authenticate()).toMatchObject({
@@ -2078,10 +2130,38 @@ describe("a pending key replacement", () => {
     },
   );
 
+  test.each(uncertainAnswers)(
+    "an uncertain answer to the second try of the new key changes nothing: %s",
+    async (_name, answer) => {
+      const h = harness();
+      const { previous, current } = await pendingReplacement(h);
+      h.api.publicKey = FOREIGN_PUBLIC_KEY;
+      h.api.intercept = (request) =>
+        request.path === "/auth/access-token" &&
+        count(h, "POST", "/auth/access-token") === 3
+          ? answer(request)
+          : undefined;
+
+      const result = await h.session.listDevices();
+
+      expect(result.ok).toBe(false);
+      expect(mints(h)).toBe(3);
+      expect(h.calls.filter((call) => !call.startsWith("state:"))).toEqual([]);
+      expect(heldKeys(h)).toEqual({ current, previous });
+      // It is no refusal: no wait begins, and the next request asks again.
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(await notesFile()).toMatchObject({ keysRefused: null });
+      h.api.intercept = null;
+      h.api.publicKey = current;
+      expect((await h.session.listDevices()).ok).toBe(true);
+    },
+  );
+
   test.each(
     uncertainAnswers.flatMap(([name, answer]) => [
-      [`${name}, to the new key`, 3, answer] as const,
-      [`${name}, to the previous key`, 4, answer] as const,
+      [`${name}, to the new key`, 4, answer] as const,
+      [`${name}, to the previous key`, 5, answer] as const,
+      [`${name}, to the new key's second try`, 6, answer] as const,
     ]),
   )(
     "an uncertain answer in the round after the wait changes nothing: %s",
@@ -4419,8 +4499,8 @@ describe("sign-out", () => {
       h.api.publicKey = FOREIGN_PUBLIC_KEY;
       expect(await h.session.authenticate()).toEqual(AUTH_FAILED);
       advance(LOST_KEY_WAIT_MS);
-      // The token request of the second key in the second round.
-      const last = mints(h) + 2;
+      // The last token request of the second round.
+      const last = mints(h) + 3;
       const answer = holdRequests(h, "/auth/access-token", last);
       const round = h.session.authenticate();
       await waitForRequest(h, "POST", "/auth/access-token", last);
@@ -4448,7 +4528,7 @@ describe("sign-out", () => {
       const slow = harness(api, { signOutMarkers: marker.store });
       await slow.keyStore.load();
       await slow.session.refresh();
-      const last = mints(slow) + 2;
+      const last = mints(slow) + 3;
       const answer = holdRequests(slow, "/auth/access-token", last);
       const round = slow.session.authenticate();
       await waitForRequest(slow, "POST", "/auth/access-token", last);

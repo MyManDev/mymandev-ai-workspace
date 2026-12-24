@@ -1845,10 +1845,10 @@ export function createDeviceSession(
    * `auth_failed`.
    * During the grace period of an uncertain sign-in, a token of the previous
    * key is used but both keys are kept. When both keys are refused, the new
-   * key is tried once more if a token of the previous key is cached. Then the
-   * time is noted and both are kept; only a round at least
-   * `LOST_KEY_WAIT_MS` and less than `KEYS_REFUSED_MAX_AGE_MS` later that
-   * refuses both again, after the grace period and with no key
+   * key is tried once more. When it is refused again, the time is noted and
+   * both are kept; only a round at least `LOST_KEY_WAIT_MS` and less than
+   * `KEYS_REFUSED_MAX_AGE_MS` later that refuses both again, after the grace
+   * period and with no key
    * authenticated in between (`keyHeld` ends the note), treats them as lost
    * (`keysLost`). A key is deleted otherwise
    * only after `device_revoked`; an answer that is not certain changes
@@ -1882,10 +1882,11 @@ export function createDeviceSession(
       [keys.current, keys.previous],
       keepBoth,
     );
-    if (result.kind === "all_refused" && cachedToken() !== null) {
-      // The cached token shows that the API held the previous key a short
-      // time ago, so it most likely took the new key between the two tries.
-      // The connection does not try again on its own after the refusal.
+    if (result.kind === "all_refused") {
+      // One `auth_failed` does not prove that the API refuses the new key, as
+      // above, and the API may also have taken it between the two tries. So
+      // it is tried once more at once: after a refusal that counts, nothing
+      // tries again on its own until the wait has ended.
       result = await tryKeys(facts, origin, [keys.current], keepBoth);
     }
     if (result.kind !== "all_refused") {
