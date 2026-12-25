@@ -34,6 +34,7 @@ import {
   describe,
   expect,
   test,
+  vi,
 } from "vitest";
 import { type KeyFileSystem, nodeKeyFileSystem } from "./atomic-file.ts";
 import { type DeviceKeyErrorCode, isDeviceKeyError } from "./errors.ts";
@@ -47,6 +48,11 @@ import {
   PROTECTION_RECORD_FILE,
   type SystemKeyProtection,
 } from "./store.ts";
+
+// The tests of this file flush real key files in a temporary folder. When the
+// disk of the Windows CI machine stopped for some seconds, one that usually
+// takes a tenth of a second passed the 5 s default, so each has 20 s.
+vi.setConfig({ testTimeout: 20_000 });
 
 const TEST_COST = Object.freeze({ n: 2 ** 14, r: 8, p: 1 });
 const PASSPHRASE = "correct horse battery staple";
