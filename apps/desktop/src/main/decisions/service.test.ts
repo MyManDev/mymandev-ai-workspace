@@ -661,6 +661,27 @@ describe("the open project's decisions", () => {
     expect(harness.timers).toEqual([]);
   });
 
+  test("a timer that fires a millisecond early by the clock, which passes the end before the next look, still loads the list at once", async () => {
+    const harness = await live([open(1)]);
+    const end = Date.parse(open(1).expiresAt) + DECISION_END_MARGIN_MS;
+    let early = false;
+    Object.defineProperty(harness, "clockAhead", {
+      get: () => {
+        if (early || harness.time < end) {
+          return 0;
+        }
+        early = true;
+        return -1;
+      },
+    });
+    await harness.untilRead();
+    expect(early).toBe(true);
+    expect(harness.time).toBe(end);
+    await harness.answerRead(decisions([], [expired(open(1))]));
+    expect(harness.shown()).toEqual([[], [[decisionId(1), "expired"]]]);
+    expect(harness.timers).toEqual([]);
+  });
+
   test("with a clock a day ahead, a decision stays open while the server says so, and the list is read again ever more rarely", async () => {
     const harness = await live([open(1)], [], DAY + HOUR);
     harness.receive(createdEvent(open(2)));
