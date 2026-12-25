@@ -48,7 +48,7 @@ If unrelated work appears, create or propose a follow-up task.
 
 ## Parallel development
 
-Prefer task assignments where @SpeedyV5 and @ErtugrulS32175 do not edit the same files.
+Prefer task assignments where two contributors do not edit the same files.
 
 When two tasks depend on a shared contract:
 
