@@ -106,6 +106,7 @@ function setup() {
     onStatusChange: () => () => undefined,
     signWebSocketChallenge: async () => ({ ok: true, frame: RESPONSE }),
     deviceRefused: async () => undefined,
+    deviceAccepted: async () => undefined,
     readWorkspaceData: (() =>
       new Promise((resolve) => {
         reads.push(resolve);

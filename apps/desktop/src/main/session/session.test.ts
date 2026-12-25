@@ -7577,6 +7577,268 @@ describe("WebSocket challenge", () => {
   });
 });
 
+describe("the end of the sign-in that auth.ok carries", () => {
+  const HELD_END = "2026-12-01T10:00:00.000Z";
+  const LATER_END = "2026-12-20T10:00:00.000Z";
+
+  async function recordEnd(h: Harness): Promise<string | null> {
+    const read = await h.records.read();
+    return read.kind === "record" ? read.record.signInExpiresAt : null;
+  }
+
+  /** A signed-in device whose connection signed with its key. */
+  async function connectedDevice(): Promise<Harness> {
+    const h = harness();
+    await existingDevice(h);
+    expect((await h.session.signWebSocketChallenge(challengeFrame())).ok).toBe(
+      true,
+    );
+    h.calls.length = 0;
+    return h;
+  }
+
+  test("after a renewal whose answer was lost, the first connection with the new key brings the later end, which holds across a restart", async () => {
+    const h = harness();
+    const { current } = await pendingReplacement(h);
+    h.api.publicKey = current;
+    expect((await h.session.authenticate()).ok).toBe(true);
+    expect((await h.session.signWebSocketChallenge(challengeFrame())).ok).toBe(
+      true,
+    );
+    // The confirmation of the new key kept the end of the earlier sign-in.
+    expect(await recordEnd(h)).toBe(HELD_END);
+    h.states.length = 0;
+
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(true);
+
+    const account = {
+      deviceId: DEVICE_ID,
+      userId: USER_ID,
+      login: "octocat",
+      displayName: "The Octocat",
+      signInExpiresAt: LATER_END,
+    };
+    expect(h.states).toEqual([{ kind: "signed_in", account }]);
+    expect(await h.records.read()).toEqual({
+      kind: "record",
+      record: { ...deviceRecord(current), signInExpiresAt: LATER_END },
+    });
+    expect((await restart(h)).session.state()).toEqual({
+      kind: "signed_in",
+      account,
+    });
+  });
+
+  test.each([
+    ["the same", HELD_END],
+    ["an earlier", "2026-11-30T10:00:00.000Z"],
+    ["an unreadable", "not a time"],
+    ["an empty", ""],
+  ])("%s end changes nothing", async (_name, end) => {
+    const h = await connectedDevice();
+
+    expect(await h.session.deviceAccepted(DEVICE_ID, end)).toBe(false);
+
+    expect(h.calls).toEqual([]);
+    expect(await recordEnd(h)).toBe(HELD_END);
+  });
+
+  test("the end of another device, or of a connection that signed with a key that the device replaced or is replacing, changes nothing", async () => {
+    const h = await connectedDevice();
+    expect(await h.session.deviceAccepted(OTHER_DEVICE_ID, LATER_END)).toBe(
+      false,
+    );
+    const { record } = (await h.records.read()) as { record: DeviceRecord };
+    await h.records.write(deviceRecord(FOREIGN_PUBLIC_KEY));
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(false);
+    await h.records.write(record);
+
+    // A replacement is pending: the record names the previous key.
+    const keys = await h.keyStore.replace();
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(false);
+    expect(h.calls).toEqual([]);
+
+    // A sign-in confirmed the new key.
+    await h.records.write(deviceRecord(keys.current.publicKey));
+    await h.keyStore.confirmReplacement();
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(false);
+    expect(h.calls).toEqual([]);
+    expect(await recordEnd(h)).toBe(HELD_END);
+  });
+
+  test("nothing is written while a sign-in runs, because the sign-in writes the record itself", async () => {
+    const h = await connectedDevice();
+    h.session.signInStarted();
+
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(false);
+    expect(h.calls).not.toContain("record.write");
+
+    await h.session.signInFinished({ kind: "cancelled" });
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(true);
+  });
+
+  test("a device that signed out, waits for its removal, was refused, or is gone takes no end", async () => {
+    const ways: [string, (h: Harness) => Promise<unknown>][] = [
+      ["signed_out", (h) => h.session.signOut()],
+      ["removal_pending", (h) => removeOffline(h)],
+      [
+        "sign_in_required",
+        (h) => h.session.deviceRefused("sign_in_required", DEVICE_ID),
+      ],
+      ["revoked", (h) => h.session.deviceRefused("device_revoked", DEVICE_ID)],
+    ];
+    for (const [kind, leave] of ways) {
+      nextFolder();
+      const h = await connectedDevice();
+      await leave(h);
+      expect(h.session.state().kind).toBe(kind);
+      h.calls.length = 0;
+
+      expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END), kind).toBe(
+        false,
+      );
+      expect(h.calls, kind).toEqual([]);
+      expect(h.session.state().kind).toBe(kind);
+    }
+  });
+
+  test("a record that cannot be written keeps the end that it held, and the next connection brings the later one again", async () => {
+    const h = await connectedDevice();
+    h.failRecordWrites = true;
+
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(false);
+
+    expect(h.session.state()).toMatchObject({
+      kind: "signed_in",
+      account: { signInExpiresAt: HELD_END },
+    });
+    expect(h.errors).toContain("The device record could not be written.");
+
+    h.failRecordWrites = false;
+    expect(await h.session.deviceAccepted(DEVICE_ID, LATER_END)).toBe(true);
+    expect(await recordEnd(h)).toBe(LATER_END);
+  });
+
+  test("a revocation while a later end is being written deletes the record after that write", async () => {
+    let finishWrite: () => void = () => undefined;
+    const written = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const h: Harness = harness(undefined, {
+      deviceRecords: {
+        read: () => h.records.read(),
+        write: async (record) => {
+          await written;
+          await h.records.write(record);
+        },
+        delete: () => h.records.delete(),
+      },
+    });
+    await existingDevice(h);
+    await h.session.signWebSocketChallenge(challengeFrame());
+
+    const accepted = h.session.deviceAccepted(DEVICE_ID, LATER_END);
+    await idle();
+    const refused = h.session.deviceRefused("device_revoked", DEVICE_ID);
+    await idle();
+    expect(h.session.state().kind).toBe("revoked");
+    finishWrite();
+    await Promise.all([accepted, refused]);
+
+    expect(await keyFiles()).toEqual([]);
+    expect((await restart(h)).session.state()).toEqual({ kind: "no_device" });
+  });
+
+  describe("with the account service", () => {
+    /** The account service over the session of a connected device. */
+    async function connectedService(): Promise<{
+      readonly h: Harness;
+      readonly service: AccountService;
+    }> {
+      const h = await connectedDevice();
+      const service = createAccountService({
+        apiOrigin: { ok: true, origin: API_ORIGIN },
+        openSystem: () => ({
+          keyStore: h.keyStore,
+          deviceRecords: h.records,
+          registrationMarkers: { delete: async () => undefined },
+          createFlow: () => {
+            throw new Error("No sign-in runs here.");
+          },
+          createSession: () => h.session,
+        }),
+        focusWindow: () => undefined,
+        confirmForget: async () => false,
+        confirmRemoveDevice: async () => false,
+        confirmRevokeDevice: async () => false,
+        confirmLiftRegistrationLock: async () => false,
+        now: () => mono.now,
+        scheduleTimer: () => () => undefined,
+      });
+      await service.initialize();
+      return { h, service };
+    }
+
+    test.each([
+      ["the end that it holds", HELD_END],
+      ["a later end", LATER_END],
+    ])(
+      "a sign-out right after a connection that brings %s holds at once, also while a token request has no answer",
+      async (_name, end) => {
+        const { h, service } = await connectedService();
+        const answer = holdRequests(h, "/auth/access-token");
+        // Sent before the connection opened again.
+        const list = service.readDeviceList();
+        await waitForRequest(h, "POST", "/auth/access-token");
+
+        const accepted = service.deviceAccepted(DEVICE_ID, end);
+        const signingOut = service.signOut();
+        await idle();
+
+        expect(service.status()).toMatchObject({
+          account: { kind: "hidden" },
+          device: "sign_out_report_pending",
+        });
+        expect(await h.markers.read()).toMatchObject({ kind: "marker" });
+
+        answer();
+        await Promise.all([list, accepted, signingOut]);
+      },
+    );
+
+    test("a revocation at any moment after a connection that brings a later end leaves no record, and the account signed out", async () => {
+      let taken = false;
+      for (let turns = 0; !taken; turns += 1) {
+        nextFolder();
+        const { h, service } = await connectedService();
+
+        const accepted = service.deviceAccepted(DEVICE_ID, LATER_END);
+        for (let turn = 0; turn < turns; turn += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        // The last round revokes the device once the end is published.
+        const { account } = service.status();
+        taken =
+          account.kind === "signed_in" && account.signInExpiresAt === LATER_END;
+        const refused = service.deviceRefused("device_revoked", DEVICE_ID);
+        await Promise.all([accepted, refused]);
+        await idle();
+
+        const moment = `after ${String(turns)} turns`;
+        expect(service.status(), moment).toMatchObject({
+          account: { kind: "signed_out" },
+          device: "revoked",
+        });
+        expect(await keyFiles(), moment).toEqual([]);
+        expect((await restart(h)).session.state(), moment).toEqual({
+          kind: "no_device",
+        });
+        expect(turns).toBeLessThan(200);
+      }
+    });
+  });
+});
+
 describe("secrets", () => {
   test("no token, signature, or key reaches a result, a state, a message, or the marker", async () => {
     encryptedPlainTexts.length = 0;

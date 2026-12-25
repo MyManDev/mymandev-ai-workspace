@@ -217,7 +217,10 @@ export interface SessionAccount {
   readonly userId: UserId;
   readonly login: string;
   readonly displayName: string;
-  /** As the last sign-in that this installation saw answered it. */
+  /**
+   * As the last sign-in that this installation saw answered it, or a later
+   * one that a connection brought (`deviceAccepted`).
+   */
   readonly signInExpiresAt: string;
 }
 
@@ -583,6 +586,22 @@ export interface DeviceSession {
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
   ) => Promise<DeviceRefusalResult>;
+  /**
+   * Takes the end of the sign-in that the `auth.ok` of the WebSocket
+   * carries, for the device that the connection authenticated as, when it is
+   * later than the record's: the answer to a renewal can be lost after the
+   * API took it. Answers whether the record holds the new end. An end that
+   * is not later or not a time, one for another device, and one of a
+   * connection that signed with a key other than the current one change
+   * nothing. The same holds while a sign-in runs, which writes the record
+   * itself, and in every state but `signed_in`. When the record cannot be
+   * read or written, the earlier end stays until the next connection. It
+   * waits for the disk only, never for the network. Never rejects.
+   */
+  readonly deviceAccepted: (
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ) => Promise<boolean>;
 }
 
 /** The marker as it applies to the keys now; `publicKeys` is null for a corrupt marker, which names every key. */
@@ -809,8 +828,9 @@ export function createDeviceSession(
 
   /**
    * The public key that signed the last `auth.response`. The connection
-   * client has one connection at a time and reports the refusal of that one
-   * only, so a refusal in `deviceRefused` is about this key.
+   * client has one connection at a time and reports the refusal and the
+   * `auth.ok` of that one only, so `deviceRefused` and `deviceAccepted` are
+   * about this key.
    */
   let connectionKey: string | null = null;
 
@@ -864,10 +884,11 @@ export function createDeviceSession(
    */
   let markerChanges: Promise<void> = Promise.resolve();
   /**
-   * The write of a confirmed key into the record (`keyHeld`) and the
-   * deletion of the record of a device that is gone, one after the other, so
-   * that such a write never brings a deleted record back. They too wait for
-   * the disk only.
+   * The write of a confirmed key (`keyHeld`) or of a later end of the
+   * sign-in (`deviceAccepted`) into the record and the deletion of the
+   * record of a device that is gone, one after the other, so that such a
+   * write never brings a deleted record back. They too wait for the disk
+   * only.
    */
   let recordChanges: Promise<unknown> = Promise.resolve();
   /** The report of a sign-out that runs or waits in the key queue. */
@@ -3048,6 +3069,39 @@ export function createDeviceSession(
     return { state, refusal: refusal === null ? "ended" : "stands" };
   }
 
+  async function deviceAccepted(
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ): Promise<boolean> {
+    const signer = connectionKey;
+    // Outside the key queue, so that nothing that waits for this waits for
+    // the network. A mint that runs there never writes the record then: it
+    // does so only while the record names another key than the current one.
+    const written = await changeRecord(async () => {
+      let read: DeviceRecordRead;
+      try {
+        read = await deps.deviceRecords.read();
+      } catch {
+        return false;
+      }
+      return (
+        current.kind === "signed_in" &&
+        signInsRunning === 0 &&
+        deps.keyStore.keys()?.current.publicKey === signer &&
+        read.kind === "record" &&
+        read.record.publicKey === signer &&
+        read.record.deviceId === deviceId &&
+        // False also for a value that is not a time.
+        Date.parse(signInExpiresAt) > Date.parse(read.record.signInExpiresAt) &&
+        (await writeRecord({ ...read.record, signInExpiresAt }))
+      );
+    });
+    if (written) {
+      await settle();
+    }
+    return written;
+  }
+
   return Object.freeze({
     state: () => current,
     onChange: (listener: (state: DeviceSessionState) => void) => {
@@ -3087,5 +3141,6 @@ export function createDeviceSession(
     lostKeyWaitEnd,
     signWebSocketChallenge,
     deviceRefused,
+    deviceAccepted,
   });
 }
