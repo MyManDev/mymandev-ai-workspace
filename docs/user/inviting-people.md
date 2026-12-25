@@ -9,7 +9,7 @@ Only the owner and the admins see the parts of the "People" screen on this page.
 
 ## Invite a person
 
-1. Add the person first, if they are not listed yet: choose "Add person" and enter their name (see [People and roles](people-and-roles.md)).
+1. Add the person first, if they are not listed yet: enter their name under "Add a person" and choose "Add person" (see [People and roles](people-and-roles.md)).
 2. Choose "Invite" on the person. They must show "Not claimed yet".
 3. Read the question and choose "Create the invitation".
 4. The code shows under "Invitation code". Choose "Select the code", and copy it (Ctrl+C, or Command+C on a Mac).
@@ -72,7 +72,7 @@ Check each GitHub login and the creation date of its account, not only the name.
 - A claim that you have not seen yet is marked "New".
 - A claim counts as seen once it was on your screen: at least three quarters of its row in view, while the application's window has the focus and no dialog covers it. It then keeps "New" until you leave the "People" screen.
 - Each of your devices remembers on its own which claims it showed you. On a device that has not shown you this workspace's claims before, for example a new device or the first time after you became an admin, every recent claim is marked "New", also older ones. Your own claim is never marked "New".
-- While the selected workspace has a claim that you have not seen, the "People" item in the sidebar has a dot. Screen readers read it as "People, new claims".
+- While the selected workspace has a claim that you have not seen, the "People" item in the sidebar has a dot. Screen readers read it as "People, new claims". The "Home" screen says so too, and "Go to People" leads there.
 - In your list of workspaces, a workspace where you are the owner or an admin has a dot after its name while it has a claim that you have not seen, also when it is not selected. Screen readers read it as the name and "new claims", for example "Workspace B, new claims". Each time the application connects, and when your list of workspaces changes, it looks for new claims in the other workspaces where you are the owner or an admin, so a dot there can appear some time after the claim.
 
 "Refresh the recent claims" loads the list again. The list holds at most the 50 most recent claims.

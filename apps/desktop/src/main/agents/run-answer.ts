@@ -18,13 +18,10 @@ import {
   type RunId,
 } from "@mymandev/protocol";
 import type { AccountService } from "../account.ts";
+import { RUN_ANSWER_CUT_NOTE } from "../../shared/run-answer-note.ts";
 import type { WorkspaceActionResult } from "../api-actions.ts";
 
-/**
- * The note that ends an answer cut to fit `LIMITS.messageBody` (default
- * until the Project Manager decides, #450: cut and say so, rather than fail).
- */
-export const RUN_ANSWER_CUT_NOTE = "\n\n[The answer was cut to fit the chat.]";
+export { RUN_ANSWER_CUT_NOTE };
 
 /**
  * One character that a chat message may hold: the protocol's

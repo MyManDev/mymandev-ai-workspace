@@ -13,6 +13,7 @@ import { app, net, shell } from "electron";
 import { resolveApiOrigin } from "../api-origin.ts";
 import type { DeviceKeyStore } from "../device-key/store.ts";
 import type { DeviceRecordStore } from "../device-record.ts";
+import type { ProviderKeyStore } from "../provider-keys/store.ts";
 import { createSignInFlow, type SignInFlow } from "./flow.ts";
 import type { RegistrationMarkerStore } from "./registration-marker.ts";
 
@@ -20,6 +21,7 @@ export function createSystemSignInFlow(
   keyStore: DeviceKeyStore,
   deviceRecords: DeviceRecordStore,
   registrationMarkers: RegistrationMarkerStore,
+  providerKeys: Pick<ProviderKeyStore, "removeAll">,
   onError: (message: string) => void,
 ): SignInFlow {
   if (!app.isReady()) {
@@ -33,6 +35,7 @@ export function createSystemSignInFlow(
     keyStore,
     deviceRecords,
     registrationMarkers,
+    providerKeys,
     openExternal: async (url) => {
       try {
         await shell.openExternal(url);

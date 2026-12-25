@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { JoinRequestsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   describeJoinRequestQuestion,
   followJoinRequests,
@@ -92,6 +93,7 @@ function ActionButton({
           : (event: { readonly currentTarget: Element | null }) =>
               onClick(event.currentTarget)
       }
+      onKeyDown={keepHeldEnter}
     >
       {label}
     </button>
@@ -485,6 +487,7 @@ export function JoinRequestQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();

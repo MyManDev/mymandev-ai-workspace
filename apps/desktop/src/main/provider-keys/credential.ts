@@ -1,10 +1,11 @@
 // The credential of a Claude connection for a run (#30, the Project
 // Manager's decisions of 2026-11-26), and of a Codex connection (#31): its
 // API key and the model that the person chose for it on this device, read
-// from the provider key store when a run starts. It is for the main process
-// only: the executor that calls the provider's API holds the key for that
-// run and drops it. No result of a failure holds the key, and this module
-// never logs; a failure is one of a closed list of reasons.
+// from the provider key store when a run starts and again after each question
+// to the agent's owner (#42). It is for the main process only: the executor
+// that calls the provider's API holds the key for that run and drops it, also
+// before it waits for an answer. No result of a failure holds the key, and
+// this module never logs; a failure is one of a closed list of reasons.
 //
 // There is one loader for each kind, built on the same steps
 // (`createKindCredentialLoader`): each refuses a connection of another kind

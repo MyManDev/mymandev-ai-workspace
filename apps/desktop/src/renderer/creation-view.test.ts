@@ -495,6 +495,64 @@ test("the dialog of a project sends the workspace that the button was shown for 
   expect(c.last().running).toBe(false);
 });
 
+test("a project created from the home screen is sent like the sidebar's, with the name that was left in either dialog, and its sentence shows only there: a switch of the workspace and leaving the home screen end it", async () => {
+  const c = controller();
+  c.creation.homeShown(true);
+  c.creation.open("projects", WORKSPACE_A, "Team Alpha");
+  c.creation.editDialogDraft("Roadmap");
+  c.creation.cancel();
+  c.creation.open("home-projects", WORKSPACE_A, "Team Alpha");
+  expect(c.last().dialog).toEqual({
+    place: "home-projects",
+    workspaceId: WORKSPACE_A,
+    workspaceName: "Team Alpha",
+    draft: "Roadmap",
+    problem: undefined,
+  });
+  c.creation.editDialogDraft(" Cafe\u0301 ");
+  const refused = c.creation.confirm();
+  expect(c.calls).toEqual([`project ${WORKSPACE_A} Caf\u00e9`]);
+  c.projects[0]?.resolve({
+    outcome: "refused",
+    reason: "conflict",
+    retryAfterMs: null,
+  });
+  await expect(refused).resolves.toBe(false);
+  expect(c.last().message).toMatchObject({
+    place: "home-projects",
+    text: `${CREATE_NOT_DONE_MESSAGES.project} ${CREATE_REFUSAL_MESSAGES.conflict}`,
+  });
+  c.creation.homeShown(false);
+  expect(c.last().message).toBeUndefined();
+
+  // The name stays after the refusal. Another workspace ends the sentence.
+  c.creation.homeShown(true);
+  c.creation.open("home-projects", WORKSPACE_A, "Team Alpha");
+  expect(c.last().dialog?.draft).toBe(" Cafe\u0301 ");
+  const created = c.creation.confirm();
+  c.projects[1]?.resolve({ outcome: "ok", projectId: PROJECT });
+  await expect(created).resolves.toBe(true);
+  expect(c.last().message).toMatchObject({
+    place: "home-projects",
+    text: CREATE_DONE_MESSAGES.project,
+  });
+  c.creation.viewChanged(known({ selectedWorkspaceId: WORKSPACE_B }));
+  expect(c.last().message).toBeUndefined();
+
+  // So does a switch of the open dialog, and an answer that comes after the
+  // home screen left shows nothing.
+  c.creation.open("home-projects", WORKSPACE_B, "Team Beta");
+  c.creation.viewChanged(known());
+  expect(c.last().dialog).toBeUndefined();
+  c.creation.open("home-projects", WORKSPACE_A, "Team Alpha");
+  c.creation.editDialogDraft("Roadmap");
+  const late = c.creation.confirm();
+  c.creation.homeShown(false);
+  c.projects[2]?.resolve({ outcome: "unknown" });
+  await late;
+  expect(c.last().message).toBeUndefined();
+});
+
 test("a project create at the workspace's limit of projects says so below New project, names no wait, and keeps the name (#255)", async () => {
   const c = controller();
   c.creation.open("projects", WORKSPACE_A, "Team Alpha");
@@ -1004,11 +1062,19 @@ function shellWithWaitingMessages() {
     subscribeState: () => () => undefined,
     select: (...args: unknown[]) => {
       calls.push(`select ${JSON.stringify(args)}`);
-      return Promise.resolve({ outcome: "waiting" as const, count: 2 });
+      return Promise.resolve({
+        outcome: "waiting" as const,
+        count: 2,
+        mayBeStoredCount: 0,
+      });
     },
     openProject: (...args: unknown[]) => {
       calls.push(`openProject ${JSON.stringify(args)}`);
-      return Promise.resolve({ outcome: "waiting" as const, count: 1 });
+      return Promise.resolve({
+        outcome: "waiting" as const,
+        count: 1,
+        mayBeStoredCount: 0,
+      });
     },
   };
   let shell = createShellState(
@@ -1050,7 +1116,11 @@ test("neither button discards waiting chat messages: each asks the switch questi
   expect(c.creation.openCreated(shell.paths)).toBe(true);
   await settle();
   expect(shell.calls).toEqual([`select ["${NEW_WORKSPACE}"]`]);
-  expect(shell.questions.at(-1)).toEqual({ kind: "workspace", count: 2 });
+  expect(shell.questions.at(-1)).toEqual({
+    kind: "workspace",
+    count: 2,
+    mayBeStoredCount: 0,
+  });
   // Keeping the messages sends nothing more.
   shell.sidebar.keepWaiting();
   await settle();
@@ -1063,7 +1133,11 @@ test("neither button discards waiting chat messages: each asks the switch questi
   expect(shell.openProjectId()).toBe(NEW_PROJECT);
   await settle();
   expect(shell.calls.slice(1)).toEqual([`openProject ["${NEW_PROJECT}"]`]);
-  expect(shell.questions.at(-1)).toEqual({ kind: "project", count: 1 });
+  expect(shell.questions.at(-1)).toEqual({
+    kind: "project",
+    count: 1,
+    mayBeStoredCount: 0,
+  });
   // Only the person's answer repeats the switch with the messages dropped.
   shell.sidebar.discardWaiting();
   await settle();

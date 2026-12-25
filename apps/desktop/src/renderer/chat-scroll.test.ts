@@ -42,7 +42,9 @@ function listsOf(shown: readonly ChatMessageView[]): ChatLists {
  * in a browser, a page that gets shorter is scrolled back to its new end,
  * and nothing hears of a scroll before `scrollEvent`.
  */
-function openChat({ messageHeight = MESSAGE_HEIGHT } = {}) {
+function openChat({ messageHeight: firstHeight = MESSAGE_HEIGHT } = {}) {
+  let messageHeight = firstHeight;
+  let scroller = "column";
   const layout = {
     above: 100,
     form: 0,
@@ -72,6 +74,7 @@ function openChat({ messageHeight = MESSAGE_HEIGHT } = {}) {
 
   const scroll = createChatScroll(
     {
+      scroller: () => scroller,
       top: () => top,
       end: () =>
         chatEnd({
@@ -118,6 +121,23 @@ function openChat({ messageHeight = MESSAGE_HEIGHT } = {}) {
     resize: (next: Partial<typeof layout>) => {
       Object.assign(layout, next);
       scrollPage(top);
+    },
+    /**
+     * Another width of the window, in which another part of it scrolls the
+     * chat, from its own top, and the messages have another height.
+     */
+    changeScroller: (
+      next: "column" | "page",
+      {
+        messageHeight: nextHeight = messageHeight,
+        ...parts
+      }: Partial<typeof layout> & { readonly messageHeight?: number } = {},
+    ) => {
+      scroller = next;
+      messageHeight = nextHeight;
+      Object.assign(layout, parts);
+      scrollPage(0);
+      scroll.resized();
     },
     /** The person scrolls the page, and the event has not come yet. */
     scrollBeforeEvent: scrollPage,
@@ -199,6 +219,32 @@ test("the report of new messages ends when a shorter composer brings the end to 
   chat.resize({ composer: 120 });
   chat.scroll.resized();
   expect(chat.newMessages()).toBe(false);
+});
+
+test("the report of new messages ends too when one step takes the person past the end, to the side panel", () => {
+  const chat = openChat();
+  chat.resize({ panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() - 200);
+  chat.show(messages(1, 41));
+  expect(chat.newMessages()).toBe(true);
+
+  chat.scrollTo(chat.end() + NEAR_END + 100);
+  expect(chat.newMessages()).toBe(false);
+});
+
+test("the report of new messages stays when only the layout moves the end above the person", () => {
+  const chat = openChat();
+  chat.resize({ composer: 400, panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() - 100);
+  chat.show(messages(1, 41));
+  expect(chat.newMessages()).toBe(true);
+
+  chat.resize({ composer: 120 });
+  chat.scroll.resized();
+  expect(chat.top()).toBeGreaterThan(chat.end() + NEAR_END);
+  expect(chat.newMessages()).toBe(true);
 });
 
 test("a message that comes between a scroll and its event does not bring the person back to the end", () => {
@@ -465,4 +511,149 @@ test("in a narrow window, the chat's end is not the end of the page, and the sid
   expect(chat.top() - chat.end()).toBe(below);
   // The new message is above the person's place, not below it.
   expect(chat.newMessages()).toBe(false);
+});
+
+test.each([
+  ["the sidebar leaves the part above the chat", { above: 100 }],
+  ["the composer gets shorter", { composer: 120 }],
+  ["the window gets taller", { window: 800 }],
+])(
+  "in a narrow window, the chat stays at its end when %s; a person further up or at the side panel keeps their place",
+  (_, change) => {
+    const open = () => {
+      const chat = openChat();
+      chat.resize({ above: 700, composer: 260, panel: 2_000 });
+      chat.show(messages(1, 40));
+      return chat;
+    };
+    const atEnd = open();
+    expect(atEnd.top()).toBe(atEnd.end());
+    atEnd.resize(change);
+    expect(atEnd.top()).toBeGreaterThan(atEnd.end());
+    atEnd.scroll.resized();
+    expect(atEnd.top()).toBe(atEnd.end());
+    // The late event of this scroll changes nothing, and the end is followed.
+    atEnd.scroll.scrolled();
+    atEnd.show(messages(1, 41));
+    expect(atEnd.top()).toBe(atEnd.end());
+
+    for (const away of [-500, -NEAR_END - 1, NEAR_END + 1, 500]) {
+      const chat = open();
+      chat.scrollTo(chat.end() + away);
+      const top = chat.top();
+      const scrolls = chat.scrolls();
+      chat.resize(change);
+      chat.scroll.resized();
+      expect(chat.top(), `${away}`).toBe(top);
+      expect(chat.scrolls(), `${away}`).toBe(scrolls);
+    }
+  },
+);
+
+test("a little below the chat's end, the first lines of the side panel keep their place when the chat gets shorter", () => {
+  const chat = openChat();
+  chat.resize({ above: 700, panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() + 30);
+
+  for (const above of [500, 300, 100]) {
+    chat.resize({ above });
+    chat.scroll.resized();
+    expect(chat.top()).toBe(chat.end() + 30);
+  }
+});
+
+test("the rounded positions of a window that is dragged wider do not move the chat away from its end", () => {
+  const chat = openChat();
+  chat.resize({ above: 700, panel: 2_000 });
+  chat.show(messages(1, 40));
+
+  for (let above = 698.5; above > 100; above -= 1.5) {
+    chat.resize({ above });
+    chat.scroll.resized();
+  }
+  expect(Math.abs(chat.top() - chat.end())).toBeLessThanOrEqual(2);
+});
+
+test("a scroll to the side panel whose event has not come is not taken back when the chat gets another height", () => {
+  for (const change of [{ above: 680 }, { above: 720 }]) {
+    const chat = openChat();
+    chat.resize({ above: 700, panel: 900 });
+    chat.show(messages(1, 40));
+
+    chat.scrollBeforeEvent(chat.end() + 300);
+    const top = chat.top();
+    chat.resize(change);
+    chat.scroll.resized();
+    expect(chat.top()).toBe(top);
+    chat.scroll.scrolled();
+    chat.scroll.resized();
+    expect(chat.top()).toBe(top);
+  }
+});
+
+test("when another width of the window changes what scrolls the chat, it stays at its end and follows new messages", () => {
+  const chat = openChat();
+  chat.show(messages(1, 40));
+
+  for (const [next, panel] of [
+    ["page", 900],
+    ["column", 0],
+  ] as const) {
+    chat.changeScroller(next, { panel });
+    expect(chat.end(), next).toBeGreaterThan(0);
+    expect(chat.top(), next).toBe(chat.end());
+    // The late event of this scroll changes nothing.
+    chat.scroll.scrolled();
+    chat.show(messages(1, next === "page" ? 41 : 42));
+    expect(chat.top(), next).toBe(chat.end());
+    expect(chat.newMessages(), next).toBe(false);
+  }
+});
+
+test("when another width of the window changes what scrolls the chat, the message that the person reads keeps its place", () => {
+  const chat = openChat();
+  chat.show(messages(1, 80));
+  // Message 21 starts 20 pixels below the top of the window.
+  chat.scrollTo(100 + 20 * MESSAGE_HEIGHT - 20);
+  expect(chat.messageTop("message-21")).toBe(20);
+
+  chat.changeScroller("page", { above: 700, panel: 900 });
+  // Message 20 is the first in the window, and its last lines are there.
+  expect(chat.messageTop("message-21")).toBe(20);
+  chat.changeScroller("column", { above: 100, panel: 0 });
+  expect(chat.messageTop("message-21")).toBe(20);
+  expect(chat.newMessages()).toBe(false);
+  // The person is still not at the end.
+  const top = chat.top();
+  chat.show(messages(1, 81));
+  expect(chat.top()).toBe(top);
+  expect(chat.newMessages()).toBe(true);
+});
+
+test("a message longer than the window shows the same part of it when another width gives it another height", () => {
+  const chat = openChat({ messageHeight: 4_000 });
+  chat.show(messages(1, 5));
+  chat.scrollTo(100 + 2 * 4_000 + 3_000);
+  expect(chat.messageTop("message-3")).toBe(-3_000);
+
+  chat.changeScroller("page", { messageHeight: 3_200 });
+  expect(chat.messageTop("message-3")).toBe(-2_400);
+});
+
+test("when what scrolls the chat changes, an open form keeps its place, and a person at the side panel below the chat comes to its end", () => {
+  const withForm = openChat();
+  withForm.show(messages(1, 40));
+  withForm.scroll.formChanged(true);
+  withForm.scrollTo(withForm.end() - 20);
+  const place = withForm.messageTop("message-40");
+  withForm.changeScroller("page", { above: 700, panel: 900 });
+  expect(withForm.messageTop("message-40")).toBe(place);
+
+  const atPanel = openChat();
+  atPanel.changeScroller("page", { panel: 900 });
+  atPanel.show(messages(1, 40));
+  atPanel.scrollTo(atPanel.end() + 500);
+  atPanel.changeScroller("column", { panel: 0 });
+  expect(atPanel.top()).toBe(atPanel.end());
 });

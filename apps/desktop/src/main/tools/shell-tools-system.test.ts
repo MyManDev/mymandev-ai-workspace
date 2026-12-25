@@ -261,14 +261,17 @@ test("the output bound cuts the output, kills the command, and says so", async (
     await runCommand(
       toolOf(),
       repo,
-      `${NODE} -e "setInterval(() => process.stdout.write('0123456789'), 1)"`,
+      `${NODE} -e "setInterval(() => process.stdout.write('012345678\\n'), 1)"`,
     ),
   );
   expect(answer.result).toBe("output_limit");
   expect(answer.truncated).toBe(true);
   expect(answer.exitCode).toBe(null);
-  // At most the bound, counted in bytes: the text is all digits here.
-  expect(Buffer.byteLength(answer.stdout, "utf8")).toBe(LIMITS.maxBytes);
+  // Each line is ten bytes, so the bound of 32 bytes cut the fourth line
+  // after its first two. The tool drops that unfinished line, which could
+  // have ended with the start of the folder, and answers the three whole
+  // lines before it.
+  expect(answer.stdout).toBe("012345678\n".repeat(3));
 });
 
 test("the wall clock kills the command and answers what it wrote until then", async () => {
@@ -280,7 +283,9 @@ test("the wall clock kills the command and answers what it wrote until then", as
       path.join(repo, "waiting.mjs"),
       [
         'import { writeFileSync } from "node:fs";',
-        'process.stdout.write("waiting", () => {',
+        // A whole line: the tool drops the unfinished last line of a command
+        // that the wall clock ended.
+        'process.stdout.write("waiting\\n", () => {',
         `  writeFileSync(${JSON.stringify(wroteFile)}, String(Date.now()));`,
         "});",
         "setInterval(() => {}, 1000);",
@@ -300,7 +305,7 @@ test("the wall clock kills the command and answers what it wrote until then", as
     expect(answer.exitCode).toBe(null);
     expect(answer.truncated).toBe(false);
     if (answer.stdout !== "") {
-      expect(answer.stdout).toBe("waiting");
+      expect(answer.stdout).toBe("waiting\n");
       return true;
     }
     // An answer without the text is right only for a command that was late.

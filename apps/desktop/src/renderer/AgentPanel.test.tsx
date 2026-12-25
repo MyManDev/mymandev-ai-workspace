@@ -14,8 +14,10 @@ import {
   type ShellActivityView,
 } from "../shared/ipc-contract.ts";
 import {
+  AgentCreateDialogContent,
   AgentPanelContent,
   focusAfterStoppedCommand,
+  runsInProgressHeading,
   RunningCommands,
   type AgentCreateControls,
   type RunStopControls,
@@ -196,35 +198,94 @@ test("each state without lists shows its text in the status paragraph and no lis
   }
 });
 
-test("a ready activity without agents or runs says so for each list, with an empty status paragraph", () => {
+/** The heading of the agents, which takes the focus after the last run. */
+const AGENTS_HEADING =
+  '<h3 class="agent-runs-heading" id="agents-heading" tabindex="-1">Agents</h3>';
+
+/** An agent's mark: its first letters, hidden from a screen reader. */
+function mark(letters: string): string {
+  return `<span class="avatar" data-kind="agent" aria-hidden="true">${letters}</span>`;
+}
+
+/** The state of an agent's runs, as a dot and its text. */
+function runState(state: string, label: string): string {
+  return `<p class="agent-run-state agent-state" data-state="${state}"><span class="agent-run-dot" aria-hidden="true"></span>${label}</p>`;
+}
+
+test("a ready activity without agents or runs says so for the agents and the finished runs, with an empty status paragraph and without a part for runs in progress", () => {
   const html = render(known(EMPTY_LISTS));
 
   expect(html).toBe(
     '<h2 id="panel-title">Agents</h2>' +
       status("") +
-      "<p>No agents yet.</p>" +
-      '<h3 class="agent-runs-heading" id="unfinished-runs-heading" tabindex="-1">Runs in progress</h3>' +
-      "<p>No runs in progress.</p>" +
+      AGENTS_HEADING +
+      '<p class="agent-note">No agents yet.</p>' +
       '<h3 class="agent-runs-heading" id="finished-runs-heading">Recently finished runs</h3>' +
-      "<p>No finished runs yet.</p>",
+      '<p class="agent-note">No finished runs yet.</p>',
   );
 });
 
-test("each agent shows its name, its owner's name, and whether it is disabled", () => {
+test("each agent shows its mark, its name, the state of its runs in progress as a dot and a text, and its owner's name, and a disabled one since when it is disabled instead of a state", () => {
   const html = render(known());
 
   expect(html).toContain(
-    '<ul class="agent-list" aria-labelledby="panel-title">' +
+    '<ul class="agent-list" aria-labelledby="agents-heading">' +
       '<li class="agent" data-state="enabled">' +
+      mark("B") +
       '<p class="agent-name" dir="auto">Builder</p>' +
+      '<div class="agent-facts">' +
+      runState("running", "Running") +
       '<p class="agent-meta">Owner: <span dir="auto">Ada</span></p>' +
-      "</li>" +
+      "</div></li>" +
       '<li class="agent" data-state="disabled">' +
+      mark("R") +
       '<p class="agent-name" dir="auto">Reviewer</p>' +
-      '<p class="agent-meta">Owner: <span dir="auto">Grace</span></p>' +
+      '<div class="agent-facts">' +
       `<p class="agent-meta">Disabled since ${time(DISABLED_AT)}</p>` +
-      "</li></ul>",
+      '<p class="agent-meta">Owner: <span dir="auto">Grace</span></p>' +
+      "</div></li></ul>",
   );
+});
+
+test("an own agent whose name repeats shows its number after its name, and its mark stays the letters of the name", () => {
+  const html = render(
+    known({
+      agents: READY.agents.map((agent) => ({
+        ...agent,
+        name: "Twin",
+        ownedByMe: true,
+      })),
+    }),
+  );
+  for (const label of ["Twin (1)", "Twin (2)"]) {
+    expect(html).toContain(
+      `${mark("T")}<p class="agent-name" dir="auto">${label}</p>`,
+    );
+  }
+});
+
+test("an agent without a run in progress says so, and only that none is shown while older runs are not listed", () => {
+  const runs = [run("d102", REVIEWER, "queued")];
+  expect(render(known({ unfinishedRuns: runs }))).toContain(
+    runState("none", "No run"),
+  );
+  const cut = render(known({ unfinishedRuns: runs, moreUnfinishedRuns: 1 }));
+  expect(cut).toContain(runState("none", "No run shown"));
+  expect(cut).not.toContain(">No run<");
+});
+
+test("the runs in progress come first, then the agents, then the finished runs, and without a run in progress the agents come first", () => {
+  const headings = (html: string) =>
+    [...html.matchAll(/<h3 [^>]*>([^<]*)<\/h3>/g)].map(([, text]) => text);
+  expect(headings(render(known()))).toEqual([
+    "Runs in progress",
+    "Agents",
+    "Recently finished runs",
+  ]);
+  expect(headings(render(known({ unfinishedRuns: [] })))).toEqual([
+    "Agents",
+    "Recently finished runs",
+  ]);
 });
 
 test("each run shows its agent, its state as text and as data-state, its reason, and its times", () => {
@@ -255,7 +316,11 @@ test("each run shows its agent, its state as text and as data-state, its reason,
       "</li>",
   );
   // The main process's order is kept in both lists.
-  expect(attributeValues(html, "data-state").slice(2)).toEqual([
+  expect(
+    [...html.matchAll(/<li class="agent-run" data-state="([^"]*)"/g)].map(
+      ([, state]) => state,
+    ),
+  ).toEqual([
     "running",
     "awaiting_input",
     "queued",
@@ -312,7 +377,7 @@ test("only a known cancellation code of a cancelled run is replaced by its own t
 
   expect(attributeValues(html, "data-cancel-code")).toEqual(["member_removed"]);
   expect(html).toContain(
-    '<p class="agent-run-reason" data-cancel-code="member_removed">Cancelled because a person was removed from the workspace.</p>',
+    '<p class="agent-run-reason" data-cancel-code="member_removed">Cancelled because a person left the workspace or was removed from it.</p>',
   );
   expect(html).toContain(
     '<p class="agent-run-reason" dir="auto">member_removed</p>',
@@ -398,7 +463,7 @@ test("a run of an agent that the list does not hold shows a fixed name, and olde
     '<p class="agent-run-agent" dir="auto">Unknown agent</p>',
   );
   expect(html).toContain(
-    '</ul><p class="agent-note">12 more runs in progress are not shown.</p><h3 class="agent-runs-heading" id="finished-runs-heading">',
+    `</ul><p class="agent-note">12 more runs in progress are not shown.</p>${AGENTS_HEADING}`,
   );
   expect(render(known())).not.toContain("agent-note");
 });
@@ -431,6 +496,7 @@ test("the panel's ids are unique, every reference points to one of them, and not
   expect(ids).toEqual([
     "panel-title",
     "unfinished-runs-heading",
+    "agents-heading",
     "finished-runs-heading",
   ]);
   for (const reference of attributeValues(html, "aria-labelledby")) {
@@ -449,13 +515,15 @@ test("the panel's ids are unique, every reference points to one of them, and not
   }
 });
 
-// The form that creates an agent (#294).
+// The dialog that creates an agent (#294).
 
 function controls(
   overrides: Partial<AgentCreateControls["view"]> = {},
 ): AgentCreateControls {
   return {
     view: { ...idleAgentCreate(PROJECT), ...overrides },
+    onOpen: () => undefined,
+    onCancel: () => undefined,
     onDraft: () => undefined,
     onCreate: () => undefined,
   };
@@ -476,42 +544,120 @@ function renderWithCreate(
   );
 }
 
-test("the form that creates an agent follows the agent list, labelled, with its hint, its field, its alert, and its status", () => {
+const CLOSED_DIALOG = '<dialog class="people-dialog"></dialog>';
+
+const NEW_AGENT = (disabled = false) =>
+  `<button type="button" class="panel-action button-quiet"${disabled ? ' aria-disabled="true"' : ""}>New agent</button>`;
+
+test("New agent and the status of a creation follow the agent list, and the closed dialog is empty", () => {
   const html = renderWithCreate(known(), controls());
 
   expect(html).toContain(
-    '<form class="agent-create" aria-labelledby="agent-create-title">' +
-      '<h3 class="agent-runs-heading" id="agent-create-title">Create an agent</h3>' +
-      `<p class="agent-note" id="agent-create-hint">${AGENT_CREATE_MESSAGES.hint.replaceAll("'", "&#x27;")}</p>` +
+    `</ul><div class="agent-create">${NEW_AGENT()}` +
+      '<p class="agent-note" id="agent-create-status" role="status"></p></div>' +
+      '<h3 class="agent-runs-heading" id="finished-runs-heading">',
+  );
+  expect(html.endsWith(CLOSED_DIALOG)).toBe(true);
+  expect(html).not.toContain("<form");
+});
+
+test("the open dialog is labelled and described, and has its hint, its field, its alert, and its two buttons", () => {
+  const html = renderWithCreate(known(), controls({ open: true }));
+
+  expect(html).toContain(
+    '<dialog class="people-dialog" aria-labelledby="agent-create-title" aria-describedby="agent-create-hint"><form>' +
+      '<h2 id="agent-create-title">Create an agent</h2>' +
+      `<p id="agent-create-hint">${AGENT_CREATE_MESSAGES.hint.replaceAll("'", "&#x27;")}</p>` +
       '<label class="account-label" for="agent-create-name">Name</label>' +
-      '<input id="agent-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-describedby="agent-create-hint agent-create-problem" value=""/>' +
+      '<input id="agent-create-name" class="account-input" type="text" dir="auto" autoComplete="off" spellCheck="false" aria-describedby="agent-create-problem" value=""/>' +
       '<p class="panel-message" id="agent-create-problem" role="alert"></p>' +
-      '<div class="account-actions"><button type="submit" class="panel-action">Create agent</button></div>' +
-      '<p class="agent-note" id="agent-create-status" role="status"></p></form>',
-  );
-  // After the agent list, before the runs.
-  expect(html.indexOf('class="agent-list"')).toBeLessThan(
-    html.indexOf("agent-create"),
-  );
-  expect(html.indexOf("agent-create")).toBeLessThan(
-    html.indexOf("unfinished-runs-heading"),
+      '<div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Create agent</button></div>' +
+      "</form></dialog>",
   );
   // The hint says where the agent runs and how its provider is chosen.
   expect(AGENT_CREATE_MESSAGES.hint).toContain("runs on this device");
   expect(AGENT_CREATE_MESSAGES.hint).toContain("AI provider connections");
   // Nothing in the form chooses a device or a provider.
   expect(html).not.toContain("<select");
-  expect(attributeValues(html, "type")).toEqual(["text", "submit"]);
+  expect(attributeValues(html, "type")).toEqual([
+    "button",
+    "text",
+    "button",
+    "submit",
+  ]);
+  const ids = attributeValues(html, "id");
+  expect(new Set(ids).size).toBe(ids.length);
 });
 
-test("the form shows its problem, its sentence, and an inert button while a creation runs, and names as text", () => {
+/** What the parts of the dialog do, found by their element types. */
+interface DialogProps {
+  readonly children?: ReactNode;
+  readonly type?: string;
+  readonly onClick?: () => void;
+  readonly onClose?: () => void;
+  readonly onCancel?: (event: { readonly preventDefault: () => void }) => void;
+  readonly onSubmit?: (event: { readonly preventDefault: () => void }) => void;
+  readonly onKeyDown?: (event: {
+    readonly key: string;
+    readonly repeat: boolean;
+    readonly preventDefault: () => void;
+  }) => void;
+}
+
+function elementsOf(node: ReactNode): ReactElement<DialogProps>[] {
+  if (Array.isArray(node)) {
+    return node.flatMap((child: ReactNode) => elementsOf(child));
+  }
+  return isValidElement<DialogProps>(node)
+    ? [node, ...elementsOf(node.props.children)]
+    : [];
+}
+
+test("Create agent creates, and Cancel, Escape, and a dialog that the browser closed cancel", () => {
+  const done: string[] = [];
+  const parts = elementsOf(
+    AgentCreateDialogContent({
+      ...controls({ open: true }),
+      onCreate: () => done.push("create"),
+      onCancel: () => done.push("cancel"),
+    }),
+  );
+  const event = { preventDefault: () => done.push("prevented") };
+  const part = (type: string) => parts.find((item) => item.type === type);
+  part("form")?.props.onSubmit?.(event);
+  expect(done.splice(0)).toEqual(["prevented", "create"]);
+  part("dialog")?.props.onCancel?.(event);
+  expect(done.splice(0)).toEqual(["prevented", "cancel"]);
+  part("dialog")?.props.onClose?.();
+  part("button")?.props.onClick?.();
+  expect(done).toEqual(["cancel", "cancel"]);
+});
+
+test("an Enter that is still held from opening the dialog does not send its form, and a new press does", () => {
+  const form = elementsOf(
+    AgentCreateDialogContent(controls({ open: true, draft: "Reviewer" })),
+  ).find((item) => item.type === "form");
+  const prevented: string[] = [];
+  const press = (key: string, repeat: boolean) =>
+    form?.props.onKeyDown?.({
+      key,
+      repeat,
+      preventDefault: () => prevented.push(`${repeat ? "held" : "new"} ${key}`),
+    });
+  press("Enter", true);
+  press("Enter", false);
+  // Another held key still edits the name.
+  press("Backspace", true);
+  expect(prevented).toEqual(["held Enter"]);
+});
+
+test("the dialog shows its problem, and names as text", () => {
   const html = renderWithCreate(
     known(),
     controls({
+      open: true,
       draft: '<img src="x" onerror="alert(1)">',
       problem: AGENT_CREATE_MESSAGES.nameTooLong,
-      running: true,
-      sentence: AGENT_CREATE_MESSAGES.creating,
     }),
   );
 
@@ -520,19 +666,25 @@ test("the form shows its problem, its sentence, and an inert button while a crea
     '<p class="panel-message" id="agent-create-problem" role="alert">A name has at most 64 characters.</p>',
   );
   expect(html).toContain(
-    '<button type="submit" class="panel-action" aria-disabled="true">Create agent</button>',
-  );
-  expect(html).toContain(
-    '<p class="agent-note" id="agent-create-status" role="status">Creating the agent.</p>',
-  );
-  expect(html).toContain(
     'value="&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;"',
   );
   expect(html).not.toContain("<img");
 });
 
-test("the form shows only with the agent list of the shown project and with the bridge", () => {
-  expect(renderWithCreate(known(), undefined)).not.toContain("agent-create");
+test("while a creation runs, New agent stays focusable and does nothing, and the sentence shows below it", () => {
+  const html = renderWithCreate(
+    known(),
+    controls({ running: true, sentence: AGENT_CREATE_MESSAGES.creating }),
+  );
+  expect(html).toContain(
+    `${NEW_AGENT(true)}<p class="agent-note" id="agent-create-status" role="status">Creating the agent.</p>`,
+  );
+});
+
+test("New agent shows only with the agent list of the shown project and with the bridge", () => {
+  const without = renderWithCreate(known(), undefined);
+  expect(without).not.toContain("agent-create");
+  expect(without).not.toContain("<dialog");
   for (const view of [
     { kind: "unavailable" },
     { kind: "pending" },
@@ -544,15 +696,26 @@ test("the form shows only with the agent list of the shown project and with the 
   expect(renderWithCreate(known(), controls(), OTHER_PROJECT)).not.toContain(
     "agent-create",
   );
-  // Also an empty project gets the form, after "No agents yet.".
+  // Also an empty project gets the button, after "No agents yet.".
   const empty = renderWithCreate(
     known({ agents: [], unfinishedRuns: [], finishedRuns: [] }),
     controls(),
   );
-  expect(empty).toContain('<p>No agents yet.</p><form class="agent-create"');
+  expect(empty).toContain(
+    `<p class="agent-note">No agents yet.</p><div class="agent-create">${NEW_AGENT()}`,
+  );
 });
 
-test("after a created agent, the form offers the Permissions screen with a button that only calls onOpenPermissions", () => {
+test("an open dialog stays with what the person typed while the agents are not listed", () => {
+  const html = renderWithCreate(
+    { kind: "pending" },
+    controls({ open: true, draft: "Reviewer" }),
+  );
+  expect(fieldValue(html)).toBe("Reviewer");
+  expect(html).not.toContain("New agent");
+});
+
+test("after a created agent, Open Permissions follows the sentence and only calls onOpenPermissions", () => {
   let opened = 0;
   const created = {
     ...controls({ sentence: AGENT_CREATE_MESSAGES.done, created: true }),
@@ -564,9 +727,9 @@ test("after a created agent, the form offers the Permissions screen with a butto
   expect(html).toContain(
     '<p class="agent-note" id="agent-create-status" role="status">' +
       AGENT_CREATE_MESSAGES.done +
-      '</p><div class="account-actions"><button type="button" class="panel-action">Open Permissions</button></div></form>',
+      '</p><div class="account-actions"><button type="button" class="panel-action">Open Permissions</button></div></div>',
   );
-  expect(attributeValues(html, "type")).toEqual(["text", "submit", "button"]);
+  expect(attributeValues(html, "type")).toEqual(["button", "button"]);
   // Without a created agent, or outside the shell, there is no button.
   for (const create of [
     { ...created, view: { ...created.view, created: false } },
@@ -617,9 +780,18 @@ function formsHarness() {
         openedPermissions += 1;
       },
     );
-  /** The form as the panel renders it while it shows `projectId`. */
-  const html = (projectId: string) =>
-    renderWithCreate(known({ projectId }), shown(projectId), projectId);
+  /**
+   * The form as the panel renders it while it shows `projectId`, with its
+   * dialog open, so that its field is on the page.
+   */
+  const html = (projectId: string) => {
+    const create = shown(projectId);
+    return renderWithCreate(
+      known({ projectId }),
+      { ...create, view: { ...create.view, open: true } },
+      projectId,
+    );
+  };
   return {
     answers,
     calls,
@@ -706,7 +878,7 @@ test("another project shown while a creation waits shows its own empty form, its
   expect(harness.calls).toHaveLength(2);
 });
 
-test("a name typed while the creation waits stays after the agent is created", async () => {
+test("a field that changed while the creation waited keeps its text after the agent is created", async () => {
   const harness = formsHarness();
   harness.shown(PROJECT).onDraft("Reviewer");
   harness.shown(PROJECT).onCreate();
@@ -736,8 +908,53 @@ function sourceOfPanel(): string {
     .replace(/,? \)/g, ")");
 }
 
-test("the hook hands the forms that the shell holds to the controls of the shown project, and counts the wait of a refusal as it begins to show one", () => {
+test("the dialog keeps the name when it is cancelled, and closes once the creation is sent", async () => {
+  const harness = formsHarness();
+  const dialogOpen = () => harness.shown(PROJECT).view.open;
+  harness.shown(PROJECT).onOpen();
+  expect(dialogOpen()).toBe(true);
+  expect(harness.shown(OTHER_PROJECT).view.open).toBe(false);
+
+  // Without a name nothing is sent, and the dialog says why.
+  harness.shown(PROJECT).onCreate();
+  expect(dialogOpen()).toBe(true);
+  expect(harness.html(PROJECT)).toContain(AGENT_CREATE_MESSAGES.nameMissing);
+
+  harness.shown(PROJECT).onDraft("Reviewer");
+  harness.shown(PROJECT).onCancel();
+  expect(dialogOpen()).toBe(false);
+  harness.shown(PROJECT).onOpen();
+  expect(fieldValue(harness.html(PROJECT))).toBe("Reviewer");
+
+  harness.shown(PROJECT).onCreate();
+  expect(harness.calls).toEqual([[PROJECT, "Reviewer"]]);
+  expect(dialogOpen()).toBe(false);
+  harness.shown(PROJECT).onOpen();
+  expect(dialogOpen()).toBe(false);
+
+  // A refusal opens nothing, and keeps the name for the next time.
+  harness.answers[0]?.resolve({
+    outcome: "refused",
+    reason: "invalid",
+    retryAfterMs: null,
+  });
+  await settled();
+  expect(dialogOpen()).toBe(false);
+  expect(fieldValue(harness.html(PROJECT))).toBe("Reviewer");
+});
+
+test("the dialog opens and closes with the form, and the focus moves only when the button that opened it has left the page", () => {
   const code = sourceOfPanel();
+  expect(code).toContain(
+    "if (open && !wasOpen.current) { opener.current = document.activeElement; } syncModal(dialog, open); if (focusesTitleAfterClose(wasOpen.current, open, opener.current?.isConnected === false)) { (document.getElementById(AGENTS_TITLE_ID) ?? dialog?.closest<HTMLElement>('[role=\"tabpanel\"]'))?.focus(); } wasOpen.current = open; }, [open]);",
+  );
+});
+
+test("the hook hands the forms that the shell holds to the controls of the shown project, counts the wait of a refusal as it begins to show one, and closes the dialog as it leaves one", () => {
+  const code = sourceOfPanel();
+  expect(code).toContain(
+    "useEffect(() => () => update?.((forms) => agentCreateLeft(forms, projectId)), [update, projectId]);",
+  );
   expect(code).toContain(
     "useEffect(() => update?.((forms) => agentCreateShown(forms, projectId, Date.now())), [update, projectId]); return bridge === undefined || held === undefined ? undefined : agentCreateControls(bridge, projectId, held.forms, held.update, onOpenPermissions);",
   );
@@ -842,7 +1059,10 @@ test("the indicator shows each running command with its text, its start time, an
     ]),
   );
   expect(html).toContain(RUNNING_COMMAND_MESSAGES.title);
-  expect(html).toContain(RUNNING_COMMAND_MESSAGES.hint);
+  // What a stop does and does not do is one press away, and complete.
+  expect(html).toContain(
+    `<details class="agent-commands-hint"><summary>What Stop does</summary><p class="agent-note">${RUNNING_COMMAND_MESSAGES.hint}</p></details>`,
+  );
   expect(html).toContain("npm run build");
   expect(html).toContain("git status");
   expect(html).toContain(RUNNING_COMMAND_MESSAGES.truncated);
@@ -1020,8 +1240,8 @@ const LEAVING: readonly (readonly [
   ) => ReactElement<FocusProps>[],
 ])[] = [
   [
-    "Stop run",
-    ["button", "button"],
+    "Stop run, and the heading that leaves with the last run",
+    ["h3", "button", "button"],
     (onStopFocus) =>
       focusReporters(
         AgentPanelContent({
@@ -1034,8 +1254,8 @@ const LEAVING: readonly (readonly [
       ),
   ],
   [
-    "Stop of a running command, and the title that leaves with the last one",
-    ["h3", "button", "button"],
+    "Stop of a running command, and the title and the summary that leave with the last one",
+    ["h3", "summary", "button", "button"],
     (onStopFocus) =>
       focusReporters(
         RunningCommands({
@@ -1120,14 +1340,17 @@ test.each(LEAVING)(
   },
 );
 
-test("the title that stays when a stop button leaves takes the focus: the runs in progress, the running commands, or the shown screen after the last command", () => {
-  // The heading stays when the last run in progress has left, too.
+test("the title that stays when a stop button leaves takes the focus: the runs in progress, the agents after the last run, the running commands, or the shown screen after the last command", () => {
+  // The heading of the runs leaves with the last one, and the heading of
+  // the agents is on the page in both cases.
   const heading =
     '<h3 class="agent-runs-heading" id="unfinished-runs-heading" tabindex="-1">Runs in progress</h3>';
-  expect(renderWithStop(hostedHere(), stopControls())).toContain(heading);
-  expect(
-    renderWithStop(known({ unfinishedRuns: [] }), stopControls()),
-  ).toContain(heading);
+  const running = renderWithStop(hostedHere(), stopControls());
+  expect(running).toContain(heading);
+  expect(running).toContain(AGENTS_HEADING);
+  const after = renderWithStop(known({ unfinishedRuns: [] }), stopControls());
+  expect(after).not.toContain("unfinished-runs-heading");
+  expect(after).toContain(AGENTS_HEADING);
   expect(
     renderCommands(runningCommands([{ id: "1", command: "npm run build" }])),
   ).toContain(
@@ -1146,6 +1369,20 @@ test("the title that stays when a stop button leaves takes the focus: the runs i
   });
   expect(focusAfterStoppedCommand(page([own, screen]))).toBe(own);
   expect(focusAfterStoppedCommand(page([screen]))).toBe(screen);
+
+  const runs = { id: "unfinished-runs-heading" } as HTMLElement;
+  const agents = { id: "agents-heading" } as HTMLElement;
+  expect(runsInProgressHeading(page([runs, agents]))).toBe(runs);
+  expect(runsInProgressHeading(page([agents]))).toBe(agents);
+  expect(runsInProgressHeading(page([]))).toBeNull();
+});
+
+test("the status of a stop stays on the page when the last run in progress has left, right after the panel's status", () => {
+  const region =
+    '<p class="agent-note" id="run-stop-status" role="status"></p>';
+  expect(
+    renderWithStop(known({ unfinishedRuns: [] }), stopControls()),
+  ).toContain(status("") + region + AGENTS_HEADING);
 });
 
 test("the hooks note the stop button that has the focus, decide with every new state, and move the focus without scrolling", () => {
@@ -1173,15 +1410,31 @@ test("no Stop run without the bridge, for runs that this device does not host, o
   expect(elsewhere).toContain(
     '<p class="agent-note" id="run-stop-status" role="status"></p>',
   );
-  // Finished runs and a run that waits for input.
   const finished = renderWithStop(
+    known({
+      agents: READY.agents.map((agent) => ({ ...agent, grantableHere: true })),
+      unfinishedRuns: [],
+    }),
+    stopControls(),
+  );
+  expect(finished).not.toContain("Stop run");
+});
+
+test("a run that waits for input can be stopped, named by its agent and its state", () => {
+  const html = renderWithStop(
     known({
       agents: READY.agents.map((agent) => ({ ...agent, grantableHere: true })),
       unfinishedRuns: [run("d102", REVIEWER, "awaiting_input")],
     }),
     stopControls(),
   );
-  expect(finished).not.toContain("Stop run");
+  expect(html.split("Stop run")).toHaveLength(2);
+  const described = /aria-describedby="([^"]+)"[^>]*>Stop run/u.exec(html);
+  const texts = (described?.[1] ?? "")
+    .split(" ")
+    .map((id) => html.split(`id="${id}"`)[1]?.split("</p>")[0]);
+  expect(texts.join(" ")).toContain("Reviewer");
+  expect(texts.join(" ")).toContain("Waiting for input");
 });
 
 test("the panel hands the stop of the shown project's runs to the bridge, once per press", async () => {

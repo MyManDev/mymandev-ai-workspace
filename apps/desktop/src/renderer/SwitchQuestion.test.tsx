@@ -47,7 +47,7 @@ test("without a question, the dialog stays in the page, closed and empty", () =>
 
 test("a question is a dialog named by its title and described by its text, with Keep first", () => {
   const { onKeep, onDiscard } = recorder();
-  const question = { kind: "project", count: 2 } as const;
+  const question = { kind: "project", count: 2, mayBeStoredCount: 0 } as const;
   const texts = describeSwitchQuestion(question);
 
   const html = renderToString(
@@ -73,7 +73,7 @@ test("Keep and Discard give their own answer, and Escape keeps the messages", ()
   const { calls, onKeep, onDiscard } = recorder();
   const elements = elementsOf(
     SwitchQuestionContent({
-      question: { kind: "workspace", count: 1 },
+      question: { kind: "workspace", count: 1, mayBeStoredCount: 0 },
       onKeep,
       onDiscard,
     }),

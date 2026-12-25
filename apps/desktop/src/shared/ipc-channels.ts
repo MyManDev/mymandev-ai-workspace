@@ -353,10 +353,10 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   takeRunRequestOutcome: "agents:take-run-request-outcome",
   /**
-   * Stops a run that this device hosts and that is queued or running
-   * (#35, third part), by the run's ID alone. The main process decides
-   * from what it holds whether the run is this device's to stop; the
-   * answer is a fixed result.
+   * Stops a run that this device hosts and that is queued, running, or
+   * waiting here for its owner's answer (#35, third part; #42), by the
+   * run's ID alone. The main process decides from what it holds whether the
+   * run is this device's to stop; the answer is a fixed result.
    */
   stopRun: "agents:stop-run",
   /**
@@ -420,7 +420,7 @@ export const INVOKE_CHANNELS = Object.freeze({
   /**
    * What the renderer may know of the open project's chat: the newest
    * messages that fit the view's limits, with their authors' names, and the
-   * person's messages that the server has not stored yet.
+   * person's messages that are not known to be stored.
    */
   getChatState: "chat:get-state",
   /**

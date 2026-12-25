@@ -159,7 +159,7 @@ export type CodexModelReadFactory = (apiKey: string) => CodexModelRead;
  */
 export type CodexProviderClient = CodexResponses & CodexModelRead;
 
-/** Builds the one client of a run or of a key check with its API key. */
+/** Builds a client of a run, or the one of a key check, with its API key. */
 export type CodexProviderClientFactory = (
   apiKey: string,
 ) => CodexProviderClient;

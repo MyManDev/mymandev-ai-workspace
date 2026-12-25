@@ -140,6 +140,23 @@ function fakeBridge() {
   return fake;
 }
 
+/** The answer of a switch while `count` messages wait. */
+function waitingAnswer(
+  count: number,
+  mayBeStoredCount = 0,
+): WorkspaceActionResult {
+  return { outcome: "waiting", count, mayBeStoredCount };
+}
+
+/** The question about `count` messages, by default none of them ever sent. */
+function question(
+  kind: SwitchQuestion["kind"],
+  count: number,
+  mayBeStoredCount = 0,
+): SwitchQuestion {
+  return { kind, count, mayBeStoredCount };
+}
+
 /** A chat bridge whose states the test publishes to every open subscription. */
 function fakeChat() {
   const listeners = new Set<(state: ChatView) => void>();
@@ -147,7 +164,7 @@ function fakeChat() {
   return {
     listeners,
     /** Publishes a chat in which `count` messages wait to be sent. */
-    publish: (count: number) => {
+    publish: (count: number, mayBeStoredCount = 0) => {
       revision += 1;
       const state: ChatView = {
         revision,
@@ -166,9 +183,11 @@ function fakeChat() {
                   eventId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1",
                   body: "Hello",
                   status: "waiting",
+                  mayBeStored: mayBeStoredCount > 0,
                 },
               ],
         morePending: Math.max(0, count - 1),
+        mayBeStoredCount,
       };
       for (const listener of [...listeners]) {
         listener(state);
@@ -435,14 +454,14 @@ test("a workspace switch that answers waiting asks with the count and changes no
   app.actions.length = 0;
 
   controller.select(WORKSPACE_ID);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 3 });
+  fake.selects[0]?.answer.resolve(waitingAnswer(3));
   await settle();
-  expect(app.questions).toEqual([{ kind: "workspace", count: 3 }]);
+  expect(app.questions).toEqual([question("workspace", 3)]);
   expect(app.messages).toEqual([undefined]);
 
   controller.keepWaiting();
   await settle();
-  expect(app.questions).toEqual([{ kind: "workspace", count: 3 }, undefined]);
+  expect(app.questions).toEqual([question("workspace", 3), undefined]);
   // The shell never left the open project, and nothing is repeated.
   expect(app.state).toBe(shown);
   expect(app.actions).toEqual([]);
@@ -461,11 +480,11 @@ test("discarding the messages repeats the workspace switch with the discard opti
 
   controller.select(WORKSPACE_ID);
   expect(fake.selects[0]?.arity).toBe(1);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.selects[0]?.answer.resolve(waitingAnswer(1));
   await settle();
 
   controller.discardWaiting();
-  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(app.questions).toEqual([question("workspace", 1), undefined]);
   expect(fake.selects.map((call) => [call.argument, call.options])).toEqual([
     [WORKSPACE_ID, undefined],
     [WORKSPACE_ID, DISCARD],
@@ -487,9 +506,9 @@ test("opening another project that answers waiting asks, and keeping the message
   app.actions.length = 0;
 
   controller.openProjectChanged(PROJECT_B);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(2));
   await settle();
-  expect(app.questions).toEqual([{ kind: "project", count: 2 }]);
+  expect(app.questions).toEqual([question("project", 2)]);
   expect(app.state.view).toMatchObject({ projectId: PROJECT_B });
 
   controller.keepWaiting();
@@ -515,9 +534,9 @@ test("closing the project that answers waiting asks too, and keeping the message
   app.actions.length = 0;
 
   controller.openProjectChanged(null);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 50 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(50));
   await settle();
-  expect(app.questions).toEqual([{ kind: "close", count: 50 }]);
+  expect(app.questions).toEqual([question("close", 50)]);
 
   controller.keepWaiting();
   expect(app.actions).toEqual([{ type: "open-project", projectId: PROJECT_B }]);
@@ -540,7 +559,7 @@ test("keeping the messages shows the home screen when the last state has no open
   app.actions.length = 0;
 
   controller.openProjectChanged(PROJECT_B);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(1));
   await settle();
   controller.keepWaiting();
 
@@ -556,7 +575,7 @@ test("discarding the messages repeats the project switch with the discard option
 
   controller.openProjectChanged(PROJECT_B);
   expect(fake.reports[0]?.arity).toBe(1);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(2));
   await settle();
 
   controller.discardWaiting();
@@ -565,12 +584,12 @@ test("discarding the messages repeats the project switch with the discard option
     [PROJECT_B, DISCARD],
   ]);
   // A message was written meanwhile; the person is asked again.
-  fake.reports[1]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[1]?.answer.resolve(waitingAnswer(1));
   await settle();
   expect(app.questions).toEqual([
-    { kind: "project", count: 2 },
+    question("project", 2),
     undefined,
-    { kind: "project", count: 1 },
+    question("project", 1),
   ]);
   controller.discardWaiting();
   fake.reports[2]?.answer.resolve({ outcome: "ok" });
@@ -585,7 +604,7 @@ test("discarding the messages repeats the project switch with the discard option
 
   // Closing the project is repeated with null.
   controller.openProjectChanged(null);
-  fake.reports[3]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[3]?.answer.resolve(waitingAnswer(1));
   await settle();
   controller.discardWaiting();
   expect(fake.reports[4]?.argument).toBeNull();
@@ -598,13 +617,13 @@ test("a newer report or switch replaces the question, and a stale waiting answer
   fake.listener?.({ ...READY, openProjectId: PROJECT_A });
 
   controller.openProjectChanged(PROJECT_B);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(2));
   await settle();
-  expect(app.questions).toEqual([{ kind: "project", count: 2 }]);
+  expect(app.questions).toEqual([question("project", 2)]);
 
   // A newer report closes the question; its answers do nothing.
   controller.openProjectChanged(PROJECT_A);
-  expect(app.questions).toEqual([{ kind: "project", count: 2 }, undefined]);
+  expect(app.questions).toEqual([question("project", 2), undefined]);
   app.actions.length = 0;
   controller.keepWaiting();
   controller.discardWaiting();
@@ -614,26 +633,20 @@ test("a newer report or switch replaces the question, and a stale waiting answer
   // The waiting answer of a replaced report asks nothing.
   controller.openProjectChanged(PROJECT_B);
   controller.openProjectChanged(PROJECT_A);
-  fake.reports[2]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[2]?.answer.resolve(waitingAnswer(1));
   await settle();
   expect(app.questions).toHaveLength(2);
 
   // A switch replaces a project question too, and the other way round.
   controller.openProjectChanged(PROJECT_B);
-  fake.reports[4]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[4]?.answer.resolve(waitingAnswer(1));
   await settle();
   controller.select(WORKSPACE_ID);
-  expect(app.questions.slice(2)).toEqual([
-    { kind: "project", count: 1 },
-    undefined,
-  ]);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 4 });
+  expect(app.questions.slice(2)).toEqual([question("project", 1), undefined]);
+  fake.selects[0]?.answer.resolve(waitingAnswer(4));
   await settle();
   controller.openProjectChanged(null);
-  expect(app.questions.slice(4)).toEqual([
-    { kind: "workspace", count: 4 },
-    undefined,
-  ]);
+  expect(app.questions.slice(4)).toEqual([question("workspace", 4), undefined]);
   controller.discardWaiting();
   expect(fake.selects).toHaveLength(1);
 });
@@ -647,9 +660,9 @@ test("a sign-out closes the question, which has no message left to keep, and lea
     screen: "people",
   });
   controller.openProjectChanged(null);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(1));
   await settle();
-  expect(app.questions).toEqual([{ kind: "close", count: 1 }]);
+  expect(app.questions).toEqual([question("close", 1)]);
 
   fake.listener?.({
     revision: 4,
@@ -659,7 +672,7 @@ test("a sign-out closes the question, which has no message left to keep, and lea
     projects: [],
     openProjectId: null,
   });
-  expect(app.questions).toEqual([{ kind: "close", count: 1 }, undefined]);
+  expect(app.questions).toEqual([question("close", 1), undefined]);
   controller.keepWaiting();
   await settle();
   expect(app.state.view).toEqual({ screen: "people" });
@@ -673,7 +686,7 @@ test("the question about a workspace closes when that workspace leaves the list"
   const workspaces = [...READY.workspaces, { id: other, name: "Other" }];
   fake.listener?.({ ...READY, workspaces, openProjectId: PROJECT_A });
   controller.select(other);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.selects[0]?.answer.resolve(waitingAnswer(1));
   await settle();
 
   // A state that still lists it, such as one after a rename, changes nothing.
@@ -683,9 +696,9 @@ test("the question about a workspace closes when that workspace leaves the list"
     workspaces,
     openProjectId: PROJECT_A,
   });
-  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }]);
+  expect(app.questions).toEqual([question("workspace", 1)]);
   fake.listener?.({ ...READY, revision: 5, openProjectId: PROJECT_A });
-  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(app.questions).toEqual([question("workspace", 1), undefined]);
   expect(fake.selects).toHaveLength(1);
 });
 
@@ -699,15 +712,12 @@ test("the question names the messages that still wait, and once none does it clo
     const kind = projectId === null ? "close" : "project";
     app.questions.length = 0;
     controller.openProjectChanged(projectId);
-    fake.reports[2 * index]?.answer.resolve({ outcome: "waiting", count: 3 });
+    fake.reports[2 * index]?.answer.resolve(waitingAnswer(3));
     await settle();
     chat.publish(3);
-    expect(app.questions).toEqual([{ kind, count: 3 }]);
+    expect(app.questions).toEqual([question(kind, 3)]);
     chat.publish(1);
-    expect(app.questions).toEqual([
-      { kind, count: 3 },
-      { kind, count: 1 },
-    ]);
+    expect(app.questions).toEqual([question(kind, 3), question(kind, 1)]);
     chat.publish(0);
     expect(app.questions.slice(2)).toEqual([undefined]);
     expect(fake.reports).toHaveLength(2 * index + 2);
@@ -721,15 +731,34 @@ test("the question names the messages that still wait, and once none does it clo
 
   app.questions.length = 0;
   controller.select(WORKSPACE_ID);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.selects[0]?.answer.resolve(waitingAnswer(1));
   await settle();
   chat.publish(0);
-  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(app.questions).toEqual([question("workspace", 1), undefined]);
   expect(fake.selects.map((call) => [call.argument, call.options])).toEqual([
     [WORKSPACE_ID, undefined],
     [WORKSPACE_ID, undefined],
   ]);
   expect(app.actions).toEqual([]);
+});
+
+test("the open question follows how many of the messages may have been sent, those that the chat leaves out included", async () => {
+  const { fake, chat, app, controller } = harness();
+  controller.start();
+
+  controller.openProjectChanged(PROJECT_B);
+  fake.reports[0]?.answer.resolve(waitingAnswer(3, 1));
+  await settle();
+  expect(app.questions).toEqual([question("project", 3, 1)]);
+  chat.publish(3, 1);
+  expect(app.questions).toHaveLength(1);
+  chat.publish(3, 2);
+  expect(app.questions).toEqual([
+    question("project", 3, 1),
+    question("project", 3, 2),
+  ]);
+  chat.publish(2, 2);
+  expect(app.questions.at(-1)).toEqual(question("project", 2, 2));
 });
 
 test("the chat is followed only while a question is open", async () => {
@@ -739,18 +768,18 @@ test("the chat is followed only while a question is open", async () => {
 
   controller.openProjectChanged(PROJECT_B);
   controller.select(WORKSPACE_ID);
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 2 });
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 2 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(2));
+  fake.selects[0]?.answer.resolve(waitingAnswer(2));
   await settle();
   // The second question replaced the first one.
   expect(chat.listeners.size).toBe(1);
   chat.publish(1);
-  expect(app.questions.at(-1)).toEqual({ kind: "workspace", count: 1 });
+  expect(app.questions.at(-1)).toEqual(question("workspace", 1));
   controller.keepWaiting();
   expect(chat.listeners.size).toBe(0);
 
   controller.select(WORKSPACE_ID);
-  fake.selects[1]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.selects[1]?.answer.resolve(waitingAnswer(1));
   await settle();
   expect(chat.listeners.size).toBe(1);
   stop();
@@ -763,43 +792,68 @@ test("the end of the subscription closes the question and drops a waiting answer
 
   controller.openProjectChanged(PROJECT_A);
   controller.select(WORKSPACE_ID);
-  fake.selects[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.selects[0]?.answer.resolve(waitingAnswer(1));
   await settle();
   stop();
-  fake.reports[0]?.answer.resolve({ outcome: "waiting", count: 1 });
+  fake.reports[0]?.answer.resolve(waitingAnswer(1));
   await settle();
 
-  expect(app.questions).toEqual([{ kind: "workspace", count: 1 }, undefined]);
+  expect(app.questions).toEqual([question("workspace", 1), undefined]);
 });
 
-test("a switch that answers waiting passes on its count", async () => {
+test("a switch that answers waiting passes on its counts", async () => {
   expect(
     await switchWorkspace(
-      { select: () => Promise.resolve({ outcome: "waiting", count: 7 }) },
+      { select: () => Promise.resolve(waitingAnswer(7, 2)) },
       WORKSPACE_ID,
     ),
-  ).toEqual({ kind: "waiting", count: 7 });
+  ).toEqual({ kind: "waiting", count: 7, mayBeStoredCount: 2 });
 });
 
 test("the question names the count, what the switch does, and both answers", () => {
-  expect(describeSwitchQuestion({ kind: "workspace", count: 1 })).toEqual({
+  expect(describeSwitchQuestion(question("workspace", 1))).toEqual({
     title: "Discard the message that was not sent?",
     text: "1 message has not been sent yet. Selecting another workspace discards it.",
     keep: "Keep the message",
     discard: "Discard and switch workspace",
   });
-  expect(describeSwitchQuestion({ kind: "project", count: 2 })).toEqual({
+  expect(describeSwitchQuestion(question("project", 2))).toEqual({
     title: "Discard the messages that were not sent?",
     text: "2 messages have not been sent yet. Opening another project discards them.",
     keep: "Keep the messages",
     discard: "Discard and open project",
   });
-  expect(describeSwitchQuestion({ kind: "close", count: 50 })).toEqual({
+  expect(describeSwitchQuestion(question("close", 50))).toEqual({
     title: "Discard the messages that were not sent?",
     text: "50 messages have not been sent yet. Closing the project discards them.",
     keep: "Keep the messages",
     discard: "Discard and close project",
   });
+});
+
+test("the question does not say that a message was not sent when it may have been, and says that discarding does not take it back", () => {
+  expect(describeSwitchQuestion(question("workspace", 1, 1))).toEqual({
+    title: "Discard the waiting message?",
+    text: "1 message may have been sent already. Selecting another workspace discards it, but does not take back a message that was already sent.",
+    keep: "Keep the message",
+    discard: "Discard and switch workspace",
+  });
+  expect(describeSwitchQuestion(question("project", 3, 3))).toEqual({
+    title: "Discard the waiting messages?",
+    text: "3 messages may have been sent already. Opening another project discards them, but does not take back a message that was already sent.",
+    keep: "Keep the messages",
+    discard: "Discard and open project",
+  });
+  // With some of each kind, both are named.
+  expect(describeSwitchQuestion(question("close", 3, 1))).toEqual({
+    title: "Discard the waiting messages?",
+    text: "2 messages have not been sent yet, and 1 may have been sent already. Closing the project discards them, but does not take back a message that was already sent.",
+    keep: "Keep the messages",
+    discard: "Discard and close project",
+  });
+  expect(describeSwitchQuestion(question("close", 3, 2)).text).toBe(
+    "1 message has not been sent yet, and 2 may have been sent already. Closing the project discards them, but does not take back a message that was already sent.",
+  );
 });
 
 test("no device is signed in only while the workspace state is signed_out", () => {

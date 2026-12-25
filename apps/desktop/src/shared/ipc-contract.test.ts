@@ -1907,26 +1907,41 @@ test("the copy of the workspace ID answers ok, refused with a known reason, or f
   }
 });
 
-test("a switch that waits answers the count of waiting chat messages, from 1 to the most that can wait, and nothing else", () => {
+test("a switch that waits answers the count of waiting chat messages, from 1 to the most that can wait, and how many of them may be stored, and nothing else", () => {
   for (const count of [1, 7, MAX_WAITING_CHAT_MESSAGES]) {
-    expect(
-      WorkspaceActionResultSchema.parse({
-        outcome: "waiting",
-        count,
-        eventIds: [WORKSPACE_ID],
-      }),
-    ).toEqual({ outcome: "waiting", count });
+    for (const mayBeStoredCount of [0, count]) {
+      expect(
+        WorkspaceActionResultSchema.parse({
+          outcome: "waiting",
+          count,
+          mayBeStoredCount,
+          eventIds: [WORKSPACE_ID],
+        }),
+      ).toEqual({ outcome: "waiting", count, mayBeStoredCount });
+    }
   }
   expect(MAX_WAITING_CHAT_MESSAGES).toBe(CHAT_LIMITS.pending);
-  for (const count of [0, -1, 1.5, MAX_WAITING_CHAT_MESSAGES + 1, "3", null]) {
+  for (const wrong of [-1, 1.5, MAX_WAITING_CHAT_MESSAGES + 1, "3", null]) {
+    for (const counts of [
+      { count: wrong, mayBeStoredCount: 0 },
+      { count: 1, mayBeStoredCount: wrong },
+    ]) {
+      expect(
+        WorkspaceActionResultSchema.safeParse({ outcome: "waiting", ...counts })
+          .success,
+      ).toBe(false);
+    }
+  }
+  for (const counts of [
+    { count: 0, mayBeStoredCount: 0 },
+    { count: 1 },
+    { mayBeStoredCount: 0 },
+  ]) {
     expect(
-      WorkspaceActionResultSchema.safeParse({ outcome: "waiting", count })
+      WorkspaceActionResultSchema.safeParse({ outcome: "waiting", ...counts })
         .success,
     ).toBe(false);
   }
-  expect(
-    WorkspaceActionResultSchema.safeParse({ outcome: "waiting" }).success,
-  ).toBe(false);
 });
 
 const PERSON_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000c1";
@@ -3675,6 +3690,7 @@ function chatPending(overrides: Record<string, unknown> = {}) {
     eventId: CHAT_EVENT_ID,
     body: "Waiting",
     status: "waiting",
+    mayBeStored: false,
     ...overrides,
   };
 }
@@ -3690,6 +3706,7 @@ function chatViewValue(overrides: Record<string, unknown> = {}) {
     older: "available",
     pending: [chatPending()],
     morePending: 0,
+    mayBeStoredCount: 0,
     ...overrides,
   };
 }
@@ -3725,12 +3742,14 @@ test("a chat view with every status, problem, older state, and pending state is 
     moreMessages: 9,
     pending: [
       chatPending(),
-      chatPending({ status: "sending" }),
+      chatPending({ mayBeStored: true }),
+      chatPending({ status: "sending", mayBeStored: true }),
       ...CHAT_NOT_SENT_REASONS.map((reason) =>
         chatPending({ status: "not_sent", reason }),
       ),
     ],
     morePending: 3,
+    mayBeStoredCount: 4,
   });
   const parsed = ChatViewSchema.parse(value);
   expect(parsed).toEqual(value);
@@ -3800,6 +3819,8 @@ test("a chat view over the limits or with wrong values is refused", () => {
     chatViewValue({ moreMessages: undefined }),
     chatViewValue({ morePending: 0.5 }),
     chatViewValue({ morePending: undefined }),
+    chatViewValue({ mayBeStoredCount: -1 }),
+    chatViewValue({ mayBeStoredCount: undefined }),
     chatViewValue({ older: "more" }),
     chatViewValue({ older: undefined }),
     chatViewValue({ olderProblem: "busy" }),
@@ -3837,6 +3858,17 @@ test("a chat view over the limits or with wrong values is refused", () => {
       pending: [chatPending({ body: "x".repeat(CHAT_LIMITS.body + 1) })],
     }),
     chatViewValue({ pending: [chatPending({ status: "stored" })] }),
+    // Whether it may be stored is a flag of every state, never left out.
+    chatViewValue({ pending: [chatPending({ mayBeStored: undefined })] }),
+    chatViewValue({
+      pending: [
+        chatPending({
+          status: "not_sent",
+          reason: "conflict",
+          mayBeStored: undefined,
+        }),
+      ],
+    }),
     chatViewValue({ pending: [chatPending({ status: "not_sent" })] }),
     chatViewValue({
       pending: [chatPending({ status: "not_sent", reason: "too_large" })],

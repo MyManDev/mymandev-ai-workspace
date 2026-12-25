@@ -63,6 +63,7 @@ const READY: ChatView = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 const EMPTY: Partial<ChatView> = {
@@ -71,6 +72,7 @@ const EMPTY: Partial<ChatView> = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 function known(overrides: Partial<ChatView> = {}): ChatScreenView {
@@ -149,7 +151,7 @@ test("a ready chat lists its messages with an empty status, also when it holds n
 
 test("a loading or unavailable chat keeps what it holds, with its text", () => {
   const pending = [
-    { eventId: EVENT_A, body: "Hi", status: "waiting" },
+    { eventId: EVENT_A, body: "Hi", status: "waiting", mayBeStored: false },
   ] as const;
   const loading = describeChatScreen(
     known({ status: "loading", ...EMPTY, pending }),
@@ -172,7 +174,12 @@ test("a loading or unavailable chat keeps what it holds, with its text", () => {
 
 test("a waiting message can be discarded, one that is not sent tried again too, and one being sent neither", () => {
   expect(
-    pendingRow({ eventId: EVENT_A, body: "a", status: "waiting" }),
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "waiting",
+      mayBeStored: false,
+    }),
   ).toEqual({
     eventId: EVENT_A,
     body: "a",
@@ -183,7 +190,12 @@ test("a waiting message can be discarded, one that is not sent tried again too, 
     canDiscard: true,
   });
   expect(
-    pendingRow({ eventId: EVENT_A, body: "a", status: "sending" }),
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "sending",
+      mayBeStored: true,
+    }),
   ).toMatchObject({
     statusLabel: "Sending…",
     reason: undefined,
@@ -192,13 +204,92 @@ test("a waiting message can be discarded, one that is not sent tried again too, 
   });
   for (const reason of CHAT_NOT_SENT_REASONS) {
     expect(
-      pendingRow({ eventId: EVENT_B, body: "b", status: "not_sent", reason }),
+      pendingRow({
+        eventId: EVENT_B,
+        body: "b",
+        status: "not_sent",
+        reason,
+        mayBeStored: false,
+      }),
     ).toMatchObject({
       statusLabel: "Not sent",
       reason: NOT_SENT_REASON_MESSAGES[reason],
       canRetry: true,
       canDiscard: true,
     });
+  }
+});
+
+test("a message that may have been sent says so while it waits and once its retries ran out, with the same buttons", () => {
+  expect(
+    pendingRow({
+      eventId: EVENT_A,
+      body: "a",
+      status: "waiting",
+      mayBeStored: true,
+    }),
+  ).toMatchObject({
+    status: "waiting",
+    statusLabel: "Waiting for the connection, may have been sent already",
+    reason: undefined,
+    canRetry: false,
+    canDiscard: true,
+  });
+  expect(
+    pendingRow({
+      eventId: EVENT_B,
+      body: "b",
+      status: "not_sent",
+      reason: "rate_limited",
+      mayBeStored: true,
+    }),
+  ).toMatchObject({
+    status: "not_sent",
+    statusLabel: "May have been sent already",
+    reason: NOT_SENT_REASON_MESSAGES.rate_limited,
+    canRetry: true,
+    canDiscard: true,
+  });
+});
+
+test("while the device is connected, a waiting message does not say that it waits for the connection, and says that it is sent again only when it was sent before", () => {
+  // It waits after the server asked to wait, or behind a message that does.
+  const pending = [
+    { eventId: EVENT_A, body: "a", status: "waiting", mayBeStored: false },
+    { eventId: EVENT_B, body: "b", status: "waiting", mayBeStored: true },
+  ] as const;
+  const labels = (connected: boolean) =>
+    describeChatScreen(
+      known({ pending, mayBeStoredCount: 1 }),
+      PROJECT,
+      connected,
+    ).lists?.pending.map((row) => row.statusLabel);
+
+  expect(labels(true)).toEqual([
+    "Waiting to be sent",
+    "Waiting to be sent again, may have been sent already",
+  ]);
+  expect(labels(false)).toEqual([
+    "Waiting for the connection",
+    "Waiting for the connection, may have been sent already",
+  ]);
+});
+
+test("the connection changes nothing about a message that is being sent or was not sent", () => {
+  for (const pending of [
+    { eventId: EVENT_A, body: "a", status: "sending", mayBeStored: true },
+    ...[true, false].map(
+      (mayBeStored) =>
+        ({
+          eventId: EVENT_B,
+          body: "b",
+          status: "not_sent",
+          reason: "rate_limited",
+          mayBeStored,
+        }) as const,
+    ),
+  ] as const) {
+    expect(pendingRow(pending, true)).toEqual(pendingRow(pending, false));
   }
 });
 
@@ -236,18 +327,39 @@ function lists(overrides: Partial<ChatLists> = {}): ChatLists {
   };
 }
 
-test("the note about older messages follows the older state and the left-out count", () => {
+test("the note about older messages follows the older state and counts every message above the first shown one", () => {
   expect(describeOlder(lists())).toBe(CHAT_MESSAGES.startOfChat);
   expect(describeOlder(lists({ messages: [] }))).toBeUndefined();
   expect(describeOlder(lists({ older: "available" }))).toBeUndefined();
   expect(describeOlder(lists({ older: "loading" }))).toBeUndefined();
-  expect(describeOlder(lists({ older: "not_shown" }))).toBe(
+  // The view leaves out 9 held messages, and the server holds 450 more.
+  const from = (seq: number) => ({ messages: [{ ...MESSAGE, seq }] });
+  const left = { older: "not_shown", moreMessages: 9 } as const;
+  expect(describeOlder(lists({ ...left, ...from(460) }))).toBe(
+    "459 older messages are not shown.",
+  );
+  // A full view that leaves out none of the held messages.
+  expect(describeOlder(lists({ older: "not_shown", ...from(1_101) }))).toBe(
+    describeMoreMessages(1_100),
+  );
+  // New messages can fill the view while an older page is on its way.
+  expect(describeOlder(lists({ ...left, older: "loading", ...from(2) }))).toBe(
+    "1 older message is not shown.",
+  );
+  // Without a shown message, only the held ones are known.
+  expect(describeOlder(lists({ ...left, messages: [] }))).toBe(
+    "9 older messages are not shown.",
+  );
+  expect(describeOlder(lists({ older: "not_shown", messages: [] }))).toBe(
     CHAT_MESSAGES.olderNotShown,
   );
-  expect(describeOlder(lists({ older: "not_shown", moreMessages: 3 }))).toBe(
-    "3 older messages are not shown.",
-  );
   expect(describeMoreMessages(1)).toBe("1 older message is not shown.");
+  expect(describeMoreMessages(1_100, new Intl.NumberFormat("en-US"))).toBe(
+    "1,100 older messages are not shown.",
+  );
+  expect(describeMoreMessages(1_100, new Intl.NumberFormat("de-DE"))).toBe(
+    "1.100 older messages are not shown.",
+  );
   expect(describeMorePending(1)).toBe("1 more waiting message is not shown.");
   expect(describeMorePending(2)).toBe("2 more waiting messages are not shown.");
 });

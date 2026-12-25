@@ -1,11 +1,13 @@
 import {
   Fragment,
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
   type Ref,
   type RefObject,
 } from "react";
@@ -48,6 +50,8 @@ import {
   type ChatTimeFormats,
   type PendingRow,
 } from "./chat-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
+import { MarkdownText } from "./MarkdownText.tsx";
 import {
   canRunWith,
   createRunFormFocus,
@@ -63,10 +67,20 @@ import {
   type RunRepositoriesSource,
   type RunRequestState,
 } from "./run-request-view.ts";
+import {
+  followScreenScroll,
+  screenScroller,
+  scrollerTop,
+  scrollScreen,
+} from "./screen-scroll.ts";
 import { useFocusAfterLeave, type FocusHandlers } from "./AgentPanel.tsx";
 
-/** The IDs of the elements that take the focus once a button has left. */
-const CHAT_TITLE_ID = "chat-title";
+/**
+ * The ID of the chat's title, which takes the focus once a button has left,
+ * also one of the home screen or of the question before a switch.
+ */
+export const CHAT_TITLE_ID = "chat-title";
+/** The IDs of the other elements that take the focus once a button has left. */
 const COMPOSER_ID = "composer";
 const OLDER_NOTE_ID = "chat-older-note";
 const PENDING_HEADING_ID = "pending-heading";
@@ -75,10 +89,14 @@ const PENDING_HEADING_ID = "pending-heading";
  * The chat of the open project: its messages, the person's messages that
  * wait to be sent, and the composer. The main process holds the chat and
  * sends it; this screen shows its state and passes the person's actions on.
+ * The shell renders again with each key in one of its dialogs, so this
+ * screen, with every message, renders again only for its own changes
+ * (`memo`).
  */
-export function ChatScreen({
+export const ChatScreen = memo(function ChatScreen({
   chat,
   projectId,
+  connected,
   drafts,
   agents,
   providerConnections,
@@ -88,6 +106,8 @@ export function ChatScreen({
   readonly chat: ChatBridge | undefined;
   /** The project that the shell shows. */
   readonly projectId: string;
+  /** Whether the device is known to be connected, for the waiting messages. */
+  readonly connected: boolean;
   /** The composer of each project, which the shell keeps. */
   readonly drafts: ChatDrafts;
   /**
@@ -105,6 +125,8 @@ export function ChatScreen({
 }) {
   const { scroll, end } = useChatScroll();
   const screen = useChatScreen(chat, projectId, drafts, scroll.beforeChange);
+  // Nothing here reads the composer: each key changes it, and every message
+  // would be rendered again.
   const keepFocus = {
     pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),
     older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),
@@ -116,23 +138,29 @@ export function ChatScreen({
     projectRepositories,
     projectId,
   );
-  useScrollWithChat(
-    scroll,
-    screen.view,
-    projectId,
-    screen.composer,
-    run?.state.messageId,
-  );
   return (
-    <ChatScreenContent
-      {...screen}
-      end={end}
-      keepFocus={keepFocus}
-      run={run}
-      projectId={projectId}
-    />
+    <>
+      <ChatScreenContent
+        {...screen}
+        withComposer={(show) => (
+          <KeptComposer drafts={drafts} projectId={projectId} show={show} />
+        )}
+        end={end}
+        keepFocus={keepFocus}
+        run={run}
+        projectId={projectId}
+        connected={connected}
+      />
+      <ChatScrollFollower
+        scroll={scroll}
+        view={screen.view}
+        projectId={projectId}
+        drafts={drafts}
+        formMessageId={run?.state.messageId}
+      />
+    </>
   );
-}
+});
 
 /** The person's actions, which the screen's controller carries out. */
 export type ChatScreenActions = Omit<ChatScreenController, "start">;
@@ -141,7 +169,16 @@ export interface ChatScreenContentProps {
   readonly view: ChatScreenView;
   /** The project that the shell shows; another project's chat is not shown. */
   readonly projectId: string;
-  readonly composer: ChatComposer;
+  /** Whether the device is known to be connected, for the waiting messages. */
+  readonly connected: boolean;
+  /**
+   * Shows the composer's form with its text: calls `show` with the composer,
+   * and again when only the composer changed. The component that does so must
+   * stay the same one, or the text area is made anew and loses the caret.
+   */
+  readonly withComposer: (
+    show: (composer: ChatComposer) => ReactNode,
+  ) => ReactNode;
   /** The text of the last answer to loading older messages, or undefined. */
   readonly olderNotice: string | undefined;
   /** Undefined without the bridge, when nothing can be done. */
@@ -249,23 +286,29 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
  * rendered, empty when there is nothing to say, so that a screen reader
  * announces a new text. Names and bodies are text that people and agents
  * entered: each one takes its direction from its own content
- * (`dir="auto"`), and a body keeps its line breaks. "Retry", "Discard", and
+ * (`dir="auto"`), and a body keeps its line breaks. A person's body shows as
+ * it was typed, and an agent's with its format. "Retry", "Discard", and
  * "Load older messages" leave the page with a state of the chat, and "New
- * messages" once the end is reached; when one has the focus then, the
+ * messages" once the end is reached or passed; when one has the focus then, the
  * element after it takes the focus without a tab stop (`tabIndex={-1}`,
  * `keepFocus`).
  */
 export function ChatScreenContent({
   view,
   projectId,
-  composer,
+  connected,
+  withComposer,
   olderNotice,
   actions,
   run,
   end,
   keepFocus,
 }: ChatScreenContentProps) {
-  const { status, lists, canWrite } = describeChatScreen(view, projectId);
+  const { status, lists, canWrite } = describeChatScreen(
+    view,
+    projectId,
+    connected,
+  );
   // A run is requested only in the project that the main process has open,
   // as a message is sent there.
   const runs =
@@ -314,13 +357,15 @@ export function ChatScreenContent({
           {run.state.notice}
         </p>
       )}
-      <Composer
-        composer={composer}
-        canWrite={canWrite && actions !== undefined}
-        actions={actions}
-        onShowNewest={end?.newMessages === true ? end.showNewest : undefined}
-        newestFocus={keepFocus?.newest}
-      />
+      {withComposer((composer) => (
+        <Composer
+          composer={composer}
+          canWrite={canWrite && actions !== undefined}
+          actions={actions}
+          onShowNewest={end?.newMessages === true ? end.showNewest : undefined}
+          newestFocus={keepFocus?.newest}
+        />
+      ))}
     </section>
   );
 }
@@ -492,9 +537,15 @@ function MessageItem({
           {formatChatTime(message.createdAt, formats.time)}
         </time>
       </p>
-      <p className="message-body" id={bodyId} dir="auto">
-        {message.body}
-      </p>
+      {message.authorKind === "agent" ? (
+        <div className="message-body message-markdown" id={bodyId}>
+          <MarkdownText text={message.body} />
+        </div>
+      ) : (
+        <p className="message-body" id={bodyId} dir="auto">
+          {message.body}
+        </p>
+      )}
       {offered ? (
         <button
           type="button"
@@ -578,6 +629,7 @@ function RunForm({
         role="group"
         aria-labelledby={titleId}
         aria-describedby={describedBy}
+        onKeyDown={keepHeldEnter}
         {...stopFocusHandlers(runs.focus?.noted)}
       >
         <h3 id={titleId}>{RUN_REQUEST_MESSAGES.confirmTitle}</h3>
@@ -949,6 +1001,14 @@ function useRunRequest(
   useEffect(() => {
     formFocus.changed(document.activeElement, document.body);
   });
+  // Also between two renders, for a form that left the page with the focus:
+  // no blur says that the person went on in the composer.
+  useEffect(() => {
+    const focusMoved = () =>
+      formFocus.changed(document.activeElement, document.body);
+    document.addEventListener("focusin", focusMoved);
+    return () => document.removeEventListener("focusin", focusMoved);
+  }, [formFocus]);
   return controller === undefined
     ? undefined
     : {
@@ -969,26 +1029,31 @@ function useRunRequest(
 /** The page as `createChatScroll` reads and scrolls it. */
 function chatPage(section: RefObject<HTMLElement | null>): ChatPage {
   return {
-    top: () => window.scrollY,
-    end: () =>
-      chatEnd({
-        top: window.scrollY,
-        chatBottom: section.current?.getBoundingClientRect().bottom ?? 0,
-        windowHeight: document.documentElement.clientHeight,
-        pageHeight: document.documentElement.scrollHeight,
-      }),
+    scroller: () => screenScroller(document),
+    top: () => screenScroller(document).scrollTop,
+    end: () => {
+      const { scrollTop, clientHeight, scrollHeight } =
+        screenScroller(document);
+      const bottom = section.current?.getBoundingClientRect().bottom ?? 0;
+      return chatEnd({
+        top: scrollTop,
+        chatBottom: bottom - scrollerTop(document),
+        windowHeight: clientHeight,
+        pageHeight: scrollHeight,
+      });
+    },
     message: (messageId) =>
       document
         .getElementById(messageBodyId(messageId))
         ?.getBoundingClientRect(),
-    scrollTo: (top) => window.scrollTo({ top, behavior: "instant" }),
+    scrollTo: (top) => scrollScreen(document, top),
   };
 }
 
 /**
  * Keeps the newest messages, or what the person reads, in view
- * (`createChatScroll`), and follows the page's scrolling and size while the
- * screen is shown.
+ * (`createChatScroll`), and follows the scrolling and the size of the chat
+ * while the screen is shown.
  */
 function useChatScroll(): {
   readonly scroll: ChatScroll;
@@ -1001,15 +1066,19 @@ function useChatScroll(): {
   );
   useEffect(() => {
     // The page's height changes with the chat, the composer, and the
-    // commands above the chat.
+    // commands above the chat. The column keeps its height, so the chat's
+    // own height counts there.
     const sizes = new ResizeObserver(scroll.resized);
     sizes.observe(document.body);
+    if (section.current !== null) {
+      sizes.observe(section.current);
+    }
     window.addEventListener("resize", scroll.resized);
-    window.addEventListener("scroll", scroll.scrolled, { passive: true });
+    const stop = followScreenScroll(document, scroll.scrolled);
     return () => {
       sizes.disconnect();
       window.removeEventListener("resize", scroll.resized);
-      window.removeEventListener("scroll", scroll.scrolled);
+      stop();
     };
   }, [scroll]);
   return {
@@ -1018,17 +1087,47 @@ function useChatScroll(): {
   };
 }
 
+/** The project's composer in `drafts`, and each change of it. */
+function useKeptComposer(drafts: ChatDrafts, projectId: string): ChatComposer {
+  const kept = () => drafts.composer(projectId);
+  return useSyncExternalStore(drafts.subscribe, kept, kept);
+}
+
+/**
+ * Follows the project's composer for `show`, so that a key in it renders the
+ * composer's form again, and not the messages.
+ */
+function KeptComposer({
+  drafts,
+  projectId,
+  show,
+}: {
+  readonly drafts: ChatDrafts;
+  readonly projectId: string;
+  readonly show: (composer: ChatComposer) => ReactNode;
+}) {
+  return show(useKeptComposer(drafts, projectId));
+}
+
 /**
  * Tells the scroll what the page shows, in layout effects, so that the page
- * is painted at its right place at once.
+ * is painted at its right place at once. It shows nothing itself: it is a
+ * component because it follows the composer, as `KeptComposer` does.
  */
-function useScrollWithChat(
-  scroll: ChatScroll,
-  view: ChatScreenView,
-  projectId: string,
-  composer: ChatComposer,
-  formMessageId: string | null | undefined,
-): void {
+function ChatScrollFollower({
+  scroll,
+  view,
+  projectId,
+  drafts,
+  formMessageId,
+}: {
+  readonly scroll: ChatScroll;
+  readonly view: ChatScreenView;
+  readonly projectId: string;
+  readonly drafts: ChatDrafts;
+  readonly formMessageId: string | null | undefined;
+}) {
+  const composer = useKeptComposer(drafts, projectId);
   useLayoutEffect(
     () => scroll.changed(describeChatScreen(view, projectId).lists),
     [scroll, view, projectId],
@@ -1041,6 +1140,7 @@ function useScrollWithChat(
       ({ id }) => id === formMessageId,
     ) === true;
   useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);
+  return null;
 }
 
 /**
@@ -1052,12 +1152,10 @@ function useChatScreen(
   projectId: string,
   drafts: ChatDrafts,
   beforeChange: () => void,
-): Omit<ChatScreenContentProps, "projectId"> {
+): Omit<ChatScreenContentProps, "projectId" | "connected" | "withComposer"> {
   const [view, setView] = useState(() =>
     initialChatScreenView(chat !== undefined),
   );
-  const kept = () => drafts.composer(projectId);
-  const composer = useSyncExternalStore(drafts.subscribe, kept, kept);
   const [olderNotice, setOlderNotice] = useState<string | undefined>(undefined);
   const controller = useMemo(
     () =>
@@ -1076,5 +1174,5 @@ function useChatScreen(
     [chat, projectId, drafts, beforeChange],
   );
   useEffect(() => controller?.start(), [controller]);
-  return { view, composer, olderNotice, actions: controller };
+  return { view, olderNotice, actions: controller };
 }

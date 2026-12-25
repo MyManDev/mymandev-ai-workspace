@@ -32,6 +32,8 @@ import {
   initialGrantsView,
   nextAgentGrantExpiry,
   NO_AGENT_GRANTS,
+  selectActionAgent,
+  shownAnswer,
   submitGrant,
   type AgentChoice,
   type AgentGrantsPanelView,
@@ -43,6 +45,7 @@ import {
   type GrantFormView,
   type GrantSectionView,
 } from "./grant-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import type { PermissionCapability } from "./permission-view.ts";
 import {
@@ -80,6 +83,15 @@ export interface GrantSectionHandlers {
   ) => void;
 }
 
+/** The actions that the section's handlers call. */
+export interface SectionGrantActions extends GrantActions {
+  /**
+   * The person chose the agent: a sentence that was drawn for another one
+   * ends. An action that waits goes on.
+   */
+  readonly agentChosen: (agentId: string) => void;
+}
+
 /** The ID of the sentence after an action, which a screen reader announces. */
 export const GRANT_RESULT_ID = "grant-result";
 
@@ -113,20 +125,23 @@ export interface GrantSectionFocus {
  * goes through `changeGrantForm`, which ends a confirmation that waits;
  * "Grant" sends only a capability without its own confirmation and asks
  * for the confirmation of one with it; only the confirmation of the grant
- * that the form shows sends it, with `confirmedHighestRisk`. `onEnded`
- * hears how the person ended a confirmation that waited, and `onRevoking`
- * the button of a revocation before it is sent, both for the focus.
+ * that the form shows sends it, with `confirmedHighestRisk`. Another agent
+ * ends the sentence of the last answer as well. `onEnded` hears how the
+ * person ended a confirmation that waited, and `onRevoking` the button of a
+ * revocation before it is sent, both for the focus.
  */
 export function grantSectionHandlers(
   current: GrantFormState,
   update: (change: (state: GrantFormState) => GrantFormState) => void,
-  actions: Pick<GrantActions, "grant" | "revoke"> | undefined,
+  actions: SectionGrantActions | undefined,
   onEnded: (end: ConfirmationEnd) => void = () => {},
   onRevoking: (button: Element | null) => void = () => {},
 ): GrantSectionHandlers {
   return {
-    onAgent: (agentId) =>
-      update((state) => changeGrantForm(state, { agentId })),
+    onAgent: (agentId) => {
+      update((state) => changeGrantForm(state, { agentId }));
+      actions?.agentChosen(agentId);
+    },
     onCapability: (capability) =>
       update((state) => changeGrantForm(state, { capability })),
     onScope: (scopeId) =>
@@ -376,6 +391,7 @@ function GrantConfirmation({
       aria-labelledby="grant-confirm-title"
       aria-describedby={described}
       data-risk={form.risk}
+      onKeyDown={keepHeldEnter}
     >
       <h4 id="grant-confirm-title">{GRANT_MESSAGES.confirmTitle}</h4>
       <p id={GRANT_CONFIRM_TEXT_ID}>{confirmation.text}</p>
@@ -499,7 +515,9 @@ export function GrantSectionContent({
             role="status"
             tabIndex={-1}
           >
-            {actions.running ? GRANT_MESSAGES.running : actions.message}
+            {actions.running
+              ? GRANT_MESSAGES.running
+              : shownAnswer(view, actions)}
           </p>
           {view.agentId === null ? null : (
             <GrantList
@@ -673,7 +691,7 @@ const IDLE_HELD_GRANT_ACTIONS: HeldGrantActionsView = Object.freeze({
 /** The grant and revoke actions of each project: see `createHeldGrantActions`. */
 export interface HeldGrantActions {
   /** The project's actions, one at a time also after a return. */
-  readonly actions: (projectId: string) => GrantActions;
+  readonly actions: (projectId: string) => SectionGrantActions;
   /**
    * Calls `onView` with the project's view and after every change while its
    * screen shows. Returns the function that the screen calls as it leaves.
@@ -684,8 +702,9 @@ export interface HeldGrantActions {
   ) => () => void;
   /**
    * The project's screen drew the sentence of the last answer, which
-   * therefore ends with the screen. The section draws none while the agents
-   * load, for example.
+   * therefore ends with the screen, or once the person chooses another
+   * agent. The section draws none while the agents load, for example, or
+   * while the answer's agent is not the selected one.
    */
   readonly answerShown: (projectId: string) => void;
   /** The account's session ended: forgets the actions of all projects. */
@@ -699,9 +718,11 @@ export interface HeldGrantActions {
  * (`useHeldAgentCreateForms`).
  *
  * An answer that came while the screen was away shows when the person comes
- * back to the project; the wait that it names counts from the answer. An
- * answer that the screen drew (`answerShown`) ends with the screen; one that
- * it did not draw waits for the next return. All of them end with the
+ * back to the project, with its agent selected (`selectActionAgent`); the
+ * wait that it names counts from the answer. An answer that the screen drew
+ * (`answerShown`) ends with the screen, or once the person chooses another
+ * agent (`agentChosen`); one that it did not draw, also because its agent is
+ * no longer offered, waits for the next return. All of them end with the
  * account's session, because another account on this device can see the same
  * project: an answer that comes later changes nothing.
  */
@@ -713,6 +734,7 @@ export function createHeldGrantActions(
     /** Whether the screen drew the sentence of the last answer. */
     shown: boolean;
     readonly actions: GrantActions;
+    readonly change: (view: HeldGrantActionsView) => void;
   }
   const held = new Map<string, Held>();
   const screens = new Set<{
@@ -743,6 +765,7 @@ export function createHeldGrantActions(
     const created: Held = {
       view: IDLE_HELD_GRANT_ACTIONS,
       shown: false,
+      change,
       actions: sectionGrantActions(
         grants,
         (view) => change({ ...view, revocations: created.view.revocations }),
@@ -764,6 +787,15 @@ export function createHeldGrantActions(
           heldOf(projectId).actions.grant(agentId, request),
         revoke: (agentId: string, grantId: string) =>
           heldOf(projectId).actions.revoke(agentId, grantId),
+        agentChosen: (agentId: string) => {
+          const last = held.get(projectId);
+          if (last?.shown === true && last.view.agentId !== agentId) {
+            last.change({
+              ...IDLE_HELD_GRANT_ACTIONS,
+              revocations: last.view.revocations,
+            });
+          }
+        },
       }),
     show: (projectId: string, onView: (view: HeldGrantActionsView) => void) => {
       const screen = { projectId, onView };
@@ -898,8 +930,9 @@ export function PermissionGrants({
       [providerConnections],
     ),
   );
-  const [form, setForm] = useState<GrantFormState>(INITIAL_GRANT_FORM);
+  const [chosen, setForm] = useState<GrantFormState>(INITIAL_GRANT_FORM);
   const [actionsView, setActionsView] = useState(IDLE_HELD_GRANT_ACTIONS);
+  const form = selectActionAgent(chosen, actionsView);
   useEffect(
     () => heldActions?.show(projectId, setActionsView),
     [heldActions, projectId],
@@ -924,7 +957,7 @@ export function PermissionGrants({
     now,
     timeFormat: agentTimeFormat(),
   });
-  const drawsAnswer = view.kind === "form" && actionsView.message !== undefined;
+  const drawsAnswer = shownAnswer(view, actionsView) !== undefined;
   useEffect(() => {
     if (drawsAnswer) {
       heldActions?.answerShown(projectId);

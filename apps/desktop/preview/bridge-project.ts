@@ -70,6 +70,9 @@ export function projectParts(store: Store): ProjectParts {
           : "available",
       pending: project?.pending ?? [],
       morePending: 0,
+      mayBeStoredCount: (project?.pending ?? []).filter(
+        ({ mayBeStored }) => mayBeStored,
+      ).length,
     };
   });
   const agents = store.topic(
@@ -150,11 +153,12 @@ export function projectParts(store: Store): ProjectParts {
   function deliver(projectId: string, message: ChatPendingView): void {
     const { eventId, body } = message;
     const status = isConnected(store.world()) ? "sending" : "waiting";
+    const mayBeStored = status === "sending" || message.mayBeStored;
     change(projectId, (project) => ({
       ...project,
       pending: [
         ...project.pending.filter((item) => item.eventId !== eventId),
-        { eventId, body, status },
+        { eventId, body, status, mayBeStored },
       ],
     }));
     if (status === "waiting") {
@@ -187,6 +191,25 @@ export function projectParts(store: Store): ProjectParts {
   ): void {
     change(projectId, (project) => ({
       ...project,
+      // An open question of the run closes with it.
+      decisions: project.decisions.map((decision) =>
+        decision.state === "open" &&
+        project.unfinishedRuns.some(
+          (run) =>
+            run.id === runId &&
+            project.agents.some(
+              ({ id, name }) =>
+                id === run.agentId && name === decision.agentName,
+            ),
+        )
+          ? {
+              ...decision,
+              state: "ended",
+              answerableHere: false,
+              closedAt: inDays(0),
+            }
+          : decision,
+      ),
       unfinishedRuns: project.unfinishedRuns.filter(({ id }) => id !== runId),
       finishedRuns: [
         ...project.unfinishedRuns
@@ -210,7 +233,12 @@ export function projectParts(store: Store): ProjectParts {
           return answer({ outcome: "refused", reason: "blank" });
         }
         const eventId = newId();
-        deliver(project.id, { eventId, body: text, status: "sending" });
+        deliver(project.id, {
+          eventId,
+          body: text,
+          status: "waiting",
+          mayBeStored: false,
+        });
         return answer({ outcome: "accepted", eventId }, 100);
       },
       retry: (eventId) => {

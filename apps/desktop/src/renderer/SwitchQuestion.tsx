@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   describeSwitchQuestion,
   type SwitchQuestion,
@@ -59,6 +60,7 @@ export function SwitchQuestionContent({
       className="switch-question"
       aria-labelledby="switch-question-title"
       aria-describedby="switch-question-text"
+      onKeyDown={keepHeldEnter}
       onCancel={(event) => {
         // Escape keeps the messages; the dialog closes with the question.
         event.preventDefault();

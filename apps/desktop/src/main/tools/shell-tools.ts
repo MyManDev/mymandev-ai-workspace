@@ -37,9 +37,10 @@
 //   is for every other tool, so a permitted start can still be refused
 //   afterwards: by the input rules (a command of several lines on Windows),
 //   by the record of the action, by the folder rules (a folder that was
-//   swapped), or by a failed spawn. The `tool_call_allowed` line that
-//   follows carries the real result of the call, so the two records are read
-//   together: the start record alone never says that a process existed.
+//   swapped, or on Windows one on a network share), or by a failed spawn.
+//   The `tool_call_allowed` line that follows carries the real result of the
+//   call, so the two records are read together: the start record alone never
+//   says that a process existed.
 // - One `tool_action_started` record before the process starts, flushed to
 //   disk, holding the first `MAX_RECORDED_COMMAND_BYTES` (1 KiB) of the
 //   command's text and whether it was cut there. The tool declares the
@@ -62,8 +63,13 @@
 // and file number) that the link recorded, through its real path, exactly as
 // a read is held (`resolveRepositoryRoot` of `read-tools.ts`): a folder that
 // was swapped for a link or for another folder refuses the call
-// (`path_refused`, `changed`) and nothing starts. The command itself is free
-// to leave that folder; the check is of where it starts.
+// (`path_refused`, `changed`) and nothing starts. On Windows a folder on a
+// network share refuses it as well (`shell_failed`, `network_folder`):
+// `cmd.exe` cannot start in a folder whose real path begins with `\\`, so
+// the runner starts nothing there. That such a folder stays refused, with a
+// reason of its own, is a Project Manager decision of 2026-12-24. The
+// command itself is free to leave that folder; the check is of where it
+// starts.
 //
 // What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`,
 // defaults until the Project Manager decides, #450):
@@ -83,7 +89,10 @@
 //   says which: `output_limit` for a command that this bound killed,
 //   `exited` for a command that ran to its end whose answer was cut to fit
 //   (200 KiB of control characters never reaches this bound and does not fit
-//   the answer bound, so both are true of one answer).
+//   the answer bound, so both are true of one answer). `truncated` is also
+//   true where the tool dropped an unfinished last line, which it does only
+//   in an answer that this bound cut, that a bound ended, or that has no
+//   exit code (`shell-answer.ts`).
 // - 256 KiB of the answer's own JSON text, which is the bound that the
 //   caller is given (security review of 2026-12-18, defect 1). The two
 //   bounds are the same number and are not the same bound: the JSON of 256
@@ -118,10 +127,10 @@
 // before they are JSON, so the person's directory layout never reaches the
 // provider and the output stays usable (`shell-answer.ts` says which
 // spellings are covered and why the replacement is the tool's and not the
-// dispatcher's). The dispatcher's `answer_has_path` rule is unchanged and
-// still holds for this tool as the backstop it is for every other, and so is
-// its `answer_too_large` ceiling of 1 MiB, which the answer bound above puts
-// out of reach.
+// dispatcher's). The dispatcher's `answer_has_path` rule still holds for
+// this tool, after the replacement, as the backstop it is for every other,
+// and so does its `answer_too_large` ceiling of 1 MiB, which the answer
+// bound above puts out of reach.
 //
 // Cancel. The run's signal aborts: the process tree is killed, not the
 // interpreter alone, and the call answers `aborted`. The device's own
@@ -367,8 +376,10 @@ export interface ShellToolOptions {
 /**
  * The answer of a command that ran, whichever way it ended, ready to leave
  * the device: the repository's folder, in both the spellings that the tool
- * holds, replaced by the placeholder, and the answer cut to
- * `maxAnswerBytes` of its own JSON text (`shell-answer.ts`).
+ * holds, replaced by the placeholder, the unfinished last line of each text
+ * dropped where the answer says that the streams may have stopped in the
+ * middle of a write, and the answer cut to `maxAnswerBytes` of its own JSON
+ * text (`shell-answer.ts`).
  */
 function answerOf(
   outcome: Extract<ShellOutcome, { ok: true }>,
@@ -448,10 +459,11 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
       shown?.end();
     }
     if (outcome.ok) {
-      // Both folders: the one the resolution named, which the dispatcher's
-      // own rule knows, and its real path, which is the command's working
-      // folder and the path that `pwd` prints. They are different strings
-      // and either of them in an answer is the layout of the person's device.
+      // Both folders: the one the resolution named and its real path, which
+      // is the command's working folder and the path that `pwd` prints. They
+      // are different strings and either of them in an answer is the layout
+      // of the person's device; the dispatcher's rule knows both as well, but
+      // can only refuse the whole answer.
       return answerOf(
         outcome,
         [context.folder, checked.root],
@@ -464,6 +476,12 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
         return ABORTED;
       case "shell_unavailable":
         return shellFailed("shell_unavailable");
+      case "folder_not_on_drive":
+        // The runner was given the folder's real path, and a real path that
+        // is not on a drive is a folder on a network share. Every command
+        // there is refused the same way, so the agent is told why rather
+        // than that a start failed (Project Manager decision of 2026-12-24).
+        return shellFailed("network_folder");
       case "spawn":
         return shellFailed("failed");
     }

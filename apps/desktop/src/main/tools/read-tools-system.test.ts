@@ -795,3 +795,90 @@ test("through the dispatcher, no answer and no record holds the temporary folder
   expect(recordText).not.toContain("export const");
   expect(recordText).not.toContain("# repo");
 });
+
+test("through the dispatcher, a file that holds the real path of a repository reached through a junction or a link is refused, as one that holds the folder the resolution named, in a log's and in a JSON cache's spelling, while the folder's parent is answered", async (context) => {
+  const { base, repo } = await layout();
+  // The repository as the resolution names it: through a junction (Windows)
+  // or a symbolic link elsewhere, from a temporary folder of its own, so
+  // that its real path is another text altogether.
+  const other = await realpath(
+    await mkdtemp(path.join(tmpdir(), "mymandev-read-tools-named-")),
+  );
+  bases.push(other);
+  try {
+    await folderLink(base, path.join(other, "link"));
+  } catch {
+    context.skip("this file system makes no link to a folder");
+  }
+  const named = path.join(other, "link", path.basename(repo));
+  expect(await realpath(named)).toBe(repo);
+  expect(named.toLowerCase()).not.toContain(repo.toLowerCase());
+  // What a command that ran in the real path leaves behind: a log with the
+  // path as it printed it, and a cache that a tool wrote as JSON, which
+  // doubles every backslash on Windows.
+  await mkdir(path.join(repo, "logs"));
+  await writeFile(
+    path.join(repo, "logs", "build.log"),
+    `Compiling ${path.join(repo, "src", "a.ts")}\n`,
+  );
+  await writeFile(
+    path.join(repo, "cache.json"),
+    JSON.stringify({ [path.join(repo, "src", "a.ts")]: { size: 20 } }),
+  );
+  await writeFile(
+    path.join(repo, "named.json"),
+    JSON.stringify({ root: named }),
+  );
+  await writeFile(path.join(repo, "parent.txt"), `${base}\n`);
+  const dispatcher = createToolDispatcher({
+    // A clock ahead of the change times, so that no call waits for them to
+    // settle, which the tests above cover.
+    registry: createToolRegistry(
+      createReadTools({
+        files: createSystemReadToolFileSystem(),
+        now: () => Date.now() + 60_000,
+      }),
+    ),
+    resolveFolder: async (repositoryId: RepositoryId) => ({
+      ok: true,
+      repositoryId,
+      folder: named,
+      identity: await identityOf(named),
+    }),
+    realpath: (folder) => realpath(folder),
+    recorder: { record: () => undefined },
+    now: () => new Date(),
+  });
+  const call = (value: string) =>
+    dispatcher.call(
+      {
+        run: RUN,
+        check: (): RunActionCheck => ({
+          allowed: true,
+          request: {
+            agentId: RUN.agentId,
+            capability: "repo.read",
+            repositoryId: RUN.repositoryId as RepositoryId,
+          },
+          end: () => undefined,
+        }),
+        signal: new AbortController().signal,
+      },
+      READ_TOOL_NAMES.readFile,
+      { path: value },
+    );
+  for (const value of ["logs/build.log", "cache.json", "named.json"]) {
+    expect(await call(value), value).toEqual({
+      ok: false,
+      code: "answer_has_path",
+    });
+  }
+  expect(await call("parent.txt")).toMatchObject({
+    ok: true,
+    result: { content: `${base}\n` },
+  });
+  expect(await call("src/a.ts")).toMatchObject({
+    ok: true,
+    result: { content: "export const a = 1;\n" },
+  });
+});

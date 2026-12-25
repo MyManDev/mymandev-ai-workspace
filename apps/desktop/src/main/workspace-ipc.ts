@@ -7,10 +7,12 @@ import {
   type WorkspaceSwitchOptions,
   type WorkspaceView,
 } from "../shared/ipc-contract.ts";
+import { describeWaitingMessages } from "../shared/waiting-messages.ts";
 import type {
   ChatService,
   ChatSwitchOptions,
   ChatSwitchResult,
+  WaitingChatMessages,
 } from "./chat/service.ts";
 import {
   createEventPublisher,
@@ -79,8 +81,8 @@ export function workspaceView(state: WorkspaceState): WorkspaceView {
  * At most this many switches to another workspace within
  * `WORKSPACE_SWITCH_WINDOW_MS`; more are refused (`too_soon`). Each switch
  * sends an unsubscribe and a subscribe frame, and each subscription makes
- * two reads of the API, so a renderer that selects in a loop makes at most
- * 40 reads a minute. A person who clicks through a few workspaces quickly
+ * several reads of the API, so this bounds the reads of a renderer that
+ * selects in a loop. A person who clicks through a few workspaces quickly
  * stays far below it. Selecting the selected workspace sends nothing and
  * is not counted. It works like the reconnect budget of the connection
  * client, without its cooldown, so that a few quick clicks all pass.
@@ -102,7 +104,7 @@ export interface WorkspaceActions {
 
 /**
  * The chat service's switch wrappers (chat/service.ts). While chat messages
- * wait to be sent, they answer `waiting` with the count and change nothing,
+ * wait to be sent, they answer `waiting` with the counts and change nothing,
  * unless `discardWaiting` drops the messages first; otherwise they call the
  * workspace service's `select` or `openProject`.
  */
@@ -119,6 +121,10 @@ function switchResult(result: ChatSwitchResult): WorkspaceActionResult {
       return Object.freeze({
         outcome: "waiting",
         count: Math.min(result.count, MAX_WAITING_CHAT_MESSAGES),
+        mayBeStoredCount: Math.min(
+          result.mayBeStoredCount,
+          MAX_WAITING_CHAT_MESSAGES,
+        ),
       });
     case "refused":
       return NOT_FOUND;
@@ -343,7 +349,8 @@ export function closeProjectWithPage(
  * The native confirmation before the window closes while chat messages wait
  * to be sent (the Project Manager's decision of 2026-11-06 on #27): "Close"
  * is the default, and "Keep", also for Escape, keeps the window open.
- * `closeWithWaitingConfirmed` reads its answer.
+ * `closeWithWaitingTexts` gives its texts, and `closeWithWaitingConfirmed`
+ * reads its answer.
  */
 export const CLOSE_WITH_WAITING_CONFIRMATION = Object.freeze({
   type: "warning",
@@ -351,16 +358,27 @@ export const CLOSE_WITH_WAITING_CONFIRMATION = Object.freeze({
   defaultId: 0,
   cancelId: 1,
   noLink: true,
-  title: "Messages not sent",
-  detail:
-    "Messages that wait to be sent are kept in memory only, so closing the window discards them. Keep the window open to send them later.",
 } as const);
 
-/** The message of the confirmation, with the count of waiting messages. */
-export function closeWithWaitingMessage(count: number): string {
-  return count === 1
-    ? "1 message has not been sent yet. Close the window and discard it?"
-    : `${count} messages have not been sent yet. Close the window and discard them?`;
+/**
+ * The texts of the confirmation for the messages that wait. They mean the
+ * same as the page's question before a switch (`describeSwitchQuestion` in
+ * `src/renderer/workspace-view.ts`): messages that may have been sent are
+ * not called unsent, and discarding does not take them back.
+ */
+export function closeWithWaitingTexts(waiting: WaitingChatMessages): {
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+} {
+  const mayBeSent = waiting.mayBeStoredCount > 0;
+  return {
+    title: mayBeSent ? "Waiting messages" : "Messages not sent",
+    message: `${describeWaitingMessages(waiting)} Close the window and discard ${waiting.count === 1 ? "it" : "them"}?`,
+    detail: mayBeSent
+      ? "Messages that wait to be sent are kept in memory only, so closing the window discards them, but does not take back a message that was already sent. Keep the window open to send them later."
+      : "Messages that wait to be sent are kept in memory only, so closing the window discards them. Keep the window open to send them later.",
+  };
 }
 
 /** Whether the person chose "Close" in `CLOSE_WITH_WAITING_CONFIRMATION`. */
@@ -425,7 +443,7 @@ export function followQuitRequests(app: QuittingApp): QuitRequests {
  * sent. Without waiting messages, the window closes at once. With them, the
  * close is held, the window is brought to the front (restored when it is
  * minimized, and shown when the application is hidden), and `confirm` asks,
- * once at a time, with their count; a further close or quit meanwhile is
+ * once at a time, with their counts; a further close or quit meanwhile is
  * held without a second question.
  *
  * The answer decides, and only then is the note of a quit read (`take`),
@@ -445,8 +463,8 @@ export function followQuitRequests(app: QuittingApp): QuitRequests {
  */
 export function askBeforeClosingWithWaitingMessages(
   window: ClosingWindow,
-  waitingCount: () => number,
-  confirm: (count: number) => Promise<boolean>,
+  waitingMessages: () => WaitingChatMessages,
+  confirm: (waiting: WaitingChatMessages) => Promise<boolean>,
   quits: QuitRequests,
   onError: (message: string, error: unknown) => void = (message, error) =>
     console.error(message, error),
@@ -475,8 +493,8 @@ export function askBeforeClosingWithWaitingMessages(
       event.preventDefault();
       return;
     }
-    const count = waitingCount();
-    if (count === 0) {
+    const waiting = waitingMessages();
+    if (waiting.count === 0) {
       return;
     }
     event.preventDefault();
@@ -486,7 +504,7 @@ export function askBeforeClosingWithWaitingMessages(
     }
     window.show();
     window.focus();
-    confirm(count).then(
+    confirm(waiting).then(
       (closing) => {
         asking = false;
         if (closing) {

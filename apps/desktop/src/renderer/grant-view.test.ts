@@ -77,6 +77,7 @@ import {
   describeCapability,
   HIGHEST_RISK_CONFIRMATIONS,
   REPOSITORY_PROVIDER_STATEMENT,
+  REPOSITORY_READ_STATEMENT,
   RISK_LABELS,
   SHELL_PROPOSED_LIFETIME_SECONDS,
   SHELL_STATEMENTS,
@@ -287,7 +288,7 @@ test("the form offers every capability, the standard ones first and terminal.exe
     riskLabel: "Highest risk",
     meaning: "Run a shell that starts in the repository.",
     details: SHELL_STATEMENTS,
-    statements: [],
+    statements: [REPOSITORY_READ_STATEMENT],
     scopeKind: "repository",
     needsConfirmation: true,
     confirmation: undefined,
@@ -736,7 +737,7 @@ test("after a confirmation closes, the focus goes back to Grant where it can be 
   const closed = describeGrantSection(
     input({ form: endConfirmation(asked.state) }),
   );
-  const running = { running: true, message: undefined } as const;
+  const running = { ...IDLE_GRANT_ACTIONS, running: true } as const;
   expect(formOf(closed).ready).toBe(true);
 
   // Cancelled, or confirmed without a request: back to "Grant".
@@ -751,7 +752,7 @@ test("after a confirmation closes, the focus goes back to Grant where it can be 
   expect(focusAfterConfirmation("sent", closed, running)).toBe("result");
   expect(
     focusAfterConfirmation("sent", closed, {
-      running: false,
+      ...IDLE_GRANT_ACTIONS,
       message: GRANT_RESULT_MESSAGES.granted,
     }),
   ).toBe("result");
@@ -874,7 +875,7 @@ test("an active shell grant in the list says that the shell can still commit and
   ).toEqual({ [GRANT_1]: [] });
 });
 
-test("the form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, as a statement and not a check", () => {
+test("the form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, and that every other permission on a repository needs repo.read, as a statement and not a check", () => {
   for (const capability of CAPABILITIES) {
     const form = formOf(
       describeGrantSection(
@@ -884,7 +885,7 @@ test("the form says that repo.read with provider.use sends the repository's cont
     expect(form.statements, capability).toEqual(
       capability === "repo.read" || capability === "provider.use"
         ? [REPOSITORY_PROVIDER_STATEMENT]
-        : [],
+        : [REPOSITORY_READ_STATEMENT],
     );
   }
   // Whatever the agent holds: it is said, never checked.
@@ -2170,14 +2171,16 @@ test("the actions run one at a time and say how each went, also when the bridge 
   await first;
   await actions.revoke(HERE, GRANT_1);
   expect(views).toEqual([
-    { running: true, message: undefined },
+    { running: true, agentId: HERE, message: undefined },
     {
       running: false,
+      agentId: HERE,
       message: `${GRANT_RESULT_MESSAGES.notGranted} ${GRANT_REFUSAL_MESSAGES.conflict}`,
     },
-    { running: true, message: undefined },
+    { running: true, agentId: HERE, message: undefined },
     {
       running: false,
+      agentId: HERE,
       message: `${GRANT_RESULT_MESSAGES.notRevoked} ${GRANT_RESULT_MESSAGES.notSent}`,
     },
   ]);

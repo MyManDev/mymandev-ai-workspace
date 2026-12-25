@@ -21,6 +21,9 @@ import { StatementText } from "./StatementText.tsx";
 // screen is in ChatScreen.tsx, and the decisions screen in
 // DecisionsScreen.tsx.
 
+/** The title of the Permissions screen, which "Open Permissions" focuses. */
+export const PERMISSIONS_TITLE_ID = "permissions-title";
+
 export function TasksScreen() {
   return (
     <section aria-labelledby="tasks-title">
@@ -78,8 +81,8 @@ export function PermissionsScreen({
 } = {}) {
   const view = describePermissionScreen();
   return (
-    <section aria-labelledby="permissions-title">
-      <h2 id="permissions-title" tabIndex={-1}>
+    <section aria-labelledby={PERMISSIONS_TITLE_ID}>
+      <h2 id={PERMISSIONS_TITLE_ID} tabIndex={-1}>
         Permissions
       </h2>
       <p>

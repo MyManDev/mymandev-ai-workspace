@@ -1682,6 +1682,7 @@ describe("a pending key replacement", () => {
         platform: "win32",
         fileSystem,
       }),
+      providerKeys: { removeAll: () => Promise.resolve() },
       openExternal: (url) => {
         opened.push(url);
         return Promise.resolve(true);

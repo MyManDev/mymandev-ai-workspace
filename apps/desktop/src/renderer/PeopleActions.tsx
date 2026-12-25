@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   clockDelay,
   describePeopleActionQuestion,
@@ -412,6 +413,7 @@ export function PeopleActionDialogContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();

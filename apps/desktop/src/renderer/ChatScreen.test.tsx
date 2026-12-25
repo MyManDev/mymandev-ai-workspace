@@ -80,12 +80,19 @@ const READY: ChatView = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 const PENDING: readonly ChatPendingView[] = [
-  { eventId: WAITING, body: "First", status: "waiting" },
-  { eventId: SENDING, body: "Second", status: "sending" },
-  { eventId: NOT_SENT, body: "Third", status: "not_sent", reason: "conflict" },
+  { eventId: WAITING, body: "First", status: "waiting", mayBeStored: false },
+  { eventId: SENDING, body: "Second", status: "sending", mayBeStored: true },
+  {
+    eventId: NOT_SENT,
+    body: "Third",
+    status: "not_sent",
+    reason: "conflict",
+    mayBeStored: false,
+  },
 ];
 
 const EMPTY: Partial<ChatView> = {
@@ -94,6 +101,7 @@ const EMPTY: Partial<ChatView> = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 function known(overrides: Partial<ChatView> = {}): ChatScreenView {
@@ -119,7 +127,8 @@ function props(
   return {
     view: known(),
     projectId: PROJECT,
-    composer: EMPTY_COMPOSER,
+    connected: false,
+    withComposer: (show) => show(EMPTY_COMPOSER),
     olderNotice: undefined,
     actions: recorder().actions,
     ...overrides,
@@ -292,6 +301,35 @@ test("each message shows its author's name and kind, its time, and its body as t
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
 });
 
+test("an agent's message shows its format, and a person's message with the same text, sent or waiting, shows as it was typed", () => {
+  const body = "**Done** in `a.ts`:\n- [b](c)";
+  const [person, agent] = READY.messages;
+  const html = render({
+    view: known({
+      messages: [
+        { ...person!, body },
+        { ...agent!, body },
+      ],
+      pending: [
+        { eventId: WAITING, body, status: "waiting", mayBeStored: false },
+      ],
+    }),
+  });
+
+  expect(html).toContain(
+    `<p class="message-body" id="message-body-${person!.id}" dir="auto">${body}</p>`,
+  );
+  expect(html).toContain(
+    `<p class="message-body" id="pending-body-${WAITING}" dir="auto">${body}</p>`,
+  );
+  // The ID stays on the element around the whole body.
+  expect(html).toContain(
+    `<div class="message-body message-markdown" id="message-body-${agent!.id}">` +
+      '<p dir="auto"><strong>Done</strong> in <code dir="ltr">a.ts</code>:</p>' +
+      '<ul><li dir="auto"><div>b (c)</div></li></ul></div></li>',
+  );
+});
+
 test("each day stands once, as an item of the list above its first message", () => {
   const first = READY.messages[0]!;
   const html = render({
@@ -390,6 +428,37 @@ test("waiting messages show their state, why they were not sent, and Retry and D
   expect(html.indexOf("First")).toBeLessThan(html.indexOf("Third"));
 });
 
+test("a waiting message that may have been sent already says so, and can still be discarded", () => {
+  const html = render({
+    view: known({
+      pending: [
+        {
+          eventId: WAITING,
+          body: "First",
+          status: "waiting",
+          mayBeStored: true,
+        },
+      ],
+      mayBeStoredCount: 1,
+    }),
+  });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting for the connection, may have been sent already</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
+});
+
+test("while the device is connected, a waiting message does not claim to wait for the connection, and can still be discarded", () => {
+  const html = render({ view: known({ pending: PENDING }), connected: true });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting to be sent</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
+  expect(html).not.toContain("Waiting for the connection");
+});
+
 test("Retry and Discard act on their own message only", () => {
   const { calls, actions } = recorder();
   const buttons = elements({
@@ -449,9 +518,18 @@ test("Load older messages is offered while available, does nothing while loading
     '<p class="chat-note" id="chat-older-note" tabindex="-1">Older messages are not shown.</p>',
   );
   expect(
-    render({ view: known({ older: "not_shown", moreMessages: 1 }) }),
+    render({
+      view: known({
+        older: "not_shown",
+        moreMessages: 1,
+        messages: READY.messages.map((message) => ({
+          ...message,
+          seq: message.seq + 40,
+        })),
+      }),
+    }),
   ).toContain(
-    '<p class="chat-note" id="chat-older-note" tabindex="-1">1 older message is not shown.</p>',
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">40 older messages are not shown.</p>',
   );
 });
 
@@ -560,13 +638,38 @@ test("the screen reads the page before a new state of the chat is rendered, and 
     "const formShown = formMessageId != null && describeChatScreen(view, projectId).lists?.messages.some( ({ id }) => id === formMessageId, ) === true;",
     "useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);",
     "sizes.observe(document.body);",
+    "sizes.observe(section.current);",
     'window.addEventListener("resize", scroll.resized);',
-    'window.addEventListener("scroll", scroll.scrolled, { passive: true });',
+    "const stop = followScreenScroll(document, scroll.scrolled);",
+    "scroller: () => screenScroller(document),",
+    "scrollTo: (top) => scrollScreen(document, top),",
   ]) {
     expect(code).toContain(part);
   }
-  // Nothing scrolls with an animation.
-  expect(code.match(/behavior: "\w+"/g)).toEqual(['behavior: "instant"']);
+  // `scrollScreen` scrolls, without an animation, and nothing else does.
+  expect(code).not.toMatch(/behavior:|window\.scroll/);
+});
+
+test("only the composer's form and the scroll follow the composer, so that a key in it, or in a dialog of the shell, renders no message again", () => {
+  const code = SOURCES["./ChatScreen.tsx"] ?? "";
+  // The parts between the declarations at the top level of the module.
+  const parts = code.split(/^(?=(?:export )?(?:function|const|interface) )/m);
+  const names = (pattern: RegExp) =>
+    parts
+      .filter((part) => pattern.test(part))
+      .map((part) => /(?:function|const|interface) (\w+)/.exec(part)?.[1]);
+
+  expect(names(/useSyncExternalStore\(|drafts\.subscribe/)).toEqual([
+    "useKeptComposer",
+  ]);
+  expect(names(/(?<!function )useKeptComposer\(/)).toEqual([
+    "KeptComposer",
+    "ChatScrollFollower",
+  ]);
+  expect(names(/<Timeline\b/)).toEqual(["ChatScreenContent"]);
+  expect(names(/<ChatScreenContent\b/)).toEqual(["ChatScreen"]);
+  // The shell renders again with each key in one of its dialogs.
+  expect(code).toContain("export const ChatScreen = memo(");
 });
 
 test("New messages shows only while there are some, goes to them, and is announced by no live region", () => {
@@ -688,7 +791,12 @@ test("a chat screen that opens shows the text and the sentence kept for its proj
   };
   const screen = (projectId: string) =>
     renderToString(
-      <ChatScreen chat={chat} projectId={projectId} drafts={drafts} />,
+      <ChatScreen
+        chat={chat}
+        projectId={projectId}
+        connected={false}
+        drafts={drafts}
+      />,
     );
 
   const html = screen(PROJECT);
@@ -703,17 +811,21 @@ test("a chat screen that opens shows the text and the sentence kept for its proj
 
 test("the composer shows its text, is read-only while a send waits, and shows a refusal as a fixed text", () => {
   expect(
-    render({ composer: { text: "Draft", sending: true, notice: undefined } }),
+    render({
+      withComposer: (show) =>
+        show({ text: "Draft", sending: true, notice: undefined }),
+    }),
   ).toContain(
     '<textarea id="composer-text" class="composer-text" rows="3" dir="auto" readOnly="" aria-describedby="composer-hint composer-status">Draft</textarea>',
   );
   expect(
     render({
-      composer: {
-        text: " ",
-        sending: false,
-        notice: SEND_REFUSAL_MESSAGES.blank,
-      },
+      withComposer: (show) =>
+        show({
+          text: " ",
+          sending: false,
+          notice: SEND_REFUSAL_MESSAGES.blank,
+        }),
     }),
   ).toContain(
     '<p class="composer-status" id="composer-status" role="status">Write a message first.</p>',
@@ -925,7 +1037,7 @@ test("the open form labels the agent and the connection, offers the runnable age
     `<option value="${RUN_CONNECTION}" selected="">Work laptop (Claude)</option>`,
   );
   expect(html).toContain(
-    `<p class="run-note" id="${form}-note">${RUN_REQUEST_MESSAGES.note}</p>`,
+    `<p class="run-note" id="${form}-note">${escaped(RUN_REQUEST_MESSAGES.note)}</p>`,
   );
   expect(html).toContain(
     `<button type="submit">${RUN_REQUEST_MESSAGES.continue}</button>`,
@@ -1183,6 +1295,8 @@ test("the hook moves the focus to the form with the person's own step and hands 
     'useEffect(() => { if (state.focus === "form") { formFocus.move(); } else if',
     'else if (state.focus === "notice") { formFocus.answered(notice.current, document.activeElement, document.body); }',
     "useEffect(() => { formFocus.changed(document.activeElement, document.body); });",
+    // A form that left the page forgets the focus once it is in another place.
+    'document.addEventListener("focusin", focusMoved);',
     "first: formFocus.first, noted: formFocus.noted,",
   ]) {
     expect(code).toContain(part);
@@ -1222,7 +1336,7 @@ test("Run with agent opens its message's form, and on an open form closes it; th
     }),
   });
   expect(html).toContain(
-    `<p class="run-request-status" role="status" tabindex="-1">${RUN_REQUEST_MESSAGES.requested}</p>`,
+    `<p class="run-request-status" role="status" tabindex="-1">${escaped(RUN_REQUEST_MESSAGES.requested)}</p>`,
   );
 });
 

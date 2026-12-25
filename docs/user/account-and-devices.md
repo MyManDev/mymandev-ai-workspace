@@ -32,21 +32,21 @@ If your browser does not open after "Sign in with GitHub", the application shows
 
 After a sign-in, the "This device" part shows the GitHub login of this device. If it is not your account, for example because the browser was signed in to someone else's GitHub account, choose "This is not me".
 
-The application asks first, with "Remove from this installation" and "Keep". "Remove from this installation" removes the device from that GitHub account on the server, when it can. Then it deletes the device's key and the account on this computer. After that, you can sign in with your own GitHub account.
+The application asks first, with "Remove from this installation" and "Keep". "Remove from this installation" removes the device from that GitHub account on the server, when it can. When the server does so, the agents on this computer are disabled for good. In either case, the application then deletes the device's key, the account, and the API keys of your AI provider connections on this computer. After that, you can sign in with your own GitHub account.
 
 ## Renew the sign-in
 
 A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
-- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before.
+- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before. It ends the agent runs at work on this computer, so wait for them first. It also ends a run that waits for your answer, so answer that first.
 - From 6 days before the end, the screen asks you to renew the sign-in.
 - If a renewal uses another GitHub account, it is refused, and this device stays signed in to its own account.
 - After the end, the screen says that the sign-in has ended and asks you to renew it. Once the server refuses this device, the screen offers "Sign in with GitHub" instead. Either way, sign in with the same GitHub account.
 
 ## Sign out and remove this device
 
-- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account.
-- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device.
+- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out. A run that is at work on this computer ends. Your agents here can work again after you sign in.
+- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device. Your agents on this computer are disabled for good, and this computer's AI provider connections and their API keys are gone. You have to set up new ones.
 
 This computer holds one account at a time. To sign in here with another GitHub account, first remove this device, or choose "This is not me".
 
@@ -98,10 +98,10 @@ An agent that runs on this computer works with an AI provider, Claude or Codex, 
 2. At the new connection, choose "Enter an API key", choose a model, enter the key, and choose "Store the key".
 3. Choose "Check the connection". The application then asks the provider whether it accepts the key and the model, and shows the answer as the status of the connection.
 
-An agent can use the connection only with a permission that you grant on the project's "Permissions" screen.
+An agent can use the connection only with a permission that you grant on the project's "Permissions" screen (see [Permissions](permissions.md)).
 
 The key is stored encrypted, on this computer only, and the application sends it only to the provider. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
 
 - "Replace the API key" and "Change the model" change what this computer uses. The second button is called "Choose the model" while no model is chosen, or when the provider refused the chosen one. Check the connection again afterwards.
-- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again.
+- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again. A run at work goes on with the old key until it ends or asks you something.
 - "Remove" removes the connection. Every permission that lets an agent use it is revoked, and its key is deleted from this computer. Nothing changes at the provider: to make a key useless, revoke it there.

@@ -134,10 +134,12 @@ function cut(text: string, maxLength: number): string {
 
 /**
  * Whether the own join requests are read again after a create or a
- * withdrawal with `result` (D3: after an action): after `ok`, after a
- * withdrawal whose answer says that the shown list is out of date
- * (`not_found`, `conflict`), and when the answer does not say what
- * happened (`unknown`). Nothing changed after any other refusal.
+ * withdrawal with `result` (D3: after an action): after `ok`, when the
+ * answer says that the shown list may be out of date (a withdrawal's
+ * `not_found` and `conflict`; a create's `already_member`, because a
+ * request that still shows as pending may have been approved without word
+ * of it), and when the answer does not say what happened (`unknown`). Any
+ * other refusal says nothing about the held requests.
  */
 function reloadsAfter(
   result: CreateJoinRequestResult | WithdrawJoinRequestResult,
@@ -147,7 +149,11 @@ function reloadsAfter(
     case "unknown":
       return true;
     case "refused":
-      return result.reason === "not_found" || result.reason === "conflict";
+      return (
+        result.reason === "not_found" ||
+        result.reason === "conflict" ||
+        result.reason === "already_member"
+      );
   }
 }
 

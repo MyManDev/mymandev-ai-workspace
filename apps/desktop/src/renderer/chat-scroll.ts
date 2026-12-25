@@ -6,8 +6,14 @@ import type { ChatComposer, ChatLists } from "./chat-view.ts";
  */
 export const NEAR_END = 40;
 
-/** The scrolled page, in CSS pixels. A test replaces it. */
+/**
+ * The scrolled page, in CSS pixels. A test replaces it. In this file, the
+ * page is whatever scrolls the chat (`screenScroller`), which is the middle
+ * column in a wide window.
+ */
 export interface ChatPage {
+  /** What scrolls the chat; another size of the window can change it. */
+  readonly scroller: () => unknown;
   /** How far the page is scrolled. */
   readonly top: () => number;
   /** The scroll position of the chat's end (`chatEnd`). */
@@ -30,8 +36,9 @@ export interface ChatPage {
 export function chatEnd(page: {
   /** How far the page is scrolled. */
   readonly top: number;
-  /** Where the foot of the chat stands in the window. */
+  /** Where the foot of the chat stands, from the top of what shows the page. */
   readonly chatBottom: number;
+  /** The height of what shows the page: the window or the column. */
   readonly windowHeight: number;
   readonly pageHeight: number;
 }): number {
@@ -77,10 +84,12 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  * - It opens at the end, and at the end again after a time with nothing to
  *   list. While the person is at the end, what comes there stays in view,
  *   also when the composer grows, or something above the chat, or when the
- *   window gets smaller.
+ *   window gets smaller. The end stays in view as well when the chat gets
+ *   shorter above the side panel of a narrow window, for example because a
+ *   wider one wraps fewer lines.
  * - A person who scrolled away from the end stays where they are.
  *   `onNewMessages` says whether another author's message came meanwhile; it
- *   ends once the end is reached.
+ *   ends once the end is reached, or passed by a scroll.
  * - A message that the person sent goes to the end, wherever they were.
  * - While a form that the person opened below a message is open, new
  *   messages are not followed, wherever the page is, so that none moves the
@@ -90,6 +99,10 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  *   the page, where "Load older messages" is.
  * - A person below the chat, at the side panel of a narrow window, keeps
  *   their place there when the chat gets longer or shorter.
+ * - When another size of the window changes what scrolls, from the column to
+ *   the page or back, the browser begins the other one at its top, or where
+ *   the column was before. The chat then goes to its end again, or to the
+ *   message that the person read.
  */
 export function createChatScroll(
   page: ChatPage,
@@ -103,6 +116,18 @@ export function createChatScroll(
   /** The scroll position and the way to the end when they were last read. */
   let top = 0;
   let distance = 0;
+  /** What scrolled the chat then. */
+  let scroller: unknown;
+  /** The first message in the window then, for a person away from the end. */
+  let reading:
+    | {
+        readonly id: string;
+        /** How far below the window's top it started, or 0. */
+        readonly below: number;
+        /** Which part of it was above the window's top, from 0 to 1. */
+        readonly above: number;
+      }
+    | undefined;
   /** Where the first message in the window stood before the next change. */
   let place:
     | {
@@ -115,12 +140,37 @@ export function createChatScroll(
   let changing = false;
 
   const distanceNow = () => page.end() - page.top();
-  const read = () => {
+  const firstInWindow = () => {
+    for (const { id } of lists?.messages ?? []) {
+      const box = page.message(id);
+      if (box !== undefined && box.bottom > 0) {
+        return { id, top: box.top, bottom: box.bottom };
+      }
+    }
+    return undefined;
+  };
+  const readMessage = () => {
+    const first = firstInWindow();
+    if (first === undefined) {
+      return undefined;
+    }
+    const { id, top: start, bottom } = first;
+    return start < 0
+      ? { id, below: 0, above: -start / (bottom - start) }
+      : { id, below: start, above: 0 };
+  };
+  const read = (byScroll = false) => {
+    scroller = page.scroller();
     top = page.top();
     distance = distanceNow();
     const near = Math.abs(distance) <= NEAR_END;
     atEnd = near && !formOpen;
-    if (near) {
+    // Below the chat there is no message to come back to.
+    reading = atEnd || distance < -NEAR_END ? undefined : readMessage();
+    // One step of the person can pass the place where the end is near. A
+    // change of the layout that moves the end above the window shows nobody
+    // the new message.
+    if (near || (byScroll && distance < 0)) {
       onNewMessages(false);
     }
   };
@@ -128,29 +178,52 @@ export function createChatScroll(
     page.scrollTo(page.end());
     read();
   };
+  /** Another part of the window scrolls the chat now, from its own top. */
+  const scrollerChanged = () => {
+    const box = reading === undefined ? undefined : page.message(reading.id);
+    if (reading === undefined || box === undefined) {
+      goToEnd();
+    } else {
+      // The other width has other lines, so a long message has another height.
+      const height = box.bottom - box.top;
+      page.scrollTo(
+        page.top() + box.top + reading.above * height - reading.below,
+      );
+      read();
+    }
+  };
   const resized = () => {
+    if (page.scroller() !== scroller) {
+      scrollerChanged();
+      return;
+    }
     // The person can have scrolled up, and the event that says so comes only
     // later. A page that got shorter has another end as well.
     const left = page.top() < top - 1 && page.end() >= top + distance - 1;
+    // What the person sees of the side panel below the end keeps its place.
+    // Two pixels or less are a rounded position, which must not add up over
+    // the many sizes of a window that is dragged.
+    const below = distance < -2 ? -distance : 0;
     if (!atEnd || left) {
       read();
     } else if (distanceNow() > distance + 1) {
       // A pixel or less is a rounded position, not growth.
       goToEnd();
+    } else if (page.top() <= top + 1 && distanceNow() < -below - 1) {
+      // The chat's end went up, and the person did not scroll down.
+      page.scrollTo(page.end() + below);
+      read();
     } else if (page.top() < top) {
       // The page got shorter, and the browser moved it to its new end.
       read();
     }
   };
   const readPlace = () => {
-    place = undefined;
-    for (const { id } of lists?.messages ?? []) {
-      const box = page.message(id);
-      if (box !== undefined && box.bottom > 0) {
-        place = { id, top: box.top, page: page.top() };
-        return;
-      }
-    }
+    const first = firstInWindow();
+    place =
+      first === undefined
+        ? undefined
+        : { id: first.id, top: first.top, page: page.top() };
   };
   /** Follows something that moved, unless the browser did so already. */
   const moveBy = (pixels: number) => {
@@ -217,7 +290,7 @@ export function createChatScroll(
       // that is known, the page can only have grown since: the person did not
       // leave the end, and `resized` goes there.
       if (!atEnd || page.top() !== top) {
-        read();
+        read(true);
       }
     },
     showNewest: goToEnd,

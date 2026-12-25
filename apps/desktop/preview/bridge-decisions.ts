@@ -71,6 +71,16 @@ export function decisionParts(store: Store): Pick<DesktopBridge, "decisions"> {
           store.change((world) =>
             changeProject(world, projectId, (project) => ({
               ...project,
+              // The run that asked goes on.
+              unfinishedRuns: project.unfinishedRuns.map((run) =>
+                run.state === "awaiting_input" &&
+                project.agents.some(
+                  ({ id, name }) =>
+                    id === run.agentId && name === decision.agentName,
+                )
+                  ? { ...run, state: "running", reason: null }
+                  : run,
+              ),
               decisions: [
                 ...project.decisions.filter(isOpen),
                 answered,

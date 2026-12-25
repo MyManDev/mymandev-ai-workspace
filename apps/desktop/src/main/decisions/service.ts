@@ -383,6 +383,11 @@ export function createDecisionService(
           const next = nextEnd();
           if (next !== null && next.leftMs <= 0) {
             load();
+          } else if (next !== null && target !== "overdue") {
+            // The timer fired early, or in the middle of a long wait. It is
+            // set again here, so that `followEnds`, which reads the clock
+            // once more, knows of a wait when the end passes in between.
+            waitForEnd(next.at, next.leftMs);
           }
         });
       },

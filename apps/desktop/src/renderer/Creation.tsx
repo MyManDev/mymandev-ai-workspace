@@ -15,6 +15,7 @@ import {
   describeCreation,
   IDLE_CREATION,
   type CreateDialog,
+  type CreateDialogPlace,
   type CreatedOffer,
   type CreatedOpenPaths,
   type CreatePlace,
@@ -22,6 +23,7 @@ import {
   type CreationView,
 } from "./creation-view.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import { focusesTitleAfterLeave } from "./join-invitation-view.ts";
 import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 import { focusesTitleAfterClose } from "./people-actions-view.ts";
@@ -55,6 +57,7 @@ export const CREATE_STATUS_IDS: Readonly<Record<CreatePlace, string>> =
     home: "create-status-home",
     workspaces: "create-status-workspaces",
     projects: "create-status-projects",
+    "home-projects": "create-status-home-projects",
   });
 
 /**
@@ -73,6 +76,9 @@ export const CREATE_STATUS_IDS: Readonly<Record<CreatePlace, string>> =
  *   Manager's decision for #263), or the "Workspaces" heading while the
  *   "Projects" heading is not on the page (`projectsHeadingShown`), as
  *   once no workspace is selected.
+ *
+ * A project created from the home screen has no such button there: its row
+ * in the home screen's list opens it.
  */
 export function focusAfterOpenLeaves(
   before: CreatePlace | undefined,
@@ -93,6 +99,8 @@ export function focusAfterOpenLeaves(
       return WORKSPACES_HEADING_ID;
     case "projects":
       return projectsHeadingShown ? PROJECTS_HEADING_ID : WORKSPACES_HEADING_ID;
+    case "home-projects":
+      return undefined;
   }
 }
 
@@ -108,13 +116,10 @@ export interface CreationControls {
   /** Opens what the sentence offers, through the existing paths. */
   readonly onOpenCreated: () => void;
   /**
-   * Opens the sidebar's dialog for `place`; gets the button that was
-   * clicked, and for a project the workspace that the button was shown for.
+   * Opens the dialog for `place`; gets the button that was clicked, and for
+   * a project the workspace that the button was shown for.
    */
-  readonly onOpen: (
-    place: "workspaces" | "projects",
-    button: Element | null,
-  ) => void;
+  readonly onOpen: (place: CreateDialogPlace, button: Element | null) => void;
   /** Changes the name in the home screen's field. */
   readonly onHomeDraft: (text: string) => void;
   /** Creates a workspace with the home screen's name. */
@@ -201,24 +206,30 @@ export function CreatedOpenButton({
 }
 
 /**
- * The sidebar's "New workspace" or "New project". While a create runs it
- * stays focusable and does nothing (`aria-disabled`), like the people
- * actions' buttons, so that the focus stays on it.
+ * The sidebar's "New workspace" or "New project", and the home screen's
+ * "New project", which opens the same dialog. While a create runs it stays
+ * focusable and does nothing (`aria-disabled`), like the people actions'
+ * buttons, so that the focus stays on it.
  */
 export function CreateButton({
   place,
   running,
   onOpen,
+  primary = false,
+  className = "nav-create",
 }: {
-  readonly place: "workspaces" | "projects";
+  readonly place: CreateDialogPlace;
   readonly running: boolean;
   readonly onOpen: CreationControls["onOpen"];
+  /** Whether it is the main action of its screen. */
+  readonly primary?: boolean | undefined;
+  readonly className?: string | undefined;
 }) {
   return (
-    <div className="nav-create">
+    <div className={className}>
       <button
         type="button"
-        className="panel-action"
+        className={primary ? "panel-action button-primary" : "panel-action"}
         aria-disabled={running ? "true" : undefined}
         onClick={
           running
@@ -272,7 +283,6 @@ export function HomeCreateWorkspace({
       }}
     >
       <h3 id="home-create-title">{CREATE_MESSAGES.homeTitle}</h3>
-      <p>{CREATE_MESSAGES.homeIntro}</p>
       <p className="person-meta" id="home-create-hint">
         {CREATE_MESSAGES.workspaceHint}
       </p>
@@ -316,12 +326,12 @@ export interface CreateDialogProps {
 }
 
 /**
- * The sidebar's dialog that asks for the name of a new workspace or
- * project, as a modal dialog of the page (`showModal`), like the people
- * screen's rename: the rest of the page is inert until the person answers,
- * the focus moves to the name field, and Escape cancels. "Create" creates
- * at once; there is no second question. Closing the dialog returns the
- * focus to the button that opened it.
+ * The dialog that asks for the name of a new workspace or project, for the
+ * sidebar and for the home screen's "New project", as a modal dialog of the
+ * page (`showModal`), like the people screen's rename: the rest of the page
+ * is inert until the person answers, the focus moves to the name field, and
+ * Escape cancels. "Create" creates at once; there is no second question.
+ * Closing the dialog returns the focus to the button that opened it.
  */
 export function CreateDialogBox(props: CreateDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -361,7 +371,7 @@ export function CreateDialogContent({
   if (dialog === undefined) {
     return <dialog ref={dialogRef} className="people-dialog" />;
   }
-  const project = dialog.place === "projects";
+  const project = dialog.place !== "workspaces";
   const named = project && dialog.workspaceName !== null;
   return (
     <dialog
@@ -384,6 +394,7 @@ export function CreateDialogContent({
           event.preventDefault();
           onConfirm();
         }}
+        onKeyDown={keepHeldEnter}
       >
         <h2 id="create-dialog-title">
           {project
@@ -559,7 +570,7 @@ export function useCreation(
   }, [controller, paths]);
   const projectIn = offer.projectIn;
   const onOpen = useCallback(
-    (place: "workspaces" | "projects", button: Element | null) => {
+    (place: CreateDialogPlace, button: Element | null) => {
       trigger.current = button;
       if (place === "workspaces") {
         controller?.open(place);

@@ -4,13 +4,14 @@ import {
   useRef,
   useState,
   type FocusEvent,
+  type RefObject,
 } from "react";
 import type { AgentBridge, ShellBridge } from "../shared/desktop-bridge.ts";
-import type { AgentView } from "../shared/ipc-contract.ts";
 import {
   AGENT_CREATE_MESSAGES,
   AGENT_MESSAGES,
   agentCreateControls,
+  agentCreateLeft,
   agentCreateShown,
   agentTimeFormat,
   describeAgentPanel,
@@ -26,10 +27,14 @@ import {
   type AgentCreateControls,
   type AgentCreateForms,
   type AgentPanelView,
+  type AgentRow,
   type RunRow,
   type RunStopControls,
 } from "./agent-view.ts";
-import { decideFocusAfterLeave } from "./JoinRequests.tsx";
+import { Avatar } from "./Avatar.tsx";
+import { keepHeldEnter } from "./held-enter.ts";
+import { decideFocusAfterLeave, syncModal } from "./JoinRequests.tsx";
+import { focusesTitleAfterClose } from "./people-actions-view.ts";
 import {
   announceRunningCommands,
   describeMoreRunningCommands,
@@ -49,20 +54,21 @@ import {
 
 /** The IDs of the titles that take the focus once a stop button has left. */
 const UNFINISHED_RUNS_TITLE_ID = "unfinished-runs-heading";
+const AGENTS_TITLE_ID = "agents-heading";
 const RUNNING_COMMANDS_TITLE_ID = "running-commands-title";
 
 /**
- * Gets the stop button, or the title of the running commands, that takes the
- * focus, and undefined once it loses it.
+ * Gets the stop button, or another element that leaves the page with the
+ * last run or command, that takes the focus, and undefined once it loses it.
  */
 type StopFocusReport = (element: Element | undefined) => void;
 
 /**
- * The agents of the side panel: the open project's agents with their
- * owners, its runs in progress, and its recently finished runs, a form
- * that creates an agent on this device (#294), and a stop for each run in
- * progress that this device hosts (#35, third part). The main process
- * keeps them current with the run events of the workspace.
+ * The agents of the side panel: the open project's runs in progress, with a
+ * stop for each one that this device hosts (#35, third part), its agents
+ * with their owners and the state of their runs, a dialog that creates an
+ * agent on this device (#294), and its recently finished runs. The main
+ * process keeps them current with the run events of the workspace.
  */
 export function AgentPanel({
   agents,
@@ -112,7 +118,7 @@ export interface AgentPanelContentProps {
    */
   readonly timeFormat?: Intl.DateTimeFormat | undefined;
   /**
-   * The form that creates an agent; none without the bridge. It shows
+   * The form that creates an agent; none without the bridge. It is offered
    * with the agent list of the project that the shell shows.
    */
   readonly create?: AgentCreateControls | undefined;
@@ -134,11 +140,15 @@ export interface AgentPanelContentProps {
  * A run in progress that this device hosts has a "Stop run" button, named
  * by its text and described by the run's agent and state; while its stop
  * waits for the answer, it stays focusable and does nothing
- * (`aria-disabled`). It leaves the page with its run, so the heading of the
- * runs in progress takes the focus without a tab stop (`tabIndex={-1}`,
- * `useFocusAfterStop`). The answer goes to the stop's status paragraph,
- * which is always rendered with the bridge, so that a screen reader
- * announces a new text.
+ * (`aria-disabled`). It leaves the page with its run, so a heading takes
+ * the focus without a tab stop (`tabIndex={-1}`, `useFocusAfterStop`).
+ *
+ * The runs in progress come first, because they are what a person can stop,
+ * and their part is absent while there are none. Its heading leaves with
+ * the last run, so it reports its focus as the buttons do, and the agents'
+ * heading below takes it (`runsInProgressHeading`). The answer of a stop
+ * goes to the stop's status paragraph, which is always rendered with the
+ * bridge, also without runs, so that a screen reader announces a new text.
  */
 export function AgentPanelContent({
   view,
@@ -158,30 +168,25 @@ export function AgentPanelContent({
       </p>
       {lists === null ? null : (
         <>
-          <AgentList agents={lists.agents} format={format} />
-          {create === undefined ? null : (
-            <AgentCreateForm
-              view={create.view}
-              onDraft={create.onDraft}
-              onCreate={create.onCreate}
-              onOpenPermissions={create.onOpenPermissions}
-            />
+          {lists.unfinishedRuns.length === 0 ? null : (
+            <>
+              <h3
+                className="agent-runs-heading"
+                id={UNFINISHED_RUNS_TITLE_ID}
+                tabIndex={-1}
+                {...stopFocusHandlers(onStopFocus)}
+              >
+                Runs in progress
+              </h3>
+              <RunList
+                runs={lists.unfinishedRuns}
+                labelledBy={UNFINISHED_RUNS_TITLE_ID}
+                format={format}
+                stop={stop}
+                onStopFocus={onStopFocus}
+              />
+            </>
           )}
-          <h3
-            className="agent-runs-heading"
-            id={UNFINISHED_RUNS_TITLE_ID}
-            tabIndex={-1}
-          >
-            Runs in progress
-          </h3>
-          <RunList
-            runs={lists.unfinishedRuns}
-            labelledBy={UNFINISHED_RUNS_TITLE_ID}
-            empty={AGENT_MESSAGES.noUnfinishedRuns}
-            format={format}
-            stop={stop}
-            onStopFocus={onStopFocus}
-          />
           {stop === undefined ? null : (
             <p className="agent-note" id="run-stop-status" role="status">
               {stop.view.sentence}
@@ -192,17 +197,26 @@ export function AgentPanelContent({
               {describeMoreUnfinishedRuns(lists.moreUnfinishedRuns)}
             </p>
           )}
+          <h3 className="agent-runs-heading" id={AGENTS_TITLE_ID} tabIndex={-1}>
+            Agents
+          </h3>
+          <AgentList agents={lists.agents} format={format} />
+          {create === undefined ? null : <NewAgent {...create} />}
           <h3 className="agent-runs-heading" id="finished-runs-heading">
             Recently finished runs
           </h3>
-          <RunList
-            runs={lists.finishedRuns}
-            labelledBy="finished-runs-heading"
-            empty={AGENT_MESSAGES.noFinishedRuns}
-            format={format}
-          />
+          {lists.finishedRuns.length === 0 ? (
+            <p className="agent-note">{AGENT_MESSAGES.noFinishedRuns}</p>
+          ) : (
+            <RunList
+              runs={lists.finishedRuns}
+              labelledBy="finished-runs-heading"
+              format={format}
+            />
+          )}
         </>
       )}
+      {create === undefined ? null : <AgentCreateDialogBox {...create} />}
     </>
   );
 }
@@ -256,11 +270,16 @@ export function RunningCommandsIndicator({
  * with a copy of it, so a screen reader tells a column of buttons apart
  * without reading a kibibyte of command for each one.
  *
+ * What the commands are, and what a stop does and does not do, is in a
+ * native `details`, closed at first, so that the section takes little of
+ * the screen that it stands over.
+ *
  * After it was pressed, the button says so and stays focusable and does
  * nothing (`aria-disabled`): the command leaving the list is the answer.
  * The button leaves with it, so the title takes the focus without a tab
- * stop (`tabIndex={-1}`, `focusAfterStoppedCommand`). The title leaves with
- * the last command, so it reports its focus as the buttons do. A press for
+ * stop (`tabIndex={-1}`, `focusAfterStoppedCommand`). The title and the
+ * summary of the explanation leave with the last command, so they report
+ * their focus as the buttons do. A press for
  * a command that ended a moment earlier is harmless whatever this component
  * does, because the handle it sends names no running command in the main
  * process and is never given to a later one (`shell-activity-view.ts`).
@@ -301,9 +320,12 @@ export function RunningCommands({
           >
             {RUNNING_COMMAND_MESSAGES.title}
           </h3>
-          <p className="agent-note" id="running-commands-hint">
-            {RUNNING_COMMAND_MESSAGES.hint}
-          </p>
+          <details className="agent-commands-hint">
+            <summary {...stopFocusHandlers(onStopFocus)}>
+              {RUNNING_COMMAND_MESSAGES.hintSummary}
+            </summary>
+            <p className="agent-note">{RUNNING_COMMAND_MESSAGES.hint}</p>
+          </details>
           <ul
             className="agent-run-list"
             aria-labelledby={RUNNING_COMMANDS_TITLE_ID}
@@ -344,21 +366,23 @@ function RunningCommandItem({
   const textId = `running-command-${row.id}`;
   return (
     <li className="agent-run" data-state="running">
-      {command === null ? (
-        <p className="agent-run-reason" id={textId}>
-          {RUNNING_COMMAND_MESSAGES.unknownCommand}
+      <div className="agent-command-facts">
+        {command === null ? (
+          <p className="agent-run-reason" id={textId}>
+            {RUNNING_COMMAND_MESSAGES.unknownCommand}
+          </p>
+        ) : (
+          <p className="agent-command" id={textId} dir="auto">
+            {command}
+          </p>
+        )}
+        {row.truncated ? (
+          <p className="agent-note">{RUNNING_COMMAND_MESSAGES.truncated}</p>
+        ) : null}
+        <p className="agent-run-time">
+          Started <Time timestamp={row.startedAt} format={format} />
         </p>
-      ) : (
-        <p className="agent-command" id={textId} dir="auto">
-          {command}
-        </p>
-      )}
-      {row.truncated ? (
-        <p className="agent-note">{RUNNING_COMMAND_MESSAGES.truncated}</p>
-      ) : null}
-      <p className="agent-run-time">
-        Started <Time timestamp={row.startedAt} format={format} />
-      </p>
+      </div>
       <div className="account-actions">
         <button
           type="button"
@@ -377,36 +401,53 @@ function RunningCommandItem({
   );
 }
 
+/**
+ * The agents, each with its mark, its owner, and the state of its runs in
+ * progress as a dot and a text (`describeAgentRuns`), or for a disabled one
+ * since when it is disabled.
+ */
 function AgentList({
   agents,
   format,
 }: {
-  readonly agents: readonly AgentView[];
+  readonly agents: readonly AgentRow[];
   readonly format: Intl.DateTimeFormat;
 }) {
   if (agents.length === 0) {
-    return <p>{AGENT_MESSAGES.noAgents}</p>;
+    return <p className="agent-note">{AGENT_MESSAGES.noAgents}</p>;
   }
   return (
-    <ul className="agent-list" aria-labelledby="panel-title">
-      {agents.map((agent) => (
+    <ul className="agent-list" aria-labelledby={AGENTS_TITLE_ID}>
+      {agents.map(({ id, name, label, ownerName, disabledAt, runStatus }) => (
         <li
           className="agent"
-          key={agent.id}
-          data-state={agent.disabledAt === null ? "enabled" : "disabled"}
+          key={id}
+          data-state={disabledAt === null ? "enabled" : "disabled"}
         >
+          <Avatar name={name} kind="agent" />
           <p className="agent-name" dir="auto">
-            {agent.name}
+            {label}
           </p>
-          <p className="agent-meta">
-            Owner: <span dir="auto">{agent.ownerName}</span>
-          </p>
-          {agent.disabledAt === null ? null : (
+          <div className="agent-facts">
+            {runStatus === null ? null : (
+              <p
+                className="agent-run-state agent-state"
+                data-state={runStatus.state ?? "none"}
+              >
+                <span className="agent-run-dot" aria-hidden="true" />
+                {runStatus.label}
+              </p>
+            )}
+            {disabledAt === null ? null : (
+              <p className="agent-meta">
+                {"Disabled since "}
+                <Time timestamp={disabledAt} format={format} />
+              </p>
+            )}
             <p className="agent-meta">
-              {"Disabled since "}
-              <Time timestamp={agent.disabledAt} format={format} />
+              Owner: <span dir="auto">{ownerName}</span>
             </p>
-          )}
+          </div>
         </li>
       ))}
     </ul>
@@ -414,71 +455,26 @@ function AgentList({
 }
 
 /**
- * The form that creates an agent in the open project (#294), after the
- * agent list. Its hint says what creating one does: the agent runs on this
- * device, the person owns it, and its AI provider is chosen for each run.
- * The field is described by the hint and by its own alert, which says why
- * a name was not sent; the answer goes to the form's status paragraph,
- * which is always rendered so that a screen reader announces a new text.
- * While a creation runs, the field keeps its text and the button stays
- * focusable and does nothing (`aria-disabled`). The field has no
- * `maxLength`: HTML counts it in UTF-16 code units, while the limit of a
- * name counts characters (code points), so `agentNamePrompt` alone checks
- * the length. After a created agent, "Open Permissions" shows the
- * Permissions screen, where its owner grants it what it needs; the button
- * grants nothing itself.
+ * "New agent" after the agents, which opens the dialog that creates one, as
+ * the sidebar's "New project" does. While a creation runs it stays
+ * focusable and does nothing (`aria-disabled`). The answer goes to the
+ * status paragraph below it, which is always rendered so that a screen
+ * reader announces a new text. After a created agent, "Open Permissions"
+ * shows the Permissions screen, where its owner grants it what it needs;
+ * the button grants nothing itself.
  */
-export function AgentCreateForm({
-  view,
-  onDraft,
-  onCreate,
-  onOpenPermissions,
-}: AgentCreateControls) {
-  const { draft, problem, running, sentence, created } = view;
+function NewAgent({ view, onOpen, onOpenPermissions }: AgentCreateControls) {
+  const { running, sentence, created } = view;
   return (
-    <form
-      className="agent-create"
-      aria-labelledby="agent-create-title"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!running) {
-          onCreate();
-        }
-      }}
-    >
-      <h3 className="agent-runs-heading" id="agent-create-title">
-        {AGENT_CREATE_MESSAGES.title}
-      </h3>
-      <p className="agent-note" id="agent-create-hint">
-        {AGENT_CREATE_MESSAGES.hint}
-      </p>
-      <label className="account-label" htmlFor="agent-create-name">
-        {AGENT_CREATE_MESSAGES.nameLabel}
-      </label>
-      <input
-        id="agent-create-name"
-        className="account-input"
-        type="text"
-        dir="auto"
-        autoComplete="off"
-        spellCheck={false}
-        value={draft}
-        aria-invalid={problem === undefined ? undefined : "true"}
-        aria-describedby="agent-create-hint agent-create-problem"
-        onChange={(event) => onDraft(event.currentTarget.value)}
-      />
-      <p className="panel-message" id="agent-create-problem" role="alert">
-        {problem ?? ""}
-      </p>
-      <div className="account-actions">
-        <button
-          type="submit"
-          className="panel-action"
-          aria-disabled={running ? "true" : undefined}
-        >
-          {AGENT_CREATE_MESSAGES.create}
-        </button>
-      </div>
+    <div className="agent-create">
+      <button
+        type="button"
+        className="panel-action button-quiet"
+        aria-disabled={running ? "true" : undefined}
+        onClick={running ? undefined : onOpen}
+      >
+        {AGENT_CREATE_MESSAGES.newAgent}
+      </button>
       <p className="agent-note" id="agent-create-status" role="status">
         {sentence}
       </p>
@@ -493,30 +489,139 @@ export function AgentCreateForm({
           </button>
         </div>
       ) : null}
-    </form>
+    </div>
+  );
+}
+
+/**
+ * The dialog that asks for the name of a new agent (#294), as a modal
+ * dialog of the page (`syncModal`), like the sidebar's dialogs: the rest of
+ * the page is inert until the person answers, the focus moves to the name
+ * field, and Escape cancels. "Create agent" creates at once and closes the
+ * dialog, which returns the focus to "New agent". The dialog stays open
+ * while the agents are loaded again and "New agent" is not on the page. The
+ * focus then moves to the agents' heading, or without one to the side
+ * panel's content (`focusesTitleAfterClose`).
+ */
+function AgentCreateDialogBox(props: AgentCreateControls) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const opener = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  const { open } = props.view;
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (open && !wasOpen.current) {
+      opener.current = document.activeElement;
+    }
+    syncModal(dialog, open);
+    if (
+      focusesTitleAfterClose(
+        wasOpen.current,
+        open,
+        opener.current?.isConnected === false,
+      )
+    ) {
+      (
+        document.getElementById(AGENTS_TITLE_ID) ??
+        dialog?.closest<HTMLElement>('[role="tabpanel"]')
+      )?.focus();
+    }
+    wasOpen.current = open;
+  }, [open]);
+  return <AgentCreateDialogContent {...props} dialogRef={dialogRef} />;
+}
+
+/**
+ * The dialog without state. The element stays in the page while the dialog
+ * is closed, empty, so that closing it can return the focus. Its hint says
+ * what creating an agent does: the agent runs on this device, the person
+ * owns it, and its AI provider is chosen for each run. The field comes
+ * first, so that it takes the focus, and is described by its alert, which
+ * says why a name was not sent. The field has no `maxLength`: HTML counts
+ * it in UTF-16 code units, while the limit of a name counts characters
+ * (code points), so `agentNamePrompt` alone checks the length.
+ */
+export function AgentCreateDialogContent({
+  view,
+  onCancel,
+  onDraft,
+  onCreate,
+  dialogRef,
+}: AgentCreateControls & {
+  readonly dialogRef?: RefObject<HTMLDialogElement | null>;
+}) {
+  const { open, draft, problem } = view;
+  if (!open) {
+    return <dialog ref={dialogRef} className="people-dialog" />;
+  }
+  return (
+    <dialog
+      ref={dialogRef}
+      className="people-dialog"
+      aria-labelledby="agent-create-title"
+      aria-describedby="agent-create-hint"
+      onCancel={(event) => {
+        // Escape cancels; the dialog closes with the state.
+        event.preventDefault();
+        onCancel();
+      }}
+      // A dialog that the browser closed by itself cancels too.
+      onClose={onCancel}
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          onCreate();
+        }}
+        onKeyDown={keepHeldEnter}
+      >
+        <h2 id="agent-create-title">{AGENT_CREATE_MESSAGES.title}</h2>
+        <p id="agent-create-hint">{AGENT_CREATE_MESSAGES.hint}</p>
+        <label className="account-label" htmlFor="agent-create-name">
+          {AGENT_CREATE_MESSAGES.nameLabel}
+        </label>
+        <input
+          id="agent-create-name"
+          className="account-input"
+          type="text"
+          dir="auto"
+          autoComplete="off"
+          spellCheck={false}
+          value={draft}
+          aria-invalid={problem === undefined ? undefined : "true"}
+          aria-describedby="agent-create-problem"
+          onChange={(event) => onDraft(event.currentTarget.value)}
+        />
+        <p className="panel-message" id="agent-create-problem" role="alert">
+          {problem ?? ""}
+        </p>
+        <div className="people-dialog-actions">
+          <button type="button" className="panel-action" onClick={onCancel}>
+            {AGENT_CREATE_MESSAGES.cancel}
+          </button>
+          <button type="submit" className="panel-action">
+            {AGENT_CREATE_MESSAGES.create}
+          </button>
+        </div>
+      </form>
+    </dialog>
   );
 }
 
 function RunList({
   runs,
   labelledBy,
-  empty,
   format,
   stop,
   onStopFocus,
 }: {
   readonly runs: readonly RunRow[];
   readonly labelledBy: string;
-  /** The text without runs. */
-  readonly empty: string;
   readonly format: Intl.DateTimeFormat;
   /** The stop of the runs that this device hosts; none for finished runs. */
   readonly stop?: RunStopControls | undefined;
   readonly onStopFocus?: StopFocusReport | undefined;
 }) {
-  if (runs.length === 0) {
-    return <p>{empty}</p>;
-  }
   return (
     <ul className="agent-run-list" aria-labelledby={labelledBy}>
       {runs.map((run, index) => (
@@ -674,7 +779,8 @@ export function useHeldAgentCreateForms(): HeldAgentCreateForms {
  * The form that creates an agent in `projectId` over the forms that the
  * shell holds, or undefined without them or without the bridge. When the
  * panel begins to show a project, the wait of its last refusal counts from
- * the answer (`agentCreateShown`).
+ * the answer (`agentCreateShown`), and when the panel leaves the project,
+ * its dialog closes (`agentCreateLeft`).
  */
 function useAgentCreate(
   bridge: AgentBridge | undefined,
@@ -683,6 +789,10 @@ function useAgentCreate(
   onOpenPermissions: (() => void) | undefined,
 ): AgentCreateControls | undefined {
   const update = held?.update;
+  useEffect(
+    () => () => update?.((forms) => agentCreateLeft(forms, projectId)),
+    [update, projectId],
+  );
   useEffect(
     () => update?.((forms) => agentCreateShown(forms, projectId, Date.now())),
     [update, projectId],
@@ -699,8 +809,8 @@ function useAgentCreate(
 }
 
 /**
- * The handlers that report the focus of a stop button or of the title of
- * the running commands. As for the connection status's buttons
+ * The handlers that report the focus of a stop button, or of another element
+ * that leaves the page with the last run or command. As for the connection status's buttons
  * (`ConnectionStatusIndicator`), a blur of an element that left the page is
  * not the person's, and neither is one while the window has no focus.
  */
@@ -724,8 +834,8 @@ export function stopFocusHandlers(onStopFocus: StopFocusReport | undefined): {
  * `titleOf` names, while it is on the page (`decideFocusAfterLeave`, #274).
  * It moves without scrolling, because the person can have scrolled on since
  * the press. A button that lost the focus to another place is forgotten, so
- * its leaving moves nothing. The title of the running commands counts as a
- * button here. Returns the function that notes the element with the focus.
+ * its leaving moves nothing. What else leaves with the last run or command,
+ * such as a title, counts as a button here. Returns the function that notes the element with the focus.
  */
 function useFocusAfterStop(
   state: unknown,
@@ -766,9 +876,18 @@ export function useFocusAfterLeave(
   return stopFocusHandlers(useFocusAfterStop(state, titleOf));
 }
 
-/** The heading that takes the focus once a "Stop run" has left. */
-function runsInProgressHeading(page: Document): HTMLElement | null {
-  return page.getElementById(UNFINISHED_RUNS_TITLE_ID);
+/**
+ * The heading that takes the focus once a "Stop run" has left: the one of
+ * the runs in progress while others run, and after the last one, with which
+ * their part leaves, the one of the agents, which then takes its place.
+ */
+export function runsInProgressHeading(
+  page: Pick<Document, "getElementById">,
+): HTMLElement | null {
+  return (
+    page.getElementById(UNFINISHED_RUNS_TITLE_ID) ??
+    page.getElementById(AGENTS_TITLE_ID)
+  );
 }
 
 /**

@@ -222,13 +222,14 @@ export interface RowEntry {
  * both when it loses its area and when zooming out or enlarging the window
  * gives it back.
  *
- * The rule assumes that the document itself scrolls: with the page's
- * observer (`pageRowObserver`), `rootBounds` is the viewport, while
- * `intersectionRect` is also clipped by every ancestor that scrolls or
- * clips. Such an ancestor of the rows, or a fixed one, would make the
- * visible area smaller than `rootBounds`, so that a tall row could no longer
- * fill three quarters of it; `config/renderer-stylesheet.test.ts` checks
- * that the rows' ancestors set none.
+ * The rule assumes that the visible area is as tall as the viewport: with
+ * the page's observer (`pageRowObserver`), `rootBounds` is the viewport,
+ * while `intersectionRect` is also clipped by every ancestor that scrolls or
+ * clips. The page scrolls the rows, or in a wide window the middle column,
+ * which is as tall as the window on the People screen. Another such ancestor
+ * of the rows, or a fixed one, could make the visible area smaller than
+ * `rootBounds`, so that a tall row could no longer fill three quarters of
+ * it; `config/renderer-stylesheet.test.ts` checks that there is none.
  */
 export function isRowInView(entry: RowEntry): boolean {
   const row = entry.boundingClientRect;
@@ -280,9 +281,9 @@ export type RowObserverFactory = (
  * The page's own `IntersectionObserver`, against the viewport, which also
  * clips by every scrolling ancestor; undefined without one. Its entries'
  * `rootBounds` are the viewport, so `isRowInView` takes the visible area as
- * the viewport, which holds while the document itself scrolls and no
- * ancestor of the rows scrolls or is fixed. It calls `onResize` on every
- * `resize` event of the window, and stops when it disconnects.
+ * the viewport, which holds while what scrolls the rows is as tall as the
+ * window. It calls `onResize` on every `resize` event of the window, and
+ * stops when it disconnects.
  */
 export const pageRowObserver: RowObserverFactory = (callback, options) => {
   if (typeof IntersectionObserver === "undefined") {

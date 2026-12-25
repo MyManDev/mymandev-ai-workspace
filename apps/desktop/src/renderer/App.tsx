@@ -54,7 +54,7 @@ import {
   watchSignInRetry,
   type AccountView,
 } from "./account-view.ts";
-import { ChatScreen } from "./ChatScreen.tsx";
+import { CHAT_TITLE_ID, ChatScreen } from "./ChatScreen.tsx";
 import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
   type ClaimMarksScreenView,
@@ -65,6 +65,7 @@ import {
 import { hasUnseenClaims, isShellDialogOpen } from "./claims-view.ts";
 import {
   CreateDialogBox,
+  HOME_TITLE_ID,
   useCreation,
   type CreationControls,
 } from "./Creation.tsx";
@@ -83,6 +84,7 @@ import {
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
   initialConnectionView,
+  isConnected,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
@@ -91,6 +93,7 @@ import {
   useHeldDeviceActions,
   type HeldDeviceActions,
 } from "./DevicesSection.tsx";
+import { describeHome, type HomeView } from "./home-view.ts";
 import {
   JoinScreen,
   useHeldJoinActions,
@@ -127,6 +130,14 @@ import {
   type RuntimeView,
 } from "./runtime-status.ts";
 import {
+  followScreenKeys,
+  holdScreenStart,
+  keepScreenPlace,
+  screenScroller,
+  screenStart,
+  scrollScreen,
+} from "./screen-scroll.ts";
+import {
   createShellState,
   HOME_VIEW,
   isProjectView,
@@ -152,6 +163,7 @@ import {
   AboutScreen,
   HomeScreen,
   showAccountScreen,
+  type FocusAfterShow,
 } from "./WorkspaceScreens.tsx";
 
 export interface AppProps {
@@ -322,6 +334,7 @@ export function App({
     describeConnectionView(connectionView, accountView).actions,
   );
   const focusAfterShow = useFocusAfterShow(state.view);
+  const onKeep = useFocusAfterKeep(question.question, question.onKeep);
   const homeCase = homeSignIn(workspaceSidebar.view, accountView, signInWaits);
   const homeStart = useHomeSignInStart(
     account,
@@ -460,7 +473,10 @@ export function App({
           projectRepositories={projectRepositories}
           grants={grants}
           connection={connection}
+          connected={isConnected(connectionView)}
           heldGrantActions={heldGrantActions}
+          home={describeHome(workspaceSidebar.view, state.projects)}
+          unseenClaims={unseenClaims}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
           onStartSignIn={homeStart.onStart}
@@ -474,13 +490,14 @@ export function App({
           panel={open.view.panel}
           projectId={open.project.id}
           dispatch={dispatch}
+          focusAfterShow={focusAfterShow}
           agents={agents}
           agentForms={agentForms}
           repositories={repositories}
           projectRepositories={projectRepositories}
         />
       )}
-      <SwitchQuestionDialog {...question} />
+      <SwitchQuestionDialog {...question} onKeep={onKeep} />
       {creation === undefined ? null : (
         <CreateDialogBox
           dialog={creation.view.dialog}
@@ -518,7 +535,10 @@ function ScreenContent({
   projectRepositories,
   grants,
   connection,
+  connected,
   heldGrantActions,
+  home,
+  unseenClaims,
   homeSignIn,
   homeStart,
   onStartSignIn,
@@ -560,23 +580,32 @@ function ScreenContent({
   readonly grants: GrantBridge | undefined;
   /** For the permission screen's reads after a failed one (#559). */
   readonly connection: ConnectionBridge | undefined;
+  /** Whether the device is known to be connected, for the chat. */
+  readonly connected: boolean;
   /** The permission screen's actions that outlive it. */
   readonly heldGrantActions: HeldGrantActions | undefined;
+  /** What the home screen shows of the workspaces and the projects. */
+  readonly home: HomeView;
+  /** Whether the selected workspace has a claim that the account has not seen. */
+  readonly unseenClaims: boolean;
   /** What the home screen says about the sign-in. */
   readonly homeSignIn: HomeSignIn;
   /** The sign-in that the home screen started. */
   readonly homeStart: HomeSignInStartView;
   readonly onStartSignIn: () => void;
   readonly dispatch: Dispatch<ShellAction>;
-  readonly focusAfterShow: (id: string) => void;
-  /** The creates, for the home screen's form; undefined without the bridge. */
+  readonly focusAfterShow: FocusAfterShow;
+  /** The creates, for the home screen; undefined without the bridge. */
   readonly creation: CreationControls | undefined;
 }) {
+  useEffect(() => followScreenKeys(document), []);
   useScreenStart(view);
   switch (view.screen) {
     case "home":
       return (
         <HomeScreen
+          home={home}
+          unseenClaims={unseenClaims}
           signIn={homeSignIn}
           start={homeStart}
           onStartSignIn={onStartSignIn}
@@ -626,6 +655,7 @@ function ScreenContent({
           key={view.projectId}
           chat={chat}
           projectId={view.projectId}
+          connected={connected}
           drafts={chatDrafts}
           agents={agents}
           providerConnections={providerConnections}
@@ -661,55 +691,10 @@ function ScreenContent({
 }
 
 /**
- * How far the page is scrolled where a screen starts: 0, and in the one
- * column of a very narrow window, where the sidebar stands above the screen,
- * the place of the project's bar or of the screen.
- */
-export function screenStart(
-  page: Pick<Document, "querySelector">,
-  scrolled: number,
-): number {
-  const main = page.querySelector(".shell-main");
-  if (main === null) {
-    return 0;
-  }
-  const bar = page.querySelector(".project-nav");
-  return Math.max(
-    0,
-    scrolled +
-      main.getBoundingClientRect().top -
-      (bar?.getBoundingClientRect().height ?? 0),
-  );
-}
-
-/**
- * Marks the page with `data-screen-start` until it is scrolled. The browser
- * would move the page once a new screen gets its lists; styles.css turns this
- * off for a marked page. The result takes the mark away.
- */
-export function holdScreenStart(
-  root: Pick<Element, "toggleAttribute">,
-  page: Pick<Window, "scrollY" | "addEventListener" | "removeEventListener">,
-): () => void {
-  const start = page.scrollY;
-  const release = () => {
-    root.toggleAttribute("data-screen-start", false);
-    page.removeEventListener("scroll", scrolled);
-  };
-  const scrolled = () => {
-    // The event of the scroll to the start itself comes later.
-    if (page.scrollY !== start) {
-      release();
-    }
-  };
-  root.toggleAttribute("data-screen-start", true);
-  page.addEventListener("scroll", scrolled, { passive: true });
-  return release;
-}
-
-/**
  * Shows each screen from its start, not from where the last one was scrolled
- * to. It never scrolls down. The chat goes to its newest message on its own.
+ * to; a new screen is never scrolled down. When another width of the window
+ * changes what scrolls, a screen that the person scrolled keeps its place
+ * (`keepScreenPlace`). The chat goes to its newest message on its own.
  */
 function useScreenStart(view: ShellView): void {
   const { screen } = view;
@@ -718,11 +703,12 @@ function useScreenStart(view: ShellView): void {
     if (screen === "chat") {
       return undefined;
     }
-    const start = screenStart(document, window.scrollY);
-    if (window.scrollY > start) {
-      window.scrollTo({ top: start, behavior: "instant" });
+    const start = screenStart(document);
+    if (screenScroller(document).scrollTop > start) {
+      scrollScreen(document, start);
     }
-    return holdScreenStart(document.documentElement, window);
+    const stops = [holdScreenStart(document), keepScreenPlace(document)];
+    return () => stops.forEach((stop) => stop());
   }, [screen, projectId]);
 }
 
@@ -806,20 +792,54 @@ function useWorkspaces(
  * for a button that leaves the page with its own screen, where the focus
  * would drop to the page. The returned function names the element by its
  * ID before the button changes the view; each change of the view takes the
- * request, also when the element is not there.
+ * request, also when the element is not there. A request for a view that is
+ * shown already changes no view and is taken at once. A screen that scrolls on
+ * its own is not scrolled by the focus (`preventScroll`).
  */
-function useFocusAfterShow(view: ShellView): (id: string) => void {
-  const pending = useRef<string | undefined>(undefined);
+function useFocusAfterShow(view: ShellView): FocusAfterShow {
+  const pending = useRef<Parameters<FocusAfterShow> | undefined>(undefined);
+  const [requests, setRequests] = useState(0);
   useEffect(() => {
-    const id = pending.current;
+    const request = pending.current;
     pending.current = undefined;
-    if (id !== undefined) {
-      document.getElementById(id)?.focus();
+    if (request !== undefined) {
+      const [id, options] = request;
+      document.getElementById(id)?.focus(options);
     }
-  }, [view]);
-  return useCallback((id: string) => {
-    pending.current = id;
+  }, [view, requests]);
+  return useCallback((...request: Parameters<FocusAfterShow>) => {
+    pending.current = request;
+    setRequests((count) => count + 1);
   }, []);
+}
+
+/**
+ * `keep`, the answer "Keep" to the question before a switch, with the focus
+ * after it. The dialog gives the focus back as it closes, but a row of the
+ * home screen had moved it to the chat's title, and that chat leaves the page
+ * as the shell goes back. So a focus that fell to the page goes to the title
+ * of the chat or the home screen that the shell then shows. The effect of the
+ * dialog runs before this one.
+ */
+function useFocusAfterKeep(
+  question: SwitchQuestion | undefined,
+  keep: () => void,
+): () => void {
+  const kept = useRef(false);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (kept.current && (active === null || active === document.body)) {
+      const title =
+        document.getElementById(CHAT_TITLE_ID) ??
+        document.getElementById(HOME_TITLE_ID);
+      title?.focus({ preventScroll: true });
+    }
+    kept.current = false;
+  }, [question]);
+  return useCallback(() => {
+    kept.current = true;
+    keep();
+  }, [keep]);
 }
 
 /**
@@ -835,7 +855,7 @@ function useHomeSignInStart(
   accountView: AccountView,
   home: HomeSignIn | undefined,
   dispatch: Dispatch<ShellAction>,
-  focusAfterShow: (id: string) => void,
+  focusAfterShow: FocusAfterShow,
 ): {
   readonly view: HomeSignInStartView;
   readonly onStart: () => void;

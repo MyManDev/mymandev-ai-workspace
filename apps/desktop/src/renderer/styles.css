@@ -84,6 +84,9 @@
   --mark-width: 3px;
   --size-dot: 0.5rem;
   --size-avatar: 2rem;
+  --size-avatar-small: 1.5rem;
+  --size-cell: 4.5rem;
+  --size-cell-small: 3.5rem;
   --size-bar: 3.25rem;
   --size-sidebar: 15.5rem;
   --size-panel: 18.75rem;
@@ -98,7 +101,6 @@
   font-size: 100%;
   line-height: var(--line-height);
   scrollbar-color: var(--color-border-field) transparent;
-  scrollbar-width: thin;
 }
 
 :root[data-theme="light"] {
@@ -187,11 +189,17 @@
   box-sizing: border-box;
 }
 
+/* Every part that scrolls has the same scrollbar; its width is not inherited. */
+* {
+  scrollbar-width: thin;
+}
+
 /*
- * A screen shows from its start until the page is scrolled (`holdScreenStart`
- * in App.tsx): the browser does not move the page when the lists come.
+ * A screen shows from its start until it is scrolled (`holdScreenStart` in
+ * screen-scroll.ts): the browser does not move it when the lists come.
  */
-:root[data-screen-start] {
+:root[data-screen-start],
+:root[data-screen-start] .shell-main {
   overflow-anchor: none;
 }
 
@@ -239,7 +247,8 @@ input[type="checkbox"] {
  * button that submits a form, and one with the class button-primary, is the
  * main action of its part of the screen and has the accent color; a screen
  * shows few of them. button-danger marks an action that takes something
- * away, and button-quiet one that repeats in every row.
+ * away, and button-quiet one that repeats in every row or that opens a form
+ * after a list.
  */
 button {
   padding: var(--space-1) var(--space-3);
@@ -301,7 +310,9 @@ dialog .button-danger:not(:disabled, [aria-disabled="true"]):hover {
 
 .button-quiet:disabled,
 .button-quiet:disabled:hover,
-.button-quiet[aria-expanded="true"]:disabled {
+.button-quiet[aria-expanded="true"]:disabled,
+.button-quiet[aria-disabled="true"],
+.button-quiet[aria-disabled="true"]:hover {
   border-color: transparent;
   background: transparent;
   color: var(--color-text-muted);
@@ -449,7 +460,7 @@ textarea:disabled {
   grid-template-rows: auto 1fr;
 }
 
-/* The sidebar stays in view while the page scrolls; its lists scroll inside. */
+/* The sidebar stays in view while a screen scrolls; its lists scroll inside. */
 .shell-side {
   position: sticky;
   inset-block-start: 0;
@@ -661,15 +672,18 @@ textarea:disabled {
   font-weight: var(--font-weight-strong);
 }
 
-/* The square before a project's name, in one of five colors by its ID. */
-.nav-projects .nav-item {
+/*
+ * The square before a project's name, in one of five colors by its ID, in
+ * the sidebar and on the home screen.
+ */
+[data-tint] > button {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   column-gap: var(--space-2);
   align-items: baseline;
 }
 
-.nav-projects .nav-item::before {
+[data-tint] > button::before {
   width: var(--size-dot);
   height: var(--size-dot);
   border-radius: var(--radius-mark);
@@ -677,19 +691,19 @@ textarea:disabled {
   content: "";
 }
 
-.nav-projects [data-tint="2"] .nav-item::before {
+[data-tint="2"] > button::before {
   background: var(--color-tint-2);
 }
 
-.nav-projects [data-tint="3"] .nav-item::before {
+[data-tint="3"] > button::before {
   background: var(--color-tint-3);
 }
 
-.nav-projects [data-tint="4"] .nav-item::before {
+[data-tint="4"] > button::before {
   background: var(--color-tint-4);
 }
 
-.nav-projects [data-tint="5"] .nav-item::before {
+[data-tint="5"] > button::before {
   background: var(--color-tint-5);
 }
 
@@ -710,31 +724,31 @@ textarea:disabled {
 
 /*
  * A control of a screen that gets the focus scrolls clear of what stays in
- * view over the page: the bar of a project, the commands that run, which take
- * at most a third of the window, and the chat's form at the foot. The space
- * is on these controls and not on the page (`scroll-padding`): a control that
- * is always in view, such as the chat's text area, could never leave the
- * space of the page, so the page would scroll at each key.
+ * view over the screen: the commands that run, which take at most a third of
+ * the window, the chat's form at the foot, and the bar of a project where the
+ * page scrolls. The space is on these controls and not on what scrolls
+ * (`scroll-padding`): a control that is always in view, such as the chat's
+ * text area, could never leave that space, so the screen would scroll at each
+ * key. The chat's form keeps no space at the foot, because it stands there
+ * itself. Where the page goes on below the chat, the form leaves the foot, and
+ * the way back to it must not end behind the bar.
  */
 .shell-main {
   --covered-start: 0px;
   --covered-end: 0px;
 }
 
-.shell-project .shell-main {
-  --covered-start: calc(var(--size-bar) + var(--space-4));
-}
-
 .shell-main:has(> .agent-commands) {
   --covered-start: calc(33vh + var(--space-4));
 }
 
-.shell-project .shell-main:has(> .agent-commands) {
-  --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
-}
-
 .shell-main:has(.composer) {
   --covered-end: calc(min(var(--size-composer), 25vh) + 3 * var(--space-8));
+}
+
+.shell-main
+  :is(a, button, input, select, textarea, [tabindex]):not(.agent-commands *) {
+  scroll-margin-block-start: var(--covered-start);
 }
 
 .shell-main
@@ -743,7 +757,7 @@ textarea:disabled {
     .composer *,
     .agent-commands *
   ) {
-  scroll-margin-block: var(--covered-start) var(--covered-end);
+  scroll-margin-block-end: var(--covered-end);
 }
 
 /*
@@ -868,7 +882,6 @@ textarea:disabled {
 
 .account-form,
 .account-url,
-.agent-create,
 .people-form,
 .grant-form,
 .grant-agent,
@@ -882,8 +895,6 @@ textarea:disabled {
 
 .account-form p,
 .account-url p,
-.agent-create h3,
-.agent-create p,
 .people-form h3,
 .people-form p,
 .repository-register h4,
@@ -892,7 +903,6 @@ textarea:disabled {
 }
 
 .account-form > input,
-.agent-create > input,
 .account-form > select,
 .people-form > input,
 .people-form > select,
@@ -989,9 +999,13 @@ textarea:disabled {
 
 /* Dialogs */
 
+/*
+ * A narrow window leaves room at both sides. The browser leaves room above
+ * and below a modal dialog, which scrolls inside.
+ */
 .people-dialog,
 .switch-question {
-  width: 100%;
+  width: calc(100% - 2 * var(--space-4));
   max-width: var(--size-dialog);
   padding: var(--space-5);
   border: var(--border-width) solid var(--color-border);
@@ -1045,6 +1059,7 @@ textarea:disabled {
 .repository-list,
 .remote-list,
 .device-list,
+.home-projects,
 .message-list,
 .pending-list,
 .capability-list,
@@ -1119,6 +1134,11 @@ textarea:disabled {
   margin-block-start: var(--space-4);
 }
 
+/* The panel's first title, as high as the first one of the agent panel. */
+.panel-content > h2 + .repository-section > .repository-section-title {
+  margin-block-start: var(--space-1);
+}
+
 /* The live regions of the project's repositories take no room while empty. */
 .repository-status:empty {
   margin: 0;
@@ -1145,6 +1165,56 @@ textarea:disabled {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
+}
+
+/* Home */
+
+/* The live region of the creates takes no room while empty. */
+.home > .account-message:empty {
+  margin: 0;
+}
+
+/* A sentence, with the button that leads to the screen that it names. */
+.home-way {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  margin-block-end: var(--space-3);
+}
+
+.home-way p {
+  margin: 0;
+}
+
+.home-way .nav-marker {
+  margin-inline: 0 var(--space-2);
+}
+
+.home-projects li {
+  border-block-end: var(--border-width) solid var(--color-divider);
+}
+
+.home-projects li:last-child {
+  border-block-end: none;
+}
+
+/*
+ * A row is one button. Its ground reaches past the text on both sides, so
+ * that the squares stand in line with the title. The transparent border shows
+ * in forced colors.
+ */
+.home-project {
+  --row-reach: calc(var(--space-2) + var(--border-width));
+
+  width: calc(100% + 2 * var(--row-reach));
+  margin-inline: calc(-1 * var(--row-reach));
+  padding: var(--space-3) var(--space-2);
+  border-color: transparent;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-strong);
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 
 /* Account and devices */
@@ -1262,11 +1332,19 @@ textarea:disabled {
   margin: 0;
 }
 
-.message-list,
 .pending-list {
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
+}
+
+/*
+ * The space is a margin and not the gap of a flex column: a flex column
+ * measures all its items again with each key in the composer, which takes
+ * longer than a frame in a long chat. Few messages wait at a time.
+ */
+.message-list > li + li {
+  margin-block-start: var(--space-5);
 }
 
 /* The day above its first message, between two lines. */
@@ -1327,6 +1405,150 @@ textarea:disabled {
   margin: var(--space-half) 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/*
+ * An agent's message shows its format (MarkdownText.tsx) in the size of every
+ * other message, and a code block and a table one step smaller. Its blocks
+ * stand closer together than two messages, and code and a table's cells wrap,
+ * so that no text is out of view.
+ */
+.message-markdown {
+  justify-self: stretch;
+}
+
+.message-markdown
+  :where(p, ul, ol, li, blockquote, pre, hr, .markdown-code, .markdown-table) {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+}
+
+.message-markdown li,
+.message-markdown li > * {
+  margin-block-end: var(--space-1);
+}
+
+.message-markdown :is(.markdown-code, blockquote, li) > :last-child,
+.message-markdown > :last-child,
+.message-markdown li:last-child {
+  margin-block-end: 0;
+}
+
+.message-markdown ul {
+  list-style: disc;
+}
+
+.message-markdown strong {
+  font-weight: var(--font-weight-strong);
+}
+
+/*
+ * The indent is a margin of the item, not of the list, because each item
+ * has its own direction.
+ */
+.message-markdown li {
+  margin-inline-start: var(--space-6);
+}
+
+/* The number is text of the item, in the space beside it. */
+.message-markdown ol {
+  list-style: none;
+}
+
+.markdown-number {
+  display: inline-block;
+  min-width: var(--space-6);
+  margin-inline-start: calc(-1 * var(--space-6));
+  padding-inline-end: var(--space-1);
+}
+
+.message-markdown blockquote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: var(--focus-width) solid var(--color-border-field);
+  color: var(--color-text-secondary);
+}
+
+.message-markdown hr {
+  border: 0;
+  border-block-start: var(--border-width) solid var(--color-border);
+}
+
+.message-markdown pre {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-control);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-markdown code {
+  background: var(--color-raised);
+}
+
+/*
+ * A table is as wide as its cells need, and at most as wide as the text. A
+ * long word breaks, but the head keeps each column as wide as a short one, so
+ * that no short number breaks beside a column with much text. Where the text
+ * is too narrow for that, also in a list, the columns share its width.
+ */
+.message-markdown .markdown-table {
+  container-type: inline-size;
+}
+
+.message-markdown table {
+  max-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-control);
+}
+
+.message-markdown :is(th, td) {
+  padding-block: var(--space-1);
+  padding-inline: 0 var(--space-3);
+  text-align: start;
+  vertical-align: top;
+}
+
+.message-markdown th {
+  min-width: min(var(--size-cell), 100cqi / 6);
+  font-weight: var(--font-weight-strong);
+  vertical-align: bottom;
+}
+
+/* The line below a row with fewer cells is as long as the others. */
+.message-markdown tr {
+  border-block-end: var(--border-width) solid var(--color-divider);
+}
+
+.message-markdown thead tr {
+  border-color: var(--color-border);
+}
+
+/* Seven or eight columns (`TABLE_COLUMNS`). */
+.message-markdown th:first-child:nth-last-child(n + 7),
+.message-markdown th:first-child:nth-last-child(n + 7) ~ th {
+  min-width: min(var(--size-cell-small), 100cqi / 8);
+}
+
+.message-markdown [data-align="center"] {
+  text-align: center;
+}
+
+.message-markdown [data-align="end"] {
+  text-align: end;
+}
+
+/* The border shows the block's extent also in forced colors. */
+.message-markdown .markdown-code {
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--color-divider);
+  border-radius: var(--radius-mark);
+  background: var(--color-raised);
+}
+
+.message-markdown .markdown-code-info {
+  margin-block-end: var(--space-1);
+  color: var(--color-text-muted);
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-small);
 }
 
 /* A message that waits to be sent, aligned with the bodies above it. */
@@ -1809,8 +2031,9 @@ textarea:disabled {
 
 /* Agents and runs */
 
-/* The live region of the agent panel stays in place and takes no room while empty. */
-.agent-status:empty {
+/* The live regions of the agent panel stay in place and take no room while empty. */
+.agent-status:empty,
+.agent-note:empty {
   margin: 0;
 }
 
@@ -1820,8 +2043,74 @@ textarea:disabled {
   font-weight: var(--font-weight-strong);
 }
 
+/*
+ * An agent has its mark at the start of its row, and its facts below its
+ * name. The mark is small, so that the column of marks is not louder than the
+ * states beside it.
+ */
+.agent {
+  display: grid;
+  grid-template-columns: var(--size-avatar-small) minmax(0, 1fr);
+  column-gap: var(--space-3);
+}
+
+.agent > * {
+  grid-column: 2;
+}
+
+.agent > .avatar {
+  grid-row: 1 / span 2;
+  grid-column: 1;
+  width: var(--size-avatar-small);
+  height: var(--size-avatar-small);
+  border-radius: var(--radius);
+  font-size: var(--font-size-label);
+}
+
+.agent-facts {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-3);
+}
+
 .agent[data-state="disabled"] .agent-name {
   color: var(--color-text-muted);
+}
+
+.agent[data-state="disabled"] .avatar {
+  background: var(--color-avatar);
+  color: var(--color-text);
+}
+
+/* "New agent" is quiet, and its text stands in line with the rows above it. */
+.agent-create > .button-quiet {
+  margin-inline-start: calc(-1 * var(--space-2));
+  font-size: var(--font-size-control);
+}
+
+.agent-create > .agent-note:not(:empty) {
+  margin-block-start: var(--space-2);
+}
+
+/*
+ * A run that can be stopped has its button at the end of its first lines, and
+ * its reason and its times below them.
+ */
+.panel-content .agent-run:has(> .account-actions) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+}
+
+.panel-content .agent-run > :not(.agent-run-agent, .agent-run-state) {
+  grid-column: 1 / -1;
+}
+
+.panel-content .agent-run > .account-actions {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+  margin: 0;
 }
 
 .agent-meta,
@@ -1841,6 +2130,12 @@ textarea:disabled {
   margin-block-start: var(--space-6);
 }
 
+/* The first part of the panel, which the empty live regions stand above. */
+.agent-status:empty + .agent-runs-heading,
+.agent-status:empty + .agent-note:empty + .agent-runs-heading {
+  margin-block-start: var(--space-1);
+}
+
 /*
  * The commands that run now (#36), at the top of the main area above
  * whichever screen is shown, kept apart from that screen by its own space.
@@ -1853,6 +2148,7 @@ textarea:disabled {
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
+  flex: none;
   max-block-size: 33vh;
   margin-block: calc(-1 * var(--space-3)) var(--space-5);
   margin-inline: calc(-1 * var(--space-2));
@@ -1862,34 +2158,69 @@ textarea:disabled {
   background: var(--color-background);
 }
 
-/* In a project it stops below the bar with the project's screens. */
-.shell-project .agent-commands {
-  inset-block-start: var(--size-bar);
-}
-
+/*
+ * The title stands at the start of the first line, and the summary of the
+ * explanation at its end, above the stop buttons. The title floats, so that
+ * the opened explanation has the whole width below both, and without room for
+ * both the summary moves down.
+ */
 .agent-commands .agent-runs-heading {
-  margin-block-start: 0;
+  float: inline-start;
+  margin-block: 0;
+  line-height: calc(var(--line-height) * var(--font-size-small));
 }
 
-.agent-commands > .agent-note {
+.agent-commands-hint > summary {
+  width: fit-content;
+  margin-inline-start: auto;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+  cursor: pointer;
+}
+
+.agent-commands-hint > summary:hover {
+  color: var(--color-text);
+}
+
+.agent-commands-hint > p {
+  clear: both;
+  margin-block: var(--space-1);
+}
+
+.agent-commands .agent-run-list {
+  clear: both;
+}
+
+.agent-commands .agent-note {
   font-size: var(--font-size-small);
 }
 
-/* A command, with its stop button at the end of the row. */
+/* A command in one row with its start and, at the end, its stop button. */
 .agent-commands .agent-run {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   column-gap: var(--space-4);
+  align-items: baseline;
+  padding-block: var(--space-1);
 }
 
-.agent-commands .agent-run > * {
-  grid-column: 1;
+/* A command that needs the whole width has its start on the line below it. */
+.agent-command-facts {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+  align-items: baseline;
 }
 
-.agent-commands .agent-run > .account-actions {
-  grid-row: 1 / span 3;
-  grid-column: 2;
-  align-self: center;
+.agent-command-facts > :first-child {
+  flex: 1 1 auto;
+}
+
+.agent-command-facts > .agent-note {
+  margin: 0;
+}
+
+.agent-commands .account-actions {
   margin: 0;
 }
 
@@ -1900,7 +2231,7 @@ textarea:disabled {
  */
 .agent-commands-announcement,
 .chat h2:not(:focus),
-.project-panel h2 {
+.panel-content > h2 {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1927,9 +2258,9 @@ textarea:disabled {
 }
 
 /*
- * The dot repeats the run's state, which is also text, in its status color:
- * running, waiting (queued or awaiting input), failed, or neutral (finished
- * or cancelled).
+ * The dot repeats the state of a run, or of an agent's runs, which is also
+ * text, in its status color: running, waiting (queued or awaiting input),
+ * failed, or neutral (finished or cancelled, or an agent without a run).
  */
 .agent-run-state {
   display: flex;
@@ -1937,13 +2268,20 @@ textarea:disabled {
   gap: var(--space-2);
 }
 
-.agent-run[data-state="running"] .agent-run-dot {
+.agent-run[data-state="running"] .agent-run-dot,
+.agent-state[data-state="running"] .agent-run-dot {
   background: var(--color-status-running);
 }
 
 .agent-run[data-state="queued"] .agent-run-dot,
-.agent-run[data-state="awaiting_input"] .agent-run-dot {
+.agent-run[data-state="awaiting_input"] .agent-run-dot,
+.agent-state[data-state="queued"] .agent-run-dot,
+.agent-state[data-state="awaiting_input"] .agent-run-dot {
   background: var(--color-status-transition);
+}
+
+.agent-state[data-state="none"] {
+  color: var(--color-text-muted);
 }
 
 .agent-run[data-state="failed"] .agent-run-dot {
@@ -1962,7 +2300,41 @@ textarea:disabled {
   }
 }
 
-/* Narrower windows: the side panel moves below the screen. */
+/*
+ * Wide windows: the screen, the sidebar, and the side panel stand side by
+ * side, and each scrolls by itself, with its scrollbar at its own edge. The
+ * page does not scroll. `screenScroller` in screen-scroll.ts reads this.
+ */
+@media (width > 64rem) {
+  .shell {
+    grid-template-rows: minmax(0, 1fr);
+    height: 100vh;
+  }
+
+  .shell-project {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  /* The space keeps the outline of a control with the focus in the column. */
+  .shell-main {
+    --covered-start: var(--space-4);
+
+    position: relative;
+    overflow-y: auto;
+  }
+
+  /* A sticky part stops inside the padding of the part that scrolls it. */
+  .agent-commands {
+    inset-block-start: calc(-1 * var(--space-6));
+  }
+
+  /* An outline outside the column would be cut off. */
+  .shell-main:focus-visible {
+    outline-offset: calc(-1 * var(--focus-width));
+  }
+}
+
+/* Narrower windows: the side panel moves below the screen, and the page scrolls. */
 @media (max-width: 64rem) {
   .shell-project {
     grid-template-areas:
@@ -1994,6 +2366,21 @@ textarea:disabled {
   .person > .account-actions {
     justify-content: flex-start;
     margin-block-start: var(--space-2);
+  }
+}
+
+/* Beside the sidebar, the bar of a project stays in view over the page. */
+@media (44rem < width <= 64rem) {
+  .shell-project .agent-commands {
+    inset-block-start: var(--size-bar);
+  }
+
+  .shell-project .shell-main {
+    --covered-start: calc(var(--size-bar) + var(--space-4));
+  }
+
+  .shell-project .shell-main:has(> .agent-commands) {
+    --covered-start: calc(var(--size-bar) + 33vh + var(--space-4));
   }
 }
 
@@ -2035,18 +2422,6 @@ textarea:disabled {
     flex-wrap: wrap;
   }
 
-  .shell-project .agent-commands {
-    inset-block-start: 0;
-  }
-
-  .shell-project .shell-main {
-    --covered-start: 0px;
-  }
-
-  .shell-project .shell-main:has(> .agent-commands) {
-    --covered-start: calc(33vh + var(--space-4));
-  }
-
   .project-panel :is(a, button, input, select, textarea, [tabindex]) {
     scroll-margin-block-start: 0;
   }
@@ -2070,11 +2445,41 @@ textarea:disabled {
   }
 
   /*
-   * Forced colors replace the dot's background, so the dot opts out and
-   * takes the system color of a button's text, like the label beside it.
+   * Forced colors replace the background of a dot or a square, so it opts out
+   * and takes the system color of the text beside it: a button's text, or the
+   * page's.
    */
-  .nav-marker {
+  .nav-marker,
+  [data-tint] > button::before {
     forced-color-adjust: none;
     background: ButtonText;
+  }
+
+  .shell-header::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+
+  /* Over the color of each state, which only the text says here. */
+  .runtime-status-dot,
+  .connection-status-dot,
+  .person-presence-dot,
+  .agent-run-dot,
+  .decision-dot {
+    forced-color-adjust: none;
+    background: CanvasText !important;
+  }
+
+  /*
+   * Each project's row on the home screen shows its border here, so a small
+   * gap, like the sidebar's, takes the place of the dividers.
+   */
+  .home-projects {
+    display: grid;
+    gap: var(--space-half);
+  }
+
+  .home-projects li {
+    border-block-end: none;
   }
 }

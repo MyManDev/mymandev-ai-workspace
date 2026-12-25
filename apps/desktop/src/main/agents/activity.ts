@@ -179,6 +179,8 @@ function cancelsAgents(event: RunEventInput): boolean {
  * changes the run's repository. An event for a held run applies also when
  * the agent list does not hold the run's agent, for example an agent created
  * between the two reads of the snapshot: the run belongs to this project.
+ * A run that an event creates takes the input message from the event's
+ * `run`; its provider connection is never in an event.
  */
 export function applyRunEvent(
   activity: ProjectActivity,
@@ -210,6 +212,7 @@ export function applyRunEvent(
     if (payload.previousState !== null) {
       return Object.freeze({ kind: "unknown_run", agentsStale });
     }
+    const inputMessageId = payload.run?.inputMessageId;
     const created: AgentRunListItem = Object.freeze({
       id: payload.runId,
       agentId: payload.agentId,
@@ -219,6 +222,7 @@ export function applyRunEvent(
       reason: payload.reason ?? null,
       createdAt: event.occurredAt,
       finishedAt: null,
+      ...(inputMessageId === undefined ? {} : { inputMessageId }),
     });
     return Object.freeze({
       kind: "applied",

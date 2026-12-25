@@ -17,17 +17,22 @@ import {
   AGENT_CREATE_REFUSAL_MESSAGES,
   AGENT_MESSAGES,
   AGENT_PROBLEM_MESSAGES,
+  agentCreateLeft,
   agentCreateShown,
   agentNamePrompt,
   agentNameToSend,
+  closeAgentCreate,
   describeAgentCreateResult,
   editAgentDraft,
   idleAgentCreate,
   MAX_AGENT_NAME_LENGTH,
+  NO_AGENT_CREATE_FORMS,
+  openAgentCreate,
   startAgentCreate,
   type AgentCreateView,
   agentTimeFormat,
   describeAgentPanel,
+  describeAgentRuns,
   describeMoreUnfinishedRuns,
   describeRunReason,
   followAgentActivity,
@@ -49,6 +54,7 @@ import {
   type RunStops,
   type RunStopView,
 } from "./agent-view.ts";
+import { runnableAgents } from "./run-request-view.ts";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -216,7 +222,24 @@ test("a ready activity lists the agents and runs in the main process's order, ea
   expect(describeAgentPanel(known(), PROJECT)).toEqual({
     status: "",
     lists: {
-      agents: READY.agents,
+      agents: [
+        {
+          id: BUILDER,
+          name: "Builder",
+          label: "Builder",
+          ownerName: "Ada",
+          disabledAt: null,
+          runStatus: { state: "running", label: "Running" },
+        },
+        {
+          id: REVIEWER,
+          name: "Reviewer",
+          label: "Reviewer",
+          ownerName: "Grace",
+          disabledAt: "2026-11-05T12:00:00.000Z",
+          runStatus: null,
+        },
+      ],
       unfinishedRuns: [
         {
           id: READY.unfinishedRuns[0]?.id,
@@ -259,7 +282,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
           reason: {
             kind: "cancel_code",
             code: "member_removed",
-            text: "Cancelled because a person was removed from the workspace.",
+            text: "Cancelled because a person left the workspace or was removed from it.",
           },
           createdAt: CREATED_AT,
           finishedAt: FINISHED_AT,
@@ -288,6 +311,57 @@ test("a ready activity lists the agents and runs in the main process's order, ea
       ],
     },
   });
+});
+
+test("the account's own agents with the same name get the numbers of the run form, in the list and at their runs, and another person's agent of that name gets none", () => {
+  const own = {
+    name: "Twin",
+    ownerName: "Bob",
+    disabledAt: null,
+    ownedByMe: true,
+    grantableHere: true,
+    hostedElsewhere: false,
+  };
+  const DISABLED = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c4";
+  const LAST = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c5";
+  const activity: Partial<AgentActivityView> = {
+    agents: [
+      { ...own, id: BUILDER },
+      {
+        ...own,
+        id: REVIEWER,
+        ownerName: "Ada",
+        ownedByMe: false,
+        grantableHere: false,
+      },
+      // Not offered in the run form, and counted there too.
+      { ...own, id: DISABLED, disabledAt: CREATED_AT, grantableHere: false },
+      { ...own, id: LAST },
+    ],
+    unfinishedRuns: [
+      run("d101", LAST, "running"),
+      run("d102", REVIEWER, "queued"),
+    ],
+    finishedRuns: [run("e101", DISABLED, "completed")],
+  };
+  const { lists } = describeAgentPanel(known(activity), PROJECT);
+  expect(lists?.agents.map(({ id, label }) => [id, label])).toEqual([
+    [BUILDER, "Twin (1)"],
+    [REVIEWER, "Twin"],
+    [DISABLED, "Twin (2)"],
+    [LAST, "Twin (3)"],
+  ]);
+  expect(lists?.unfinishedRuns.map((row) => row.agentName)).toEqual([
+    "Twin (3)",
+    "Twin",
+  ]);
+  expect(lists?.finishedRuns.map((row) => row.agentName)).toEqual(["Twin (2)"]);
+  expect(
+    runnableAgents({ ...READY, ...activity } as AgentActivityView, PROJECT),
+  ).toEqual([
+    { id: BUILDER, label: "Twin (1)" },
+    { id: LAST, label: "Twin (3)" },
+  ]);
 });
 
 test("a run of an agent that the list does not hold shows a fixed name, and the count of older runs passes through", () => {
@@ -368,6 +442,48 @@ test("an unavailable activity with nothing loaded shows only the problem, so no 
   expect(describeAgentPanel(onlyCount, PROJECT).lists).not.toBeNull();
 });
 
+test("an agent's row says the state of its own runs that matters most to a person: waiting for input, then running, then queued", () => {
+  const status = (states: readonly AgentRunStateView[]) =>
+    describeAgentRuns(BUILDER, {
+      unfinishedRuns: [
+        run("d110", REVIEWER, "awaiting_input"),
+        ...states.map((state, index) =>
+          run(`d12${String(index)}`, BUILDER, state),
+        ),
+      ],
+      moreUnfinishedRuns: 0,
+    });
+  expect(status(["queued", "running", "awaiting_input"])).toEqual({
+    state: "awaiting_input",
+    label: "Waiting for input",
+  });
+  expect(status(["queued", "running", "queued"])).toEqual({
+    state: "running",
+    label: "Running",
+  });
+  expect(status(["queued"])).toEqual({ state: "queued", label: "Queued" });
+  // The words are those of the runs themselves.
+  for (const state of ["queued", "running", "awaiting_input"] as const) {
+    expect(status([state]).label).toBe(RUN_STATE_LABELS[state]);
+  }
+  expect(status([])).toEqual({ state: null, label: "No run" });
+});
+
+test("an agent's row claims no more than the listed runs say while older ones are not listed", () => {
+  const activity = {
+    unfinishedRuns: [run("d110", REVIEWER, "running")],
+    moreUnfinishedRuns: 1,
+  };
+  expect(describeAgentRuns(BUILDER, activity)).toEqual({
+    state: null,
+    label: "No run shown",
+  });
+  expect(describeAgentRuns(REVIEWER, activity)).toEqual({
+    state: "running",
+    label: "Running",
+  });
+});
+
 test("every run state has its own label", () => {
   expect(Object.keys(RUN_STATE_LABELS).sort()).toEqual(
     [...AGENT_RUN_STATES].sort(),
@@ -382,7 +498,7 @@ test("every run state has its own label", () => {
 test("each known cancellation code has its own text", () => {
   expect(RUN_CANCEL_MESSAGES).toEqual({
     member_removed:
-      "Cancelled because a person was removed from the workspace.",
+      "Cancelled because a person left the workspace or was removed from it.",
     device_revoked: "Cancelled because the agent's device was removed.",
     agent_disabled: "Cancelled because the agent was disabled.",
   });
@@ -400,7 +516,7 @@ test("a known cancellation code of a cancelled run is its own text, and every ot
   expect(reason("cancelled", "member_removed")).toEqual({
     kind: "cancel_code",
     code: "member_removed",
-    text: "Cancelled because a person was removed from the workspace.",
+    text: "Cancelled because a person left the workspace or was removed from it.",
   });
   expect(reason("cancelled", "agent_disabled")).toEqual({
     kind: "cancel_code",
@@ -447,13 +563,17 @@ test("a known code of the host device of a failed or cancelled run is its own te
         text: RUN_HOST_MESSAGES[code],
       });
     }
-    // A code of a run that has not ended, or that completed, is text.
+    // A code of a run that has not ended, or that completed, is text, except
+    // `waiting_for_answer` of a run that waits for input (see below).
     for (const state of [
       "queued",
       "running",
       "awaiting_input",
       "completed",
     ] as const) {
+      if (state === "awaiting_input" && code === "waiting_for_answer") {
+        continue;
+      }
       expect(reason(state, code)).toEqual({ kind: "text", text: code });
     }
   }
@@ -474,6 +594,34 @@ test("a known code of the host device of a failed or cancelled run is its own te
   }
   // The server's cancellation codes keep their own texts.
   expect(reason("cancelled", "agent_disabled")?.kind).toBe("cancel_code");
+});
+
+test("a run that waits for its owner's answer shows `waiting_for_answer` as its own text, and one that got none in time `no_answer`", () => {
+  const reason = (state: AgentRunStateView, text: string | null) =>
+    describeRunReason(run("f103", BUILDER, state, text));
+
+  expect(reason("awaiting_input", "waiting_for_answer")).toEqual({
+    kind: "host_code",
+    code: "waiting_for_answer",
+    text: "The agent asked a question. Its owner can answer it on the Decisions screen within 24 hours.",
+  });
+  expect(reason("failed", "no_answer")).toEqual({
+    kind: "host_code",
+    code: "no_answer",
+    text: "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
+  });
+  // Another code of the host device while the run waits, another case, and
+  // the code in another state that has not ended are text.
+  for (const [state, text] of [
+    ["awaiting_input", "no_answer"],
+    ["awaiting_input", "stopped_on_host"],
+    ["awaiting_input", "WAITING_FOR_ANSWER"],
+    ["awaiting_input", " waiting_for_answer"],
+    ["running", "waiting_for_answer"],
+    ["queued", "waiting_for_answer"],
+  ] as const) {
+    expect(reason(state, text)).toEqual({ kind: "text", text });
+  }
 });
 
 test("every code of the host device has a sentence that says what to do", () => {
@@ -518,7 +666,9 @@ test("every code of the host device has a sentence that says what to do", () => 
     expect(text).toMatch(/^[A-Z].*\.$/);
     // Each one names a step that a person can take.
     expect(text).toMatch(
-      /\b(Ask|Add|Choose|Grant|Sign in|Restart|Check|Replace|Raise|Wait|Save|Rephrase)\b/,
+      code === "waiting_for_answer"
+        ? /\bcan answer it on the Decisions screen\b/
+        : /\b(Ask|Add|Choose|Grant|Sign in|Restart|Check|Replace|Raise|Wait|Save|Rephrase)\b/,
     );
     expect(text).not.toContain("_");
   }
@@ -700,11 +850,12 @@ test("a creation sends the open project and the trimmed name once, and its answe
   );
   const { next, answer } = startAgentCreate(
     fake.agents,
-    draftOf("  Reviewer "),
+    openAgentCreate(draftOf("  Reviewer ")),
   );
   expect(fake.calls).toEqual([[PROJECT, "Reviewer"]]);
   expect(next).toEqual({
     projectId: PROJECT,
+    open: false,
     draft: "  Reviewer ",
     problem: undefined,
     running: true,
@@ -720,6 +871,7 @@ test("a creation sends the open project and the trimmed name once, and its answe
   const settle = await answer;
   expect(settle?.(next)).toEqual({
     projectId: PROJECT,
+    open: false,
     draft: "",
     problem: undefined,
     running: false,
@@ -781,7 +933,7 @@ test("a created agent's name leaves the field only while the field still holds t
     draft: "",
     created: true,
   });
-  // A name typed meanwhile stays, and so does an emptied field.
+  // Another text in the field stays, and so does an emptied field.
   for (const typed of ["Reviewer 2", "Review", ""]) {
     expect(settle?.(editAgentDraft(next, typed))).toMatchObject({
       draft: typed,
@@ -845,9 +997,52 @@ test("a name with a problem is not sent, and typing clears the problem", () => {
   expect(fake.calls).toEqual([]);
 });
 
+test("the dialog stays open with a problem, keeps the name without it when it closes, and does not open while a creation runs", () => {
+  const fake = fakeCreate(() => Promise.resolve({ outcome: "unknown" }));
+  const long = "x".repeat(65);
+  const opened = openAgentCreate(draftOf(long));
+  const { next } = startAgentCreate(fake.agents, opened);
+  expect(next).toMatchObject({
+    open: true,
+    draft: long,
+    problem: AGENT_CREATE_MESSAGES.nameTooLong,
+  });
+  const closed = closeAgentCreate(next);
+  expect(closed).toMatchObject({
+    open: false,
+    draft: long,
+    problem: undefined,
+  });
+  expect(closeAgentCreate(closed)).toBe(closed);
+
+  const running = startAgentCreate(
+    fake.agents,
+    openAgentCreate(draftOf("Reviewer")),
+  ).next;
+  expect(running.open).toBe(false);
+  expect(openAgentCreate(running)).toBe(running);
+});
+
+test("leaving a project closes its dialog and keeps its name, and changes no other form", () => {
+  const typed = openAgentCreate(draftOf("Reviewer"));
+  const other = openAgentCreate(draftOf("Builder", OTHER_PROJECT));
+  const forms = new Map([
+    [PROJECT, typed],
+    [OTHER_PROJECT, other],
+  ]);
+  const left = agentCreateLeft(forms, PROJECT);
+  expect(left.get(PROJECT)).toEqual({ ...typed, open: false });
+  expect(left.get(OTHER_PROJECT)).toBe(other);
+  // Nothing changes without an open dialog, also for an unknown project.
+  expect(agentCreateLeft(left, PROJECT)).toBe(left);
+  expect(agentCreateLeft(NO_AGENT_CREATE_FORMS, PROJECT)).toBe(
+    NO_AGENT_CREATE_FORMS,
+  );
+});
+
 // Stopping a run on this device (#35, third part).
 
-test("a run's stop is offered only while it is queued or running and its agent is grantable here", () => {
+test("a run's stop is offered while it is queued, running, or waiting for input, and only if its agent is grantable here", () => {
   // The builder is grantable here; the reviewer, disabled, is not.
   const [builder, reviewer] = READY.agents;
   const hosted = { ...builder!, grantableHere: true };
@@ -860,7 +1055,8 @@ test("a run's stop is offered only while it is queued or running and its agent i
         run("d103", BUILDER, "awaiting_input"),
         run("d104", REVIEWER, "running"),
         run("d105", REVIEWER, "queued"),
-        run("d106", UNLISTED_AGENT, "running"),
+        run("d106", REVIEWER, "awaiting_input"),
+        run("d107", UNLISTED_AGENT, "running"),
       ],
       finishedRuns: [
         run("e101", BUILDER, "completed"),
@@ -871,6 +1067,7 @@ test("a run's stop is offered only while it is queued or running and its agent i
     PROJECT,
   );
   expect(model.lists?.unfinishedRuns.map((row) => row.stoppable)).toEqual([
+    true,
     true,
     true,
     false,

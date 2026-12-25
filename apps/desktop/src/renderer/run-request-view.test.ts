@@ -1325,6 +1325,10 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
     expect(text).not.toMatch(/\bwill (run|start|execute)\b/i);
   }
   expect(RUN_REQUEST_MESSAGES.note).toContain("does not start it");
+  // The supervisor takes up only the runs of the open project.
+  expect(RUN_REQUEST_MESSAGES.note).toContain(
+    "only while this project is open here",
+  );
   // The note names no AI provider and calls none unsupported: a run of a
   // Claude connection (#30) and one of a Codex connection (#31) run on this
   // device, and a run of a kind without an executor fails with its own
@@ -1332,7 +1336,7 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
   expect(RUN_REQUEST_MESSAGES.note).not.toMatch(/\b(Claude|Codex)\b/u);
   expect(RUN_REQUEST_MESSAGES.note).not.toContain("does not support");
   expect(RUN_REQUEST_MESSAGES.note).toContain(
-    "cannot carry out fails with a reason in the agent activity",
+    'cannot carry out fails with a reason on the "Agents" tab',
   );
   expect(Object.keys(RUN_REFUSAL_MESSAGES).sort()).toEqual(
     [...RUN_REQUEST_REFUSALS].sort(),
@@ -1392,7 +1396,7 @@ test("the sentence after a request stays true when the run has gone on, because 
   ] as const) {
     // It names no state of the run, which only the agent activity follows.
     expect(describeRunResult(result)).toBe(
-      "The run was requested. Its state shows in the agent activity.",
+      'The run was requested. Its state shows on the "Agents" tab.',
     );
   }
 });

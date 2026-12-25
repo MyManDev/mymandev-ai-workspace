@@ -62,7 +62,7 @@ GitHub cannot reach `127.0.0.1`, so a relay forwards each delivery to your machi
    smee --url https://smee.io/<channel> --target http://127.0.0.1:3000/auth/github/webhook
    ```
 
-   The client is the `smee-client` npm package. It is not a dependency of this repository; install a release that is at least 14 days old, as for dependencies ([WORKSPACE.md](WORKSPACE.md)). Use `127.0.0.1`, not `localhost`: the API listens on `127.0.0.1` by default, and `localhost` may resolve to `::1`.
+   The client is the `smee-client` npm package. It is not a dependency of this repository, but install only a release that is as old as the rule for dependencies asks ([WORKSPACE.md](WORKSPACE.md#dependency-updates)). Use `127.0.0.1`, not `localhost`: the API listens on `127.0.0.1` by default, and `localhost` may resolve to `::1`.
 
 4. GitHub sends a GitHub App's deliveries as `application/json`, the only content type the API accepts, and the relay must keep it. The signature covers the exact bytes of the body: if every relayed delivery answers `401` although the secrets match, the relay changed the body.
 5. Revoke the app's authorization under **Settings**, **Applications**, **Authorized GitHub Apps**. The event arrives about a minute later (#67), and the API answers `204`. When your GitHub account has an account in the local database, the API logs `"githubEvent":"github_app_authorization"` with `"outcome":"revoked"`, closes the account's sockets with `sign_in_required`, and every device of the account must sign in again; otherwise it logs `no_account`.

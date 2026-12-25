@@ -9,6 +9,7 @@ import {
   useProjectRepositories,
   type ProjectRepositoriesControls,
 } from "./ProjectRepositories.tsx";
+import { PERMISSIONS_TITLE_ID } from "./ProjectScreens.tsx";
 import { RepositoryPanel, useMountList } from "./RepositoryPanel.tsx";
 import type { RepositoryPanelView } from "./repository-view.ts";
 import {
@@ -17,6 +18,7 @@ import {
   type PanelId,
   type ShellAction,
 } from "./screens.ts";
+import type { FocusAfterShow } from "./WorkspaceScreens.tsx";
 
 /** The ID of the side panel's content, which every tab controls. */
 export const PANEL_CONTENT_ID = "panel-content";
@@ -73,6 +75,7 @@ export function ProjectPanel({
   panel,
   projectId,
   dispatch,
+  focusAfterShow,
   agents,
   agentForms,
   repositories,
@@ -82,6 +85,7 @@ export function ProjectPanel({
   /** The open project. */
   readonly projectId: string;
   readonly dispatch: Dispatch<ShellAction>;
+  readonly focusAfterShow: FocusAfterShow;
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
   /** The forms that create an agent, which the shell holds. */
@@ -102,6 +106,7 @@ export function ProjectPanel({
       panel={panel}
       projectId={projectId}
       dispatch={dispatch}
+      focusAfterShow={focusAfterShow}
       agents={agents}
       agentForms={agentForms}
       repositories={repositories}
@@ -119,6 +124,7 @@ export function ProjectPanelContent({
   panel,
   projectId,
   dispatch,
+  focusAfterShow,
   agents,
   agentForms,
   repositories,
@@ -129,6 +135,7 @@ export function ProjectPanelContent({
   /** The open project. */
   readonly projectId: string;
   readonly dispatch: Dispatch<ShellAction>;
+  readonly focusAfterShow: FocusAfterShow;
   /** The agent functions from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
   /** The forms that create an agent, which the shell holds. */
@@ -191,9 +198,12 @@ export function ProjectPanelContent({
             agents={agents}
             agentForms={agentForms}
             projectId={projectId}
-            onOpenPermissions={() =>
-              dispatch({ type: "show-screen", screen: "permissions" })
-            }
+            onOpenPermissions={() => {
+              // The screen can be shown already and still be out of view,
+              // far above the panel in a narrow window.
+              focusAfterShow(PERMISSIONS_TITLE_ID);
+              dispatch({ type: "show-screen", screen: "permissions" });
+            }}
           />
         ) : (
           <RepositoryPanel

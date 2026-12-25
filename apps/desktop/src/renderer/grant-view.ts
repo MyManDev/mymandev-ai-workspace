@@ -1496,6 +1496,8 @@ export function focusAfterConfirmation(
 /** What the actions show: whether one waits, and the last sentence. */
 export interface GrantActionsView {
   readonly running: boolean;
+  /** The agent of the action that waits or was answered, or null. */
+  readonly agentId: string | null;
   readonly message: string | undefined;
   /**
    * The last sentence as it reads at `now`, while it names a wait, which
@@ -1506,8 +1508,38 @@ export interface GrantActionsView {
 
 export const IDLE_GRANT_ACTIONS: GrantActionsView = Object.freeze({
   running: false,
+  agentId: null,
   message: undefined,
 });
+
+/**
+ * The form with the agent of the action selected while the person has
+ * chosen none, as on the return to a screen that was left before the
+ * answer, so that the answer stands above that agent's list.
+ */
+export function selectActionAgent(
+  state: GrantFormState,
+  actions: GrantActionsView,
+): GrantFormState {
+  return state.agentId !== null || actions.agentId === null
+    ? state
+    : { ...state, agentId: actions.agentId };
+}
+
+/**
+ * The sentence of the last answer while its agent is the selected one: "the
+ * agent" and "the list" in it are that agent's, so it shows under no other.
+ * While no agent is offered, it can be read as no other agent's and shows.
+ */
+export function shownAnswer(
+  view: GrantSectionView,
+  actions: GrantActionsView,
+): string | undefined {
+  return view.kind === "form" &&
+    (view.agentId === null || view.agentId === actions.agentId)
+    ? actions.message
+    : undefined;
+}
 
 export interface GrantActions {
   /** Grants with the form's request; nothing while another action waits. */
@@ -1531,6 +1563,7 @@ export function createGrantActions(
 ): GrantActions {
   let running = false;
   async function run<T extends { readonly outcome: string }>(
+    agentId: string,
     call: () => Promise<T>,
     describe: (result: T) => string,
     notDone: string,
@@ -1539,7 +1572,7 @@ export function createGrantActions(
       return;
     }
     running = true;
-    onView({ running, message: undefined });
+    onView({ running, agentId, message: undefined });
     let message: string;
     let messageAt: GrantActionsView["messageAt"];
     try {
@@ -1554,11 +1587,12 @@ export function createGrantActions(
       message = `${notDone} ${GRANT_RESULT_MESSAGES.notSent}`;
     }
     running = false;
-    onView({ running, message, messageAt });
+    onView({ running, agentId, message, messageAt });
   }
   return Object.freeze({
     grant: (agentId: string, request: GrantRequestView) =>
       run(
+        agentId,
         () => bridge.grant(agentId, request),
         describeGrantResult,
         GRANT_RESULT_MESSAGES.notGranted,
@@ -1568,6 +1602,7 @@ export function createGrantActions(
         return;
       }
       await run(
+        agentId,
         () => bridge.revoke(agentId, grantId),
         describeRevokeResult,
         GRANT_RESULT_MESSAGES.notRevoked,

@@ -3,6 +3,7 @@
 // string, and the renderer's own tests have no Node.js API to read it.
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { TABLE_COLUMNS } from "../src/renderer/markdown.ts";
 import {
   AGENT_RUN_STATES,
   type AgentRunStateView,
@@ -67,6 +68,21 @@ function rulesWith(selector: string): string[] {
     .map(([, , declarations]) => declarations ?? "");
 }
 
+/** The media query of the windows whose columns scroll by themselves. */
+const WIDE = "@media (width > 64rem)";
+
+/** The declarations of the rule with exactly this selector in an at-rule. */
+function ruleIn(atRule: string, selector: string): string {
+  const start = CSS.indexOf(`${atRule} {`);
+  expect(start, atRule).toBeGreaterThanOrEqual(0);
+  const block = CSS.slice(start, CSS.indexOf("\n}", start));
+  const opening = `\n  ${selector} {`;
+  const found = block.indexOf(opening);
+  expect(found, selector).toBeGreaterThanOrEqual(0);
+  const declarations = found + opening.length;
+  return block.slice(declarations, block.indexOf("}", declarations));
+}
+
 test("the check finds references to other origins and schemes", () => {
   expect(
     externalReferences(
@@ -121,6 +137,11 @@ test("colors are written only in color tokens, so the visual design can replace 
   expect(literals).toEqual([]);
 });
 
+/** The rule of a status dot in forced colors, over the color of any state. */
+const FORCED_DOT: unknown = expect.stringMatching(
+  /^\s*forced-color-adjust: none;\s*background: CanvasText !important;\s*$/,
+);
+
 test("the dot of each of the six run states has the status color of its state", () => {
   const tokens: Readonly<Record<AgentRunStateView, string>> = {
     queued: "--color-status-transition",
@@ -133,17 +154,31 @@ test("the dot of each of the six run states has the status color of its state", 
 
   expect(rulesWith(".agent-run-dot")).toEqual([
     expect.stringContaining("background: var(--color-status-neutral);"),
+    FORCED_DOT,
   ]);
   for (const state of AGENT_RUN_STATES) {
     const rules = rulesWith(`.agent-run[data-state="${state}"] .agent-run-dot`);
     expect(rules, state).toHaveLength(1);
     expect(rules[0]?.trim(), state).toBe(`background: var(${tokens[state]});`);
   }
+  // The dot of an agent has the color of the same state of a run, and stays
+  // neutral without one.
+  for (const state of ["queued", "running", "awaiting_input"] as const) {
+    const rules = rulesWith(
+      `.agent-state[data-state="${state}"] .agent-run-dot`,
+    );
+    expect(rules, state).toHaveLength(1);
+    expect(rules[0]?.trim(), state).toBe(`background: var(${tokens[state]});`);
+  }
+  expect(rulesWith('.agent-state[data-state="none"] .agent-run-dot')).toEqual(
+    [],
+  );
 });
 
 test("a person's presence dot has the status colors, neutral and green while online, beside its text (#29)", () => {
   expect(rulesWith(".person-presence-dot")).toEqual([
     expect.stringContaining("background: var(--color-status-neutral);"),
+    FORCED_DOT,
   ]);
   const online = rulesWith(
     '.person-presence[data-presence="online"] .person-presence-dot',
@@ -173,6 +208,55 @@ test("a chat message body keeps its line breaks and spaces, and a long word wrap
   expect(others).toEqual(["pre-wrap"]);
 });
 
+test("a table in an agent's message is at most as wide as the text, and its head keeps every column, up to the most columns, as wide as a short word", () => {
+  expect(rule(".message-markdown table")).toContain("max-width: 100%;");
+  // The unit is a share of the width that the table has, also in a list.
+  expect(rule(".message-markdown .markdown-table")).toContain(
+    "container-type: inline-size;",
+  );
+  expect(rule(".message-markdown th")).toContain(
+    "min-width: min(var(--size-cell), 100cqi / 6);",
+  );
+  const many = ".message-markdown th:first-child:nth-last-child(n + 7)";
+  expect(rule(`${many},\n${many} ~ th`)).toContain(
+    `min-width: min(var(--size-cell-small), 100cqi / ${String(TABLE_COLUMNS)});`,
+  );
+});
+
+test("the cells of a table wrap, stand apart, and are aligned as their column says, with a line below each row", () => {
+  expect(rule(".message-markdown tr")).toContain(
+    "border-block-end: var(--border-width) solid var(--color-divider);",
+  );
+  const cells = rule(".message-markdown :is(th, td)");
+  expect(cells).toContain("padding-inline: 0 var(--space-3);");
+  expect(cells).toContain("text-align: start;");
+  expect(CSS).not.toMatch(
+    /\.message-markdown[^{}]*\b(?:table|t[hdr]|:is\(th, td\))[^{}]*\{[^{}]*(?:white-space|overflow-wrap|word-break):/,
+  );
+  for (const align of ["center", "end"]) {
+    expect(rule(`.message-markdown [data-align="${align}"]`)).toContain(
+      `text-align: ${align};`,
+    );
+  }
+});
+
+test("code and a table in an agent's message wrap and keep their spaces, no part of the message is cut or scrolls, and nothing is added to its text", () => {
+  const code = rule(".message-markdown pre");
+  expect(code).toContain("white-space: pre-wrap;");
+  expect(code).toContain("overflow-wrap: anywhere;");
+  expect(code).toContain("font-family: var(--font-family-mono);");
+  const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selectors]) => /\.(?:message-)?markdown/.test(selectors ?? ""),
+  );
+  expect(rules.length).toBeGreaterThan(0);
+  for (const [, selectors, declarations] of rules) {
+    expect(selectors).not.toMatch(/::?(?:before|after|marker)/);
+    expect(declarations).not.toMatch(
+      /overflow(?:-[xy]|-block|-inline)?:|text-overflow|line-clamp|(?:^|\s)(?:max-)?(?:height|block-size):|display: none|visibility|color: transparent/,
+    );
+  }
+});
+
 test("a GitHub login on the people screen and a workspace ID on the join screen are shown in the monospace font, and a long name, workspace name, or workspace ID wraps", () => {
   // ADR 0014: the login is shown in a monospace font, so that a display
   // name cannot pass for it.
@@ -187,6 +271,40 @@ test("a GitHub login on the people screen and a workspace ID on the join screen 
   ]);
   expect(rule(".workspace-id")).toContain("overflow-wrap: anywhere;");
   expect(rule(".people-workspace")).toContain("overflow-wrap: anywhere;");
+});
+
+test("the messages are no items of a flex or grid column, which would measure each of them again with every key in the composer", () => {
+  const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selectors]) =>
+      /\.message-list(?![\w-])\s*(?:,|$)/.test(selectors ?? ""),
+  );
+  expect(rules.length).toBeGreaterThan(0);
+  for (const [, , declarations] of rules) {
+    expect(declarations).not.toMatch(/\bdisplay: (?:inline-)?(?:flex|grid)/);
+  }
+  expect(rule(".message-list > li + li")).toContain("margin-block-start:");
+});
+
+test("a project's row on the home screen wraps a long name, and its border shows in forced colors", () => {
+  const row = rule(".home-project");
+  expect(row).toContain("overflow-wrap: anywhere;");
+  expect(row).toContain("border-color: transparent;");
+  expect(row).not.toMatch(/border(-width)?: 0/);
+});
+
+test("in forced colors, where each project's row on the home screen shows its border, a gap like the sidebar's takes the place of the dividers", () => {
+  expect(rulesWith(".home-projects li")).toEqual([
+    expect.stringContaining("border-block-end: var(--border-width) solid"),
+    expect.stringMatching(/^\s*border-block-end: none;\s*$/),
+  ]);
+  expect(rulesWith(".home-projects").at(-1)).toMatch(
+    /^\s*display: grid;\s*gap: var\(--space-half\);\s*$/,
+  );
+  expect(rule(".nav-list")).toContain("gap: var(--space-half);");
+  // The block for forced colors is the last one of the sheet.
+  const forced = CSS.slice(CSS.indexOf("@media (forced-colors: active)"));
+  expect(forced).toContain(".home-projects li {");
+  expect(forced).toContain(".home-projects {");
 });
 
 test("no scrolling is animated (#575)", () => {
@@ -216,6 +334,109 @@ test("the sidebar's dot of unseen claims has the accent color, and in forced col
       /^\s*forced-color-adjust: none;\s*background: ButtonText;\s*$/,
     ),
   ]);
+});
+
+test("in forced colors every dot, each project's square, and the product's mark keep a ground, in the system color of the text beside them", () => {
+  const start = CSS.indexOf("@media (forced-colors: active)");
+  // Every part of the size of a dot, so that a new one is not forgotten.
+  const dots = [...CSS.slice(0, start).matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , declarations]) =>
+      /(^|\s)width: var\(--size-dot\);/.test(declarations ?? ""),
+    )
+    .flatMap(([, selectors]) => (selectors ?? "").split(","))
+    .map((selector) => selector.trim());
+  expect(dots).toEqual([
+    ".runtime-status-dot",
+    ".connection-status-dot",
+    ".person-presence-dot",
+    ".agent-run-dot",
+    ".decision-dot",
+    "[data-tint] > button::before",
+    ".nav-marker",
+  ]);
+  for (const selector of [...dots, ".shell-header::before"]) {
+    expect(rulesWith(selector).at(-1), selector).toMatch(
+      /^\s*forced-color-adjust: none;\s*background: (?:CanvasText(?: !important)?|ButtonText);\s*$/,
+    );
+  }
+  // The rule of a state is more specific than the one of its dot.
+  for (const selector of dots.slice(0, 5)) {
+    expect(rulesWith(selector).at(-1), selector).toEqual(FORCED_DOT);
+  }
+  // A tint's rule is as specific as the squares' one, so the later one wins.
+  expect(CSS.lastIndexOf("[data-tint] > button::before")).toBeGreaterThan(
+    CSS.lastIndexOf("background: var(--color-tint-"),
+  );
+  // Nothing outside forced colors is stronger than the color of a state.
+  expect(CSS.slice(0, start)).not.toContain("!important");
+});
+
+test("a dialog keeps a margin at both sides of a narrow window, and the browser's own margin above and below it, where it scrolls inside", () => {
+  for (const selector of [".people-dialog", ".switch-question"]) {
+    const rules = rulesWith(selector);
+    expect(rules, selector).toHaveLength(1);
+    expect(rules[0], selector).toContain(
+      "width: calc(100% - 2 * var(--space-4));",
+    );
+    expect(rules[0], selector).toContain("max-width: var(--size-dialog);");
+    // The browser gives a modal dialog a largest height and lets it scroll.
+    expect(rules[0], selector).not.toMatch(
+      /(^|[;{\s])(?:(?:max-)?height|(?:max-)?block-size|margin|inset|overflow(?:-y|-block)?)\s*:/,
+    );
+  }
+});
+
+test("a quiet button stays without a box while it does nothing, also under the pointer", () => {
+  for (const state of [":disabled", '[aria-disabled="true"]']) {
+    for (const selector of [
+      `.button-quiet${state}`,
+      `.button-quiet${state}:hover`,
+    ]) {
+      const rules = rulesWith(selector);
+      expect(rules, selector).toHaveLength(1);
+      expect(rules[0], selector).toContain("border-color: transparent;");
+      expect(rules[0], selector).toContain("background: transparent;");
+    }
+  }
+});
+
+test("the first heading of the agent panel moves up only while the live regions above it are empty", () => {
+  const selectors = [...CSS.matchAll(/([^{}]+)\{[^{}]*\}/g)]
+    .flatMap(([, list]) => (list ?? "").split(","))
+    .map((selector) => selector.trim())
+    .filter((selector) => /\+\s*\.agent-runs-heading$/.test(selector));
+  expect(selectors).toEqual([
+    ".agent-status:empty + .agent-runs-heading",
+    ".agent-status:empty + .agent-note:empty + .agent-runs-heading",
+  ]);
+});
+
+test("the first title of the repository panel stands as high as the first one of the agent panel", () => {
+  const start = "margin-block-start: var(--space-1);";
+  expect(
+    rulesWith(
+      ".panel-content > h2 + .repository-section > .repository-section-title",
+    )[0],
+  ).toContain(start);
+  expect(rulesWith(".agent-status:empty + .agent-runs-heading")[0]).toContain(
+    start,
+  );
+});
+
+test("only the side panel's own title is out of sight, not the title of a dialog inside the panel", () => {
+  expect(rulesWith(".panel-content > h2")[0]).toContain("position: absolute;");
+  expect(rulesWith(".project-panel h2")).toEqual([]);
+  expect(rulesWith(".panel-content h2")).toEqual([]);
+});
+
+test("the band of the running commands stays in view, takes at most a third of the window, and scrolls inside, and a long command wraps", () => {
+  const band = rule("\n.agent-commands");
+  expect(band).toContain("position: sticky;");
+  expect(band).toContain("max-block-size: 33vh;");
+  expect(band).toContain("overflow-y: auto;");
+  const command = rule(".agent-command");
+  expect(command).toContain("white-space: pre-wrap;");
+  expect(command).toContain("overflow-wrap: anywhere;");
 });
 
 /**
@@ -390,10 +611,10 @@ test("no style rule of the stylesheet holds a nested rule, which the checks of t
   expect(nestedRules(CSS)).toEqual([]);
 });
 
-test("no element around a recent claim's row scrolls, clips, or is fixed or sticky, so that the viewport is the visible area that counts a tall row as seen (#276)", () => {
+test("around a recent claim's row only the middle column scrolls, which is as tall as the window there, and nothing else scrolls, clips, or is fixed or sticky, so that the viewport is the visible area that counts a tall row as seen (#276)", () => {
   // isRowInView compares a row's visible part with the observer's
-  // rootBounds, the viewport; a scrolling, clipping, or fixed ancestor would
-  // make the visible area smaller than that.
+  // rootBounds, the viewport; a scrolling, clipping, or fixed ancestor that
+  // is lower than the window would make the visible area smaller than that.
   const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .map(([, selectors, declarations]) => ({
       selectors: withoutArguments(selectors ?? "")
@@ -432,11 +653,62 @@ test("no element around a recent claim's row scrolls, clips, or is fixed or stic
     expect(mayMatchClaimRowAncestor(selector), selector).toBe(true);
   }
   expect(mayMatchClaimRowAncestor(".person > .avatar:not(.shell)")).toBe(false);
-  for (const { selectors, declarations } of rules) {
-    for (const pattern of CLIPPING_DECLARATIONS) {
-      expect(declarations, selectors.join(", ")).not.toMatch(pattern);
-    }
-  }
+  const clipping = rules.flatMap(({ selectors, declarations }) =>
+    declarations
+      .split(";")
+      .map((declaration) => `${declaration.trim()};`)
+      .filter((declaration) =>
+        CLIPPING_DECLARATIONS.some((pattern) => pattern.test(declaration)),
+      )
+      .map((declaration) => `${selectors.join(", ")} { ${declaration} }`),
+  );
+  expect(clipping).toEqual([".shell-main { overflow-y: auto; }"]);
+  // The column has the only row of a grid as tall as the window. The bar of
+  // a project takes a part of it, and the People screen is none of a project.
+  expect(ruleIn(WIDE, ".shell").trim()).toBe(
+    "grid-template-rows: minmax(0, 1fr);\n    height: 100vh;",
+  );
+});
+
+test("in a wide window the screen scrolls by itself between the sidebar and the side panel, and the page does not scroll", () => {
+  expect(ruleIn(WIDE, ".shell-main")).toContain("overflow-y: auto;");
+  // The bar keeps its height, and the screen has the rest of the window.
+  expect(ruleIn(WIDE, ".shell-project")).toContain(
+    "grid-template-rows: auto minmax(0, 1fr);",
+  );
+  // Nowhere else, so that a narrower window has one scrollbar for the screen
+  // and the side panel below it.
+  expect(
+    rulesWith(".shell-main").filter((found) => found.includes("overflow")),
+  ).toHaveLength(1);
+  expect(ruleIn("@media (max-width: 64rem)", ".project-panel")).not.toContain(
+    "overflow",
+  );
+  // The commands would shrink in a column that is lower than its content.
+  expect(rule(".agent-commands")).toContain("flex: none;");
+});
+
+test("every part that scrolls has the same thin scrollbar", () => {
+  // The width is not inherited, and a part can stand beside another one.
+  expect(CSS.match(/[^{}]+\{[^{}]*scrollbar-width[^{}]*\}/g)).toEqual([
+    expect.stringMatching(/^\s*\* \{\s*scrollbar-width: thin;\s*\}$/),
+  ]);
+});
+
+test("a control that gets the focus scrolls clear of the project's bar where the bar lies over the page, and in a wide window leaves room for its outline at the column's edge", () => {
+  const start = "--covered-start: calc(var(--size-bar)";
+  const between = "@media (44rem < width <= 64rem)";
+  expect(ruleIn(between, ".shell-project .shell-main")).toContain(start);
+  expect(
+    ruleIn(between, ".shell-project .shell-main:has(> .agent-commands)"),
+  ).toContain(`${start} + 33vh`);
+  expect(ruleIn(between, ".shell-project .agent-commands")).toContain(
+    "inset-block-start: var(--size-bar);",
+  );
+  expect(CSS.split(start)).toHaveLength(3);
+  expect(ruleIn(WIDE, ".shell-main")).toContain(
+    "--covered-start: var(--space-4);",
+  );
 });
 
 test("an invitation's code, a pairing code, and a sign-in address are monospace, also in a field", () => {
@@ -465,10 +737,10 @@ test("an invitation's code, a pairing code, and a sign-in address are monospace,
   }
 });
 
-test("the browser moves the page with its content, except while a screen holds its start", () => {
+test("the browser moves the page or the column with its content, except while a screen holds its start", () => {
   expect(CSS.match(/[^{}]+\{[^{}]*overflow-anchor[^{}]*\}/g)).toEqual([
     expect.stringMatching(
-      /:root\[data-screen-start\] \{\s*overflow-anchor: none;\s*\}$/,
+      /:root\[data-screen-start\],\s*:root\[data-screen-start\] \.shell-main \{\s*overflow-anchor: none;\s*\}$/,
     ),
   ]);
 });
@@ -478,6 +750,11 @@ test("the space of the parts that cover the page is on the controls that scroll 
   // and the page would scroll at each key.
   expect(CSS).not.toMatch(/scroll-padding/);
   expect(CSS).toMatch(
-    /:not\(\s*\.composer,\s*\.composer \*,\s*\.agent-commands \*\s*\) \{\s*scroll-margin-block: var\(--covered-start\) var\(--covered-end\);/,
+    /:not\(\s*\.composer,\s*\.composer \*,\s*\.agent-commands \*\s*\) \{\s*scroll-margin-block-end: var\(--covered-end\);/,
+  );
+  // Where the page goes on below the chat, its form does not stay at the
+  // foot, and a step back to it must not end behind the bar.
+  expect(CSS).toMatch(
+    /:not\(\.agent-commands \*\) \{\s*scroll-margin-block-start: var\(--covered-start\);/,
   );
 });

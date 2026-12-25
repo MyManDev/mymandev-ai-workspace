@@ -11,18 +11,17 @@
 //   meanwhile apply after the reload, in order.
 // - A server cancellation that disabled agents (the model's `agentsStale`),
 //   `workspace.member.removed`, `workspace.member.erased` (#545),
-//   `account.device_revoked`, and `workspace.agent.created` and
-//   `workspace.agent.disabled` of the open project (#294) reload the agent
-//   list alone. An event for a run of a listed agent that the activity does
-//   not hold (`unknown_run`) reloads everything, at most once for each
-//   reload, so that data that stays inconsistent does not reload in a loop.
-//   A run created by an event
+//   `workspace.member.claimed`, `account.device_revoked`, and
+//   `workspace.agent.created` and `workspace.agent.disabled` of the open
+//   project (#294) reload the agent list alone. An event for a run of a
+//   listed agent that the activity does not hold (`unknown_run`) reloads
+//   everything, at most once for each reload, so that data that stays
+//   inconsistent does not reload in a loop. A run created by an event
 //   (`previousState: null`) for an agent that this device hosts reloads
-//   everything too, because the event carries neither the run's provider
-//   connection nor its input message, which the host run supervisor needs
-//   (#35). `requestReload` lets the supervisor ask for a full reload while
-//   the gate is live. All of them wait a moment, so that a burst of events
-//   reloads once.
+//   everything too, because the event does not carry the run's provider
+//   connection, which the host run supervisor needs (#35). `requestReload`
+//   lets the supervisor ask for a full reload while the gate is live. All of
+//   them wait a moment, so that a burst of events reloads once.
 // - One reload runs at a time. A failed reload is retried with the
 //   workspace service's backoff.
 // - A sign-out, another device, another workspace, or another project clears
@@ -162,8 +161,8 @@ export interface AgentActivityService {
    * them, before any event applied on top: empty before the first one and
    * with no project open. A run that an event created is not in it until
    * the next reload. The host run supervisor (#35) takes a run's provider
-   * connection and input message only from here, because an event carries
-   * neither.
+   * connection and input message only from here, because an event does not
+   * carry the connection.
    */
   readonly reloadedRuns: () => readonly AgentRunListItem[];
   /**
@@ -187,6 +186,7 @@ export type AgentEvent = Extract<
       | "agent.run.state_changed"
       | "workspace.member.removed"
       | "workspace.member.erased"
+      | "workspace.member.claimed"
       | "workspace.agent.created"
       | "workspace.agent.disabled";
   }
@@ -197,6 +197,7 @@ function isAgentEvent(event: ReceivedServerEvent): event is AgentEvent {
     event.type === "agent.run.state_changed" ||
     event.type === "workspace.member.removed" ||
     event.type === "workspace.member.erased" ||
+    event.type === "workspace.member.claimed" ||
     event.type === "workspace.agent.created" ||
     event.type === "workspace.agent.disabled"
   );
@@ -660,6 +661,12 @@ export function createAgentActivityService(
       if (event.type === "workspace.member.erased") {
         // The erasure renamed every agent of the account, also the ones that
         // were disabled long ago, for which no other event comes.
+        agentsStale = true;
+        continue;
+      }
+      if (event.type === "workspace.member.claimed") {
+        // An account that joined again is a new person, and the server names
+        // that person as the owner of the account's earlier agents.
         agentsStale = true;
         continue;
       }

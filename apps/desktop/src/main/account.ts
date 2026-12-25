@@ -263,16 +263,21 @@ export interface AccountService {
   /**
    * Opens the key store, loads the device key, reads the device record,
    * creates the device session, and refreshes it, which retries a pending
-   * removal; a sign-out that the API has not learned yet is then reported.
+   * removal; a sign-out that the API has not learned yet is then reported,
+   * and later again until it has (`SIGN_OUT_REPORT_RETRY_BASE_MS`).
    * Runs once; a later call resolves with the first one. Never rejects.
    */
   readonly initialize: () => Promise<void>;
   /**
    * The system woke up (`powerMonitor` `resume`): when the device record
-   * could not be read, the session reads it again now, not after its wait.
+   * could not be read, the session reads it again now, not after its wait,
+   * and a sign-out that waits for another report is reported now.
    */
   readonly systemResumed: () => void;
-  /** Ends the waits for another read of the key or the record, for the quit. */
+  /**
+   * Ends the waits for another read of the key or the record and for another
+   * report of a sign-out, for the quit.
+   */
   readonly close: () => void;
   /**
    * Starts a sign-in after the person's action: one at a time, only with a
@@ -489,6 +494,15 @@ export { SIGN_IN_START_COOLDOWN_MS };
 export const KEY_LOAD_RETRY_BASE_MS = 1_000;
 export const KEY_LOAD_RETRY_LIMIT = 4;
 
+/**
+ * The wait before a sign-out that the API has not learned is reported again
+ * (ADR 0014: the desktop reports it when it is online again). It doubles with
+ * each try up to `SIGN_OUT_REPORT_RETRY_MAX_MS` and starts again when the
+ * system resumes. Defaults until the Project Manager decides (#450).
+ */
+export const SIGN_OUT_REPORT_RETRY_BASE_MS = 30_000;
+export const SIGN_OUT_REPORT_RETRY_MAX_MS = 300_000;
+
 /** The delay after the first wrong passphrase; it doubles with each one after. */
 export const UNLOCK_DELAY_FIRST_MS = 1_000;
 
@@ -546,9 +560,9 @@ export const FORGET_CONFIRMATION_DETAILS: Readonly<
   Record<ForgetRemoval, string>
 > = Object.freeze({
   server_first:
-    "This device is signed in, so it is first removed from that GitHub account on the server. If the server cannot be reached or does not remove it, the device stays listed for that account, without a key. Either way, the device key and the account are then deleted on this computer, and you can sign in with your own GitHub account.",
+    "This device is signed in, so it is first removed from that GitHub account on the server, which disables its agents for good. If the server cannot be reached or does not remove it, the device stays listed for that account, without a key. Either way, the device key, the account, and the API keys of its AI provider connections are then deleted on this computer, and you can sign in with your own GitHub account.",
   local_only:
-    'This device cannot use its key with the server now, so the server cannot remove it from that GitHub account: it stays listed for that account, without a key. To remove it there, choose Keep; whoever owns the account then enters the passphrase of the device key or signs in with that account on this device, as the panel asks, and chooses "Remove this device". Otherwise, the device key and the account are deleted on this computer only, and you can sign in with your own GitHub account. Either way, whoever owns the account can also remove this device from another of their devices, with "Remove" in the device list on the Account screen.',
+    'This device cannot use its key with the server now, so the server cannot remove it from that GitHub account: it stays listed for that account, without a key. To remove it there, choose Keep; whoever owns the account then enters the passphrase of the device key or signs in with that account on this device, as the panel asks, and chooses "Remove this device". Otherwise, the device key, the account, and the API keys of its AI provider connections are deleted on this computer only, and you can sign in with your own GitHub account. Either way, whoever owns the account can also remove this device from another of their devices, with "Remove" in the device list on the Account screen.',
 });
 
 /** The detail of the confirmation for the case. */
@@ -739,6 +753,8 @@ function scheduleWithSetTimeout(
   delayMs: number,
 ): () => void {
   const handle = setTimeout(callback, delayMs);
+  // A wait of the account never keeps the process alive.
+  handle.unref();
   return () => clearTimeout(handle);
 }
 
@@ -788,6 +804,24 @@ function actionFailed(failure: SessionFailure) {
     outcome: "failed" as const,
     reason: deviceActionFailure(failure),
   });
+}
+
+/**
+ * Whether the API would refuse the report of a sign-out in the same way
+ * again, so that only the next start tries it once more: it refuses the key
+ * or the request, or there is no API to ask. `rate_limited` ends with time,
+ * and `unauthorized` is about the token, which the next report mints again.
+ */
+function reportRefusalStays(failure: SessionFailure): boolean {
+  switch (failure.reason) {
+    case "refused":
+      return failure.code !== "rate_limited" && failure.code !== "unauthorized";
+    case "api_origin_unset":
+    case "api_origin_invalid":
+      return true;
+    default:
+      return false;
+  }
 }
 
 const ACTION_FAILED = Object.freeze({
@@ -843,6 +877,12 @@ export function createAccountService(
   let closed = false;
   /** Ends the wait before the key's files are read again, while it runs. */
   let endKeyLoadWait: (() => void) | null = null;
+  /** Ends the wait before the sign-out is reported again, while it runs. */
+  let cancelReportRetry: (() => void) | null = null;
+  /** The tries after such a wait since the sign-out or the last resume. */
+  let reportRetries = 0;
+  /** The API refused this sign-out's report for good (`reportRefusalStays`). */
+  let reportRefused = false;
   let initializing: Promise<void> | null = null;
   /** The action that runs; at most one at a time, besides an open attempt. */
   let operation:
@@ -856,11 +896,12 @@ export function createAccountService(
     | null = null;
   /**
    * The work that runs in the background: the startup (from the key's load
-   * until its session refresh has ended), the refresh after an unlock, and
-   * the report of a sign-out that could not be saved. A refresh may report
-   * a sign-out or retry a removal, which use the key and may write the
-   * record, so every action of the person waits until none runs
-   * (`backgroundSettled`). Each run never rejects.
+   * until its session refresh has ended), the refresh after an unlock, the
+   * report of a sign-out that could not be saved, and every later try to
+   * report a sign-out. A refresh may report a sign-out or retry a removal,
+   * which use the key and may write the record, so every action of the
+   * person waits until none runs (`backgroundSettled`). Each run never
+   * rejects.
    */
   const background = new Set<Promise<void>>();
   let attempt: OpenAttempt | null = null;
@@ -979,6 +1020,7 @@ export function createAccountService(
       }
     }
     readsMayResume();
+    followSignOutReport();
   }
 
   /**
@@ -1237,13 +1279,84 @@ export function createAccountService(
     await inBackground(refreshSessionNow());
   }
 
-  /** Waits for the report that the session's `signOut` left running. */
+  /**
+   * Reports the sign-out, or waits for the report that the session's
+   * `signOut` left running.
+   */
   async function signOutReported(held: AccountSession): Promise<void> {
     try {
-      await held.reportSignOut();
+      const result = await held.reportSignOut();
+      if (!result.ok && reportRefusalStays(result)) {
+        reportRefused = true;
+        followSignOutReport();
+      }
     } catch {
       report("The sign-out could not be reported.");
     }
+  }
+
+  /**
+   * Keeps one wait before the next report while the API has not learned the
+   * sign-out, and none otherwise: the device state ends it after the report,
+   * a sign-in, a removal, or "This is not me". Every publish calls it.
+   */
+  function followSignOutReport(): void {
+    const pending = device === "sign_out_report_pending";
+    if (!pending) {
+      reportRetries = 0;
+      reportRefused = false;
+    }
+    if (!pending || reportRefused || closed) {
+      cancelReportRetry?.();
+      cancelReportRetry = null;
+      return;
+    }
+    cancelReportRetry ??= scheduleTimer(
+      () => {
+        cancelReportRetry = null;
+        if (reportSignOutAgain()) {
+          reportRetries += 1;
+        }
+        followSignOutReport();
+      },
+      Math.min(
+        SIGN_OUT_REPORT_RETRY_MAX_MS,
+        SIGN_OUT_REPORT_RETRY_BASE_MS * 2 ** reportRetries,
+      ),
+    );
+  }
+
+  /**
+   * Starts another report of the sign-out in the background, and tells
+   * whether it did: not while an action of the person, a sign-in, or other
+   * background work runs, which may be a report. The next wait then follows.
+   */
+  function reportSignOutAgain(): boolean {
+    if (
+      session === null ||
+      operation !== null ||
+      attempt !== null ||
+      background.size > 0
+    ) {
+      return false;
+    }
+    void inBackground(signOutReported(session));
+    return true;
+  }
+
+  /**
+   * Reports a waiting sign-out now. The waits start from the first one again,
+   * because the network may need a moment after the system resumed.
+   */
+  function reportSignOutAfterResume(): void {
+    if (cancelReportRetry === null) {
+      return;
+    }
+    cancelReportRetry();
+    cancelReportRetry = null;
+    reportRetries = 0;
+    reportSignOutAgain();
+    followSignOutReport();
   }
 
   /** Counts `run` as background work until it has settled. */
@@ -1279,7 +1392,7 @@ export function createAccountService(
       const state = await held.refresh();
       sessionChanged(state);
       if (state.kind === "signed_out" && state.reportPending) {
-        await held.reportSignOut();
+        await signOutReported(held);
       }
     } catch {
       report("The device session could not be refreshed.");
@@ -2567,10 +2680,12 @@ export function createAccountService(
     },
     systemResumed: () => {
       void session?.readRecordAgain();
+      reportSignOutAfterResume();
     },
     close: () => {
       closed = true;
       endKeyLoadWait?.();
+      followSignOutReport();
       session?.close();
     },
     startSignIn,

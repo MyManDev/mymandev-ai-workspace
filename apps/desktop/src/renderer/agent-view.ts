@@ -10,6 +10,7 @@ import type {
   RunStopRefusal,
   RunStopResult,
 } from "../shared/ipc-contract.ts";
+import { ownAgentLabels } from "./repeated-names.ts";
 import { afterWait, describeWait } from "./wait-text.ts";
 
 /** What the agent panel knows about the open project's agent activity. */
@@ -49,8 +50,11 @@ export const AGENT_MESSAGES = Object.freeze({
     "Agents appear once this device is signed in and the project is open.",
   loading: "Loading the agents.",
   noAgents: "No agents yet.",
-  noUnfinishedRuns: "No runs in progress.",
   noFinishedRuns: "No finished runs yet.",
+  /** The state of an agent without a run in progress. */
+  noRun: "No run",
+  /** The same while older runs in progress are not listed: one may be its own. */
+  noRunShown: "No run shown",
   /** The name of a run's agent that the agent list does not hold. */
   unknownAgent: "Unknown agent",
 });
@@ -86,11 +90,13 @@ export const RUN_STATE_LABELS: Readonly<Record<AgentRunStateView, string>> =
 /**
  * The texts of the codes that the server writes as the reason of a run that
  * it cancels itself (the protocol's `RUN_CANCEL_REASONS`): the person who
- * owns the agent or asked for the run was removed from the workspace, the
- * device that hosts the agent was removed, or the agent was disabled (#294).
+ * owns the agent or asked for the run left the workspace or was removed from
+ * it, the device that hosts the agent was removed, or the agent was disabled
+ * (#294).
  */
 export const RUN_CANCEL_MESSAGES = Object.freeze({
-  member_removed: "Cancelled because a person was removed from the workspace.",
+  member_removed:
+    "Cancelled because a person left the workspace or was removed from it.",
   device_revoked: "Cancelled because the agent's device was removed.",
   agent_disabled: "Cancelled because the agent was disabled.",
 });
@@ -101,13 +107,15 @@ const AI_PROVIDERS = "on the Account screen under AI providers";
 
 /**
  * The texts of the codes that the agent's host device writes as the reason
- * of a run that it ends as `failed` or `cancelled`: the host run
- * supervisor's own codes (`HOST_RUN_REASONS`), the codes of a run context
- * that could not be built (`RUN_CONTEXT_FAILURES`), and the codes of the
- * provider executors, of the credential of their connection, of the
- * provider's answers, and of posting the answer to the chat. Only codes
- * that end a run are here: a refusal that goes back to the AI during a
- * run, such as `tool_call_limit`, is never a run's reason. Each says what
+ * of a run that it ends as `failed` or `cancelled`, or of a run that waits
+ * for its owner's answer: the host run supervisor's own codes
+ * (`HOST_RUN_REASONS`), the codes of a run context that could not be built
+ * (`RUN_CONTEXT_FAILURES`), and the codes of the provider executors, of the
+ * credential of their connection, of the provider's answers, and of
+ * posting the answer to the chat. Only codes that end a run are here, and
+ * the supervisor's `waiting_for_answer` of a run that waits (#42): a
+ * refusal that goes back to the AI during a run, such as
+ * `tool_call_limit`, is never a run's reason. Each says what
  * happened and what a person can do. Every member of the workspace reads
  * them, so each one names the device that hosts the agent as "the agent's
  * device". The renderer cannot import the main process's lists, so the
@@ -140,6 +148,15 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     // part).
     stopped_on_host:
       "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
+    // The run waits for its owner's answer (#42). It has not ended, so the
+    // text says what happens while it waits. It is short, because each
+    // waiting run shows it in the narrow side panel; the Decisions screen
+    // says that only the device that hosts the agent takes the answer.
+    waiting_for_answer:
+      "The agent asked a question. Its owner can answer it on the Decisions screen within 24 hours.",
+    // No answer came in time (#42).
+    no_answer:
+      "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
     executor_failed:
       "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
     // The run context.
@@ -247,6 +264,7 @@ export type RunReason =
 /** A run as the panel shows it, with its agent's name. */
 export interface RunRow {
   readonly id: string;
+  /** The agent's label (`AgentRow.label`), or a fixed name. */
   readonly agentName: string;
   readonly state: AgentRunStateView;
   readonly stateLabel: string;
@@ -255,16 +273,40 @@ export interface RunRow {
   readonly finishedAt: string | null;
   /**
    * Whether the panel offers to stop the run on this device (#35, third
-   * part): it is queued or running, and its agent is one that the account
-   * owns, that this device hosts, and that is enabled (`grantableHere`).
+   * part): it is queued, running, or waiting for input, and its agent is one
+   * that the account owns, that this device hosts, and that is enabled
+   * (`grantableHere`).
    * The main process decides the stop itself.
    */
   readonly stoppable: boolean;
 }
 
+/** What an agent's row says of the agent's runs in progress. */
+export interface AgentRunStatus {
+  /** The state that its dot repeats, or null without a listed run. */
+  readonly state: AgentRunStateView | null;
+  readonly label: string;
+}
+
+/** An agent as the panel shows it. */
+export interface AgentRow {
+  readonly id: string;
+  /** The name itself, for the agent's mark. */
+  readonly name: string;
+  /**
+   * What the panel calls it: its name, with a number when another of the
+   * account's own agents has the same one (`ownAgentLabels`).
+   */
+  readonly label: string;
+  readonly ownerName: string;
+  readonly disabledAt: string | null;
+  /** Null for a disabled agent, whose row says since when it is disabled. */
+  readonly runStatus: AgentRunStatus | null;
+}
+
 /** What the panel lists, in the order of the main process. */
 export interface AgentPanelLists {
-  readonly agents: readonly AgentView[];
+  readonly agents: readonly AgentRow[];
   readonly unfinishedRuns: readonly RunRow[];
   /** How many older unfinished runs are not listed. */
   readonly moreUnfinishedRuns: number;
@@ -283,9 +325,16 @@ function isRunCancelCode(reason: string): reason is RunCancelCode {
 }
 
 /**
- * The reason of a run: a known cancellation code of a cancelled run, and a
- * known code of the host device of a failed or cancelled run, as its own
- * text; any other reason as the text it is, or null without one.
+ * The host device's code of a run that waits for its owner's answer (#42),
+ * the one code of `RUN_HOST_MESSAGES` that a run that has not ended shows.
+ */
+const WAITING_FOR_ANSWER = "waiting_for_answer";
+
+/**
+ * The reason of a run: a known cancellation code of a cancelled run, a
+ * known code of the host device of a failed or cancelled run, and
+ * `waiting_for_answer` of a run that waits for input, as its own text; any
+ * other reason as the text it is, or null without one.
  */
 export function describeRunReason(run: AgentRunView): RunReason | null {
   if (run.reason === null) {
@@ -299,8 +348,9 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
     };
   }
   if (
-    (run.state === "failed" || run.state === "cancelled") &&
-    Object.hasOwn(RUN_HOST_MESSAGES, run.reason)
+    ((run.state === "failed" || run.state === "cancelled") &&
+      Object.hasOwn(RUN_HOST_MESSAGES, run.reason)) ||
+    (run.state === "awaiting_input" && run.reason === WAITING_FOR_ANSWER)
   ) {
     return {
       kind: "host_code",
@@ -314,33 +364,86 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
 function runRows(
   runs: readonly AgentRunView[],
   agents: ReadonlyMap<string, AgentView>,
+  labels: ReadonlyMap<string, string>,
 ): RunRow[] {
   return runs.map((run) => {
     const agent = agents.get(run.agentId);
     return {
       id: run.id,
-      agentName: agent?.name ?? AGENT_MESSAGES.unknownAgent,
+      agentName:
+        labels.get(run.agentId) ?? agent?.name ?? AGENT_MESSAGES.unknownAgent,
       state: run.state,
       stateLabel: RUN_STATE_LABELS[run.state],
       reason: describeRunReason(run),
       createdAt: run.createdAt,
       finishedAt: run.finishedAt,
       stoppable:
-        (run.state === "queued" || run.state === "running") &&
+        (run.state === "queued" ||
+          run.state === "running" ||
+          run.state === "awaiting_input") &&
         agent?.grantableHere === true,
     };
   });
+}
+
+/**
+ * The states of a run in progress, the one that matters most to a person
+ * first: a run that waits for input goes on only once somebody answers, a
+ * running one works and needs nobody, and a queued one did nothing yet.
+ */
+const RUN_STATES_BY_ATTENTION: readonly AgentRunStateView[] = [
+  "awaiting_input",
+  "running",
+  "queued",
+];
+
+/**
+ * What the row of the agent `agentId` says of its runs in progress: of
+ * several runs, the state that matters most. It speaks of the listed runs
+ * only. While older ones are not listed, an agent without a listed run may
+ * still have one, so its text says no more than that none is shown.
+ */
+export function describeAgentRuns(
+  agentId: string,
+  {
+    unfinishedRuns,
+    moreUnfinishedRuns,
+  }: Pick<AgentActivityView, "unfinishedRuns" | "moreUnfinishedRuns">,
+): AgentRunStatus {
+  const state = RUN_STATES_BY_ATTENTION.find((candidate) =>
+    unfinishedRuns.some(
+      (run) => run.agentId === agentId && run.state === candidate,
+    ),
+  );
+  if (state !== undefined) {
+    return { state, label: RUN_STATE_LABELS[state] };
+  }
+  return {
+    state: null,
+    label:
+      moreUnfinishedRuns === 0
+        ? AGENT_MESSAGES.noRun
+        : AGENT_MESSAGES.noRunShown,
+  };
 }
 
 function listsOf(state: AgentActivityView): AgentPanelLists {
   const agents = new Map(
     state.agents.map((agent) => [agent.id, agent] as const),
   );
+  const labels = ownAgentLabels(state.agents);
   return {
-    agents: state.agents,
-    unfinishedRuns: runRows(state.unfinishedRuns, agents),
+    agents: state.agents.map(({ id, name, ownerName, disabledAt }) => ({
+      id,
+      name,
+      label: labels.get(id) ?? name,
+      ownerName,
+      disabledAt,
+      runStatus: disabledAt === null ? describeAgentRuns(id, state) : null,
+    })),
+    unfinishedRuns: runRows(state.unfinishedRuns, agents, labels),
     moreUnfinishedRuns: state.moreUnfinishedRuns,
-    finishedRuns: runRows(state.finishedRuns, agents),
+    finishedRuns: runRows(state.finishedRuns, agents, labels),
   };
 }
 
@@ -466,7 +569,7 @@ export const RUN_STOP_REFUSAL_MESSAGES: Readonly<
   not_hosted_here:
     "This device does not run this agent's runs, so it cannot stop them.",
   not_active:
-    "It is not queued or running on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
+    "It is not queued, running, or waiting for input on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
   ending: "It is already ending on this device.",
 });
 
@@ -668,8 +771,10 @@ export const MAX_ENABLED_AGENTS_PER_PROJECT = 20;
 export const MAX_AGENTS_PER_PROJECT = 500;
 export const MAX_NEW_AGENTS_PER_DAY = 20;
 
-/** The fixed texts of the form that creates an agent. */
+/** The fixed texts of the dialog that creates an agent. */
 export const AGENT_CREATE_MESSAGES = Object.freeze({
+  /** The button after the agents, which opens the dialog. */
+  newAgent: "New agent",
   title: "Create an agent",
   /**
    * What creating an agent does (#294): this device becomes its host
@@ -680,6 +785,7 @@ export const AGENT_CREATE_MESSAGES = Object.freeze({
   hint: "The agent runs on this device, and you own it. Everyone in the workspace sees it. You choose one of this device's AI provider connections each time you ask it for a run in the chat.",
   nameLabel: "Name",
   create: "Create agent",
+  cancel: "Cancel",
   nameMissing: "Enter a name.",
   nameTooLong: `A name has at most ${String(MAX_AGENT_NAME_LENGTH)} characters.`,
   creating: "Creating the agent.",
@@ -778,13 +884,15 @@ export function agentNamePrompt(name: string): string | undefined {
 }
 
 /**
- * The form that creates an agent, for one project: the field's text, why
- * the last name was not sent, whether a creation waits for its answer, the
- * sentence after the last answer, and whether that answer created an
- * agent, which offers the Permissions screen.
+ * The form that creates an agent, for one project: whether its dialog is
+ * open, the field's text, why the last name was not sent, whether a
+ * creation waits for its answer, the sentence after the last answer, and
+ * whether that answer created an agent, which offers the Permissions
+ * screen.
  */
 export interface AgentCreateView {
   readonly projectId: string;
+  readonly open: boolean;
   readonly draft: string;
   readonly problem: string | undefined;
   readonly running: boolean;
@@ -802,6 +910,7 @@ export interface AgentCreateView {
 export function idleAgentCreate(projectId: string): AgentCreateView {
   return {
     projectId,
+    open: false,
     draft: "",
     problem: undefined,
     running: false,
@@ -809,6 +918,19 @@ export function idleAgentCreate(projectId: string): AgentCreateView {
     created: false,
     refusedWait: undefined,
   };
+}
+
+/** The form with its dialog open, unless a creation waits for its answer. */
+export function openAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.running ? view : { ...view, open: true };
+}
+
+/**
+ * The form with its dialog closed without a creation: the name stays for
+ * the next time, and its problem goes.
+ */
+export function closeAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.open ? { ...view, open: false, problem: undefined } : view;
 }
 
 /** The form after the person typed `text`: the old problem goes. */
@@ -821,13 +943,14 @@ export function editAgentDraft(
 
 /**
  * Starts creating the agent of the form's draft, unless one is running.
- * `next` is the form at once: with the name's problem and nothing sent, or
- * running. `answer`, when something is sent, settles with a function that
- * gives the form after the answer, applied to the form as it is then; for a
- * form of another project it changes nothing. A created agent's name leaves
- * the field only while the field still holds that name, so that a name
- * typed meanwhile stays. The call is made once, and never again on its own;
- * a rejected call says that nothing was sent.
+ * `next` is the form at once: with the name's problem, its dialog as it is,
+ * and nothing sent, or running, with its dialog closed. `answer`, when
+ * something is sent, settles with a function that gives the form after the
+ * answer, applied to the form as it is then; for a form of another project
+ * it changes nothing. A created agent's name leaves the field only while the
+ * field still holds that name. This is only a safeguard, because the dialog
+ * is closed while a creation runs. The call is made once, and never again on
+ * its own; a rejected call says that nothing was sent.
  */
 export function startAgentCreate(
   agents: Pick<AgentBridge, "createAgent">,
@@ -862,9 +985,9 @@ export function startAgentCreate(
             sentence,
             created,
             refusedWait,
-            // A created agent's name leaves the field, unless the person
-            // typed another one meanwhile; any other answer keeps it, so
-            // that the person can correct it or try again.
+            // A created agent's name leaves the field, unless the field
+            // holds another one; any other answer keeps it, so that the
+            // person can correct it or try again.
             draft:
               created && agentNameToSend(current.draft) === name
                 ? ""
@@ -884,6 +1007,7 @@ export function startAgentCreate(
   return {
     next: {
       ...view,
+      open: false,
       problem: undefined,
       running: true,
       sentence: AGENT_CREATE_MESSAGES.creating,
@@ -940,9 +1064,26 @@ export function agentCreateShown(
   });
 }
 
+/**
+ * The forms after the panel left `projectId`: its dialog does not open by
+ * itself when the panel shows the project again.
+ */
+export function agentCreateLeft(
+  forms: AgentCreateForms,
+  projectId: string,
+): AgentCreateForms {
+  const view = agentCreateOf(forms, projectId);
+  const left = closeAgentCreate(view);
+  return left === view ? forms : withAgentCreate(forms, left);
+}
+
 /** What the form that creates an agent shows, and what it does. */
 export interface AgentCreateControls {
   readonly view: AgentCreateView;
+  /** Opens the dialog. */
+  readonly onOpen: () => void;
+  /** Closes the dialog without a creation; the name stays. */
+  readonly onCancel: () => void;
   readonly onDraft: (text: string) => void;
   readonly onCreate: () => void;
   /**
@@ -969,6 +1110,14 @@ export function agentCreateControls(
   const view = agentCreateOf(forms, projectId);
   return {
     view,
+    onOpen: () =>
+      update((current) =>
+        withAgentCreate(
+          current,
+          openAgentCreate(agentCreateOf(current, projectId)),
+        ),
+      ),
+    onCancel: () => update((current) => agentCreateLeft(current, projectId)),
     onDraft: (text: string) =>
       update((current) =>
         withAgentCreate(

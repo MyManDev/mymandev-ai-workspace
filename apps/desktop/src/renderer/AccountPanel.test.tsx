@@ -8,8 +8,10 @@ import {
 } from "../shared/ipc-contract.ts";
 import {
   AccountPanelContent,
+  movesFocusToTitle,
   type AccountPanelContentProps,
 } from "./AccountPanel.tsx";
+import type { ActionButtonRef } from "./JoinRequests.tsx";
 import {
   AUTH_FAILED_WAIT_MESSAGE,
   DEVICE_KEY_PROBLEM_MESSAGES,
@@ -19,6 +21,7 @@ import {
   REPLACEMENT_PENDING_ENDED_MESSAGE,
   SIGN_IN_BLOCKED_BY_NOTES_MESSAGE,
   SIGN_IN_OUTCOME_MESSAGES,
+  RENEWAL_ENDS_RUNS_NOTE,
   SIGN_IN_RENEWAL_MESSAGES,
   signInEndFormat,
   signInTimeFormat,
@@ -164,7 +167,7 @@ function clickEveryButton(
 
 test("without the bridge or before the first status, the panel says so and offers nothing", () => {
   expect(render({ view: { kind: "unavailable" } })).toBe(
-    '<section class="account-panel" aria-labelledby="account-title"><h3 id="account-title">This device</h3><p>Sign-in is not available.</p></section>',
+    '<section class="account-panel" aria-labelledby="account-title"><h3 id="account-title" tabindex="-1">This device</h3><p>Sign-in is not available.</p></section>',
   );
   expect(render({ view: { kind: "pending" } })).toContain(
     "<p>Checking the sign-in.</p>",
@@ -244,6 +247,41 @@ test("while an action runs, every action button of the panel stays focusable and
       );
     }
   }
+});
+
+test("a sign-in moves the focus to the part's title once, at the first step that takes the pressed button away, and never away from another control", () => {
+  const body = { name: "body" } as unknown as Element;
+  const other = { name: "a button of the sidebar" } as unknown as Element;
+  for (const [active, moves] of [
+    [body, true],
+    [null, true],
+    [other, false],
+  ] as const) {
+    const button = { isConnected: true };
+    const acted: ActionButtonRef = { current: button };
+    // The button is still there until the first status of the sign-in.
+    expect(movesFocusToTitle(acted, true, active, body)).toBe(false);
+    button.isConnected = false;
+    expect(movesFocusToTitle(acted, true, active, body)).toBe(moves);
+    // The pairing code, the completion, and the end move nothing again.
+    for (let step = 0; step < 3; step += 1) {
+      expect(movesFocusToTitle(acted, true, body, body)).toBe(false);
+    }
+  }
+});
+
+test("an action that changed nothing moves no focus, also when something else takes its button away later", () => {
+  const body = { name: "body" } as unknown as Element;
+  const button = { isConnected: true };
+  const acted: ActionButtonRef = { current: button };
+  // The person chose "Keep", or the action was refused: the button stays.
+  expect(movesFocusToTitle(acted, false, body, body)).toBe(false);
+  button.isConnected = false;
+  expect(movesFocusToTitle(acted, false, body, body)).toBe(false);
+  // A failed action whose status took the button away moves it, once.
+  const failed: ActionButtonRef = { current: { isConnected: false } };
+  expect(movesFocusToTitle(failed, false, body, body)).toBe(true);
+  expect(movesFocusToTitle(failed, false, body, body)).toBe(false);
 });
 
 test("while the sign-in starts, the panel says so and offers to cancel", () => {
@@ -586,12 +624,14 @@ const SOURCES = import.meta.glob<string>(["./AccountPanel.tsx"], {
   eager: true,
 });
 
-/** `source` without its comments, with every run of white space as one space. */
+/** `source` without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
 function wiringOf(source: string): string {
   return source
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/[^\n]*/g, "")
-    .replace(/\s+/g, " ");
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
 }
 
 test("while the key is unlocked, the passphrase field is read-only and keeps the focus, and Unlock, which an empty field disables, gives it the focus, so that the next passphrase can be typed at once", () => {
@@ -611,6 +651,101 @@ test("while the key is unlocked, the passphrase field is read-only and keeps the
     'onUnlock(passphrase); setPassphrase(""); field.current?.focus();',
   );
   expect(code).toContain('<input ref={field} id="account-passphrase"');
+});
+
+test("the panel remembers the control with the focus when an action starts, and looks after each status and each answer whether the title takes the focus", () => {
+  // The hook needs a DOM to run.
+  const code = wiringOf(SOURCES["./AccountPanel.tsx"] ?? "");
+  expect(code).toContain(
+    "useEffect(() => rememberRunningButton(acted, busy, pressed.current), [busy]);",
+  );
+  expect(code).toContain(
+    "useEffect(() => { if (movesFocusToTitle(acted, mayLeave, document.activeElement, document.body)) { document.getElementById(ACCOUNT_TITLE_ID)?.focus(); } }, [view, mayLeave]);",
+  );
+  expect(code).toContain(
+    "pressed.current = document.activeElement; setMayLeave(true); setBusy(true);",
+  );
+  expect(code).toContain(
+    "(result) => { setMessage(messageFor(result)); setMayLeave(tookEffect(result)); }, () => { setMessage(failure); setMayLeave(false); }",
+  );
+});
+
+const waiting: AccountStatus["signIn"] = {
+  kind: "waiting",
+  pairingCode: "042137",
+  opened: true,
+};
+
+test('"Cancel" stays the same button from the start of a sign-in to its wait, so that it keeps the focus', () => {
+  const cancelKey = (signIn: AccountStatus["signIn"]) =>
+    elementsOf(AccountPanelContent(props({ view: known({ signIn }) }))).find(
+      ({ props: { children } }) =>
+        Array.isArray(children) &&
+        children.some(
+          (child: ReactNode) =>
+            isValidElement<HostProps>(child) &&
+            child.props.children === "Cancel",
+        ),
+    )?.key;
+  expect(cancelKey({ kind: "starting" })).toBe("cancel");
+  expect(cancelKey(waiting)).toBe("cancel");
+  expect(cancelKey({ kind: "completing" })).toBeUndefined();
+});
+
+test("while a sign-in is open, the panel notes the control with the focus and forgets it when the person leaves it, but not when a step takes it away or the window loses the focus", () => {
+  interface Control {
+    readonly name: string;
+    readonly isConnected: boolean;
+    readonly ownerDocument: { readonly hasFocus: () => boolean };
+  }
+  interface Handlers {
+    readonly onFocus?: (event: { readonly target: Control }) => void;
+    readonly onBlur?: (event: { readonly target: Control }) => void;
+  }
+  const control = (isConnected: boolean, windowHasFocus: boolean): Control => ({
+    name: "Cancel",
+    isConnected,
+    ownerDocument: { hasFocus: () => windowHasFocus },
+  });
+  const noted: unknown[] = [];
+  const handlersIn = (signIn: AccountStatus["signIn"]) =>
+    elementsOf(
+      AccountPanelContent(
+        props({
+          view: known({ signIn }),
+          onSignInFocus: (element) =>
+            noted.push((element as unknown as Control | undefined)?.name),
+        }),
+      ),
+    )[0]?.props as Handlers;
+
+  const steps: AccountStatus["signIn"][] = [{ kind: "starting" }, waiting];
+  for (const signIn of steps) {
+    const { onFocus, onBlur } = handlersIn(signIn);
+    onFocus?.({ target: control(true, true) });
+    expect(noted.splice(0)).toEqual(["Cancel"]);
+    onBlur?.({ target: control(false, true) });
+    onBlur?.({ target: control(true, false) });
+    expect(noted).toEqual([]);
+    onBlur?.({ target: control(true, true) });
+    expect(noted.splice(0)).toEqual([undefined]);
+  }
+  expect(handlersIn({ kind: "idle" })).toMatchObject({
+    onFocus: undefined,
+    onBlur: undefined,
+  });
+});
+
+test("the title takes the focus, without scrolling, once a step of the sign-in took the noted control away", () => {
+  // The hook needs a DOM to run.
+  const code = wiringOf(SOURCES["./AccountPanel.tsx"] ?? "");
+  expect(code).toContain(
+    "const onSignInFocus = useCallback((control: Element | undefined) => { inSignIn.current = control ?? null; }, []);",
+  );
+  expect(code).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(inSignIn, false, false, document.activeElement, document.body)) { document.getElementById(ACCOUNT_TITLE_ID)?.focus({ preventScroll: true }); } }, [view]);",
+  );
+  expect(code).toContain("onCancelSignIn, onSignInFocus, onUnlock,");
 });
 
 test("a key that cannot be used shows why", () => {
@@ -1087,7 +1222,10 @@ test("before day 25 of the sign-in, the end shows and the renewal is offered wit
 
     expect(html, String(left)).toContain("<dt>Signed in until</dt>");
     expect(html, String(left)).toContain(
-      '<div class="account-actions"><button type="button" class="panel-action">Renew the sign-in</button><button type="button" class="panel-action">Sign out</button>',
+      '<div class="account-actions"><button type="button" class="panel-action" aria-describedby="renewal-ends-runs">Renew the sign-in</button><button type="button" class="panel-action">Sign out</button>',
+    );
+    expect(html, String(left)).toContain(
+      `</div><p class="placeholder-note" id="renewal-ends-runs">${RENEWAL_ENDS_RUNS_NOTE}</p>`,
     );
     expect(html, String(left)).not.toContain("sign-in-renewal");
     expect(html, String(left)).not.toContain("Renew it");
@@ -1110,14 +1248,14 @@ test("from day 25, 6 days before the end, a fixed sentence asks to renew the sig
     const view = { kind: "known", status: endingAt(NOW + left) } as const;
 
     expect(render({ view }), String(left)).toContain(
-      `<p class="account-warning" id="sign-in-renewal">${sentence}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="sign-in-renewal">Renew the sign-in</button>`,
+      `<p class="account-warning" id="sign-in-renewal">${sentence}</p><div class="account-actions"><button type="button" class="panel-action" aria-describedby="sign-in-renewal renewal-ends-runs">Renew the sign-in</button>`,
     );
     expect(clickEveryButton({ view })[0]).toEqual([
       "Renew the sign-in",
       ["onStartSignIn"],
     ]);
     expect(render({ view, busy: true })).toContain(
-      '<button type="button" class="panel-action" aria-disabled="true" aria-describedby="sign-in-renewal">Renew the sign-in</button>',
+      '<button type="button" class="panel-action" aria-disabled="true" aria-describedby="sign-in-renewal renewal-ends-runs">Renew the sign-in</button>',
     );
   }
   // The date and the time in the person's locale and time zone: an end at

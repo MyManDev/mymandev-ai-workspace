@@ -18,10 +18,11 @@
 //   requests load again when a device becomes signed in, when the
 //   connection reaches `connected`, because account frames sent while it
 //   was offline are lost, on each `account.join_request_decided`, and after
-//   a create or a withdrawal (`reload`). The frame is not applied to the
-//   held requests: the reload reads the decision, as the workspace service
-//   reads the view again after an ownership frame, so that an older answer
-//   can never undo it. The screen's request is refused within
+//   a create, a withdrawal, or the answer that the account is a member
+//   already (`reload`). The frame is not applied to the held requests: the
+//   reload reads the decision, as the workspace service reads the view
+//   again after an ownership frame, so that an older answer can never undo
+//   it. The screen's request is refused within
 //   `OWN_JOIN_REQUEST_LOAD_COOLDOWN_MS` of the last one that loaded, so
 //   that a renderer that misbehaves cannot read the API in a loop.
 // - The account's own `workspace.member.claimed` is no trigger: a device
@@ -176,10 +177,11 @@ export interface OwnJoinRequestService {
    */
   readonly load: () => OwnJoinRequestLoadOutcome;
   /**
-   * Loads the own join requests again after a create or a withdrawal,
-   * merged with the other triggers. True when they are read again, or a
-   * load or a wait on its way reads them; false, with nothing read, without
-   * a signed-in device or before the screen asked.
+   * Loads the own join requests again after a create, a withdrawal, or a
+   * preview or an accept of an invitation that answers that the account is
+   * a member already, merged with the other triggers. True when they are
+   * read again, or a load or a wait on its way reads them; false, with
+   * nothing read, without a signed-in device or before the screen asked.
    */
   readonly reload: () => boolean;
   /** Stops listening and cancels the timers, for the quit. */

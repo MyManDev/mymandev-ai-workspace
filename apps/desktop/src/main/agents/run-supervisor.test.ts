@@ -6,6 +6,7 @@ import {
   AgentRunListItemSchema,
   AgentRunStateChangedPayloadSchema,
   canTransition,
+  DECISION_LIFETIME_MS,
   decodeClientMessage,
   decodeServerMessage,
   isTerminalRunState,
@@ -16,6 +17,7 @@ import {
   type AgentListItem,
   type AgentRunListItem,
   type AgentRunStateChangedEvent,
+  type DecisionId,
   type DeviceId,
   type EventId,
   type ProjectId,
@@ -60,12 +62,20 @@ import {
   type RunExecution,
   type RunExecutionOutcome,
   type RunExecutor,
+  type RunQuestionOutcome,
 } from "./run-executor.ts";
+import type {
+  RunAnswer,
+  RunQuestion,
+  RunQuestions,
+  RunQuestionStored,
+} from "./run-questions.ts";
 import {
   createRunSupervisor,
   denialEnd,
   HOST_RUN_REASONS,
   RUN_SUPERVISOR_ABORT_WATCHDOG_MS,
+  RUN_SUPERVISOR_ANSWER_MARGIN_MS,
   SIGN_IN_TIMER_STEP_MS,
   RUN_SUPERVISOR_RELOAD_DELAY_MS,
   RUN_SUPERVISOR_RELOAD_MAX_MS,
@@ -295,6 +305,8 @@ interface HarnessOptions {
   /** Whether the activity is ready and live at the start; true by default. */
   readonly live?: boolean;
   readonly projectId?: ProjectId | null;
+  /** Where the runs' questions go; none by default. */
+  readonly questions?: RunQuestions;
 }
 
 class Harness {
@@ -449,6 +461,9 @@ class Harness {
           ? {}
           : { beforeStart: options.beforeStart }),
       reservedAgentIds: options.reserved ?? [],
+      ...(options.questions === undefined
+        ? {}
+        : { questions: options.questions }),
       scheduleTimer: (callback, delayMs) => {
         const timer: Timer = {
           at: this.time + delayMs,
@@ -523,10 +538,10 @@ class Harness {
         if (!this.createdByEvent.has(item.id)) {
           return item;
         }
-        // Built from the event's payload: neither field is in it.
+        // Built from the event's payload, which holds the input message
+        // but no provider connection, as the agent activity keeps it.
         const copy: Record<string, unknown> = { ...item };
         delete copy.providerConnectionId;
-        delete copy.inputMessageId;
         return Object.freeze(copy) as AgentRunListItem;
       });
     const newestFirst = (a: AgentRunListItem, b: AgentRunListItem) =>
@@ -3720,6 +3735,1270 @@ test("close aborts every execution, sends nothing more, and stops listening", as
   expect(h.grantListeners.size).toBe(0);
   expect(h.accountListeners.size).toBe(0);
   expect(h.messageListeners.size).toBe(0);
+});
+
+// Questions (#42, part B).
+
+const DECISION = "0192f0a0-7b3c-7d4e-8f50-0000000d0001" as DecisionId;
+const QUESTION = Object.freeze({
+  question: "Which branch should the change go to?",
+  choices: Object.freeze(["main", "develop"]),
+});
+const ANSWER: RunAnswer = Object.freeze({
+  body: "develop, please.",
+  answeredAt: "2026-11-24T12:30:00.000Z",
+});
+const ANSWERED: RunQuestionOutcome = Object.freeze({
+  outcome: "answered",
+  ...ANSWER,
+});
+const ENDED: RunQuestionOutcome = Object.freeze({ outcome: "ended" });
+const UNAVAILABLE: RunQuestionOutcome = Object.freeze({
+  outcome: "refused",
+  reason: "unavailable",
+});
+const WAITING = `running>awaiting_input ${HOST_RUN_REASONS.waitingForAnswer}`;
+const RESUMED = "awaiting_input>running";
+const NO_ANSWER = `awaiting_input>failed ${HOST_RUN_REASONS.noAnswer}`;
+const WAITS_ON =
+  "A run's question got an answer that could not be read; the run waits on.";
+/** How long a stored question waits for its answer, from its HTTP answer. */
+const ANSWER_WAIT = DECISION_LIFETIME_MS + RUN_SUPERVISOR_ANSWER_MARGIN_MS;
+
+interface Asked {
+  readonly question: RunQuestion;
+  readonly resolve: (stored: unknown) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+interface AnswerWait {
+  readonly decisionId: DecisionId;
+  readonly signal: AbortSignal;
+  readonly resolve: (answer: unknown) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+/** A decisions service whose answers the test gives. */
+class FakeQuestions implements RunQuestions {
+  readonly asked: Asked[] = [];
+  readonly waits: AnswerWait[] = [];
+  /** Throws from `ask` instead of answering, when set. */
+  askThrows = false;
+  /** Throws from `answerOf` instead of answering, when set. */
+  answerOfThrows = false;
+
+  readonly ask = (question: RunQuestion): Promise<RunQuestionStored> => {
+    if (this.askThrows) {
+      throw new Error("The service broke.");
+    }
+    return new Promise((resolve, reject) => {
+      this.asked.push({
+        question,
+        resolve: (stored) => resolve(stored as RunQuestionStored),
+        reject,
+      });
+    });
+  };
+
+  readonly answerOf = (
+    decisionId: DecisionId,
+    signal: AbortSignal,
+  ): Promise<RunAnswer | null> => {
+    if (this.answerOfThrows) {
+      throw new Error("The service broke.");
+    }
+    return new Promise((resolve, reject) => {
+      // As the service: null once the signal aborts.
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+      this.waits.push({
+        decisionId,
+        signal,
+        resolve: (answer) => resolve(answer as RunAnswer | null),
+        reject,
+      });
+    });
+  };
+
+  get lastAsked(): Asked {
+    const asked = this.asked.at(-1);
+    if (asked === undefined) {
+      throw new Error("Nothing was asked");
+    }
+    return asked;
+  }
+
+  get lastWait(): AnswerWait {
+    const wait = this.waits.at(-1);
+    if (wait === undefined) {
+      throw new Error("No answer is waited for");
+    }
+    return wait;
+  }
+}
+
+/**
+ * A harness whose run 1 of agent A executes on the Claude executor, and
+ * whose questions go to a fake decisions service.
+ */
+async function askingHarness(
+  runs: readonly AgentRunListItem[] = [run(1, "queued")],
+) {
+  const questions = new FakeQuestions();
+  const h = new Harness({ runs, questions });
+  await h.answerProviders();
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  h.ack();
+  expect(h.claude.calls).toHaveLength(1);
+  return { h, questions, execution: h.claude.last.execution };
+}
+
+/** Follows an `ask`: its outcome, once it answered. */
+function follow(promise: Promise<RunQuestionOutcome>): {
+  outcome?: RunQuestionOutcome;
+} {
+  const followed: { outcome?: RunQuestionOutcome } = {};
+  void promise.then((outcome) => {
+    followed.outcome = outcome;
+  });
+  return followed;
+}
+
+/** What the service answers for a stored question. */
+function storedAnswer(
+  expiresAt: unknown = new Date(
+    WALL_START + DECISION_LIFETIME_MS,
+  ).toISOString(),
+): unknown {
+  return { outcome: "stored", decisionId: DECISION, expiresAt };
+}
+
+/**
+ * Run 1 asks `QUESTION` one second after its start, the service stores the
+ * question four seconds later, and the server acknowledges
+ * `running -> awaiting_input`: the run waits for its answer. `storedAt` is
+ * the time of the HTTP answer that stored the question.
+ */
+async function waitingRun(
+  options: { runs?: readonly AgentRunListItem[]; expiresAt?: unknown } = {},
+) {
+  const { h, questions, execution } = await askingHarness(options.runs);
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  h.advance(4_000);
+  await settle();
+  // Nothing is sent before the HTTP answer of the question.
+  expect(h.sent).toHaveLength(1);
+  const storedAt = h.time;
+  questions.lastAsked.resolve(
+    storedAnswer(
+      "expiresAt" in options
+        ? options.expiresAt
+        : new Date(WALL_START + storedAt + DECISION_LIFETIME_MS).toISOString(),
+    ),
+  );
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  h.ack();
+  h.advance(STEP);
+  expect(h.runState(1)).toBe("awaiting_input");
+  expect(questions.waits.map((wait) => wait.decisionId)).toEqual([DECISION]);
+  expect(questions.lastWait.signal.aborted).toBe(false);
+  expect(asked.outcome).toBeUndefined();
+  return { h, questions, execution, asked, storedAt };
+}
+
+type Waiting = Awaited<ReturnType<typeof waitingRun>>;
+
+/**
+ * The open timers of the wait for the answer to the question stored at
+ * `storedAt`: a step of `SIGN_IN_TIMER_STEP_MS`, and then the rest.
+ */
+function waitTimers(h: Harness, storedAt: number): Timer[] {
+  return h
+    .openTimers()
+    .filter(
+      (timer) =>
+        timer.at === storedAt + SIGN_IN_TIMER_STEP_MS ||
+        timer.at === storedAt + ANSWER_WAIT,
+    );
+}
+
+/**
+ * The wait of `w` ended: its `ask` answered `ended`, the run's signal and
+ * the signal of `answerOf` are aborted, and no timer of the wait is left.
+ */
+async function expectWaitEnded(w: Waiting): Promise<void> {
+  await settle();
+  expect(w.asked.outcome).toEqual(ENDED);
+  expect(w.execution.signal.aborted).toBe(true);
+  expect(w.questions.lastWait.signal.aborted).toBe(true);
+  expect(waitTimers(w.h, w.storedAt)).toEqual([]);
+}
+
+test("the reasons of a question's wait are host reasons that an agent may give with their transitions, and none is the server's", () => {
+  const reserved: readonly string[] = RUN_CANCEL_REASONS;
+  for (const [previousState, state, reason] of [
+    ["running", "awaiting_input", HOST_RUN_REASONS.waitingForAnswer],
+    ["awaiting_input", "failed", HOST_RUN_REASONS.noAnswer],
+  ] as const) {
+    expect(reserved).not.toContain(reason);
+    expect(canTransition(previousState, state)).toBe(true);
+    const payload = {
+      runId: runId(1),
+      agentId: AGENT_A,
+      previousState,
+      state,
+      reason,
+    };
+    expect(AgentRunStateChangedPayloadSchema.safeParse(payload).success).toBe(
+      true,
+    );
+    expect(
+      runReasonAllowed({ actor: { kind: "agent", agentId: AGENT_A }, payload }),
+    ).toBe(true);
+  }
+  expect(HOST_RUN_REASONS.waitingForAnswer).toBe("waiting_for_answer");
+  expect(HOST_RUN_REASONS.noAnswer).toBe("no_answer");
+  expect(RUN_SUPERVISOR_ANSWER_MARGIN_MS).toBe(60_000);
+});
+
+test("an answered question: the run waits with waiting_for_answer once the question is stored, goes on with the answer, and the same execution goes on", async () => {
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  // The executor's own array, which it changes after the ask.
+  const choices = ["main", "develop"];
+  const asked = follow(execution.ask({ question: QUESTION.question, choices }));
+  choices[0] = "release";
+  choices.push("hotfix");
+  // The question goes on as it came, with the run's IDs, in a frozen copy.
+  expect(questions.asked.map((item) => item.question)).toEqual([
+    {
+      projectId: PROJECT_1,
+      runId: runId(1),
+      question: QUESTION.question,
+      choices: ["main", "develop"],
+    },
+  ]);
+  expect(questions.lastAsked.question.choices).not.toBe(choices);
+  expect(Object.isFrozen(questions.lastAsked.question)).toBe(true);
+  expect(Object.isFrozen(questions.lastAsked.question.choices)).toBe(true);
+  // Nothing is sent before the HTTP answer of the question.
+  h.advance(10 * STEP);
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(h.logs).toContain(
+    "A run asked its owner a question; it waits for the answer.",
+  );
+  expect(questions.waits.map((wait) => wait.decisionId)).toEqual([DECISION]);
+  const { signal } = questions.lastWait;
+  h.ack();
+  expect(h.runState(1)).toBe("awaiting_input");
+  h.advance(60 * 60_000);
+  await settle();
+  expect(asked.outcome).toBeUndefined();
+  expect(signal.aborted).toBe(false);
+
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  // The `ask` answers only once the server acknowledged the run's return.
+  expect(asked.outcome).toBeUndefined();
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  expect(h.runState(1)).toBe("running");
+  expect(signal.aborted).toBe(true);
+  expect(h.logs).toContain("A run goes on with its owner's answer.");
+
+  // The same execution goes on, and completes.
+  expect(execution.signal.aborted).toBe(false);
+  expect(h.claude.calls).toHaveLength(1);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+    "1 running>completed",
+  ]);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(4);
+  expect(h.violations).toEqual([]);
+});
+
+test("a question that the service refuses changes no state: the ask answers its reason, and the run goes on", async () => {
+  for (const reason of [
+    "decision_limit",
+    "conflict",
+    "forbidden",
+    "not_found",
+    "unavailable",
+  ] as const) {
+    const { h, questions, execution } = await askingHarness();
+    const asked = follow(execution.ask(QUESTION));
+    questions.lastAsked.resolve({ outcome: "refused", reason });
+    await settle();
+    expect(asked.outcome).toEqual({ outcome: "refused", reason });
+    h.advance(10 * STEP);
+    expect(h.walk()).toEqual(["1 queued>running"]);
+    expect(h.runState(1)).toBe("running");
+    expect(questions.waits).toEqual([]);
+    expect(execution.signal.aborted).toBe(false);
+    expect(h.logs).toContain(
+      `A run's question is not waited for (${reason}); the run goes on.`,
+    );
+    // The run goes on, and may ask again.
+    follow(execution.ask(QUESTION));
+    expect(questions.asked).toHaveLength(2);
+  }
+
+  // A rejection, an answer that is not the contract's, or one that throws
+  // when it is read, is a refusal with unavailable.
+  const throwing = {
+    get outcome(): string {
+      throw new Error("The answer broke.");
+    },
+  };
+  for (const give of [
+    (asked: Asked) => asked.reject(new Error("The service broke.")),
+    (asked: Asked) => asked.resolve(null),
+    (asked: Asked) => asked.resolve("stored"),
+    (asked: Asked) => asked.resolve({ outcome: "stored", expiresAt: "x" }),
+    (asked: Asked) =>
+      asked.resolve({ outcome: "stored", decisionId: "not an ID" }),
+    (asked: Asked) => asked.resolve({ outcome: "refused", reason: "gone" }),
+    (asked: Asked) => asked.resolve({ outcome: "refused", reason: "toString" }),
+    (asked: Asked) => asked.resolve({ outcome: "answered" }),
+    (asked: Asked) => asked.resolve(throwing),
+  ]) {
+    const { h, questions, execution } = await askingHarness();
+    const asked = follow(execution.ask(QUESTION));
+    give(questions.lastAsked);
+    await settle();
+    expect(asked.outcome).toEqual(UNAVAILABLE);
+    h.advance(10 * STEP);
+    expect(h.walk()).toEqual(["1 queued>running"]);
+    expect(questions.waits).toEqual([]);
+    expect(execution.signal.aborted).toBe(false);
+  }
+
+  // A service that throws instead of answering.
+  const { h, questions, execution } = await askingHarness();
+  questions.askThrows = true;
+  const asked = follow(execution.ask(QUESTION));
+  await settle();
+  expect(asked.outcome).toEqual(UNAVAILABLE);
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(h.violations).toEqual([]);
+});
+
+test("without questions, every question is refused with unavailable at once, and the run goes on", async () => {
+  const h = await started();
+  const { execution } = h.claude.last;
+  const asked = follow(execution.ask(QUESTION));
+  await settle();
+  expect(asked.outcome).toEqual(UNAVAILABLE);
+  // Without a call: no answer of a service was read.
+  expect(h.logs).not.toContain(
+    "A run's question is not waited for (unavailable); the run goes on.",
+  );
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(execution.signal.aborted).toBe(false);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", "1 running>completed"]);
+  expect(h.violations).toEqual([]);
+});
+
+test("a second question while one waits is refused with conflict, and the first one's wait goes on", async () => {
+  const w = await waitingRun();
+  const { h, questions, execution } = w;
+  const second = follow(execution.ask(QUESTION));
+  await settle();
+  expect(second.outcome).toEqual({ outcome: "refused", reason: "conflict" });
+  expect(questions.asked).toHaveLength(1);
+  expect(questions.lastWait.signal.aborted).toBe(false);
+  expect(w.asked.outcome).toBeUndefined();
+  expect(h.sent).toHaveLength(2);
+
+  // Once the first one is answered, the run may ask again.
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  follow(execution.ask(QUESTION));
+  expect(questions.asked).toHaveLength(2);
+
+  // Also while the first one is being stored.
+  const g = await askingHarness();
+  const first = follow(g.execution.ask(QUESTION));
+  const during = follow(g.execution.ask(QUESTION));
+  await settle();
+  expect(during.outcome).toEqual({ outcome: "refused", reason: "conflict" });
+  expect(g.questions.asked).toHaveLength(1);
+  expect(first.outcome).toBeUndefined();
+  expect(h.violations).toEqual([]);
+});
+
+test("an ask once the run's signal aborted answers ended at once, and nothing is stored", async () => {
+  const { h, questions, execution } = await askingHarness();
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(execution.signal.aborted).toBe(true);
+  const asked = follow(execution.ask(QUESTION));
+  await settle();
+  expect(asked.outcome).toEqual(ENDED);
+  expect(questions.asked).toEqual([]);
+  h.advance(STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  // Also once the executor settled.
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  const late = follow(execution.ask(QUESTION));
+  await settle();
+  expect(late.outcome).toEqual(ENDED);
+  expect(questions.asked).toEqual([]);
+
+  // After close, and without questions too: ended comes first.
+  const g = await askingHarness();
+  g.h.supervisor.close();
+  const closed = follow(g.execution.ask(QUESTION));
+  await settle();
+  expect(closed.outcome).toEqual(ENDED);
+  expect(g.questions.asked).toEqual([]);
+  const f = await started();
+  f.setConnection(LOST);
+  const lost = follow(f.claude.last.execution.ask(QUESTION));
+  await settle();
+  expect(lost.outcome).toEqual(ENDED);
+});
+
+test("an answer that comes before running -> awaiting_input is acknowledged waits for it, and then the run goes on", async () => {
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(10 * STEP);
+  // Nothing more goes before the acknowledgement.
+  expect(h.sent).toHaveLength(2);
+  h.ack();
+  h.advance(STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  expect(asked.outcome).toBeUndefined();
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  expect(execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+
+  // Also before running -> awaiting_input is sent, while the pace holds it.
+  const g = await askingHarness();
+  const early = follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(g.h.sent).toHaveLength(1);
+  g.questions.lastWait.resolve(ANSWER);
+  await settle();
+  g.h.advance(STEP);
+  expect(g.h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  g.h.ackAndStep();
+  expect(g.h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  g.h.ack();
+  await settle();
+  expect(early.outcome).toEqual(ANSWERED);
+  expect(g.h.violations).toEqual([]);
+});
+
+test("running -> awaiting_input refused with rate_limited is sent again after the backoff, and refused with conflict, the run is dropped until the next reload and its wait ends", async () => {
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  const first = h.last.id;
+  h.refuse("rate_limited");
+  h.advance(RUN_SUPERVISOR_RETRY_DELAY_MS - 1);
+  expect(h.sent).toHaveLength(2);
+  // A reload during the backoff does not report the run as interrupted.
+  h.reload();
+  h.advance(1);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${WAITING}`,
+  ]);
+  expect(h.last.id).not.toBe(first);
+  expect(execution.signal.aborted).toBe(false);
+  expect(asked.outcome).toBeUndefined();
+
+  h.refuse("conflict");
+  await settle();
+  // Dropped: the execution is aborted without a report, and the wait ends.
+  expect(execution.signal.aborted).toBe(true);
+  expect(asked.outcome).toEqual(ENDED);
+  expect(questions.lastWait.signal.aborted).toBe(true);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(3);
+  expect(h.reloadRequests.length).toBeGreaterThan(0);
+  // The reload tells: a run that the server still shows running is reported
+  // interrupted.
+  h.reload();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 running>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  );
+  expect(h.violations).toEqual([]);
+});
+
+test("without an answer, the run fails with no_answer once DECISION_LIFETIME_MS and the margin passed since the HTTP answer that stored its question, and not one millisecond before", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // A timer in steps of at most SIGN_IN_TIMER_STEP_MS.
+  expect(waitTimers(h, w.storedAt)).toHaveLength(1);
+  expect(
+    h.openTimers().every((timer) => timer.at - h.time <= SIGN_IN_TIMER_STEP_MS),
+  ).toBe(true);
+  h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+  await settle();
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(w.questions.lastWait.signal.aborted).toBe(false);
+  expect(w.asked.outcome).toBeUndefined();
+  expect(h.sent).toHaveLength(2);
+  h.advance(1);
+  await expectWaitEnded(w);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${NO_ANSWER}`,
+  ]);
+  expect(h.logs).toContain(
+    `A run got no answer to its question in time (${HOST_RUN_REASONS.noAnswer}).`,
+  );
+  h.ack();
+  expect(h.runState(1)).toBe("failed");
+  // The executor settles after its abort: nothing more is sent, and the
+  // only timer left is the one of the end of the sign-in.
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(3);
+  expect(h.openTimers()).toHaveLength(1);
+  expect(h.violations).toEqual([]);
+});
+
+test("the question's expiresAt decides nothing: one in the past, one far ahead, or none that is a time, and the run fails with no_answer at the same moment", async () => {
+  for (const expiresAt of [
+    // What a device clock a day ahead of the server's sees.
+    new Date(WALL_START - DECISION_LIFETIME_MS).toISOString(),
+    new Date(WALL_START + 365 * DECISION_LIFETIME_MS).toISOString(),
+    "not a time",
+    undefined,
+  ]) {
+    const w = await waitingRun({ expiresAt });
+    const { h } = w;
+    h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+    expect(w.execution.signal.aborted, String(expiresAt)).toBe(false);
+    expect(h.sent, String(expiresAt)).toHaveLength(2);
+    h.advance(1);
+    await expectWaitEnded(w);
+    expect(h.walk().at(-1), String(expiresAt)).toBe(`1 ${NO_ANSWER}`);
+    expect(h.violations).toEqual([]);
+  }
+});
+
+test("an answer one millisecond before the end of the wait wins: no no_answer, and the run goes on", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  // The answer stops the timer of the wait.
+  expect(waitTimers(h, w.storedAt)).toEqual([]);
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  // The end passes while awaiting_input -> running is on its way.
+  h.advance(1);
+  expect(w.execution.signal.aborted).toBe(false);
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  h.advance(60_000);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+});
+
+test("an answer that is not the contract's is ignored, and the run waits on until the end of its wait", async () => {
+  for (const give of [
+    (wait: AnswerWait) => wait.resolve(null),
+    (wait: AnswerWait) => wait.resolve({ answeredAt: ANSWER.answeredAt }),
+    (wait: AnswerWait) =>
+      wait.resolve({ body: " ", answeredAt: ANSWER.answeredAt }),
+    (wait: AnswerWait) => wait.resolve({ body: "yes", answeredAt: "today" }),
+    (wait: AnswerWait) => wait.reject(new Error("The service broke.")),
+  ]) {
+    const w = await waitingRun();
+    const { h } = w;
+    give(w.questions.lastWait);
+    await settle();
+    expect(h.logs).toContain(WAITS_ON);
+    h.advance(60 * 60_000);
+    expect(w.execution.signal.aborted).toBe(false);
+    expect(h.sent).toHaveLength(2);
+    expect(waitTimers(h, w.storedAt)).toHaveLength(1);
+    h.advance(w.storedAt + ANSWER_WAIT - h.time);
+    await expectWaitEnded(w);
+    expect(h.walk().at(-1)).toBe(`1 ${NO_ANSWER}`);
+  }
+
+  // A service whose answerOf throws instead of answering.
+  const { h, questions, execution } = await askingHarness();
+  questions.answerOfThrows = true;
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  h.ack();
+  await settle();
+  expect(asked.outcome).toBeUndefined();
+  expect(execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+});
+
+test("a stop of a run that waits for its answer ends the wait and reports awaiting_input -> cancelled with stopped_on_host", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await expectWaitEnded(w);
+  h.advance(STEP);
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+  ]);
+  // A second stop is the same stop.
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  h.ack();
+  expect(h.runState(1)).toBe("cancelled");
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(3);
+  expect(h.violations).toEqual([]);
+
+  // An answer that comes with the stop changes nothing: the stop goes, and
+  // the agent's next run starts once the executor settled.
+  const v = await waitingRun({ runs: [run(1, "queued"), run(2, "queued")] });
+  v.questions.lastWait.resolve(ANSWER);
+  expect(v.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await expectWaitEnded(v);
+  v.h.advance(STEP);
+  v.h.ack();
+  v.h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  v.h.advance(STEP);
+  await v.h.answerProviders();
+  v.h.advance(STEP);
+  expect(v.h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+    "2 queued>running",
+  ]);
+  expect(v.h.violations).toEqual([]);
+});
+
+test("a sign-out while a run waits for its answer ends the wait, and reports awaiting_input -> cancelled with signed_out after the next sign-in and reload", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setAccount(SIGNED_OUT);
+  await expectWaitEnded(w);
+  h.setConnection(OFFLINE);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  h.setAccount(accountStatus());
+  h.reconnect();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+  );
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(3);
+  expect(h.violations).toEqual([]);
+});
+
+test("offline while a run waits for its answer ends the wait, and reports awaiting_input -> cancelled with signed_out after the reconnect and reload", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setConnection(OFFLINE);
+  await expectWaitEnded(w);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  h.reconnect();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+  );
+  expect(h.violations).toEqual([]);
+});
+
+test("the end of the sign-in while a run waits for its answer ends the wait and reports awaiting_input -> cancelled with signed_out", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setAccount(accountStatus(DEVICE_ID, WALL_START + h.time + 60_000));
+  h.advance(60_000 - 1);
+  expect(w.execution.signal.aborted).toBe(false);
+  h.advance(1);
+  await expectWaitEnded(w);
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+  );
+  h.ack();
+  expect(h.violations).toEqual([]);
+});
+
+test("a lost connection while a run waits for its answer ends the wait, and reports awaiting_input -> failed with host_interrupted after the reconnect and reload", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setConnection(LOST);
+  await expectWaitEnded(w);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  h.reconnect();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  );
+  h.ack();
+  // Once.
+  h.reload();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(3);
+  expect(h.violations).toEqual([]);
+});
+
+test("the server finishing a run that waits for its answer ends the wait and sends nothing", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setRun(runId(1), "cancelled");
+  h.changed();
+  await expectWaitEnded(w);
+  expect(h.logs).toContain(
+    "The server finished a run that ran on this device.",
+  );
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+});
+
+test("another device drops a run that waits for its answer: the wait ends, and nothing is sent", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.setAccount(accountStatus(OTHER_DEVICE_ID));
+  await expectWaitEnded(w);
+  h.reload();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+});
+
+test("the end of the membership while a run waits for its answer ends the wait, and nothing is sent", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.endMembership(WS_A);
+  await expectWaitEnded(w);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+});
+
+test("the end of the membership heard only through the account's frame ends the wait as well", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // Only `account.removed_from_workspace` comes, as when another workspace
+  // is open and this device is not subscribed to the run's.
+  h.endMembership(WS_A, false);
+  await expectWaitEnded(w);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+});
+
+test("a change of the grants while a run waits for its answer checks its held actions as always: none is held, so the wait goes on", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.enforcementAnswer = "no_grant";
+  h.grantsChanged();
+  await settle();
+  expect(h.enforcementCalls).toEqual([]);
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(w.questions.lastWait.signal.aborted).toBe(false);
+  expect(waitTimers(h, w.storedAt)).toHaveLength(1);
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(2);
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+
+  // An action held while the run waits is checked again as always: a
+  // revoked grant ends the run from awaiting_input.
+  const g = await askingHarness();
+  const request = { capability: "provider.use", agentId: AGENT_A };
+  expect(g.execution.check(request, undefined).allowed).toBe(true);
+  const held = follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  g.h.advance(STEP);
+  g.h.ack();
+  g.h.enforcementAnswer = "no_grant";
+  g.h.grantsChanged();
+  await settle();
+  expect(held.outcome).toEqual(ENDED);
+  expect(g.questions.lastWait.signal.aborted).toBe(true);
+  g.h.advance(STEP);
+  expect(g.h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.grantInactive}`,
+  );
+  expect(h.violations).toEqual([]);
+  expect(g.h.violations).toEqual([]);
+});
+
+test("a reload while a run waits for its answer never reports it as interrupted, and the wait goes on", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.reload();
+  h.advance(10 * STEP);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(w.questions.lastWait.signal.aborted).toBe(false);
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  // Also while awaiting_input -> running is on its way.
+  h.reload();
+  h.advance(STEP);
+  expect(h.sent).toHaveLength(3);
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+
+  // Also while running -> awaiting_input is on its way.
+  const g = await askingHarness();
+  g.h.advance(1_000);
+  follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  g.h.reload();
+  g.h.advance(STEP);
+  expect(g.h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  g.h.ack();
+  g.h.reload();
+  g.h.advance(10 * STEP);
+  expect(g.h.sent).toHaveLength(2);
+  expect(g.execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+  expect(g.h.violations).toEqual([]);
+});
+
+test("a run that waits for its answer keeps its agent busy: the agent's next run starts only once it finished", async () => {
+  const w = await waitingRun({ runs: [run(1, "queued"), run(2, "queued")] });
+  const { h } = w;
+  h.reload();
+  h.advance(60 * 60_000);
+  expect(h.providerReads).toEqual([]);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  expect(h.providerReads).toEqual([]);
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe("1 running>completed");
+  h.ackAndStep();
+  await h.answerProviders();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe("2 queued>running");
+  expect(h.violations).toEqual([]);
+});
+
+test("an executor that settles while its question waits ends the wait: completed counts as failed with executor_failed, and a failure keeps its code", async () => {
+  const w = await waitingRun();
+  w.h.claude.last.resolve({ outcome: "completed" });
+  await expectWaitEnded(w);
+  w.h.advance(STEP);
+  expect(w.h.walk().at(-1)).toBe(
+    `1 awaiting_input>failed ${HOST_RUN_REASONS.executorFailed}`,
+  );
+  w.h.ack();
+  // The executor settled: no watchdog of an abort, and only the timer of
+  // the end of the sign-in is left.
+  expect(w.h.openTimers()).toHaveLength(1);
+  expect(w.h.violations).toEqual([]);
+
+  const v = await waitingRun();
+  v.h.claude.last.resolve({ outcome: "failed", reason: "tool_denied" });
+  await expectWaitEnded(v);
+  v.h.advance(STEP);
+  expect(v.h.walk().at(-1)).toBe("1 awaiting_input>failed tool_denied");
+
+  // While the question is being stored: from running, and the late stored
+  // answer sends nothing.
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  expect(asked.outcome).toEqual(ENDED);
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 running>failed ${HOST_RUN_REASONS.executorFailed}`,
+  );
+  h.ack();
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  expect(questions.waits).toEqual([]);
+  expect(h.violations).toEqual([]);
+});
+
+test("an end while the question is being stored ends the run as before, and a late answer of ask starts no wait", async () => {
+  // The owner's stop: running -> cancelled with stopped_on_host. The
+  // service answers minutes later, after its resends: nothing more happens.
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  expect(asked.outcome).toEqual(ENDED);
+  expect(execution.signal.aborted).toBe(true);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${STOPPED}`]);
+  h.ack();
+  h.advance(3 * 60_000);
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  expect(questions.waits).toEqual([]);
+  expect(h.violations).toEqual([]);
+
+  // A sign-out: running -> cancelled with signed_out after the next sign-in
+  // and reload, also when the late answer comes before them.
+  const g = await askingHarness();
+  g.h.advance(1_000);
+  const signedOut = follow(g.execution.ask(QUESTION));
+  g.h.setAccount(SIGNED_OUT);
+  g.h.setConnection(OFFLINE);
+  await settle();
+  expect(signedOut.outcome).toEqual(ENDED);
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  g.h.setAccount(accountStatus());
+  g.h.reconnect();
+  g.h.advance(STEP);
+  expect(g.h.walk()).toEqual([
+    "1 queued>running",
+    `1 running>cancelled ${HOST_RUN_REASONS.signedOut}`,
+  ]);
+  g.h.ack();
+  g.h.advance(60_000);
+  expect(g.h.sent).toHaveLength(2);
+  expect(g.questions.waits).toEqual([]);
+  expect(g.h.violations).toEqual([]);
+
+  // A lost connection: running -> failed with host_interrupted after the
+  // reconnect and reload, also when the late answer comes after them.
+  const f = await askingHarness();
+  f.h.advance(1_000);
+  const lost = follow(f.execution.ask(QUESTION));
+  f.h.setConnection(LOST);
+  await settle();
+  expect(lost.outcome).toEqual(ENDED);
+  f.h.reconnect();
+  f.h.advance(STEP);
+  expect(f.h.walk()).toEqual([
+    "1 queued>running",
+    `1 running>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  ]);
+  f.h.ack();
+  f.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  f.h.advance(60_000);
+  expect(f.h.sent).toHaveLength(2);
+  expect(f.questions.waits).toEqual([]);
+  expect(f.h.violations).toEqual([]);
+});
+
+test("an end while running -> awaiting_input is on its way goes from the state that its answer gives", async () => {
+  // A stop waits for the acknowledgement, and goes from awaiting_input.
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  expect(execution.signal.aborted).toBe(true);
+  await settle();
+  expect(asked.outcome).toEqual(ENDED);
+  expect(questions.lastWait.signal.aborted).toBe(true);
+  h.advance(STEP);
+  expect(h.sent).toHaveLength(2);
+  h.ack();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+  );
+  h.ack();
+  expect(h.violations).toEqual([]);
+
+  // Refused with rate_limited: the stop goes instead, from the state that
+  // the activity shows.
+  const g = await askingHarness();
+  g.h.advance(1_000);
+  follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(g.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  g.h.refuse("rate_limited");
+  g.h.advance(RUN_SUPERVISOR_RETRY_DELAY_MS);
+  expect(g.h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${STOPPED}`,
+  ]);
+  g.h.ack();
+  g.h.advance(10 * STEP);
+  expect(g.h.sent).toHaveLength(3);
+  expect(g.h.violations).toEqual([]);
+
+  // A stop, and then a lost connection: the stop goes after the reload,
+  // from the state that the server shows then.
+  for (const applied of [true, false]) {
+    const e = await askingHarness();
+    e.h.advance(1_000);
+    follow(e.execution.ask(QUESTION));
+    e.questions.lastAsked.resolve(storedAnswer());
+    await settle();
+    expect(e.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+    e.h.setConnection(LOST);
+    if (applied) {
+      e.h.setRun(runId(1), "awaiting_input");
+    }
+    e.h.reconnect();
+    e.h.advance(STEP);
+    expect(e.h.walk().at(-1), String(applied)).toBe(
+      `1 ${applied ? "awaiting_input" : "running"}>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+    );
+    expect(e.h.violations).toEqual([]);
+  }
+
+  // A lost connection: the report goes after the reload, from the state
+  // that the server shows then, whether it applied the transition or not.
+  for (const applied of [true, false]) {
+    const f = await askingHarness();
+    f.h.advance(1_000);
+    const lost = follow(f.execution.ask(QUESTION));
+    f.questions.lastAsked.resolve(storedAnswer());
+    await settle();
+    f.h.setConnection(LOST);
+    expect(f.execution.signal.aborted).toBe(true);
+    await settle();
+    expect(lost.outcome).toEqual(ENDED);
+    expect(f.questions.lastWait.signal.aborted).toBe(true);
+    if (applied) {
+      f.h.setRun(runId(1), "awaiting_input");
+    }
+    f.h.reconnect();
+    f.h.advance(STEP);
+    expect(f.h.walk().at(-1), String(applied)).toBe(
+      `1 ${applied ? "awaiting_input" : "running"}>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+    );
+    f.h.ack();
+    f.h.reload();
+    f.h.advance(10 * STEP);
+    expect(f.h.sent, String(applied)).toHaveLength(3);
+    expect(f.h.violations).toEqual([]);
+  }
+});
+
+test("an end while awaiting_input -> running is due or on its way goes from the state that its answer gives, and after the backoff of its rate_limited", async () => {
+  // A stop while it is on its way waits for its acknowledgement, and goes
+  // from running. The answer came, but the ask answers ended.
+  const w = await waitingRun();
+  const { h } = w;
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  expect(h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  expect(w.asked.outcome).toEqual(ENDED);
+  expect(w.execution.signal.aborted).toBe(true);
+  h.advance(STEP);
+  expect(h.sent).toHaveLength(3);
+  h.ack();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(`1 ${STOPPED}`);
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(4);
+  expect(h.violations).toEqual([]);
+
+  // A stop while the pace holds it goes instead, from awaiting_input.
+  const g = await askingHarness();
+  g.h.advance(1_000);
+  const held = follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(g.h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  g.questions.lastWait.resolve(ANSWER);
+  await settle();
+  g.h.ack();
+  expect(g.h.sent).toHaveLength(2);
+  expect(g.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  expect(held.outcome).toEqual(ENDED);
+  g.h.advance(STEP);
+  expect(g.h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+  ]);
+  g.h.ack();
+  g.h.advance(10 * STEP);
+  expect(g.h.sent).toHaveLength(3);
+  expect(g.h.violations).toEqual([]);
+
+  // A stop during the backoff of its rate_limited goes instead, from
+  // awaiting_input, once the backoff passed, as the stop of a due start.
+  const r = await waitingRun();
+  r.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(r.h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  r.h.refuse("rate_limited");
+  const refusedAt = r.h.time;
+  r.h.advance(STEP);
+  expect(r.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  expect(r.asked.outcome).toEqual(ENDED);
+  r.h.advance(refusedAt + RUN_SUPERVISOR_RETRY_DELAY_MS - 1 - r.h.time);
+  expect(r.h.sent).toHaveLength(3);
+  r.h.advance(1);
+  expect(r.h.walk().at(-1)).toBe(
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+  );
+  r.h.ack();
+  r.h.advance(10 * STEP);
+  expect(r.h.sent).toHaveLength(4);
+  expect(r.h.violations).toEqual([]);
+
+  // An executor that settles while it is on its way: its end goes from
+  // running once it is acknowledged.
+  const e = await waitingRun();
+  e.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(e.h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  e.h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  expect(e.asked.outcome).toEqual(ENDED);
+  e.h.ack();
+  e.h.advance(STEP);
+  expect(e.h.walk().at(-1)).toBe(
+    `1 running>failed ${HOST_RUN_REASONS.executorFailed}`,
+  );
+  e.h.ack();
+  e.h.advance(10 * STEP);
+  expect(e.h.sent).toHaveLength(4);
+  expect(e.h.violations).toEqual([]);
+
+  // A lost connection while it is on its way: the report goes after the
+  // reload, from the state that the server shows then, whether it applied
+  // the transition or not.
+  for (const applied of [true, false]) {
+    const f = await waitingRun();
+    f.questions.lastWait.resolve(ANSWER);
+    await settle();
+    expect(f.h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+    f.h.setConnection(LOST);
+    expect(f.execution.signal.aborted).toBe(true);
+    await settle();
+    expect(f.asked.outcome).toEqual(ENDED);
+    if (applied) {
+      f.h.setRun(runId(1), "running");
+    }
+    f.h.reconnect();
+    f.h.advance(STEP);
+    expect(f.h.walk().at(-1), String(applied)).toBe(
+      `1 ${applied ? "running" : "awaiting_input"}>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+    );
+    f.h.ack();
+    f.h.reload();
+    f.h.advance(10 * STEP);
+    expect(f.h.sent, String(applied)).toHaveLength(4);
+    expect(f.h.violations).toEqual([]);
+  }
+});
+
+test("awaiting_input -> running refused with conflict drops the run: its ask answers ended although the answer came, and the next reload reports the run interrupted", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  h.refuse("conflict");
+  await settle();
+  // Dropped: the execution is aborted without a report, and the ask ends.
+  expect(w.asked.outcome).toEqual(ENDED);
+  expect(w.execution.signal.aborted).toBe(true);
+  expect(w.questions.lastWait.signal.aborted).toBe(true);
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(3);
+  expect(h.reloadRequests.length).toBeGreaterThan(0);
+  // The reload tells: a run that the server still shows waiting is reported
+  // interrupted.
+  h.reload();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(
+    `1 awaiting_input>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+  );
+  h.ack();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(4);
+  expect(h.violations).toEqual([]);
 });
 
 const moduleFolder = path.dirname(fileURLToPath(import.meta.url));

@@ -8,6 +8,7 @@ import {
 } from "react";
 import type { OwnJoinRequestsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction, formatDeviceTime } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import { focusesTitleAfterLeave } from "./join-invitation-view.ts";
 import { focusOnButtonOrPage, syncModal } from "./JoinRequests.tsx";
 import {
@@ -410,6 +411,7 @@ export function WithdrawQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();

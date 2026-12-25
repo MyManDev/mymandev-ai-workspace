@@ -51,7 +51,7 @@ npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root 
 
 `.github/workflows/check.yml` runs `npm ci` and `npm run check` on Linux, Windows, and macOS for every pull request and for every push to `develop` and `main`, and then builds the desktop application with `npm run build -w @mymandev/desktop`. It installs the latest Node.js release that matches `.nvmrc` and does not use a dependency cache. CI never downloads the Electron binary and never launches Electron ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). A pull request is ready for review only when all three jobs pass.
 
-`.github/workflows/database.yml` runs when a pull request or a push changes `apps/api`, `packages/database`, `packages/protocol`, or the lockfile. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
+`.github/workflows/database.yml` runs when a pull request, or a push to `develop` or `main`, changes `apps/api`, `packages/database`, `packages/protocol`, the lockfile, or the workflow itself. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
 
 The workflows also run for pull requests whose base is another task branch (stacked pull requests), and so does `.github/workflows/identity-guard.yml`. Changing the base branch of an open pull request does not start `check.yml` and `database.yml` again; push a commit, for example a merge of `origin/develop`, to get checks for the new base.
 
@@ -78,7 +78,7 @@ Review a Dependabot pull request like any other: the checks must pass, read the 
 - GHSA-67mh-4wv8-2f99, an old esbuild through the deprecated `@esbuild-kit/*` dependencies of drizzle-kit ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md)).
 - The findings in `tar` 7 (high), and in `minimatch` 9 and 10 and `semver` 7.7 (moderate), through electron-builder, which makes the [Windows test package](../../apps/desktop/docs/development-and-testing.md#windows-test-package) (#17). They are about reading an archive or a pattern that an attacker wrote. electron-builder unpacks only its own tools with `tar`, and checks each against a fixed SHA-256 first. None of these packages is in the application.
 
-Dependabot branches start with `dependabot/`, an exception to the branch prefixes in `CLAUDE.md`, and its commits are made by the Dependabot bot, which the Identity Guard allows. Pull requests for security updates also need the repository setting "Dependabot security updates"; Dependabot alerts are already enabled.
+Dependabot branches start with `dependabot/`, an exception to the branch prefixes in `CLAUDE.md`, and its commits are made by the Dependabot bot, which the Identity Guard allows. Pull requests for security updates also need two repository settings, "Dependabot alerts" and "Dependabot security updates".
 
 ## Editor setup
 

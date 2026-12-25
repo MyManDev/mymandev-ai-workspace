@@ -344,7 +344,7 @@ export interface WorkspaceBridge {
    * lowercase UUIDv7.
    *
    * While chat messages wait to be sent, nothing changes and it resolves to
-   * `waiting` with their count: the renderer asks the person, and repeats
+   * `waiting` with their counts: the renderer asks the person, and repeats
    * the switch with `{ discardWaiting: true }` to drop them. The bridge
    * passes on only that fixed option of its own, nothing else from the
    * renderer.
@@ -686,7 +686,8 @@ export interface OwnJoinRequestsBridge {
    * Asks the main process to load the own join requests, when the screen
    * opens and on the person's refresh. From then on the main process loads
    * them again on its own after a sign-in, a reconnect, a decision on one of
-   * them (`account.join_request_decided`), and an action. Resolves to
+   * them (`account.join_request_decided`), an action, and a preview or an
+   * accept of an invitation code that answers `already_member`. Resolves to
    * `refused` without a signed-in device, and with `too_soon` within a few
    * seconds of the last request. It passes nothing from the renderer on.
    */
@@ -874,13 +875,14 @@ export interface AgentBridge {
     projectId: string,
   ) => Promise<RunRequestOutcome | null>;
   /**
-   * Stops a run that this device hosts and that is queued or running
-   * (#35, third part), by the run's ID, a string: the agent panel offers it
-   * for a run of an agent that the account owns, that this device hosts,
-   * and that is enabled (`grantableHere`). The main process decides from
-   * what it holds whether the run is this device's to stop, and answers
-   * `ok`, also for a second stop of the same run, or a fixed refusal. The
-   * run shows as `cancelled` once the server acknowledged the stop.
+   * Stops a run that this device hosts and that is queued, running, or
+   * waiting here for its owner's answer (#35, third part; #42), by the
+   * run's ID, a string: the agent panel offers it for a run of an agent
+   * that the account owns, that this device hosts, and that is enabled
+   * (`grantableHere`). The main process decides from what it holds whether
+   * the run is this device's to stop, and answers `ok`, also for a second
+   * stop of the same run, or a fixed refusal. The run shows as `cancelled`
+   * once the server acknowledged the stop.
    */
   readonly stopRun: (runId: string) => Promise<RunStopResult>;
   /**
@@ -989,9 +991,9 @@ export interface GrantBridge {
 /**
  * The chat of the open project, which the main process holds. The renderer
  * gets the newest messages that fit the view's limits, each author as a
- * display name, never as a member ID, and the person's messages that the
- * server has not stored yet, by their event IDs. It can send a message,
- * retry or discard one that waits, and load older messages.
+ * display name, never as a member ID, and the person's messages that are
+ * not known to be stored, by their event IDs. It can send a message, retry
+ * or discard one that waits, and load older messages.
  */
 export interface ChatBridge {
   /** The current chat state. */

@@ -743,6 +743,14 @@ export const SIGN_IN_RENEWAL_WINDOW_MS = 6 * 24 * 60 * 60 * 1000;
 export const RENEW_SIGN_IN_LABEL = "Renew the sign-in";
 
 /**
+ * What a renewal ends, below the panel's actions. The server closes the device's
+ * connection once the renewal replaced the key, and a run does not outlive
+ * a lost connection.
+ */
+export const RENEWAL_ENDS_RUNS_NOTE =
+  "Renewing the sign-in ends the agent runs at work on this device.";
+
+/**
  * The fixed sentences that ask the person to renew the sign-in: from 6 days
  * before its end (`due`), and after the end by the renderer's clock while
  * the server still accepts the device (`ended`; an open connection may go
@@ -897,6 +905,22 @@ export function startMessage(
   return result?.outcome === "refused"
     ? START_REFUSAL_MESSAGES[result.reason]
     : undefined;
+}
+
+/** The answer to an action of the panel. */
+export type ActionAnswer = { readonly outcome: string } | boolean | undefined;
+
+/**
+ * Whether the answer to an action of the panel says that the action did
+ * something, so that a status takes its button away, for a cancel also after
+ * the answer. A refusal, a failure, and "Keep" do nothing, and neither do a
+ * cancel without a sign-in to cancel and a start that did not follow it.
+ */
+export function tookEffect(result: ActionAnswer): boolean {
+  if (typeof result !== "object") {
+    return result === true;
+  }
+  return !["refused", "failed", "cancelled"].includes(result.outcome);
 }
 
 /** A wait for the sign-in of the account status to become idle. */

@@ -247,7 +247,7 @@ test("a command on Windows is started with the arguments verbatim and in its own
   await expect(running).resolves.toMatchObject({ ok: true, exitCode: 1 });
 });
 
-test("on Windows, a command whose folder is not on a drive starts nothing, because cmd.exe would run it in the Windows folder", async () => {
+test("on Windows, a command whose folder is not on a drive starts nothing and answers a failure of its own, because cmd.exe would run it in the Windows folder", async () => {
   for (const folder of [
     // A network share, as `realpath` answers it, also for a folder that is
     // reached through a drive letter mapped to the share.
@@ -261,8 +261,17 @@ test("on Windows, a command whose folder is not on a drive starts nothing, becau
     const harness = setup([childDouble()], "win32");
     const answer = harness.runner.run(folder, "cd", LIMITS);
     expect(harness.calls).toEqual([]);
-    await expect(answer).resolves.toEqual({ ok: false, failure: "spawn" });
+    await expect(answer).resolves.toEqual({
+      ok: false,
+      failure: "folder_not_on_drive",
+    });
   }
+  // A folder on a drive starts.
+  const drive = setup([childDouble()], "win32");
+  void drive.runner.run("D:\\work\\repo", "cd", LIMITS);
+  expect(drive.calls.map((call) => call.options.cwd)).toEqual([
+    "D:\\work\\repo",
+  ]);
   // Elsewhere such a path names an ordinary folder.
   const harness = setup([childDouble()]);
   void harness.runner.run("//server/share/repo", "pwd", LIMITS);

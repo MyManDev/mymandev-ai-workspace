@@ -16,12 +16,13 @@ import {
   type ChatView,
 } from "../shared/ipc-contract.ts";
 import type { AgentActivityService } from "./agents/service.ts";
-import type {
-  ChatPendingCopy,
-  ChatSendResult,
-  ChatService,
-  ChatServiceStatus,
-  ChatState,
+import {
+  countWaitingMessages,
+  type ChatPendingCopy,
+  type ChatSendResult,
+  type ChatService,
+  type ChatServiceStatus,
+  type ChatState,
 } from "./chat/service.ts";
 import {
   createEventPublisher,
@@ -185,11 +186,13 @@ function pendingView(copy: ChatPendingCopy): ChatPendingView {
         body: copy.body,
         status: copy.status,
         reason: copy.reason,
+        mayBeStored: copy.mayBeStored,
       })
     : Object.freeze({
         eventId: copy.eventId,
         body: copy.body,
         status: copy.status,
+        mayBeStored: copy.mayBeStored,
       });
 }
 
@@ -203,7 +206,8 @@ function pendingView(copy: ChatPendingCopy): ChatPendingView {
  * messages and the first waiting messages, within the counts and the text
  * budget of `CHAT_LIMITS`, of which held and waiting messages each keep at
  * least half (see `fitView`), and counts what it leaves out: `moreMessages`
- * the oldest held messages, `morePending` the last waiting ones. The bodies
+ * the oldest held messages, `morePending` the last waiting ones;
+ * `mayBeStoredCount` counts among all waiting messages. The bodies
  * are the service's, which the protocol's rules checked, so none is cut. At
  * every limit at once, a view holds 500,000 code units of body text and
  * less than 200,000 of other strings, about 1.4 MB as V8 serializes it for
@@ -234,6 +238,7 @@ export function chatView(
       state.pending.slice(0, fit.pending).map(pendingView),
     ),
     morePending: state.pending.length - fit.pending,
+    mayBeStoredCount: countWaitingMessages(state.pending).mayBeStoredCount,
   };
   const status = STATUS_VIEWS[state.status];
   if (status === "unavailable") {
