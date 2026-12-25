@@ -36,6 +36,7 @@ class Target {
 class Box extends Target {
   parentElement: Box | null = null;
   overflowY = "visible";
+  position = "static";
   scrollTop = 0;
   clientHeight = 0;
   scrollHeight = 0;
@@ -44,17 +45,26 @@ class Box extends Target {
   height = 0;
   readonly marks = new Set<string>();
   readonly scrolls: ScrollToOptions[] = [];
+  /** The text of a field. */
+  value = "";
   readonly tag: string;
-  constructor(tag: string) {
+  readonly className: string;
+  constructor(tag: string, className = "") {
     super();
     this.tag = tag;
+    this.className = className;
+  }
+  /** A selector here is one class. */
+  matches(selector: string): boolean {
+    return selector === `.${this.className}`;
   }
   inside(parent: Box): this {
     this.parentElement = parent;
     return this;
   }
   getBoundingClientRect() {
-    return { top: this.top(), height: this.height };
+    const top = this.top();
+    return { top, height: this.height, bottom: top + this.height };
   }
   toggleAttribute(name: string, on: boolean) {
     return on ? this.marks.add(name) : this.marks.delete(name);
@@ -92,6 +102,10 @@ function shell(layout: "wide" | "narrow" | "one-column" = "wide") {
   const panel = new Box("aside").inside(body);
   // The browser keeps the place of a column that stops scrolling by itself.
   let columnPlace = 0;
+  const composer = new Box("form").inside(column);
+  const commands = new Box("section").inside(column);
+  // The parts that stay in view over the screen; without them, none does.
+  const covering: Record<string, Box> = {};
   bar.height = 52;
   root.clientHeight = 800;
   const change = (next: typeof layout) => {
@@ -101,6 +115,8 @@ function shell(layout: "wide" | "narrow" | "one-column" = "wide") {
     column.overflowY = wide ? "auto" : "visible";
     column.clientHeight = wide ? 748 : 3_000;
     column.scrollHeight = 3_000;
+    column.height = column.clientHeight;
+    bar.position = next === "one-column" ? "static" : "sticky";
     column.scrollTop = wide ? columnPlace : 0;
     column.top = () => above + 52 - root.scrollTop;
     root.scrollHeight = wide ? 800 : above + 52 + 3_000;
@@ -111,10 +127,14 @@ function shell(layout: "wide" | "narrow" | "one-column" = "wide") {
     documentElement: root,
     body,
     defaultView: Object.assign(view, {
-      getComputedStyle: ({ overflowY }: Box) => ({ overflowY }),
+      getComputedStyle: ({ overflowY, position }: Box) => ({
+        overflowY,
+        position,
+      }),
     }),
     querySelector: (selector: string) =>
-      ({ ".shell-main": column, ".project-nav": bar })[selector] ?? null,
+      ({ ".shell-main": column, ".project-nav": bar, ...covering })[selector] ??
+      null,
   });
   return {
     page: page as unknown as Document,
@@ -124,6 +144,19 @@ function shell(layout: "wide" | "narrow" | "one-column" = "wide") {
     bar,
     column,
     panel,
+    commands,
+    composer,
+    /** Shows the commands that run, and the chat's composer. */
+    cover: (heights: { commands?: number; composer?: number }) => {
+      if (heights.commands !== undefined) {
+        commands.height = heights.commands;
+        covering[".agent-commands"] = commands;
+      }
+      if (heights.composer !== undefined) {
+        composer.height = heights.composer;
+        covering[".composer"] = composer;
+      }
+    },
     /** The person or a script scrolls, and the event follows. */
     scroll: (scroller: Box, top: number) => {
       scroller.scrollTop = top;
@@ -397,9 +430,127 @@ test("with nothing focused, the browser keeps a key for the part that the person
   expect(listeners()).toBe(0);
 });
 
-test("while the page scrolls, every key is the browser's", () => {
-  const { page, root, press } = shell("narrow");
+test("while the page scrolls and nothing covers the screen, every key is the browser's", () => {
+  const { page, root, press } = shell("one-column");
+  followScreenKeys(page);
+  // Also where the screen shows, below the sidebar.
+  for (const top of [0, 1_000]) {
+    root.scrollTop = top;
+    for (const key of ["PageDown", "PageUp", " ", "Home", "End", "ArrowUp"]) {
+      expect(press(key), key).toBe(true);
+    }
+  }
+  expect(root.scrolls).toEqual([]);
+});
+
+test.each([
+  // The bar stands above the column, and over the page beside the sidebar.
+  ["wide", "the chat with a command", { commands: 88, composer: 120 }, 540],
+  ["narrow", "the chat with a command", { commands: 88, composer: 120 }, 540],
+  ["one-column", "the chat", { composer: 120 }, 680],
+  ["wide", "another screen with a command", { commands: 88 }, 660],
+  ["narrow", "another screen with a command", { commands: 88 }, 660],
+  ["narrow", "another screen", {}, 748],
+] as const)(
+  "in a %s window, a page step over %s is a share of what shows between the parts that stay in view",
+  (layout, _, heights, visible) => {
+    const { page, root, body, bar, column, commands, cover, press } =
+      shell(layout);
+    const scroller = layout === "wide" ? column : root;
+    cover(heights);
+    followScreenKeys(page);
+    const places = [
+      body,
+      new Box("button").inside(bar),
+      new Box("button").inside(column),
+      // Commands that all show have nothing to scroll.
+      new Box("button").inside(commands),
+    ];
+    for (const place of places) {
+      scroller.scrollTop = 1_000;
+      expect(press("PageDown", place), place.tag).toBe(false);
+      expect(scroller.scrollTop).toBe(1_000 + 0.875 * visible);
+      expect(press("PageUp", place), place.tag).toBe(false);
+      expect(scroller.scrollTop).toBe(1_000);
+    }
+    expect(press(" ")).toBe(false);
+    expect(scroller.scrollTop).toBe(1_000 + 0.875 * visible);
+    expect(press(" ", body, { shiftKey: true })).toBe(false);
+    expect(scroller.scrollTop).toBe(1_000);
+  },
+);
+
+test("over a covered screen, the browser keeps every key that is not a page step, and a page step that something else takes", () => {
+  for (const layout of ["wide", "narrow"] as const) {
+    const { page, body, column, commands, cover, press } = shell(layout);
+    cover({ commands: 88, composer: 120 });
+    followScreenKeys(page);
+    const button = new Box("button").inside(column);
+    for (const key of ["Home", "End", "ArrowDown", "ArrowUp"]) {
+      expect(press(key, button), key).toBe(true);
+    }
+    for (const tag of ["input", "select", "textarea", "dialog"]) {
+      const field = new Box(tag).inside(column);
+      expect(press("PageDown", field), tag).toBe(true);
+      expect(press(" ", field), tag).toBe(true);
+    }
+    expect(press(" ", button)).toBe(true);
+    expect(press("PageDown", button, { ctrlKey: true })).toBe(true);
+    expect(press("PageDown", button, { shiftKey: true })).toBe(true);
+    expect(press("PageDown", body, { defaultPrevented: true })).toBe(true);
+    // Many commands scroll inside themselves first.
+    commands.overflowY = "auto";
+    commands.clientHeight = 88;
+    commands.scrollHeight = 400;
+    expect(press("PageDown", new Box("button").inside(commands))).toBe(true);
+  }
+});
+
+test("in the chat's message field, which has the focus after a message was sent, Page Up and Page Down scroll the screen while the field is empty", () => {
+  for (const layout of ["wide", "narrow"] as const) {
+    const { page, root, column, composer, cover, press } = shell(layout);
+    const scroller = layout === "wide" ? column : root;
+    cover({ commands: 88, composer: 120 });
+    followScreenKeys(page);
+    const field = new Box("textarea", "composer-text").inside(composer);
+    scroller.scrollTop = 1_000;
+    expect(press("PageUp", field)).toBe(false);
+    expect(scroller.scrollTop).toBe(1_000 - 0.875 * 540);
+    expect(press("PageDown", field)).toBe(false);
+    expect(scroller.scrollTop).toBe(1_000);
+
+    // Space writes, the other keys and the keys in a text move the cursor.
+    for (const key of [" ", "Home", "End", "ArrowUp"]) {
+      expect(press(key, field), key).toBe(true);
+    }
+    field.value = "Hello";
+    expect(press("PageUp", field)).toBe(true);
+    expect(press("PageDown", field)).toBe(true);
+    expect(scroller.scrollTop).toBe(1_000);
+  }
+});
+
+test("a page step still moves the screen when the parts that stay in view leave almost nothing of it", () => {
+  const { page, column, cover, press } = shell();
+  cover({ commands: 340, composer: 400 });
+  followScreenKeys(page);
+  expect(press("PageDown")).toBe(false);
+  expect(column.scrollTop).toBe(0.875 * 40);
+});
+
+test("while the page shows only the sidebar above the screen or the side panel below it, a page step is the browser's", () => {
+  const { page, root, cover, press } = shell("one-column");
+  root.clientHeight = 600;
+  cover({ commands: 88, composer: 120 });
   followScreenKeys(page);
   expect(press("PageDown")).toBe(true);
+  root.scrollTop = 614 + 52 + 3_000;
+  expect(press("PageUp")).toBe(true);
   expect(root.scrolls).toEqual([]);
+
+  // The first and the last lines of the screen.
+  for (const top of [614 + 52 - 599, 614 + 52 + 2_999]) {
+    root.scrollTop = top;
+    expect(press("PageUp"), `${top}`).toBe(false);
+  }
 });

@@ -139,6 +139,48 @@ const LINE = 40;
 /** What Page Down scrolls, as a share of the visible height, as in Chromium. */
 const PAGE = 0.875;
 
+/** The keys that scroll by a page. */
+const PAGE_KEYS: readonly string[] = ["PageUp", "PageDown", " "];
+
+/**
+ * How much of the screen shows between the parts that stay in view over it:
+ * the bar of a project where the page scrolls, the commands that run, and the
+ * chat's composer. A page step is a share of this, because the browser's
+ * step, a share of the whole height, can move lines behind these parts that
+ * the person has not seen. At least one line, so that a step always moves
+ * something. Undefined when nothing covers the screen, and while a narrow
+ * window shows only the sidebar above the screen or the side panel below it.
+ */
+function uncoveredHeight(page: Document): number | undefined {
+  const column = screenColumn(page);
+  if (column === null) {
+    return undefined;
+  }
+  const covering = [
+    page.querySelector(".agent-commands"),
+    page.querySelector(".composer"),
+  ];
+  const { clientHeight } = screenScroller(page);
+  if (!scrollsInside(page, column)) {
+    const { top, bottom } = column.getBoundingClientRect();
+    if (top >= clientHeight || bottom <= 0) {
+      return undefined;
+    }
+    const bar = page.querySelector(".project-nav");
+    if (
+      bar !== null &&
+      page.defaultView?.getComputedStyle(bar).position === "sticky"
+    ) {
+      covering.push(bar);
+    }
+  }
+  const covered = covering.reduce(
+    (sum, part) => sum + (part?.getBoundingClientRect().height ?? 0),
+    0,
+  );
+  return covered === 0 ? undefined : Math.max(LINE, clientHeight - covered);
+}
+
 /**
  * How far a key scrolls what is `clientHeight` high and holds
  * `scrollHeight`: down, or up when it is negative; undefined for a key that
@@ -194,8 +236,23 @@ function partsAround(element: Element): Element[] {
 }
 
 /**
- * Whether the browser acts on a scrolling key itself: in a field or a
- * dialog, for Space on a button, with the focus in the column, and in
+ * Whether Page Up or Page Down comes to the chat's message field while it is
+ * empty, which is where the focus is after a message was sent. The field has
+ * no line to go to then, so the browser scrolls the screen around it.
+ */
+function passesEmptyField(focused: Element, key: string): boolean {
+  return (
+    key !== " " &&
+    focused.matches(".composer-text") &&
+    (focused as HTMLTextAreaElement).value === ""
+  );
+}
+
+/**
+ * Whether the browser acts on a scrolling key itself: in a field, except for
+ * a page step that passes an empty one (`passesEmptyField`), or in a
+ * dialog, for Space on a button, with the focus in the column, except for a
+ * page step over a screen that is partly covered (`uncoveredHeight`), and in
  * another part that can scroll further that way, such as a long sidebar.
  * While nothing has the focus, the browser scrolls the part that the person
  * pressed last, so `lastPress` counts then. A part that has left the page
@@ -206,10 +263,12 @@ function browserTakesKey(
   { key, target }: KeyboardEvent,
   by: number,
   lastPress: readonly Element[],
+  covered: boolean,
 ): boolean {
   const focused = target as Element;
   if (
-    focused.closest("input, select, textarea, dialog") !== null ||
+    (focused.closest("input, select, textarea, dialog") !== null &&
+      !(covered && passesEmptyField(focused, key))) ||
     (key === " " && focused.closest("button, summary") !== null)
   ) {
     return true;
@@ -219,7 +278,7 @@ function browserTakesKey(
   for (const part of nothing ? lastPress : partsAround(focused)) {
     if (part === column) {
       // Without a focus, `followScreenKeys` scrolls it.
-      return !nothing;
+      return !nothing && !covered;
     }
     const room =
       by < 0
@@ -240,7 +299,9 @@ function browserTakesKey(
  * on a button of the sidebar, the keys would do nothing. The column does not
  * take the focus for this (`tabIndex`), because it would be one more stop of
  * the Tab key, and because a focus on the page itself says in many places
- * that a control with the focus has left. Returns the function that stops it.
+ * that a control with the focus has left. A page step over a screen that is
+ * partly covered is always done here, also where the page scrolls. Returns the
+ * function that stops it.
  */
 export function followScreenKeys(page: Document): () => void {
   /** What was around the mouse when the person pressed it last. */
@@ -250,12 +311,19 @@ export function followScreenKeys(page: Document): () => void {
   };
   const keyPressed = (event: KeyboardEvent) => {
     const scroller = screenScroller(page);
-    const by = scrollOfKey(event, scroller);
+    const uncovered = PAGE_KEYS.includes(event.key)
+      ? uncoveredHeight(page)
+      : undefined;
+    const covered = uncovered !== undefined;
+    const by = scrollOfKey(event, {
+      clientHeight: uncovered ?? scroller.clientHeight,
+      scrollHeight: scroller.scrollHeight,
+    });
     if (
       by === undefined ||
       event.defaultPrevented ||
-      scroller === page.documentElement ||
-      browserTakesKey(page, event, by, lastPress)
+      (scroller === page.documentElement && !covered) ||
+      browserTakesKey(page, event, by, lastPress, covered)
     ) {
       return;
     }
