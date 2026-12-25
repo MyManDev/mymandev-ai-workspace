@@ -191,6 +191,11 @@ interface HostProps {
   readonly onChange?: (event: {
     readonly currentTarget: { readonly value: string };
   }) => void;
+  readonly onKeyDown?: (event: {
+    readonly key: string;
+    readonly repeat: boolean;
+    readonly preventDefault: () => void;
+  }) => void;
   readonly onSubmit?: (event: { readonly preventDefault: () => void }) => void;
   readonly onCancel?: (event: { readonly preventDefault: () => void }) => void;
   readonly onClose?: () => void;
@@ -448,6 +453,31 @@ test("each button starts its own action with the shown workspace and gets the bu
     "refresh",
     `unblock ${WORKSPACE} ${BLOCKED} button`,
   ]);
+});
+
+test("one held press of Enter on the button that pauses new requests or accepts them again acts once, although the button stays and then offers the opposite", () => {
+  for (const pausedAt of [null, PAUSED_AT]) {
+    const [button] = elementsOf(
+      screen({ joinRequests: listed({ pausedAt }) }),
+    ).filter(
+      (element) =>
+        element.type === "button" &&
+        element.props["aria-describedby"] === "join-requests-pause-line",
+    );
+    const heldBack = (repeat: boolean): boolean => {
+      let prevented = false;
+      button?.props.onKeyDown?.({
+        key: "Enter",
+        repeat,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+    expect(heldBack(false)).toBe(false);
+    expect(heldBack(true)).toBe(true);
+  }
 });
 
 test("while an action of any kind runs, every control of all three kinds stays focusable and does nothing", () => {

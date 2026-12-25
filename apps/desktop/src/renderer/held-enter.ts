@@ -5,7 +5,10 @@
  * at once, so the repeated key of the same press would answer a question
  * that the person has not read, or send a name that was typed before. A new
  * press answers. It is the `onKeyDown` of every dialog, or of the form in
- * it, and of a question that shows inside a screen and takes the focus.
+ * it, and of a question that shows inside a screen and takes the focus. It is
+ * also the one of a button that stays with the focus and then does the
+ * opposite, such as the pause of the join requests, which one held press would
+ * start and end.
  */
 export function keepHeldEnter(event: {
   readonly key: string;
