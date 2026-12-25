@@ -247,6 +247,23 @@ test("each agent shows its mark, its name, the state of its runs in progress as 
   );
 });
 
+test("an own agent whose name repeats shows its number after its name, and its mark stays the letters of the name", () => {
+  const html = render(
+    known({
+      agents: READY.agents.map((agent) => ({
+        ...agent,
+        name: "Twin",
+        ownedByMe: true,
+      })),
+    }),
+  );
+  for (const label of ["Twin (1)", "Twin (2)"]) {
+    expect(html).toContain(
+      `${mark("T")}<p class="agent-name" dir="auto">${label}</p>`,
+    );
+  }
+});
+
 test("an agent without a run in progress says so, and only that none is shown while older runs are not listed", () => {
   const runs = [run("d102", REVIEWER, "queued")];
   expect(render(known({ unfinishedRuns: runs }))).toContain(

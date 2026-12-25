@@ -16,7 +16,6 @@ import {
   initialProviderConnectionSectionView,
   modelsOffered,
   PROVIDER_CONNECTION_MESSAGES,
-  PROVIDER_KIND_NAMES,
   PROVIDER_KINDS_OFFERED,
   type ProviderConnectionActions,
   type ProviderConnectionActionsView,
@@ -26,6 +25,7 @@ import {
   type ProviderConnectionTarget,
   type ProviderKindView,
 } from "./provider-connection-view.ts";
+import { PROVIDER_KIND_NAMES } from "./repeated-names.ts";
 
 /** The ID of the section's title, which takes the focus without a tab stop. */
 export const PROVIDER_CONNECTIONS_TITLE_ID = "provider-connections-title";
@@ -101,8 +101,9 @@ export interface ProviderConnectionsContentProps {
  * rendered, so that a screen reader announces a new text, and with the
  * bridge a second one for the sentence of the last action. Each connection
  * shows its provider, its label, as text that a person entered with
- * `dir="auto"` and never translated, when it was added, and its status with
- * its sentence, which one hint above the list describes
+ * `dir="auto"` and never translated, both in one with a number when they
+ * repeat (`ProviderConnectionRow.label`), when it was added, and its status
+ * with its sentence, which one hint above the list describes
  * (`aria-describedby`), so that nobody takes a verdict of an earlier check
  * for what the provider says now; a status that a check decided also shows
  * when that check answered. Its buttons are described by the label: "Check
@@ -203,8 +204,13 @@ function ConnectionItem({
       <p className="device-name">
         <span className="device-label" id={labelId} dir="auto" translate="no">
           {row.label}
-        </span>{" "}
-        <span className="device-mark">{row.kindName}</span>
+        </span>
+        {row.kindName === null ? null : (
+          <>
+            {" "}
+            <span className="device-mark">{row.kindName}</span>
+          </>
+        )}
       </p>
       <dl className="account-facts">
         <dt>{PROVIDER_CONNECTION_MESSAGES.added}</dt>
@@ -313,6 +319,7 @@ function ConnectionItem({
       !keyOpen ||
       actions.keyFor === undefined ? null : (
         <KeyForm
+          row={row}
           target={actions.keyFor}
           actions={actions}
           handlers={handlers}
@@ -322,12 +329,33 @@ function ConnectionItem({
       !modelOpen ||
       actions.modelFor === undefined ? null : (
         <ModelForm
+          row={row}
           target={actions.modelFor}
           actions={actions}
           handlers={handlers}
         />
       )}
     </li>
+  );
+}
+
+/**
+ * What a connection is called in a question and in the title of its form:
+ * its label as text, then its provider unless the label names it. A form
+ * takes it from the connection's row, because the number of a repeated name
+ * can change while the form is open.
+ */
+function ConnectionName({
+  label,
+  kindName,
+}: Pick<ProviderConnectionTarget, "label" | "kindName">) {
+  return (
+    <>
+      <span dir="auto" translate="no">
+        {label}
+      </span>
+      {kindName === null ? null : <> ({kindName})</>}
+    </>
   );
 }
 
@@ -395,10 +423,12 @@ function ModelSelect({
  * models, "Store the model", and "Cancel".
  */
 function ModelForm({
+  row,
   target,
   actions,
   handlers,
 }: {
+  readonly row: ProviderConnectionRow;
   readonly target: ProviderConnectionTarget;
   readonly actions: ProviderConnectionActionsView;
   readonly handlers: ProviderConnectionHandlers;
@@ -418,10 +448,7 @@ function ModelForm({
     >
       <h4 id="provider-model-title">
         {PROVIDER_CONNECTION_MESSAGES.model}:{" "}
-        <span dir="auto" translate="no">
-          {target.label}
-        </span>{" "}
-        ({target.kindName})
+        <ConnectionName label={row.label} kindName={row.kindName} />
       </h4>
       <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
       <div className="account-actions">
@@ -457,10 +484,12 @@ function ModelForm({
  * opens, because the button that opened it leaves the page.
  */
 function KeyForm({
+  row,
   target,
   actions,
   handlers,
 }: {
+  readonly row: ProviderConnectionRow;
   readonly target: ProviderConnectionTarget;
   readonly actions: ProviderConnectionActionsView;
   readonly handlers: ProviderConnectionHandlers;
@@ -481,10 +510,7 @@ function KeyForm({
     >
       <h4 id="provider-key-title">
         {PROVIDER_CONNECTION_MESSAGES.keyLabel}:{" "}
-        <span dir="auto" translate="no">
-          {target.label}
-        </span>{" "}
-        ({target.kindName})
+        <ConnectionName label={row.label} kindName={row.kindName} />
       </h4>
       {target.needsModel ? (
         <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
@@ -698,10 +724,7 @@ export function ProviderConnectionQuestionContent({
       >
         <h2 id="provider-connection-dialog-title">{texts.title}</h2>
         <p className="people-dialog-name" id="provider-connection-dialog-name">
-          <span dir="auto" translate="no">
-            {question.label}
-          </span>{" "}
-          ({question.kindName})
+          <ConnectionName label={question.label} kindName={question.kindName} />
         </p>
         <p id="provider-connection-dialog-text">{texts.text}</p>
         <div className="people-dialog-actions">

@@ -418,7 +418,7 @@ function AgentList({
   }
   return (
     <ul className="agent-list" aria-labelledby={AGENTS_TITLE_ID}>
-      {agents.map(({ id, name, ownerName, disabledAt, runStatus }) => (
+      {agents.map(({ id, name, label, ownerName, disabledAt, runStatus }) => (
         <li
           className="agent"
           key={id}
@@ -426,7 +426,7 @@ function AgentList({
         >
           <Avatar name={name} kind="agent" />
           <p className="agent-name" dir="auto">
-            {name}
+            {label}
           </p>
           <div className="agent-facts">
             {runStatus === null ? null : (

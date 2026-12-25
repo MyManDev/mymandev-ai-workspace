@@ -54,6 +54,7 @@ import {
   type RunStops,
   type RunStopView,
 } from "./agent-view.ts";
+import { runnableAgents } from "./run-request-view.ts";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -225,6 +226,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
         {
           id: BUILDER,
           name: "Builder",
+          label: "Builder",
           ownerName: "Ada",
           disabledAt: null,
           runStatus: { state: "running", label: "Running" },
@@ -232,6 +234,7 @@ test("a ready activity lists the agents and runs in the main process's order, ea
         {
           id: REVIEWER,
           name: "Reviewer",
+          label: "Reviewer",
           ownerName: "Grace",
           disabledAt: "2026-11-05T12:00:00.000Z",
           runStatus: null,
@@ -308,6 +311,57 @@ test("a ready activity lists the agents and runs in the main process's order, ea
       ],
     },
   });
+});
+
+test("the account's own agents with the same name get the numbers of the run form, in the list and at their runs, and another person's agent of that name gets none", () => {
+  const own = {
+    name: "Twin",
+    ownerName: "Bob",
+    disabledAt: null,
+    ownedByMe: true,
+    grantableHere: true,
+    hostedElsewhere: false,
+  };
+  const DISABLED = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c4";
+  const LAST = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c5";
+  const activity: Partial<AgentActivityView> = {
+    agents: [
+      { ...own, id: BUILDER },
+      {
+        ...own,
+        id: REVIEWER,
+        ownerName: "Ada",
+        ownedByMe: false,
+        grantableHere: false,
+      },
+      // Not offered in the run form, and counted there too.
+      { ...own, id: DISABLED, disabledAt: CREATED_AT, grantableHere: false },
+      { ...own, id: LAST },
+    ],
+    unfinishedRuns: [
+      run("d101", LAST, "running"),
+      run("d102", REVIEWER, "queued"),
+    ],
+    finishedRuns: [run("e101", DISABLED, "completed")],
+  };
+  const { lists } = describeAgentPanel(known(activity), PROJECT);
+  expect(lists?.agents.map(({ id, label }) => [id, label])).toEqual([
+    [BUILDER, "Twin (1)"],
+    [REVIEWER, "Twin"],
+    [DISABLED, "Twin (2)"],
+    [LAST, "Twin (3)"],
+  ]);
+  expect(lists?.unfinishedRuns.map((row) => row.agentName)).toEqual([
+    "Twin (3)",
+    "Twin",
+  ]);
+  expect(lists?.finishedRuns.map((row) => row.agentName)).toEqual(["Twin (2)"]);
+  expect(
+    runnableAgents({ ...READY, ...activity } as AgentActivityView, PROJECT),
+  ).toEqual([
+    { id: BUILDER, label: "Twin (1)" },
+    { id: LAST, label: "Twin (3)" },
+  ]);
 });
 
 test("a run of an agent that the list does not hold shows a fixed name, and the count of older runs passes through", () => {
