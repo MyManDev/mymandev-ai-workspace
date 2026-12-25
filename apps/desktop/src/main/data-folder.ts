@@ -43,7 +43,7 @@ export function dataFolderPath(
  * when this instance holds the lock.
  *
  * Without it, Electron names the folder after the application name, which
- * comes from `package.json` and is `@mymandev/desktop`. The path is set
+ * comes from `package.json`: `@mymandev/desktop` in development. The path is set
  * before anything reads it: Chromium keeps the single-instance lock in the
  * data folder, so a lock taken earlier would sit in the other folder, and
  * the sessions read it when the application is ready. Electron's `setPath`

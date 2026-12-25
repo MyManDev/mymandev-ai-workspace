@@ -73,9 +73,10 @@ Dependabot opens pull requests against `develop` every Monday for the npm depend
 
 Review a Dependabot pull request like any other: the checks must pass, read the release notes, and for a major update check the ADR of the dependency. Electron, `@anthropic-ai/sdk`, and `openai` are adopted only at 14 days old whatever the release changes ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md), Dependency policy); the cooldown cannot hold them that long on its own, because it takes no per-package period, so leave such a pull request open until the release is old enough. A security release waits no time under either rule. For updates of drizzle-kit, Electron, or the desktop build tools, also check the install-script inventory ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md), [ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). Never run `npm audit fix --force`.
 
-`npm audit` reports moderate findings in development tools only; `npm audit --omit=dev` reports none. They are accepted until a release of the package that brings them allows the fix:
+`npm audit` reports findings in development tools only, moderate and, through electron-builder, high; `npm audit --omit=dev` reports none. They are accepted until a release of the package that brings them allows the fix:
 
 - GHSA-67mh-4wv8-2f99, an old esbuild through the deprecated `@esbuild-kit/*` dependencies of drizzle-kit ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md)).
+- The findings in `tar` 7 (high), and in `minimatch` 9 and 10 and `semver` 7.7 (moderate), through electron-builder, which makes the [Windows test package](../../apps/desktop/docs/development-and-testing.md#windows-test-package) (#17). They are about reading an archive or a pattern that an attacker wrote. electron-builder unpacks only its own tools with `tar`, and checks each against a fixed SHA-256 first. None of these packages is in the application.
 
 Dependabot branches start with `dependabot/`, an exception to the branch prefixes in `CLAUDE.md`, and its commits are made by the Dependabot bot, which the Identity Guard allows. Pull requests for security updates also need two repository settings, "Dependabot alerts" and "Dependabot security updates".
 
@@ -286,10 +287,10 @@ The desktop application shell (issue #3) builds on this baseline; the toolchain 
 - Dependencies are installed from the repository root with `-w @mymandev/desktop` and recorded in the root `package-lock.json`.
 - Electron, React, electron-vite, Vite, the React plugin, Vitest, and their type packages are declared in `apps/desktop/package.json`. Shared tooling versions stay in the root `package.json`.
 - Every package that the bundles contain, including workspace packages, is a `devDependency`. electron-vite loads packages listed in `dependencies` from `node_modules` at runtime instead of bundling them into the main process and the preload script.
-- Scripts: `dev` (`install-electron`, then `electron-vite dev`), `build` (`electron-vite build`), `typecheck`, and `test` (`vitest run`).
+- Scripts: `dev` (`install-electron`, then `electron-vite dev`), `build` (`electron-vite build`), `package:windows` (`electron-vite build`, then the [Windows test package](../../apps/desktop/docs/development-and-testing.md#windows-test-package)), `typecheck`, and `test` (`vitest run`).
 - The root `typecheck` and `test` delegation already exists; do not change the root scripts.
 - The [TypeScript](#typescript) and [ESLint](#eslint) rules above apply. `apps/desktop/tsconfig.json` covers the main process, the preload script, the shared code, and the configuration files with the Node-side options. `apps/desktop/src/renderer/tsconfig.json` covers the renderer and its tests: `target` and `lib` at ES2024 with `dom`, `moduleResolution` `bundler`, `jsx` `react-jsx`, and `types: ["vite/client"]`. The desktop has no own `eslint.config.mjs`; the root config applies.
-- No Prettier configuration in `apps/desktop`. The build output goes to `apps/desktop/out/`, which the root `.gitignore` and the root ESLint ignores already cover. A further output directory is added to both, as described in [Adding a workspace](#adding-a-workspace).
+- No Prettier configuration in `apps/desktop`. The build output goes to `apps/desktop/out/`, and the Windows test package to `apps/desktop/dist/`; the root `.gitignore` and the root ESLint ignores already cover both. A further output directory is added to both, as described in [Adding a workspace](#adding-a-workspace).
 - Electron 42 and later have no install script; the Electron binary is downloaded on first use. A clean `npm ci` downloads nothing, and the type check, the tests, and the build need no binary.
 
 ## Planned workspaces
