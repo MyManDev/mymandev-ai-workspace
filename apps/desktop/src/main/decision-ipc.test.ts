@@ -331,6 +331,7 @@ test("a decision shows its agent, its repository, and the message that started i
         expiresAt: END,
         closedAt: null,
         agentName: "Builder",
+        agentLabel: "Builder",
         agentOwnedByMe: true,
         answererName: "Ada Lovelace",
         answerableHere: true,
@@ -350,6 +351,49 @@ test("a decision shows its agent, its repository, and the message that started i
   });
   const ids = JSON.stringify(view()).match(/0192f0a0[0-9a-f-]*/gu);
   expect(ids).toEqual([WORKSPACE, PROJECT, id(0x4001)]);
+});
+
+test("an own agent whose name repeats is called with its number, counted over all own agents, and another person's agent by its name", () => {
+  const elsewhere = agent(AGENT_ELSEWHERE);
+  const fake = setUp(
+    state({
+      open: [
+        decision(1),
+        decision(2, { agentId: AGENT_ELSEWHERE }),
+        decision(3, { agentId: AGENT_OF_OTHER }),
+      ],
+      closed: [{ ...answered(4), agentId: elsewhere.id }],
+    }),
+  );
+  fake.agents.set({
+    ...fake.agents.state(),
+    agents: [agent(AGENT_OF_OTHER), agent(AGENT), elsewhere],
+  });
+  const labels = (views: DecisionsView["openDecisions"]) =>
+    Object.fromEntries(
+      views.map((view) => [view.id, [view.agentName, view.agentLabel]]),
+    );
+  expect(labels(fake.view().openDecisions)).toEqual({
+    [id(0x4001)]: ["Builder", "Builder (1)"],
+    [id(0x4002)]: ["Builder", "Builder (2)"],
+    [id(0x4003)]: ["Builder", "Builder"],
+  });
+  expect(labels(fake.view().closedDecisions)).toEqual({
+    [id(0x4004)]: ["Builder", "Builder (2)"],
+  });
+
+  // The longest name keeps its number.
+  const longest = "x".repeat(LIMITS.agentName);
+  fake.agents.set({
+    ...fake.agents.state(),
+    agents: [agent(AGENT, longest), agent(AGENT_ELSEWHERE, longest)],
+  });
+  expect(fake.view().openDecisions).toContainEqual(
+    expect.objectContaining({
+      agentName: longest,
+      agentLabel: `${longest} (2)`,
+    }),
+  );
 });
 
 test("an answered decision shows its answer, its author, and the time", () => {
@@ -389,6 +433,7 @@ test("what the main process does not know is null or a fixed name", () => {
   fake.names.clear();
   expect(first()).toMatchObject({
     agentName: UNKNOWN_AGENT_NAME,
+    agentLabel: UNKNOWN_AGENT_NAME,
     answererName: UNKNOWN_MEMBER_NAME,
     agentOwnedByMe: true,
     answerableHere: false,

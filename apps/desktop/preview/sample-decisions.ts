@@ -15,6 +15,7 @@ function question(
     expiresAt: inHours(24 - askedMinutesAgo / 60),
     closedAt: null,
     agentName: "Builder",
+    agentLabel: details.agentName ?? "Builder",
     agentOwnedByMe: true,
     answererName: "Ayla",
     answerableHere: true,

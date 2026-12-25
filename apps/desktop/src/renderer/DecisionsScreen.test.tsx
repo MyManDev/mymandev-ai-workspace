@@ -25,6 +25,7 @@ function decision(changes: Partial<DecisionView> = {}): DecisionView {
     expiresAt: "2026-11-07T09:00:00.000Z",
     closedAt: null,
     agentName: "Builder",
+    agentLabel: "Builder",
     agentOwnedByMe: true,
     answererName: "Ada",
     answerableHere: true,
@@ -98,6 +99,30 @@ function form(changes: Partial<AnswerForm> = {}): Map<string, AnswerForm> {
     ],
   ]);
 }
+
+test("two own agents with one name are told apart in the titles and in the name of the answer's form", () => {
+  const html = render(
+    held(
+      known({
+        openDecisions: [decision({ agentLabel: "Builder (1)" })],
+        closedDecisions: [
+          decision({
+            id: "decision-2",
+            state: "expired",
+            closedAt: "2026-11-05T09:00:00.000Z",
+            agentLabel: "Builder (2)",
+            answerableHere: false,
+          }),
+        ],
+      }),
+    ),
+  );
+  expect(html.match(/Question from <span dir="auto">[^<]*/g)).toEqual([
+    'Question from <span dir="auto">Builder (1)',
+    'Question from <span dir="auto">Builder (2)',
+  ]);
+  expect(html).toContain('aria-label="Answer to Builder (1)"');
+});
 
 test("an open question shows the application's own facts first, then the agent's text under a label that says whose it is", () => {
   const html = render(held(known({ openDecisions: [decision()] })));

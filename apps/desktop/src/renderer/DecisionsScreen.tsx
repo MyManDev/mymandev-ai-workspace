@@ -217,7 +217,7 @@ function AnswerFormFields({
   return (
     <form
       className="answer-form"
-      aria-label={`Answer to ${decision.agentName}`}
+      aria-label={`Answer to ${decision.agentLabel}`}
       onSubmit={(event) => {
         event.preventDefault();
         actions?.send(decision);
@@ -325,7 +325,7 @@ function OpenDecision({
       <h4 className="decision-agent">
         <Avatar name={decision.agentName} kind="agent" />
         <span>
-          Question from <span dir="auto">{decision.agentName}</span>
+          Question from <span dir="auto">{decision.agentLabel}</span>
         </span>
       </h4>
       <DecisionFacts decision={decision} format={format} />
@@ -368,7 +368,7 @@ function ClosedDecision({
     <li className="decision-closed" data-state={state}>
       <h4 className="decision-agent">
         <span>
-          Question from <span dir="auto">{decision.agentName}</span>
+          Question from <span dir="auto">{decision.agentLabel}</span>
         </span>
       </h4>
       <p className="decision-state">
