@@ -96,8 +96,9 @@
 //   change of the account and cancelled at close. At the end, every run
 //   that executes is aborted and reported `cancelled` with `signed_out`, a
 //   start that is acknowledged afterwards is reported the same way instead
-//   of starting, and no queued run is adopted until a new sign-in moves the
-//   end. An end that cannot be read counts as passed.
+//   of starting, and no queued run is adopted until a new sign-in, or a
+//   connection that brings a later end (`auth.ok`), moves the end. An end
+//   that cannot be read counts as passed.
 // - The end of a membership. When the account's person is removed from a
 //   workspace or leaves it, the server disables the person's agents there
 //   and cancels their runs, ends this device's subscription first, and sends
