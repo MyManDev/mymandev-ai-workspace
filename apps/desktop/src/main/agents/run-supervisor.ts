@@ -20,10 +20,10 @@
 //   its queued runs waits after `beforeStart` (see below), and while the
 //   activity shows one of its runs in `running` or `awaiting_input`.
 // - A queued run is decided only once a reload of the runs listed it
-//   (`reloadedRuns`): a run that an event created carries neither its
-//   provider connection nor its input message, so its agent waits for the
-//   reload that the creation asks for. The run's provider connection and
-//   input message are taken from that reload only.
+//   (`reloadedRuns`): a run that an event created carries no provider
+//   connection, so its agent waits for the reload that the creation asks
+//   for. The run's provider connection and input message are taken from
+//   that reload only.
 // - A queued run that the reload lists without a provider connection is
 //   skipped and stays queued: only the development seed creates such runs
 //   (default 5 of 2026-11-24, as narrowed on the review of #348; accepted
