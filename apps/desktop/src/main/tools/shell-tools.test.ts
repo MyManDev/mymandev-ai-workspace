@@ -1183,6 +1183,84 @@ test("runs of 64 Ki parameter bytes before a letter, many escape sequences in a 
   );
 });
 
+test("on Windows the folder is replaced where it begins with a drive letter, whatever comes before it, such as a compiler's flag, in its long, short, and code-page spellings, while a sibling glued to a flag and a folder glued to a letter on Linux are left alone", async () => {
+  // A spelling that begins with a drive letter is the tail of no longer
+  // file path, as no file name holds a colon, but the look-behind before the
+  // folder refused the flag's letter all the same. The long spelling cost
+  // an `answer_has_path` refusal, and a short spelling, or one written in
+  // another code page, which the dispatcher's rule cannot see, reached the
+  // provider with the person's name, or its first letters, in it.
+  const short = "C:\\Users\\dev\\Projects\\SHELL-~1";
+  for (const [flag, folder, below] of [
+    ["-I", WINDOWS.real, "\\include"],
+    ["-I", short, "\\include"],
+    ["-I", WINDOWS.real.toLowerCase(), ""],
+    ["/I", WINDOWS.real, "\\include"],
+    ["-L", WINDOWS.real, "\\lib"],
+    ["/Fo", WINDOWS.real, "\\build\\"],
+    // After a character that is no letter: the digit that ends ESC 7, which
+    // saves the cursor and is no CSI sequence, and an underscore.
+    ["\u001b7", WINDOWS.real, "\\include"],
+    ["_", WINDOWS.real, "\\include"],
+  ] as const) {
+    const line = `cl /c ${flag}${folder}${below} a.c`;
+    expect(await hidden(WINDOWS, line), line).toBe(
+      `cl /c ${flag}${SHELL_FOLDER_PLACEHOLDER}${below} a.c`,
+    );
+  }
+  // The fixture's names are all ASCII, so a spelling in another code page
+  // takes the folder of the code-page tests, with `?` for each letter that
+  // the code page does not hold.
+  const turkish = "C:\\Users\\dev\\Çalışma Klasörü\\my repository";
+  expect(
+    await hidden(
+      { folder: turkish, real: turkish, platform: "win32" },
+      "-IC:\\Users\\dev\\?al??ma Klas?r?\\my repository\\include",
+    ),
+  ).toBe(`-I${SHELL_FOLDER_PLACEHOLDER}\\include`);
+  // The `\\?\` form begins with a separator and keeps the look-behind: after
+  // a letter it is still replaced from the second separator of its run, as
+  // a network share is, and not from the drive letter inside it, which
+  // would leave its prefix before the placeholder.
+  expect(await hidden(WINDOWS, `-I\\\\?\\${WINDOWS.real}\\include`)).toBe(
+    `-I\\${SHELL_FOLDER_PLACEHOLDER}\\include`,
+  );
+  // Left alone: a sibling glued to a flag, whose name continues after the
+  // folder's; a name glued to a flag that only looks like the drive in the
+  // short form that the pattern takes for it as well (`C_1A2B~1`), which a
+  // name can hold, so that only a colon frees a drive letter; and on Linux,
+  // where a name can hold a colon, a folder glued to a letter, the tail of
+  // a longer path.
+  for (const [where, line] of [
+    [WINDOWS, `-I${WINDOWS.real}-old\\include`],
+    [WINDOWS, "-IC_1A2B~1\\Users\\dev\\Projects\\shell-tool\\include"],
+    [LINK, `x${REAL_FOLDER}`],
+    [LINK, `-I${REAL_FOLDER}/include`],
+  ] as const) {
+    expect(await hidden(where, line), line).toBe(line);
+  }
+});
+
+test("drive letters glued to letters, each followed by a near miss of the folder, and a run of 64 Ki separators after one are each answered in under a second", async () => {
+  // The folder starts at a drive letter and its colon whatever comes before
+  // them, so V8 tries the folder at each of them. It tries a place only
+  // where the rest of the text is at least as long as the shortest spelling
+  // of the folder and begins as one can, so each drive letter is followed
+  // by a near miss of the folder, its real path without the last character:
+  // after a letter, and after a compiler's flag in either case.
+  // A few milliseconds on a developer machine.
+  const miss = WINDOWS.real.slice(0, -1);
+  for (const [label, text] of [
+    ["glued", `x${miss}`.repeat(6_000)],
+    ["flags", `-I${miss} /I${miss.toLowerCase()} `.repeat(2_500)],
+    ["separators", `xC:${"\\".repeat(64 * 1024)}`],
+  ] as const) {
+    const started = performance.now();
+    expect(await hidden(WINDOWS, text)).toBe(text);
+    expect(performance.now() - started, label).toBeLessThan(1_000);
+  }
+});
+
 test("the folder is replaced where a line closes it with a backtick, a typographic quote, or a run of periods before a closing character, while a period that continues a name leaves it alone", async () => {
   // cargo's own line, which puts the folder in backticks. The dispatcher's
   // rule refused the whole answer while the closing backtick counted as a
@@ -2066,14 +2144,15 @@ test("where the last L units begin inside a whole spelling of the folder that th
   // which neither the replacement nor the dispatcher's rule sees.
   const flags = "/DX ".repeat(100);
   const lines = [
-    // A compiler's include folder, glued to its flag.
-    { kept: `cl ${flags}-I`, rest: `${WINDOWS.real}\\include a.c` },
+    // A sibling's include folder, glued to its flag. The folder's own is
+    // replaced there, because it begins with a drive letter.
+    { kept: `cl ${flags}-I`, rest: `${WINDOWS.real}-old\\include a.c` },
     // A sibling whose name begins with the folder's own.
     { kept: `copying ${flags}`, rest: `${WINDOWS.real}-old\\dist\\a.js` },
     // The same flag in a JSON file, which doubles every separator.
     {
       kept: `"command": "cl ${flags}-I`,
-      rest: `${WINDOWS.real.replaceAll("\\", "\\\\")}\\\\include a.c",`,
+      rest: `${WINDOWS.real.replaceAll("\\", "\\\\")}-old\\\\include a.c",`,
     },
   ];
   for (const { kept, rest } of lines) {
@@ -2104,18 +2183,35 @@ test("where the last L units begin inside a whole spelling of the folder that th
 
 test("where the cut to the answer bound falls inside a whole spelling of the folder that the replacement left, it moves back to its start", async () => {
   // A finished answer, too large for its bound: the cut that fits it falls
-  // 16 units into the folder, which a flag is glued to, and kept the start
-  // of the folder, which the dispatcher's rule does not refuse.
+  // 16 units into a sibling of the folder, glued to a flag, and kept the
+  // start of the folder's spelling, which the dispatcher's rule does not
+  // refuse.
   const kept = `${"a".repeat(4_001)}-I`;
   expect(
     await answered({
       ...WINDOWS,
-      stdout: `${kept}${WINDOWS.real}\\include ${"b".repeat(8_000)}`,
+      stdout: `${kept}${WINDOWS.real}-old\\include ${"b".repeat(8_000)}`,
       maxAnswerBytes: 4_096,
     }),
   ).toEqual({
     exitCode: 0,
     stdout: kept,
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+  // On Linux the replacement leaves the folder glued to a flag, which can be
+  // the tail of a longer path there: here the cut falls 4 units into it.
+  const glued = `${"a".repeat(4_016)}-I`;
+  expect(
+    await answered({
+      ...LINK,
+      stdout: `${glued}${REAL_FOLDER}/include ${"b".repeat(8_000)}`,
+      maxAnswerBytes: 4_096,
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: glued,
     stderr: "",
     truncated: true,
     result: "exited",
@@ -2129,7 +2225,7 @@ test("the cut to the answer bound moves back in the same way on the error output
   expect(
     await answered({
       ...WINDOWS,
-      stderr: `${kept}${WINDOWS.real}\\include ${"b".repeat(8_000)}`,
+      stderr: `${kept}${WINDOWS.real}-old\\include ${"b".repeat(8_000)}`,
       maxAnswerBytes: 4_096,
     }),
   ).toEqual({
