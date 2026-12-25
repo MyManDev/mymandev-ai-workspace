@@ -1,6 +1,6 @@
 # Two-account test on two computers
 
-The manual test of #29 and of the device list of #95: two installations of the desktop application on two computers, signed in with two GitHub accounts, against one local API. The Project Manager ran scenarios 1 to 11 below on 2026-11-20, on Windows and macOS against PostgreSQL 18, and all passed. The [presence check](#presence-check) and the [device list checks](#device-list-checks) have not been run yet. The check with one GitHub account on two clients is in [Two clients with one account](../../packages/database/README.md#two-clients-with-one-account).
+The manual test of #29 and of the device list of #95: two installations of the desktop application on two computers, signed in with two GitHub accounts, against one local API. The Project Manager ran scenarios 1 to 11 below on 2026-11-20, on Windows and macOS against PostgreSQL 18, and all passed. The [presence check](#presence-check), the [checks of newer features](#checks-of-newer-features), and the [device list checks](#device-list-checks) have not been run yet. The check with one GitHub account on two clients is in [Two clients with one account](../../packages/database/README.md#two-clients-with-one-account).
 
 Names used below:
 
@@ -97,6 +97,35 @@ The "People" screen shows "Online" after the role of an active person who has jo
 3. Open the port forward again. Installation 2 reconnects on its own, or at once with "Retry now".
    - Expected: both installations show both people as "Online" again.
 
+## Checks of newer features
+
+What the application gained after the run of 2026-11-20 and only two accounts can show. Run them after the scenarios and before the device list checks, which end the second account's device.
+
+1. **A project created while both accounts are members.** Both installations select the workspace of scenario 2.
+   - Installation 1: choose "New project" in the sidebar, enter a name, and choose "Create".
+   - Expected: installation 2 lists the project in the sidebar, without a restart.
+2. **A message that arrives while the other person writes.** Both installations open the project of scenario 2 on its "Chat" screen.
+   - Installation 2 types a message and does not send it. Installation 1 sends one.
+   - Expected: installation 2 shows the new message, and its typed text and the focus stay.
+   - Installation 2 scrolls up until the newest message is out of view. If the chat is too short for that, make the window smaller. Installation 1 sends another message.
+   - Expected: installation 2 stays where it is and shows "New messages", which leads to the new message.
+   - Installation 2 opens the "Home" screen and then the project's chat again. Expected: the typed text is still there.
+3. **The notice of an ownership transfer.** The transfer of scenario 9 put it into the sidebar of both installations.
+   - Expected: installation 2 says "You became the owner of the workspace" with the workspace's name. Installation 1 says that the second account's person became the owner of that workspace "and you became an admin." Each notice shows the time and stays on every screen until "Dismiss" is chosen.
+4. **A person who left comes back.** The workspace of scenario 8, which installation 2 left in scenario 10.
+   - Installation 1 adds a person under another name and invites them, and installation 2 joins with the code, as in scenario 3.
+   - Expected: installation 2 lists the workspace again. On installation 1, "People" lists the second account's GitHub login at the new person, and the earlier person stays under "Former members".
+5. **Pausing join requests, and withdrawing one.**
+   - Installation 1: create a new workspace, copy its ID, and choose "Pause new requests" on "People". Installation 2 asks to join it, as in scenario 5.
+   - Expected: refused with the sentence of scenario 7.
+   - Installation 1: choose "Accept new requests again". Installation 2 asks again.
+   - Expected: the request appears under "Join requests" on installation 1.
+   - Installation 2: choose "Withdraw" on the request under "Your join requests" and confirm.
+   - Expected: the request leaves "Join requests" on installation 1, without "Refresh the join requests".
+6. **An agent's run as the other person sees it.** This needs an API key of an AI provider on installation 1, and the provider bills the run. Both installations open the project of scenario 2.
+   - Installation 1 connects the provider, creates an agent, lets it use the connection, and starts a run from a chat message, as [Agents and runs](../user/agents-and-runs.md) describes.
+   - Expected: installation 2 lists the agent and the state of its run, without "Stop run", and shows the agent's answer in the chat.
+
 ## Device list checks
 
 These checks of #95 are still open: sign-out, "Remove this device", revoking another device as lost, and lifting the registration lock, each of which must update the device list without a restart. The device list loads again when `account.device_registered` or `account.device_revoked` arrives, when the connection reaches `connected`, and after a device action on the same installation (`apps/desktop/src/main/devices/service.ts`).
@@ -128,7 +157,7 @@ Keep "Account" open on both installations for the checks.
 
 ## What the application cannot show yet
 
-- **Project events.** The desktop creates projects but has no way to rename one, so `workspace.project.renamed` cannot be caused from the application. In scenario 2 the project is created before the second account joins, so installation 2 loads it with the workspace; the run of 2026-11-20 recorded no step in which a project created while both accounts are members appears on the other installation.
+- **Renamed projects.** The desktop creates projects but has no way to rename one, so `workspace.project.renamed` cannot be caused from the application.
 
 ## Recording a run
 
@@ -137,7 +166,7 @@ Record each run in #29 or in a comment on the issue that the run is for, without
 - the date;
 - for each computer: the operating system and its version, the Electron version (the "About" screen shows it), and the commit of its checkout (`git rev-parse --short HEAD`), which should be the same on both;
 - the PostgreSQL version;
-- for each scenario, the presence check, and each device list check: pass or fail, with the issue number of any problem found.
+- for each scenario, the presence check, each check of a newer feature, and each device list check: pass or fail, with the issue number of any problem found.
 
 | Step                                    | Result | Notes |
 | --------------------------------------- | ------ | ----- |
