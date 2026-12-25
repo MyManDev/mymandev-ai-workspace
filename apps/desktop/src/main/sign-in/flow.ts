@@ -39,6 +39,8 @@ import type {
   DeviceRecordRead,
   DeviceRecordStore,
 } from "../device-record.ts";
+import { deleteProviderKeys } from "../provider-keys/device-removal.ts";
+import type { ProviderKeyStore } from "../provider-keys/store.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { retryAfterSecondsOf } from "../session/api-call.ts";
 import {
@@ -341,6 +343,8 @@ export interface SignInFlowDependencies {
   readonly deviceRecords: DeviceRecordStore;
   /** The marker of a new device's key whose registration got no clear answer. */
   readonly registrationMarkers: RegistrationMarkerStore;
+  /** The provider keys, deleted once the API registered a new device (#33). */
+  readonly providerKeys: Pick<ProviderKeyStore, "removeAll">;
   /** Opens the URL in the system browser; resolves false when it could not. */
   readonly openExternal: (url: string) => Promise<boolean>;
   readonly fetch: SignInFetch;
@@ -1272,6 +1276,13 @@ export function createSignInFlow(deps: SignInFlowDependencies): SignInFlow {
       return failed("unexpected_response");
     }
     afterAccountMismatch = false;
+    if (plan.kind === "new") {
+      // Only this answer makes the installation another device, which can
+      // open none of them. They go before the record is written, so that a
+      // stop in between leaves them to the next attempt, which sends the
+      // same key again (#153).
+      await deleteProviderKeys(deps.providerKeys, report);
+    }
     const record: DeviceRecord = {
       deviceId: account.deviceId,
       userId: account.userId,
