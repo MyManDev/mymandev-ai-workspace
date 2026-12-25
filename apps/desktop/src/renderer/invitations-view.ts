@@ -22,8 +22,8 @@ import type { PeopleScreenView } from "./people-view.ts";
 // and is held only in the view of the open code dialog: closing the dialog,
 // a switch, or a sign-out drops it, nothing logs it, and no status sentence
 // holds it. No channel returns it again. A demotion of the account to a
-// member drops it from the open dialog as well, which then says that the
-// code no longer works (#266).
+// member and a removal of the invited person drop it from the open dialog as
+// well, which then says that the code no longer works (#266).
 
 /** What the screen knows of the selected workspace's live invitations. */
 export type InvitationsScreenView =
@@ -262,6 +262,27 @@ export function isDemoted(
         person.memberId === state.ownMemberId &&
         person.role === "member",
     )
+  );
+}
+
+/**
+ * The member IDs of the people that were removed before they claimed (the
+ * unclaimed former members) that `people` lists, or undefined while the
+ * people are not `ready` and so say nothing. The code of a removed person no
+ * longer works (ADR 0014, "Invitations"), and a removed person never becomes
+ * active again. A person who claimed the code, also one who left since, or
+ * whom the list leaves out, does not count as removed.
+ */
+export function removedPeople(
+  people: PeopleScreenView,
+): ReadonlySet<string> | undefined {
+  if (people.kind !== "known" || people.state.status !== "ready") {
+    return undefined;
+  }
+  return new Set(
+    people.state.people
+      .filter((person) => person.former && !person.claimed)
+      .map((person) => person.memberId),
   );
 }
 
@@ -614,21 +635,39 @@ export interface InvitationCodeView {
   readonly name: string;
   /**
    * The invitation code, shown once. Null once the account was demoted to
-   * a member (`isDemoted`, #266): the server revoked the invitation, so the
-   * code no longer works, the view drops it at once, and the dialog says so
-   * until it closes. A later promotion never brings it back.
+   * a member (`isDemoted`, #266) or the invited person was removed
+   * (`removedPeople`): the code no longer works, the view drops it at once,
+   * and the dialog says so until it closes. A later promotion never brings
+   * it back.
    */
   readonly code: string | null;
+  /** Without the code: whether it went with the person's removal, not with a demotion. */
+  readonly removed?: true;
   /** When the invitation ends; the dialog does not show it without the code. */
   readonly expiresAt: string;
 }
 
 /**
- * `view` without its code, for the dialog of an invitation that the server
- * revoked with the account's demotion (#266).
+ * `view` as the dialog shows it: without its code once the account was
+ * `demoted` (#266) or the invited person was `removed`, and `view` itself
+ * otherwise. When both hold, the dialog names the demotion, which also took
+ * the rest of the invitations away from the account. A view that lost its
+ * code before stays as it is, so that the dialog's sentence never changes
+ * and a screen reader announces it once.
  */
-export function withoutCode(view: InvitationCodeView): InvitationCodeView {
-  return Object.freeze({ ...view, code: null });
+export function currentCode(
+  view: InvitationCodeView,
+  demoted: boolean,
+  removed: boolean,
+): InvitationCodeView {
+  if (view.code === null || (!demoted && !removed)) {
+    return view;
+  }
+  return Object.freeze(
+    demoted
+      ? { ...view, code: null }
+      : { ...view, code: null, removed: true as const },
+  );
 }
 
 /** What the screen shows of its invitation actions. */
@@ -644,7 +683,8 @@ export interface InvitationActionsView {
   readonly question: InvitationActionRequest | undefined;
   /**
    * The code of the invitation just created while its dialog is open, or
-   * undefined; without the code itself once the account was demoted.
+   * undefined; without the code itself once the account was demoted or the
+   * invited person was removed.
    */
   readonly code: InvitationCodeView | undefined;
 }
@@ -662,7 +702,8 @@ export interface InvitationActions {
   /**
    * Runs the action of the open question, once. A confirmed create opens
    * the code's dialog with the code from its answer, or without the code
-   * when the account was demoted while the create was on its way (#266).
+   * when the account was demoted (#266) or the invited person was removed
+   * while the create was on its way.
    * Resolves to true when the action ran and its control leaves the page
    * with the next invitations: a confirmed revocation.
    */
@@ -694,7 +735,8 @@ export interface InvitationActions {
    *   so when it is selected again (`INVITATION_CREATED_UNSEEN_MESSAGE`);
    * - the code of the open dialog goes, and the dialog stays open without
    *   it, once the account is demoted to a member of the workspace
-   *   (`isDemoted`), because the server revoked the invitation (#266);
+   *   (`isDemoted`), because the server revoked the invitation (#266), or
+   *   once the invited person is removed (`removedPeople`);
    * - the refresh's sentence ends with the next state of the invitations.
    */
   readonly listChanged: (
@@ -725,9 +767,10 @@ export interface InvitationActions {
  * workspace of the action is still selected; otherwise it is dropped, and
  * that workspace says so once it is shown again
  * (`INVITATION_CREATED_UNSEEN_MESSAGE`), unless the session ended. A code
- * whose invitation the server revoked with the account's demotion is never
- * shown: the dialog opens, or stays open, without it (#266). The shell
- * holds the actions, so that they outlive the screen (`screenLeft`).
+ * whose invitation the server revoked with the account's demotion, or whose
+ * person was removed, is never shown: the dialog opens, or stays open,
+ * without it (#266). The shell holds the actions, so that they outlive the
+ * screen (`screenLeft`).
  */
 export function createInvitationActions(
   bridge: Pick<InvitationActionsBridge, "create" | "revoke">,
@@ -756,6 +799,10 @@ export function createInvitationActions(
    * invitation, and a promotion does not bring it back.
    */
   let demotions = 0;
+  /** The removed people of the latest `ready` people, by member ID. */
+  let removed: ReadonlySet<string> = new Set();
+  /** The member ID of the person whom the last create invited; no view holds it. */
+  let invitedId: string | undefined;
   /**
    * Grows with every switch of the selected workspace, a drop of it, a
    * sign-out, and as the person leaves the screen, so that an answer counts
@@ -796,6 +843,10 @@ export function createInvitationActions(
     return dropped;
   }
 
+  /** Whether the person whom the last create invited was removed. */
+  const isInvitedRemoved = () =>
+    invitedId !== undefined && removed.has(invitedId);
+
   /** A sign-out ends everything, also the code of an open dialog. */
   function endSession(): boolean {
     if (!signedOut) {
@@ -817,6 +868,7 @@ export function createInvitationActions(
     question = undefined;
     refreshedAt = undefined;
     unseenIn = undefined;
+    invitedId = request.kind === "invite" ? request.memberId : undefined;
     show();
     const startSelection = selection;
     const startSession = session;
@@ -854,12 +906,16 @@ export function createInvitationActions(
       selection === startSelection && selected === request.workspaceId;
     if (still) {
       message = sentence;
-      // A demotion that arrived first revoked the new invitation: its
-      // dialog opens without the code.
+      // A demotion or a removal of the person that arrived first ended the
+      // new invitation: its dialog opens without the code.
       code =
-        created !== undefined && (demoted || demotions !== startDemotions)
-          ? withoutCode(created)
-          : created;
+        created === undefined
+          ? undefined
+          : currentCode(
+              created,
+              demoted || demotions !== startDemotions,
+              isInvitedRemoved(),
+            );
     } else if (created !== undefined && session === startSession) {
       // A created invitation whose code was dropped: its workspace says so
       // at once when it is shown again already (a switch away and back), or
@@ -1018,11 +1074,15 @@ export function createInvitationActions(
       if (demoted && !wasDemoted) {
         demotions += 1;
       }
-      if (demoted && code !== undefined && code.code !== null) {
-        // The server revoked the invitation with the demotion: the code
-        // goes at once, and the open dialog says that it no longer works.
-        code = withoutCode(code);
-        changed = true;
+      removed = removedPeople(people) ?? removed;
+      if (code !== undefined) {
+        // The code no longer works after a demotion or the person's removal:
+        // it goes at once, and the open dialog says so.
+        const current = currentCode(code, demoted, isInvitedRemoved());
+        if (current !== code) {
+          code = current;
+          changed = true;
+        }
       }
       if (changed) {
         show();

@@ -1144,6 +1144,219 @@ test("#266: the code stays while the account keeps the owner's or an admin's rol
   }
 });
 
+/** `people` with the invited person as a former member. */
+function withRemoved(
+  memberId: string,
+  people: readonly PersonView[] = PEOPLE,
+): readonly PersonView[] {
+  return people.map((entry) =>
+    entry.memberId === memberId ? { ...entry, former: true } : entry,
+  );
+}
+
+/** The people once another admin removed the invited person. */
+const PERSON_REMOVED = known({ revision: 5, people: withRemoved(UNCLAIMED) });
+
+/** The view of the code's dialog once its code went with the person's removal. */
+const PERSON_REMOVED_CODE = { ...WITHOUT_CODE, removed: true };
+
+test("a removal of the invited person while the code's dialog is open drops the code at once and keeps the dialog open without it, and nothing later changes what it says", async () => {
+  const { actions, views, last } = controllerWith({
+    create: () => Promise.resolve(CREATED),
+  });
+  actions.start(INVITE);
+  await actions.confirm();
+  expect(last().code?.code).toBe(CODE);
+  const before = views.length;
+  actions.listChanged(PERSON_REMOVED, listed(), NOW);
+  expect(views).toHaveLength(before + 1);
+  expect(last()).toEqual({
+    running: false,
+    message: "The invitation was created.",
+    question: undefined,
+    code: PERSON_REMOVED_CODE,
+  });
+  // The same views again, a reload, an older list, and a demotion change
+  // nothing, so the open dialog's sentence is announced once.
+  actions.listChanged(PERSON_REMOVED, listed(), NOW + 1);
+  actions.listChanged(known({ status: "loading" }), listed(), NOW + 2);
+  actions.listChanged(known(), listed({ revision: 9 }), NOW + 3);
+  actions.listChanged(AS_DEMOTED, NOT_ALLOWED, NOW + 4);
+  expect(views).toHaveLength(before + 1);
+  expect(serialized(views.slice(before))).not.toContain(CODE);
+  expect(serialized(views.slice(before))).not.toContain(CODE.slice(5, 30));
+  // The view never holds the person's ID.
+  expect(serialized(views.slice(before))).not.toContain(UNCLAIMED);
+  actions.closeCode();
+  expect(last().code).toBeUndefined();
+  // The next person's code shows, once the account is an admin again.
+  actions.listChanged(PERSON_REMOVED, listed({ revision: 12 }), NOW + 5);
+  actions.start({ ...INVITE, memberId: SECOND_UNCLAIMED, name: "Barbara" });
+  await actions.confirm();
+  expect(last().code?.code).toBe(CODE);
+});
+
+test("a removal of the invited person that arrives while the create is on its way opens the dialog without the code, also when the people load again or fail before the answer, and no view ever holds the code", async () => {
+  const scenarios: [string, PeopleScreenView[]][] = [
+    ["the removal", [PERSON_REMOVED]],
+    [
+      "the removal and then a reload",
+      [PERSON_REMOVED, known({ status: "loading", people: [] })],
+    ],
+    [
+      "the removal and then a failed load",
+      [
+        PERSON_REMOVED,
+        known({
+          status: "unavailable",
+          problem: "failed",
+        } as Partial<PeopleView>),
+      ],
+    ],
+  ];
+  for (const [name, steps] of scenarios) {
+    const create = pending<CreateInvitationResult>();
+    const { actions, views, last } = controllerWith({ create: create.answer });
+    actions.start(INVITE);
+    const done = actions.confirm();
+    for (const people of steps) {
+      actions.listChanged(people, listed(), NOW);
+    }
+    create.resolve(CREATED);
+    expect(await done, name).toBe(false);
+    expect(last(), name).toEqual({
+      running: false,
+      message: "The invitation was created.",
+      question: undefined,
+      code: PERSON_REMOVED_CODE,
+    });
+    expect(serialized(views), name).not.toContain(CODE);
+    expect(serialized(views), name).not.toContain(CODE.slice(5, 30));
+  }
+});
+
+test("the code stays while the invited person is not known to be removed: a claim, a claim and a leave, another person's removal, a person that the list leaves out, and people that are not ready", async () => {
+  const others: [string, PeopleScreenView][] = [
+    [
+      "the person claimed the code",
+      known({
+        people: PEOPLE.map((entry) =>
+          entry.memberId === UNCLAIMED
+            ? person(UNCLAIMED, "Margaret", { login: "margaret" })
+            : entry,
+        ),
+      }),
+    ],
+    [
+      "the person claimed the code and then left",
+      known({
+        people: PEOPLE.map((entry) =>
+          entry.memberId === UNCLAIMED
+            ? person(UNCLAIMED, "Margaret", { former: true })
+            : entry,
+        ),
+      }),
+    ],
+    [
+      "another person was removed",
+      known({ people: withRemoved(SECOND_UNCLAIMED) }),
+    ],
+    [
+      "the list leaves the person out",
+      known({
+        people: PEOPLE.filter((entry) => entry.memberId !== UNCLAIMED),
+        morePeople: 1,
+      }),
+    ],
+    // People that are not ready decide nothing, whatever they list.
+    ["loading, empty", known({ status: "loading", people: [] })],
+    [
+      "loading, with the person as a former member",
+      known({ status: "loading", people: withRemoved(UNCLAIMED) }),
+    ],
+    [
+      "a failed load",
+      known({
+        status: "unavailable",
+        problem: "failed",
+        people: withRemoved(UNCLAIMED),
+      } as Partial<PeopleView>),
+    ],
+    ["pending", { kind: "pending" }],
+    ["unavailable", { kind: "unavailable" }],
+  ];
+  for (const [name, people] of others) {
+    const { actions, views, last } = controllerWith({
+      create: () => Promise.resolve(CREATED),
+    });
+    actions.start(INVITE);
+    await actions.confirm();
+    const before = views.length;
+    actions.listChanged(people, listed(), NOW);
+    expect(views, name).toHaveLength(before);
+    expect(last().code?.code, name).toBe(CODE);
+  }
+});
+
+test("when the account is demoted and the invited person removed, the dialog names the demotion if both arrive together, and otherwise what came first", async () => {
+  const both = demoted({ people: withRemoved(UNCLAIMED, DEMOTED_PEOPLE) });
+  const removedFirst = known({
+    ownMemberId: ADMIN,
+    people: withRemoved(UNCLAIMED),
+  });
+  const scenarios: [string, PeopleScreenView[], unknown][] = [
+    ["together", [both], WITHOUT_CODE],
+    ["the demotion first", [AS_DEMOTED, both], WITHOUT_CODE],
+    ["the removal first", [removedFirst, both], PERSON_REMOVED_CODE],
+  ];
+  for (const [name, steps, expected] of scenarios) {
+    const { actions, views, last } = controllerWith(
+      { create: () => Promise.resolve(CREATED) },
+      AS_ADMIN,
+    );
+    actions.start(INVITE);
+    await actions.confirm();
+    const before = views.length;
+    for (const people of steps) {
+      actions.listChanged(people, listed(), NOW);
+    }
+    expect(views, name).toHaveLength(before + 1);
+    expect(last().code, name).toEqual(expected);
+  }
+  // Both while the create is on its way.
+  const create = pending<CreateInvitationResult>();
+  const { actions, last } = controllerWith({ create: create.answer }, AS_ADMIN);
+  actions.start(INVITE);
+  const done = actions.confirm();
+  actions.listChanged(both, listed(), NOW);
+  create.resolve(CREATED);
+  await done;
+  expect(last().code).toEqual(WITHOUT_CODE);
+});
+
+test("a removal of the invited person together with a switch or the loss of the workspace closes the code's dialog, as without the removal", async () => {
+  for (const next of [
+    known({
+      workspaceId: OTHER_WORKSPACE,
+      people: withRemoved(UNCLAIMED),
+    }),
+    known({ workspaceId: null, status: "no_workspace", people: [] }),
+  ]) {
+    const { actions, views, last } = controllerWith({
+      create: () => Promise.resolve(CREATED),
+    });
+    actions.start(INVITE);
+    await actions.confirm();
+    const before = views.length;
+    actions.listChanged(next, listed(), NOW);
+    expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+    // Back in the workspace, whose people show the removal: it stays closed.
+    actions.listChanged(PERSON_REMOVED, listed(), NOW);
+    expect(last()).toEqual(IDLE_INVITATION_ACTIONS);
+    expect(serialized(views.slice(before))).not.toContain(CODE);
+  }
+});
+
 test("D2: an answer after a switch, a switch away and back, or a sign-out never shows the code, and shows the create's result only as the fixed sentence of its workspace", async () => {
   const unseen: InvitationActionsView = {
     ...IDLE_INVITATION_ACTIONS,

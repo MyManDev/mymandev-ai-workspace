@@ -1494,6 +1494,99 @@ test("#266: the code of Deny and invite instead stays while the account keeps th
   }
 });
 
+test("a removal of the invited person drops the code of Deny and invite instead at once and keeps the dialog open without it, before the code shows, while the denial is on its way, and after it", async () => {
+  const personRemoved = known({
+    revision: 5,
+    people: READY.people.map((entry) =>
+      entry.memberId === UNCLAIMED ? { ...entry, former: true } : entry,
+    ),
+  });
+  const expected = { ...WITHOUT_CODE, removed: true };
+  for (const when of ["create", "deny", "after"] as const) {
+    const create = pending<CreateInvitationResult>();
+    const deny = pending<JoinRequestActionResult>();
+    const { actions, calls, views, last } = controllerWith({
+      create: create.answer,
+      deny: deny.answer,
+    });
+    await actions.start(INVITE);
+    actions.choose(UNCLAIMED);
+    const done = actions.confirm();
+    if (when === "create") {
+      actions.listChanged(personRemoved, listed());
+      // A reload before the answer changes nothing.
+      actions.listChanged(known({ status: "loading", people: [] }), listed());
+    }
+    create.resolve(CREATED);
+    await settle();
+    let before = 0;
+    if (when !== "create") {
+      expect(last().code?.code, when).toBe(CODE);
+      before = views.length;
+    }
+    if (when === "deny") {
+      actions.listChanged(personRemoved, listed());
+      expect(last().code, when).toEqual(expected);
+    }
+    deny.resolve({ outcome: "ok" });
+    expect(await done, when).toBe(true);
+    if (when === "after") {
+      before = views.length;
+      actions.listChanged(personRemoved, listed());
+    }
+    expect(last(), when).toEqual({
+      running: false,
+      message: "The invitation was created, and the request was denied.",
+      dialog: undefined,
+      code: expected,
+    });
+    expect(
+      calls.map((call) => call.name),
+      when,
+    ).toEqual(["create", "deny"]);
+    expect(JSON.stringify(views.slice(before)), when).not.toContain(CODE);
+    // A demotion afterwards leaves the sentence as it is.
+    const shown = views.length;
+    actions.listChanged(personRemoved, NOT_ALLOWED);
+    expect(views, when).toHaveLength(shown);
+    actions.closeCode();
+    expect(last().code, when).toBeUndefined();
+  }
+});
+
+test("the code of Deny and invite instead stays while the invited person is not known to be removed: a claim, and people that are not ready", async () => {
+  const former = READY.people.map((entry) =>
+    entry.memberId === UNCLAIMED ? { ...entry, former: true } : entry,
+  );
+  for (const people of [
+    known({
+      people: READY.people.map((entry) =>
+        entry.memberId === UNCLAIMED
+          ? person(UNCLAIMED, "Margaret", { login: "margaret" })
+          : entry,
+      ),
+    }),
+    known({ status: "loading", people: former }),
+    known({
+      status: "unavailable",
+      problem: "failed",
+      people: former,
+    } as Partial<PeopleView>),
+  ]) {
+    const { actions, views, last } = controllerWith({
+      create: () => Promise.resolve(CREATED),
+      deny: OK,
+    });
+    await actions.start(INVITE);
+    actions.choose(UNCLAIMED);
+    await actions.confirm();
+    const before = views.length;
+    actions.listChanged(people, listed());
+    expect(views).toHaveLength(before);
+    expect(last().code?.code).toBe(CODE);
+  }
+});
+
 test("the next action and a refresh end the sentence about a code that could not be shown, also before it shows", async () => {
   /**
    * A controller whose invitation was created after a switch away, so that

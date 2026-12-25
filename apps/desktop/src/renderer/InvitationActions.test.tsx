@@ -940,6 +940,59 @@ test("#266: a demotion while the dialog is open leaves it open on the screen wit
   ).not.toContain("invitation-code-title");
 });
 
+test("without its code after the person's removal, the dialog says in the same alert that the person was removed, and has no field, no end, and no Select the code, only Close", () => {
+  expect(INVITATION_CODE_MESSAGES.removed).toBe(
+    "This person was removed, so the code no longer works.",
+  );
+  const { content, handlers, selections } = codeDialog({
+    ...REVOKED,
+    removed: true,
+  });
+  expect(renderToString(content)).toBe(
+    '<dialog class="people-dialog" aria-labelledby="invitation-code-title" aria-describedby="invitation-code-name invitation-code-revoked"><div class="invitation-code-content"><h2 id="invitation-code-title">Invitation code</h2><p class="people-dialog-name" id="invitation-code-name"><span dir="auto">Margaret</span></p><p class="panel-message" id="invitation-code-revoked" role="alert">This person was removed, so the code no longer works.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Close</button></div></div></dialog>',
+  );
+  const buttons = elementsOf(content).filter(
+    (element) => element.type === "button",
+  );
+  expect(buttons).toHaveLength(1);
+  buttons[0]?.props.onClick?.({ currentTarget: null });
+  expect(handlers.calls).toEqual(["close code"]);
+  expect(selections()).toBe(0);
+});
+
+test("a removal of the invited person while the dialog is open leaves it open on the screen with the sentence and without the field; the screen never holds the code", async () => {
+  const removed = known({
+    revision: 5,
+    people: READY.people.map((entry) =>
+      entry.memberId === UNCLAIMED ? { ...entry, former: true } : entry,
+    ),
+  });
+  const { actions, views, last } = createdController();
+  actions.start(INVITE);
+  await actions.confirm();
+  const before = views.length;
+  actions.listChanged(removed, listed(), NOW);
+  const html = render({ view: removed, invitationActions: last() });
+  expect(
+    count(
+      html,
+      '<p class="panel-message" id="invitation-code-revoked" role="alert">This person was removed, so the code no longer works.</p>',
+    ),
+  ).toBe(1);
+  expect(html).not.toContain("invitation-code-field");
+  expect(html).not.toContain("It can be used once");
+  expect(html).not.toContain(">Select the code<");
+  for (const view of views.slice(before)) {
+    const shown = render({ view: removed, invitationActions: view });
+    expect(count(shown, CODE)).toBe(0);
+    expect(count(shown, CODE.slice(5, 30))).toBe(0);
+  }
+  actions.closeCode();
+  expect(render({ view: removed, invitationActions: last() })).not.toContain(
+    "invitation-code-title",
+  );
+});
+
 test("names are rendered as text with their own direction in the rows, the questions, and the code's dialog", () => {
   const markup = '<img src="x" onerror="alert(1)">';
   const rtl = "שלום <b>";

@@ -18,7 +18,7 @@ Only the owner and the admins see the parts of the "People" screen on this page.
 
 The code is shown only once. After you close it, it cannot be shown again. If the code is lost, invite the person again: the new invitation revokes the earlier one, and the earlier code stops working.
 
-A code works once, within 7 days. A person has at most one open invitation.
+A code works once, within 7 days. A person has at most one open invitation. If the person is removed before the code is used, the code stops working; if it is still on your screen then, the application hides it and says why.
 
 ### Open invitations
 
