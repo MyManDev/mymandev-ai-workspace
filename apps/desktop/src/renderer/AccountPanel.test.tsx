@@ -692,33 +692,60 @@ test('"Cancel" stays the same button from the start of a sign-in to its wait, so
   expect(cancelKey({ kind: "completing" })).toBeUndefined();
 });
 
-test("while a sign-in is open, the panel notes the control with the focus, and the title takes the focus once a step took that control away", () => {
+test("while a sign-in is open, the panel notes the control with the focus and forgets it when the person leaves it, but not when a step takes it away or the window loses the focus", () => {
+  interface Control {
+    readonly name: string;
+    readonly isConnected: boolean;
+    readonly ownerDocument: { readonly hasFocus: () => boolean };
+  }
+  interface Handlers {
+    readonly onFocus?: (event: { readonly target: Control }) => void;
+    readonly onBlur?: (event: { readonly target: Control }) => void;
+  }
+  const control = (isConnected: boolean, windowHasFocus: boolean): Control => ({
+    name: "Cancel",
+    isConnected,
+    ownerDocument: { hasFocus: () => windowHasFocus },
+  });
   const noted: unknown[] = [];
-  const focusOn = (signIn: AccountStatus["signIn"], control: string) => {
-    const [section] = elementsOf(
+  const handlersIn = (signIn: AccountStatus["signIn"]) =>
+    elementsOf(
       AccountPanelContent(
         props({
           view: known({ signIn }),
-          onSignInFocus: (element) => noted.push(element),
+          onSignInFocus: (element) =>
+            noted.push((element as unknown as Control | undefined)?.name),
         }),
       ),
-    );
-    const { onFocus } = section?.props as {
-      readonly onFocus?: (event: { readonly target: unknown }) => void;
-    };
-    onFocus?.({ target: control });
-  };
-  focusOn({ kind: "idle" }, "Sign in with GitHub");
-  focusOn({ kind: "starting" }, "Cancel");
-  focusOn(waiting, "Select the address");
-  expect(noted).toEqual(["Cancel", "Select the address"]);
+    )[0]?.props as Handlers;
+
+  const steps: AccountStatus["signIn"][] = [{ kind: "starting" }, waiting];
+  for (const signIn of steps) {
+    const { onFocus, onBlur } = handlersIn(signIn);
+    onFocus?.({ target: control(true, true) });
+    expect(noted.splice(0)).toEqual(["Cancel"]);
+    onBlur?.({ target: control(false, true) });
+    onBlur?.({ target: control(true, false) });
+    expect(noted).toEqual([]);
+    onBlur?.({ target: control(true, true) });
+    expect(noted.splice(0)).toEqual([undefined]);
+  }
+  expect(handlersIn({ kind: "idle" })).toMatchObject({
+    onFocus: undefined,
+    onBlur: undefined,
+  });
+});
+
+test("the title takes the focus, without scrolling, once a step of the sign-in took the noted control away", () => {
   // The hook needs a DOM to run.
-  expect(wiringOf(SOURCES["./AccountPanel.tsx"] ?? "")).toContain(
-    "const onSignInFocus = useCallback((control: Element) => { inSignIn.current = control; }, []);",
+  const code = wiringOf(SOURCES["./AccountPanel.tsx"] ?? "");
+  expect(code).toContain(
+    "const onSignInFocus = useCallback((control: Element | undefined) => { inSignIn.current = control ?? null; }, []);",
   );
-  expect(wiringOf(SOURCES["./AccountPanel.tsx"] ?? "")).toContain(
-    "useEffect(() => { if (decideFocusAfterLeave(inSignIn, false, false, document.activeElement, document.body)) { document.getElementById(ACCOUNT_TITLE_ID)?.focus(); } }, [view]);",
+  expect(code).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(inSignIn, false, false, document.activeElement, document.body)) { document.getElementById(ACCOUNT_TITLE_ID)?.focus({ preventScroll: true }); } }, [view]);",
   );
+  expect(code).toContain("onCancelSignIn, onSignInFocus, onUnlock,");
 });
 
 test("a key that cannot be used shows why", () => {

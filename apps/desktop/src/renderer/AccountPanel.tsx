@@ -117,8 +117,8 @@ export interface AccountPanelContentProps {
    */
   readonly anotherBrowserReady: boolean;
   readonly onCancelSignIn: () => void;
-  /** Tells which control got the focus while a sign-in is open. */
-  readonly onSignInFocus?: ((control: Element) => void) | undefined;
+  /** Tells which control has the focus while a sign-in is open, or that none has it any more. */
+  readonly onSignInFocus?: ((control: Element | undefined) => void) | undefined;
   readonly onUnlock: (passphrase: string) => void;
   /**
    * "This is not me": the main process asks for confirmation in a native
@@ -150,7 +150,18 @@ export function AccountPanelContent(props: AccountPanelContentProps) {
     <section
       className="account-panel"
       aria-labelledby={ACCOUNT_TITLE_ID}
-      onFocus={signingIn ? (event) => onSignInFocus?.(event.target) : undefined}
+      onFocus={signingIn ? ({ target }) => onSignInFocus?.(target) : undefined}
+      onBlur={
+        signingIn
+          ? ({ target }) => {
+              // As for the stop buttons (`stopFocusHandlers`), a control that
+              // left the page or a window without the focus says nothing.
+              if (target.isConnected && target.ownerDocument.hasFocus()) {
+                onSignInFocus?.(undefined);
+              }
+            }
+          : undefined
+      }
     >
       <h3 id={ACCOUNT_TITLE_ID} tabIndex={-1}>
         This device
@@ -762,10 +773,10 @@ function useAccountPanel(
   /** Whether the last action can still take it away, until its answer says that nothing changed. */
   const [mayLeave, setMayLeave] = useState(false);
   useEffect(() => rememberRunningButton(acted, busy, pressed.current), [busy]);
-  /** The control that got the focus last during a sign-in, whose steps go on without the person. */
+  /** The control with the focus during a sign-in, whose steps go on without the person. */
   const inSignIn = useRef<Element | null>(null);
-  const onSignInFocus = useCallback((control: Element) => {
-    inSignIn.current = control;
+  const onSignInFocus = useCallback((control: Element | undefined) => {
+    inSignIn.current = control ?? null;
   }, []);
   useEffect(() => {
     if (
@@ -784,7 +795,8 @@ function useAccountPanel(
         document.body,
       )
     ) {
-      document.getElementById(ACCOUNT_TITLE_ID)?.focus();
+      // Without scrolling: the person can have scrolled on since then.
+      document.getElementById(ACCOUNT_TITLE_ID)?.focus({ preventScroll: true });
     }
   }, [view]);
 
