@@ -13,7 +13,7 @@ The "People" screen shows the people of the selected workspace.
 
 ## People who have not joined yet
 
-The owner and the admins can add a person by name before that person joins. Choose "Add person" and enter a name of at most 64 characters. The person shows as "Not claimed yet" until someone joins as that person with an invitation code (see [Inviting people](inviting-people.md)). Joining as a person is called claiming it.
+The owner and the admins can add a person by name before that person joins. Under "Add a person", enter a name of at most 64 characters and choose "Add person". The person shows as "Not claimed yet" until someone joins as that person with an invitation code (see [Inviting people](inviting-people.md)). Joining as a person is called claiming it.
 
 On such a person, the owner and the admins have "Rename" and "Remove".
 
