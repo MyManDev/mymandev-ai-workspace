@@ -738,6 +738,11 @@ test("the space of the parts that cover the page is on the controls that scroll 
   // and the page would scroll at each key.
   expect(CSS).not.toMatch(/scroll-padding/);
   expect(CSS).toMatch(
-    /:not\(\s*\.composer,\s*\.composer \*,\s*\.agent-commands \*\s*\) \{\s*scroll-margin-block: var\(--covered-start\) var\(--covered-end\);/,
+    /:not\(\s*\.composer,\s*\.composer \*,\s*\.agent-commands \*\s*\) \{\s*scroll-margin-block-end: var\(--covered-end\);/,
+  );
+  // Where the page goes on below the chat, its form does not stay at the
+  // foot, and a step back to it must not end behind the bar.
+  expect(CSS).toMatch(
+    /:not\(\.agent-commands \*\) \{\s*scroll-margin-block-start: var\(--covered-start\);/,
   );
 });

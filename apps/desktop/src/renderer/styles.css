@@ -729,7 +729,9 @@ textarea:disabled {
  * page scrolls. The space is on these controls and not on what scrolls
  * (`scroll-padding`): a control that is always in view, such as the chat's
  * text area, could never leave that space, so the screen would scroll at each
- * key.
+ * key. The chat's form keeps no space at the foot, because it stands there
+ * itself. Where the page goes on below the chat, the form leaves the foot, and
+ * the way back to it must not end behind the bar.
  */
 .shell-main {
   --covered-start: 0px;
@@ -745,12 +747,17 @@ textarea:disabled {
 }
 
 .shell-main
+  :is(a, button, input, select, textarea, [tabindex]):not(.agent-commands *) {
+  scroll-margin-block-start: var(--covered-start);
+}
+
+.shell-main
   :is(a, button, input, select, textarea, [tabindex]):not(
     .composer,
     .composer *,
     .agent-commands *
   ) {
-  scroll-margin-block: var(--covered-start) var(--covered-end);
+  scroll-margin-block-end: var(--covered-end);
 }
 
 /*
