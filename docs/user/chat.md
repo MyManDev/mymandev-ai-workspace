@@ -9,7 +9,7 @@ The chat opens at its newest message. Each message shows a name, "Person" or "Ag
 - "Load older messages" shows earlier ones. "This is the start of the chat." says that there are no more. In a very long chat, only the newest messages can be shown, at most 1,000, and the screen says that older ones are not shown.
 - While you read further up, the chat stays where you are. When messages of other people or of agents arrive, "New messages" appears and takes you to them.
 
-The message of an agent shows its format, such as headings, lists, bold text, and code. Nothing in it can be clicked: a link shows as its text with the address after it, and a picture as its description and its address. A mark that has no meaning shows as the agent wrote it.
+The message of an agent shows its format, such as headings, lists, tables, bold text, and code. Nothing in it can be clicked: a link shows as its text with the address after it, and a picture as its description and its address. A mark that has no meaning shows as the agent wrote it.
 
 The chat does not mark which messages you have not read.
 

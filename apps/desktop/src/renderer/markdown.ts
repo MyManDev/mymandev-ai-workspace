@@ -6,8 +6,8 @@
 // marks that became a format go away, and whatever is not understood stays as
 // it stands. So this is not CommonMark. Where a mark could also be a part of
 // a name, a path, or a calculation, such as in `__init__` or `2*3*4`, it
-// stays. So does a backslash, with the marks after it. Nothing becomes a
-// link, and HTML is text.
+// stays. So does a backslash, with the marks after it, except before a `|`
+// in a table. Nothing becomes a link, and HTML is text.
 //
 // The time grows about linearly with the text: every line is read a fixed
 // number of times for each level of nesting, and the levels have a limit.
@@ -26,6 +26,12 @@ export interface ListItem {
   readonly blocks: readonly Block[];
 }
 
+/** Where the text of a table's column stands, by the colons below its head. */
+export type ColumnAlign = "start" | "center" | "end";
+
+/** The cells of a row, from the first column on; the last ones can miss. */
+export type TableRow = readonly (readonly Inline[])[];
+
 export type Block =
   | {
       readonly kind: "paragraph" | "heading";
@@ -33,7 +39,14 @@ export type Block =
     }
   /** `info` is the text after the opening fence, such as the language. */
   | { readonly kind: "code"; readonly info: string; readonly text: string }
-  | { readonly kind: "table"; readonly text: string }
+  | {
+      readonly kind: "table";
+      readonly columns: readonly ColumnAlign[];
+      readonly head: TableRow;
+      readonly rows: readonly TableRow[];
+    }
+  /** Lines like a table's that are none (`tableOf`): their text as it stands. */
+  | { readonly kind: "preformatted"; readonly text: string }
   | { readonly kind: "quote"; readonly blocks: readonly Block[] }
   | {
       readonly kind: "list";
@@ -44,6 +57,8 @@ export type Block =
 
 /** How deep quotes and lists may stand in each other. */
 export const BLOCK_NESTING = 6;
+/** The columns of a table at most; each keeps the width of a short word. */
+export const TABLE_COLUMNS = 8;
 /** How many marks of bold and italic text may be open at once. */
 const OPEN_RUNS = 8;
 /** How many addresses may stand in each other: an image in a link. */
@@ -235,15 +250,122 @@ function isTableAt(lines: readonly string[], at: number): boolean {
   );
 }
 
+/**
+ * The table up to its last line with a `|`. A line that starts another block
+ * ends it too, but only a table with a `|` before each row: without one,
+ * `> 5 | slow` is a row.
+ */
 function tableAt(lines: readonly string[], start: number): Found {
+  const closed = (lines[start] ?? "").trimStart().startsWith("|");
   let at = start + 2;
-  while ((lines[at] ?? "").includes("|")) {
-    at += 1;
+  for (; at < lines.length; at += 1) {
+    const line = lines[at] ?? "";
+    if (!line.includes("|") || (closed && startsBlock(line))) {
+      break;
+    }
   }
+  const table = lines.slice(start, at);
   return {
-    block: { kind: "table", text: lines.slice(start, at).join("\n") },
+    block: tableOf(table) ?? { kind: "preformatted", text: table.join("\n") },
     next: at,
   };
+}
+
+/** Whether a line below a table starts a block of its own, and is no row. */
+function startsBlock(line: string): boolean {
+  return (
+    fenceOf(line) !== null ||
+    headingOf(line) !== null ||
+    quotedText(line) !== null ||
+    markerOf(line) !== null
+  );
+}
+
+/**
+ * The table of its lines, or null when its cells fit no columns: a head with
+ * another number of cells than the line of dashes has, or a row with more.
+ * Lines without any text are a drawing and no table, and neither are lines
+ * that are indented like code.
+ */
+function tableOf(lines: readonly string[]): Block | null {
+  const [head = "", dashes = "", ...rows] = lines;
+  const columns = splitRow(dashes, false).map(alignOf);
+  const count = columns.length;
+  if (
+    count > TABLE_COLUMNS ||
+    columns.includes(null) ||
+    indentOf(head) > BLOCK_INDENT
+  ) {
+    return null;
+  }
+  const cells = [head, ...rows].map((line) => cellsOf(line, count));
+  return cells[0]?.length === count &&
+    cells.every((row) => row.length <= count) &&
+    cells.some((row) => row.some((cell) => cell !== ""))
+    ? {
+        kind: "table",
+        columns: columns.filter((column) => column !== null),
+        head: (cells[0] ?? []).map(partsOf),
+        rows: cells.slice(1).map((row) => row.map(partsOf)),
+      }
+    : null;
+}
+
+/** What a cell of the line of dashes says, or null when it is none. */
+function alignOf(cell: string): ColumnAlign | null {
+  if (!/^:?-+:?$/.test(cell)) {
+    return null;
+  }
+  return !cell.endsWith(":")
+    ? "start"
+    : cell.startsWith(":")
+      ? "center"
+      : "end";
+}
+
+/**
+ * The texts of a row's cells. Models often forget that a `|` in code needs a
+ * backslash in a table, so a row with too many cells is read once more, with
+ * the code as one piece.
+ */
+function cellsOf(line: string, columns: number): readonly string[] {
+  const cells = splitRow(line, false);
+  return cells.length <= columns ? cells : splitRow(line, true);
+}
+
+/**
+ * The texts between the `|` of a row, without the space around them. In
+ * `\|`, the backslash is the mark that makes the `|` text, also in code.
+ */
+function splitRow(line: string, codeStays: boolean): string[] {
+  const text = line.trim();
+  const codeEnd = codeEnds(codeStays ? text : "");
+  const cells: string[] = [];
+  let cell = "";
+  let at = text.startsWith("|") ? 1 : 0;
+  while (at < text.length) {
+    const character = text[at] ?? "";
+    let end = at + 1;
+    if (character === "|") {
+      cells.push(cell.trim());
+      cell = "";
+      at = end;
+      continue;
+    }
+    if (character === "\\") {
+      end += text[end] === "|" ? 1 : marksAfterBackslash(text, end);
+    } else if (character === "`") {
+      const length = runLength(text, at);
+      end = (codeEnd(at + length, length) ?? at) + length;
+    }
+    cell += text.slice(at, end).replaceAll("\\|", "|");
+    at = end;
+  }
+  // Without a `|` at the end, the last cell is still open.
+  if (cell.trim() !== "" || cells.length === 0) {
+    cells.push(cell.trim());
+  }
+  return cells;
 }
 
 /** The text of a heading, or null when the line is none. */

@@ -3,6 +3,7 @@ import { RUN_ANSWER_CUT_NOTE } from "../shared/run-answer-note.ts";
 import {
   BLOCK_NESTING,
   parseMarkdown,
+  TABLE_COLUMNS,
   type Block,
   type Inline,
 } from "./markdown.ts";
@@ -66,6 +67,10 @@ function shown(blocks: readonly Block[]): string {
         case "code":
           return `${block.info}\n${block.text}`;
         case "table":
+          return [block.head, ...block.rows]
+            .map((row) => row.map(shownParts).join(" "))
+            .join("\n");
+        case "preformatted":
           return block.text;
         case "quote":
           return shown(block.blocks);
@@ -92,7 +97,9 @@ function depthOf(node: Block | Inline): number {
         ? node.blocks
         : "items" in node
           ? node.items.flatMap(({ blocks }) => blocks)
-          : [];
+          : "rows" in node
+            ? [node.head, ...node.rows].flat(2)
+            : [];
   return 1 + inner.reduce((most, child) => Math.max(most, depthOf(child)), 0);
 }
 
@@ -515,17 +522,134 @@ test("a quote holds the lines behind its mark, also lists and another quote", ()
   }
 });
 
-test("a table stays the text that it is", () => {
+/** The cells of a text that is one table, as they are shown. */
+function cellsShown(text: string): string[][] {
+  const blocks = parseMarkdown(text);
+  expect(blocks, text).toHaveLength(1);
+  const [block] = blocks;
+  return block?.kind === "table"
+    ? [block.head, ...block.rows].map((row) => row.map(shownParts))
+    : [];
+}
+
+/** Expects that lines like a table's show as they stand. */
+function expectPreformatted(text: string): void {
+  expect(parseMarkdown(text), text).toEqual([{ kind: "preformatted", text }]);
+}
+
+test("a table has the cells of its rows, with their formats, and the colons of the second line align its columns", () => {
   const table = "| a | **b** |\n|---|:-:|\n| `c` | d_e_f |";
   expect(parseMarkdown(`Look:\n${table}\nf`)).toEqual([
     paragraph("Look:"),
-    { kind: "table", text: table },
+    {
+      kind: "table",
+      columns: ["start", "center"],
+      head: [["a"], [strong("b")]],
+      rows: [[[code("c")], ["d_e_f"]]],
+    },
     paragraph("f"),
   ]);
-  expect(parseMarkdown("a | b\n--- | ---\n1 | 2")).toEqual([
-    { kind: "table", text: "a | b\n--- | ---\n1 | 2" },
+  expect(parseMarkdown("a | b | c\n:-- | --: | -\n1 | 2 | 3")).toEqual([
+    {
+      kind: "table",
+      columns: ["start", "end", "start"],
+      head: [["a"], ["b"], ["c"]],
+      rows: [[["1"], ["2"], ["3"]]],
+    },
   ]);
   expectPlain("a | b\nc | d");
+});
+
+test("a table's row can end early, have empty cells, and leave out the outer lines", () => {
+  expect(
+    cellsShown("| a | b | c |\n|-|-|-|\n| 1 |\n| | 2 | |\n3 | 4\n|"),
+  ).toEqual([["a", "b", "c"], ["1"], ["", "2", ""], ["3", "4"], [""]]);
+  expect(cellsShown("| | b |\n|-|-|")).toEqual([["", "b"]]);
+  expect(cellsShown("| a |\n|-|\n| 1 |")).toEqual([["a"], ["1"]]);
+});
+
+test("a table ends at a line that starts another block, also when the line holds a |", () => {
+  const table = "| a |\n|---|\n| 1 |";
+  for (const [line, block] of [
+    [
+      "- Run `cat x | sort` first.",
+      bullets([
+        {
+          kind: "paragraph",
+          parts: ["Run ", code("cat x | sort"), " first."],
+        },
+      ]),
+    ],
+    ["1. a | b", numbered(["1.", paragraph("a | b")])],
+    ["> a | b", quote(paragraph("a | b"))],
+    ["## A | B", { kind: "heading", parts: ["A | B"] }],
+    ["```a | b", { kind: "code", info: "a | b", text: "" }],
+  ] as const) {
+    const blocks = parseMarkdown(`${table}\n${line}`);
+    expect(blocks, line).toHaveLength(2);
+    expect(blocks[0]?.kind, line).toBe("table");
+    expect(blocks[1], line).toEqual(block);
+  }
+});
+
+test("a row without a line at its start can begin like a quote, a list, or a heading", () => {
+  expect(
+    cellsShown(
+      "Count | Result\n--- | ---\n> 5 | slow\n< 5 | fast\n- | none\n1. Build | a\n# general | b",
+    ),
+  ).toEqual([
+    ["Count", "Result"],
+    ["> 5", "slow"],
+    ["< 5", "fast"],
+    ["-", "none"],
+    ["1. Build", "a"],
+    ["# general", "b"],
+  ]);
+});
+
+test("a line inside a cell is text after a backslash, and in code also without one", () => {
+  expect(cellsShown("| a | b |\n|-|-|\n| x \\| y | `p \\| q` |")).toEqual([
+    ["a", "b"],
+    ["x | y", "p | q"],
+  ]);
+  expect(cellsShown("| a | b |\n|-|-|\n| `x || y` | ``p | ` | q`` |")).toEqual([
+    ["a", "b"],
+    ["x || y", "p | ` | q"],
+  ]);
+  // Two backslashes are one that stays, and the mark.
+  expect(cellsShown("| a | b |\n|-|-|\n| x \\\\| y | z |")).toEqual([
+    ["a", "b"],
+    ["x \\| y", "z"],
+  ]);
+  expectPlain("a \\| b");
+  // A backtick after a backslash starts no code.
+  expectPreformatted("| a | b |\n|-|-|\n| \\`x | y` | z |");
+  // A single backtick in two cells is no code.
+  expect(cellsShown("| a | b | c |\n|-|-|-|\n| ` | 1 | ` |")).toEqual([
+    ["a", "b", "c"],
+    ["`", "1", "`"],
+  ]);
+});
+
+test("a table whose cells fit no columns, or with too many columns, stays the text that it is", () => {
+  for (const text of [
+    "| a | b |\n|-|\n| 1 | 2 |",
+    "| a |\n|-|-|\n| 1 |",
+    "| a | b |\n|-|-|\n| 1 | 2 | 3 |",
+    "| a | b |\n|- -|-|\n| 1 | 2 |",
+    "| a | b |\n||-|\n| 1 | 2 |",
+    "| a | b |\n|-:-|-|",
+    // A drawing without any text, and lines that are indented like code.
+    "|      |\n|------|\n|      |",
+    "    | a | b |\n    |---|---|\n    | 1 | 2 |",
+  ]) {
+    expectPreformatted(text);
+  }
+  const row = (cell: string, count: number) => `|${`${cell}|`.repeat(count)}`;
+  const wide = (count: number) =>
+    [row("a", count), row("-", count), row("1", count)].join("\n");
+  expect(cellsShown(wide(TABLE_COLUMNS))[1]).toHaveLength(TABLE_COLUMNS);
+  expectPreformatted(wide(TABLE_COLUMNS + 1));
 });
 
 test("beyond the limit of the nesting, the marks of quotes and lists stay as text", () => {
@@ -607,6 +731,7 @@ const REPEATED: readonly string[] = [
   "|\n",
   "|-\n",
   "a|b\n-|-\n",
+  "|a|b|\n|-|-|\n",
   "- a\n\n\n",
   "1\\. ",
   "\u{1f600}*",
@@ -621,6 +746,10 @@ function hardTexts(length: number): string[] {
   return [
     ...REPEATED.map(fill),
     ...REPEATED.map((text) => `${fill(text)}a`),
+    // Tables with many rows, and with one row that holds much code.
+    `|a|b|\n|-|-|\n${fill("|\n")}`,
+    `|a|b|\n|-|-|\n${fill("|`a` *b* \\| `")}`,
+    `|a|b|\n|-|-|\n${fill("``a|`")}`,
     // Many openings before as many ends.
     half("*a ") + half("a* "),
     half("*a **b ") + half("c** d* "),
@@ -688,6 +817,9 @@ const PIECES: readonly string[] = [
   "\n# ",
   "\n---\n",
   "|-|\n",
+  "\n|a|b|\n|-|:-:|\n|",
+  "|",
+  "\\|",
   "](",
   "[a](b)",
   "![c](d)",
@@ -717,7 +849,8 @@ function failures(seed: number, holds: (text: string) => boolean): string[] {
 
 test("of any text, every character that is no mark is shown, in its order, and nothing is added but a space before an address", () => {
   const withoutMarks = (text: string) =>
-    text.replace(/[*_`~#>\-[\]()!|:\s]/g, "");
+    // The backslash before a line is the mark of a table's cell.
+    text.replace(/[*_`~#>\-[\]()!|\\:\s]/g, "");
   expect(
     failures(122, (text) => {
       const result = shown(parseMarkdown(text));
@@ -735,7 +868,9 @@ test("of any text, every character that is no mark is shown, in its order, and n
 test("of any text without an address, words stay apart where white space stood, and stay together where none did", () => {
   const words = (text: string) =>
     text
-      .replace(/[*_`~#>\-[\]()!|:]/g, "")
+      // Two cells of a table stand apart, with or without a backslash.
+      .replace(/[|\\]/g, " ")
+      .replace(/[*_`~#>\-[\]()!:]/g, "")
       .replace(/\s+/g, " ")
       .trim();
   expect(

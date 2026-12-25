@@ -3,6 +3,7 @@
 // string, and the renderer's own tests have no Node.js API to read it.
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { TABLE_COLUMNS } from "../src/renderer/markdown.ts";
 import {
   AGENT_RUN_STATES,
   type AgentRunStateView,
@@ -205,6 +206,38 @@ test("a chat message body keeps its line breaks and spaces, and a long word wrap
     ])
     .map(([, value]) => value);
   expect(others).toEqual(["pre-wrap"]);
+});
+
+test("a table in an agent's message is at most as wide as the text, and its head keeps every column, up to the most columns, as wide as a short word", () => {
+  expect(rule(".message-markdown table")).toContain("max-width: 100%;");
+  // The unit is a share of the width that the table has, also in a list.
+  expect(rule(".message-markdown .markdown-table")).toContain(
+    "container-type: inline-size;",
+  );
+  expect(rule(".message-markdown th")).toContain(
+    "min-width: min(var(--size-cell), 100cqi / 6);",
+  );
+  const many = ".message-markdown th:first-child:nth-last-child(n + 7)";
+  expect(rule(`${many},\n${many} ~ th`)).toContain(
+    `min-width: min(var(--size-cell-small), 100cqi / ${String(TABLE_COLUMNS)});`,
+  );
+});
+
+test("the cells of a table wrap, stand apart, and are aligned as their column says, with a line below each row", () => {
+  expect(rule(".message-markdown tr")).toContain(
+    "border-block-end: var(--border-width) solid var(--color-divider);",
+  );
+  const cells = rule(".message-markdown :is(th, td)");
+  expect(cells).toContain("padding-inline: 0 var(--space-3);");
+  expect(cells).toContain("text-align: start;");
+  expect(CSS).not.toMatch(
+    /\.message-markdown[^{}]*\b(?:table|t[hdr]|:is\(th, td\))[^{}]*\{[^{}]*(?:white-space|overflow-wrap|word-break):/,
+  );
+  for (const align of ["center", "end"]) {
+    expect(rule(`.message-markdown [data-align="${align}"]`)).toContain(
+      `text-align: ${align};`,
+    );
+  }
 });
 
 test("code and a table in an agent's message wrap and keep their spaces, no part of the message is cut or scrolls, and nothing is added to its text", () => {

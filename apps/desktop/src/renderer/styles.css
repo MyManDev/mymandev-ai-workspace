@@ -85,6 +85,8 @@
   --size-dot: 0.5rem;
   --size-avatar: 2rem;
   --size-avatar-small: 1.5rem;
+  --size-cell: 4.5rem;
+  --size-cell-small: 3.5rem;
   --size-bar: 3.25rem;
   --size-sidebar: 15.5rem;
   --size-panel: 18.75rem;
@@ -1396,14 +1398,15 @@ textarea:disabled {
 /*
  * An agent's message shows its format (MarkdownText.tsx) in the size of every
  * other message, and a code block and a table one step smaller. Its blocks
- * stand closer together than two messages, and code and a table wrap, so that
- * no text is out of view.
+ * stand closer together than two messages, and code and a table's cells wrap,
+ * so that no text is out of view.
  */
 .message-markdown {
   justify-self: stretch;
 }
 
-.message-markdown :where(p, ul, ol, li, blockquote, pre, hr, .markdown-code) {
+.message-markdown
+  :where(p, ul, ol, li, blockquote, pre, hr, .markdown-code, .markdown-table) {
   margin: 0 0 var(--space-2);
   padding: 0;
 }
@@ -1467,6 +1470,58 @@ textarea:disabled {
 
 .message-markdown code {
   background: var(--color-raised);
+}
+
+/*
+ * A table is as wide as its cells need, and at most as wide as the text. A
+ * long word breaks, but the head keeps each column as wide as a short one, so
+ * that no short number breaks beside a column with much text. Where the text
+ * is too narrow for that, also in a list, the columns share its width.
+ */
+.message-markdown .markdown-table {
+  container-type: inline-size;
+}
+
+.message-markdown table {
+  max-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-control);
+}
+
+.message-markdown :is(th, td) {
+  padding-block: var(--space-1);
+  padding-inline: 0 var(--space-3);
+  text-align: start;
+  vertical-align: top;
+}
+
+.message-markdown th {
+  min-width: min(var(--size-cell), 100cqi / 6);
+  font-weight: var(--font-weight-strong);
+  vertical-align: bottom;
+}
+
+/* The line below a row with fewer cells is as long as the others. */
+.message-markdown tr {
+  border-block-end: var(--border-width) solid var(--color-divider);
+}
+
+.message-markdown thead tr {
+  border-color: var(--color-border);
+}
+
+/* Seven or eight columns (`TABLE_COLUMNS`). */
+.message-markdown th:first-child:nth-last-child(n + 7),
+.message-markdown th:first-child:nth-last-child(n + 7) ~ th {
+  min-width: min(var(--size-cell-small), 100cqi / 8);
+}
+
+.message-markdown [data-align="center"] {
+  text-align: center;
+}
+
+.message-markdown [data-align="end"] {
+  text-align: end;
 }
 
 /* The border shows the block's extent also in forced colors. */
