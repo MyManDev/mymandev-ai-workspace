@@ -43,12 +43,22 @@ import {
   startInAnotherBrowser,
   showsTwoFactorNote,
   startMessage,
+  tookEffect,
   TWO_FACTOR_NOTE,
   waitingPairingCode,
   watchSignInRetry,
   type AccountView,
+  type ActionAnswer,
   type SignInExpiry,
 } from "./account-view.ts";
+import {
+  decideFocusAfterLeave,
+  rememberRunningButton,
+  type ActionButtonRef,
+} from "./JoinRequests.tsx";
+
+/** The ID of the panel's title, which takes the focus without a tab stop. */
+const ACCOUNT_TITLE_ID = "account-title";
 
 /** The ID of the sentence that asks to renew the sign-in, which describes its button. */
 const RENEWAL_PROMPT_ID = "sign-in-renewal";
@@ -70,7 +80,9 @@ const RENEWAL_NOTE_ID = "renewal-ends-runs";
  * The account's devices are listed beside it (`DevicesSection.tsx`). While
  * an action runs, the buttons stay focusable and do nothing
  * (`aria-disabled`), like the device actions there, so that a native dialog
- * gives the focus back to the button that opened it.
+ * gives the focus back to the button that opened it. Once the button of an
+ * action has left the page, the focus goes to the panel's title
+ * (`movesFocusToTitle`).
  */
 export function AccountPanel({
   account,
@@ -130,8 +142,10 @@ export interface AccountPanelContentProps {
 
 export function AccountPanelContent(props: AccountPanelContentProps) {
   return (
-    <section className="account-panel" aria-labelledby="account-title">
-      <h3 id="account-title">This device</h3>
+    <section className="account-panel" aria-labelledby={ACCOUNT_TITLE_ID}>
+      <h3 id={ACCOUNT_TITLE_ID} tabIndex={-1}>
+        This device
+      </h3>
       <AccountBody {...props} />
     </section>
   );
@@ -605,6 +619,27 @@ function AuthorizeUrl({
   );
 }
 
+/**
+ * Decides, after each status and each answer, whether the focus moves to the
+ * panel's title (`decideFocusAfterLeave`, #274). It moves at the first status
+ * that takes the action's button away, also while the action still runs, so
+ * that the title is read before the steps that follow, and only once. An
+ * action that took no effect (`mayLeave` is false) is then forgotten: what
+ * takes its button away later is not its doing.
+ */
+export function movesFocusToTitle(
+  acted: ActionButtonRef,
+  mayLeave: boolean,
+  active: Element | null,
+  body: Element | null,
+): boolean {
+  const moves = decideFocusAfterLeave(acted, false, false, active, body);
+  if (!mayLeave) {
+    acted.current = null;
+  }
+  return moves;
+}
+
 /** Follows the account status while the panel is shown. */
 function useAccountPanel(
   bridge: AccountBridge | undefined,
@@ -711,9 +746,23 @@ function useAccountPanel(
     };
   }, []);
 
+  /** What had the focus when the last action started: its button, or the passphrase field. */
+  const pressed = useRef<Element | null>(null);
+  const acted = useRef<Element | null>(null);
+  /** Whether the last action can still take it away, until its answer says that nothing changed. */
+  const [mayLeave, setMayLeave] = useState(false);
+  useEffect(() => rememberRunningButton(acted, busy, pressed.current), [busy]);
+  useEffect(() => {
+    if (
+      movesFocusToTitle(acted, mayLeave, document.activeElement, document.body)
+    ) {
+      document.getElementById(ACCOUNT_TITLE_ID)?.focus();
+    }
+  }, [view, mayLeave]);
+
   /** Runs one action at a time and shows the message that its result names. */
   const run = useCallback(
-    <T,>(
+    <T extends ActionAnswer>(
       action: (bridge: AccountBridge) => Promise<T>,
       messageFor: (result: T) => string | undefined,
       failure: string,
@@ -721,12 +770,20 @@ function useAccountPanel(
       if (bridge === undefined) {
         return;
       }
+      pressed.current = document.activeElement;
+      setMayLeave(true);
       setBusy(true);
       setMessage(undefined);
       action(bridge)
         .then(
-          (result) => setMessage(messageFor(result)),
-          () => setMessage(failure),
+          (result) => {
+            setMessage(messageFor(result));
+            setMayLeave(tookEffect(result));
+          },
+          () => {
+            setMessage(failure);
+            setMayLeave(false);
+          },
         )
         .finally(() => setBusy(false));
     },

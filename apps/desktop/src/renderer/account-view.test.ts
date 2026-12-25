@@ -60,6 +60,7 @@ import {
   startMessage,
   SYSTEM_RETRY_CLOCK,
   TWO_FACTOR_NOTE,
+  tookEffect,
   waitingPairingCode,
   watchSignInRetry,
   type AccountView,
@@ -1504,6 +1505,31 @@ test("every failure of a device action has its own message, and a success none",
   );
   for (const outcome of ["removed", "pending", "cancelled"] as const) {
     expect(removeDeviceMessage({ outcome })).toBeUndefined();
+  }
+});
+
+test("an action took effect unless it was refused, failed, was kept, or had nothing to cancel or to start", () => {
+  for (const result of [
+    true,
+    { outcome: "started" },
+    { outcome: "unlocked" },
+    { outcome: "forgotten", removedAtServer: false },
+    { outcome: "signed_out" },
+    { outcome: "pending" },
+    { outcome: "removed" },
+  ] as const) {
+    expect(tookEffect(result), JSON.stringify(result)).toBe(true);
+  }
+  for (const result of [
+    false,
+    undefined,
+    { outcome: "refused", reason: "busy" },
+    { outcome: "cancelled" },
+    { outcome: "failed" },
+    { outcome: "failed", code: "cancelled" },
+    { outcome: "failed", reason: "signed_out" },
+  ] as const) {
+    expect(tookEffect(result), JSON.stringify(result)).toBe(false);
   }
 });
 

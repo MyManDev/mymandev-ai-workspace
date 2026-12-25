@@ -907,6 +907,22 @@ export function startMessage(
     : undefined;
 }
 
+/** The answer to an action of the panel. */
+export type ActionAnswer = { readonly outcome: string } | boolean | undefined;
+
+/**
+ * Whether the answer to an action of the panel says that the action did
+ * something, so that a status takes its button away, for a cancel also after
+ * the answer. A refusal, a failure, and "Keep" do nothing, and neither do a
+ * cancel without a sign-in to cancel and a start that did not follow it.
+ */
+export function tookEffect(result: ActionAnswer): boolean {
+  if (typeof result !== "object") {
+    return result === true;
+  }
+  return !["refused", "failed", "cancelled"].includes(result.outcome);
+}
+
 /** A wait for the sign-in of the account status to become idle. */
 export interface IdleWait {
   /**
