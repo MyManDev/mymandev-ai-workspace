@@ -922,7 +922,10 @@ export function createClaudeExecutor(
         // holds content, or not even the last request without the results that
         // hold content fits what is left of the run. That request is measured
         // with the most that the wait can bring: the longest answer, the
-        // tools of every capability, and the longest model ID.
+        // tools of every capability, and the longest model ID. A question
+        // beyond the limit of tool calls gets no answer and needs no such
+        // room: the check at the top of the loop measures its refusal.
+        const callLeft = toolCalls < limits.maxToolCalls;
         if (holdsReadContent && !recheckRepositoryRead(execution, repository)) {
           return fail("repository_revoked");
         }
@@ -930,6 +933,7 @@ export function createClaudeExecutor(
           longestResultsOfAskingReply(toolUses),
         );
         if (
+          callLeft &&
           lastParamsWithin(
             limits.maxRunTokens - tokens,
             [...messages, longest],
@@ -948,7 +952,7 @@ export function createClaudeExecutor(
           execution,
           toolUses,
           (use) => use.input,
-          toolCalls < limits.maxToolCalls,
+          callLeft,
         );
         stopIfAborted();
         toolCalls += 1;

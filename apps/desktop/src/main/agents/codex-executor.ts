@@ -1004,11 +1004,14 @@ export function createCodexExecutor(
       if (asks) {
         // Nobody is asked while `repo.read` or the token limit would end the
         // run before its next request, with the Claude executor's checks: the
-        // last request is measured with the most that the wait can bring.
+        // last request is measured with the most that the wait can bring,
+        // unless no tool call is left and the question is refused.
+        const callLeft = toolCalls < limits.maxToolCalls;
         if (holdsReadContent && !recheckRepositoryRead(execution, repository)) {
           return fail("repository_revoked");
         }
         if (
+          callLeft &&
           lastParamsWithin(
             limits.maxRunTokens - tokens,
             [...input, ...askingOutputs(longestResultsOfAskingReply(calls))],
@@ -1027,7 +1030,7 @@ export function createCodexExecutor(
           execution,
           calls,
           argumentsOf,
-          toolCalls < limits.maxToolCalls,
+          callLeft,
         );
         stopIfAborted();
         toolCalls += 1;

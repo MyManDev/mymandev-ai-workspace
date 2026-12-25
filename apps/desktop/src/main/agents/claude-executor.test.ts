@@ -3341,6 +3341,35 @@ test("a question counts as one tool call of the run, and one beyond the limit as
   }
 });
 
+test("a question beyond the limit of tool calls leaves no room for an answer, so the run goes on as long as the refusal fits", async () => {
+  const maxRunTokens = 100_000;
+  const run = async (used: number) => {
+    const h = harness({
+      limits: { maxToolCalls: 0, maxOutputTokens: 100, maxRunTokens },
+      ask: async () => YES,
+      reply: (index) =>
+        index === 0
+          ? withUsedTokens(answer([askPerson("toolu_1")], "tool_use"), used)
+          : FINAL,
+    });
+    return { h, outcome: await h.start() };
+  };
+  const roomy = (await run(0)).h.requests[1];
+  assert(roomy !== undefined);
+  const needed = estimateRequestTokens(roomy);
+
+  const exact = await run(maxRunTokens - needed);
+  expect(exact.outcome).toEqual({ outcome: "completed" });
+  expect(exact.h.questions).toEqual([]);
+  expect(lastResults(exact.h.requests[1]).map(refusalCode)).toEqual([
+    "tool_call_limit",
+  ]);
+
+  const short = await run(maxRunTokens - needed + 1);
+  expect(short.outcome).toEqual({ outcome: "failed", reason: "token_limit" });
+  expect(short.h.requests).toHaveLength(1);
+});
+
 test("a last request that is shortened leaves out the results of the other tools and keeps the person's answer, also an older one, and also when the request then does not fit", async () => {
   // Longer than the text that stands for a result that is left out, so that
   // leaving out the answer would make room.

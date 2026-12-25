@@ -103,5 +103,5 @@ An agent can use the connection only with a permission that you grant on the pro
 The key is stored encrypted, on this computer only, and the application sends it only to the provider. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
 
 - "Replace the API key" and "Change the model" change what this computer uses. The second button is called "Choose the model" while no model is chosen, or when the provider refused the chosen one. Check the connection again afterwards.
-- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again.
+- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again. A run at work goes on with the old key until it ends or asks you something.
 - "Remove" removes the connection. Every permission that lets an agent use it is revoked, and its key is deleted from this computer. Nothing changes at the provider: to make a key useless, revoke it there.
