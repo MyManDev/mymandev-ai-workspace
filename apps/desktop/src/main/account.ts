@@ -2061,9 +2061,17 @@ export function createAccountService(
     } catch {
       report("The account could not be forgotten on this device.");
       accountReads += 1;
-      account = await readAccount(opened);
-      replacementPending = await readReplacementPending(opened);
-      publish();
+      const read = accountReads;
+      const next = await readAccount(opened);
+      const pending = await readReplacementPending(opened);
+      // A read that a later one overtook changes nothing (`accountReads`):
+      // the session publishes a revocation, which signs the account out,
+      // before it deletes the record that this read may still find.
+      if (read === accountReads) {
+        account = next;
+        replacementPending = pending;
+        publish();
+      }
       await refreshSession();
       return Object.freeze({ outcome: "failed" });
     } finally {
