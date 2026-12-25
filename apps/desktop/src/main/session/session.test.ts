@@ -29,6 +29,7 @@ import {
 } from "@mymandev/protocol";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as z from "zod";
+import { type AccountService, createAccountService } from "../account.ts";
 import { BACKOFF_MAX_MS, backoffDelayMs } from "../connection/client.ts";
 import {
   type KeyFileHandle,
@@ -7860,6 +7861,151 @@ describe("answers that arrive after the device was forgotten", () => {
     expect(await removing).toEqual({ ok: true, value: "removed" });
     expect(api.revokedReason).toBe("removed");
   });
+});
+
+describe("a device that goes while its new key is being confirmed", () => {
+  /**
+   * What is left. `account` is what the running application shows. The
+   * revocations leave it out, because the application can still show the
+   * account until its next change or a restart.
+   */
+  interface Left {
+    readonly device: string;
+    readonly restarted: string;
+    readonly files: readonly string[];
+    readonly account?: string;
+  }
+
+  const GONE = { restarted: "no_device", files: [] } as const;
+
+  type Leave = (h: Harness, service: AccountService) => Promise<unknown>;
+  type Use = (service: AccountService) => Promise<unknown>;
+
+  function revoke(h: Harness, service: AccountService): Promise<unknown> {
+    h.api.deviceState = "revoked";
+    h.api.tokens.clear();
+    return service.deviceRefused("device_revoked", DEVICE_ID);
+  }
+
+  const ways: [string, Leave, Left][] = [
+    ["a revocation", revoke, { ...GONE, device: "revoked" }],
+    [
+      "Remove this device",
+      (_h, service) => service.removeDevice(),
+      { ...GONE, account: "signed_out", device: "removed" },
+    ],
+    [
+      "This is not me",
+      (_h, service) => service.forgetAccount(),
+      { ...GONE, account: "signed_out", device: "removed" },
+    ],
+    [
+      "This is not me without an answer to the removal",
+      (h, service) => {
+        h.api.intercept = (request) =>
+          request.path === REVOKE_PATH
+            ? Promise.reject(new TypeError("offline"))
+            : undefined;
+        return service.forgetAccount();
+      },
+      { ...GONE, account: "signed_out", device: "no_device" },
+    ],
+    [
+      "a sign-out",
+      (_h, service) => service.signOut(),
+      {
+        account: "hidden",
+        device: "signed_out",
+        restarted: "signed_out",
+        files: [CURRENT_KEY_FILE, DEVICE_RECORD_FILE],
+      },
+    ],
+  ];
+
+  /**
+   * Lets the device go at every moment between the token request of `use`,
+   * whose answer confirms the new key, and the end of `use`.
+   */
+  async function goesAtAnyMoment(
+    use: Use,
+    leave: Leave,
+    expected: Left,
+  ): Promise<void> {
+    // In the last round `use` has ended before the device goes.
+    let endedBefore = false;
+    for (let turns = 0; !endedBefore; turns += 1) {
+      nextFolder();
+      const h = harness();
+      const { current } = await pendingReplacement(h);
+      h.api.publicKey = current;
+      const service = createAccountService({
+        apiOrigin: { ok: true, origin: API_ORIGIN },
+        openSystem: () => ({
+          keyStore: h.keyStore,
+          deviceRecords: h.records,
+          registrationMarkers: { delete: async () => undefined },
+          createFlow: () => ({
+            start: async () => ({
+              started: false,
+              outcome: { kind: "failed", reason: "replacement_pending" },
+            }),
+            reset: () => true,
+          }),
+          createSession: () => h.session,
+        }),
+        focusWindow: () => undefined,
+        confirmForget: async () => true,
+        confirmRemoveDevice: async () => true,
+        confirmRevokeDevice: async () => false,
+        confirmLiftRegistrationLock: async () => false,
+        now: () => mono.now,
+        scheduleTimer: () => () => undefined,
+      });
+      await service.initialize();
+
+      let ended = false;
+      const using = use(service).then(() => {
+        ended = true;
+      });
+      await waitForRequest(h, "POST", "/auth/access-token");
+      for (let turn = 0; turn < turns; turn += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      endedBefore = ended;
+      await Promise.all([using, leave(h, service)]);
+      await idle();
+
+      const { account, device, replacementPending } = service.status();
+      const files = await keyFiles();
+      const restarted = (await restart(h)).session.state().kind;
+      const moment = `after ${String(turns)} turns`;
+      expect(
+        {
+          device,
+          restarted,
+          files,
+          ...(expected.account === undefined ? {} : { account: account.kind }),
+        },
+        moment,
+      ).toEqual(expected);
+      if (expected.account !== undefined) {
+        expect(replacementPending, moment).toBe(false);
+      }
+      expect(turns).toBeLessThan(200);
+    }
+  }
+
+  test.each(ways)(
+    "%s holds at any moment of the confirmation, also after a restart",
+    (_name, leave, expected) =>
+      goesAtAnyMoment((service) => service.readDeviceList(), leave, expected),
+  );
+
+  test("a revocation holds at any moment of a sign-in start that confirms the key, also after a restart", () =>
+    goesAtAnyMoment((service) => service.startSignIn(), revoke, {
+      ...GONE,
+      device: "revoked",
+    }));
 });
 
 describe("provider keys (#33)", () => {
