@@ -7864,7 +7864,11 @@ describe("answers that arrive after the device was forgotten", () => {
 });
 
 describe("a device that goes while its new key is being confirmed", () => {
-  /** What is left. `account` is what the running application shows. */
+  /**
+   * What is left. `account` is what the running application shows. The
+   * revocations leave it out, because the application can still show the
+   * account until its next change or a restart.
+   */
   interface Left {
     readonly device: string;
     readonly restarted: string;
