@@ -15,6 +15,7 @@ import {
   type DecisionsView,
   type DecisionView,
 } from "../shared/ipc-contract.ts";
+import { numberedNames } from "../shared/numbered-names.ts";
 import type { AccountService } from "./account.ts";
 import type {
   AgentActivityService,
@@ -115,6 +116,13 @@ export function decisionsContent(
     source.projectId === state.projectId;
   const activity = ofProject(sources.agents) ? sources.agents : null;
   const agents = activity?.agents ?? [];
+  // Every own agent counts, as in the renderer's `ownAgentLabels`, so that
+  // one number means the same agent on every screen.
+  const ownLabels = numberedNames(
+    viewer.ownMemberId === null
+      ? []
+      : agents.filter((agent) => agent.ownerMemberId === viewer.ownMemberId),
+  );
   const runs = new Map<string, AgentRunListItem>();
   for (const run of [
     ...(activity?.unfinishedRuns ?? []),
@@ -159,6 +167,10 @@ export function decisionsContent(
         : repositories.find((entry) => entry.repositoryId === run.repositoryId);
     const { ownedByMe, refusal } = decisionAccess(decision, agents, viewer);
     const { answer } = decision;
+    const agentName = cut(
+      agent?.name ?? UNKNOWN_AGENT_NAME,
+      DECISION_LIMITS.agentName,
+    );
     return Object.freeze({
       id: decision.id,
       state: decision.state,
@@ -167,9 +179,10 @@ export function decisionsContent(
       createdAt: decision.createdAt,
       expiresAt: decision.expiresAt,
       closedAt: decision.closedAt,
-      agentName: cut(
-        agent?.name ?? UNKNOWN_AGENT_NAME,
-        DECISION_LIMITS.agentName,
+      agentName,
+      agentLabel: cut(
+        ownLabels.get(decision.agentId) ?? agentName,
+        DECISION_LIMITS.agentLabel,
       ),
       agentOwnedByMe: ownedByMe,
       answererName: cut(

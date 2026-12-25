@@ -3829,6 +3829,7 @@ export type ChatLoadOlderResultView = z.infer<typeof ChatLoadOlderResultSchema>;
  *   (code points).
  * - `agentName`, `personName`, and `repositoryName`: the protocol's
  *   `LIMITS.agentName`, `LIMITS.displayName`, and `LIMITS.name`.
+ * - `agentLabel`: an agent's name with the number of a repeated name.
  * - `messageText`: how much of the message that started the run is shown.
  * - `text`: the budget of a view's texts (questions, choices, messages, and
  *   answers), in UTF-16 code units, as for the chat (`CHAT_LIMITS.text`).
@@ -3851,6 +3852,7 @@ export const DECISION_LIMITS = Object.freeze({
   choice: 200,
   answer: 4_000,
   agentName: 64,
+  agentLabel: 72,
   personName: 64,
   repositoryName: 100,
   messageText: 1_000,
@@ -3924,6 +3926,12 @@ export const DecisionViewSchema = z.object({
   /** Null exactly while the decision is open. */
   closedAt: TimestampSchema.nullable(),
   agentName: z.string().min(1).max(DECISION_LIMITS.agentName),
+  /**
+   * What to call the agent: its name, with a number when another of the
+   * account's own agents in the project has the same one, as in the run form
+   * and in the agent panel. Another person's agent gets no number.
+   */
+  agentLabel: z.string().min(1).max(DECISION_LIMITS.agentLabel),
   /** Whether the signed-in account's own person owns the agent. */
   agentOwnedByMe: z.boolean(),
   /** The one person who may answer: the agent's owner. */

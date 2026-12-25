@@ -37,6 +37,7 @@ function decision(changes: Partial<DecisionView> = {}): DecisionView {
     expiresAt: "2026-11-07T09:00:00.000Z",
     closedAt: null,
     agentName: "Builder",
+    agentLabel: "Builder",
     agentOwnedByMe: true,
     answererName: "Ada",
     answerableHere: true,

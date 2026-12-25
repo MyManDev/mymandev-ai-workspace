@@ -28,7 +28,9 @@ export function repositoryLabels(
  * What to call each of the account's own agents among a project's
  * `agents`, by its ID, in the run form, on the permission screen, and in the
  * agent panel. All of the own ones count, also those not offered, so a
- * number does not move when an agent is disabled.
+ * number does not move when an agent is disabled. The main process counts
+ * them the same way for the Decisions screen, which gets no agent ID
+ * (`agentLabel`).
  */
 export function ownAgentLabels(
   agents: readonly AgentView[],
