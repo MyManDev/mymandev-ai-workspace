@@ -111,6 +111,7 @@ export type AccountSession = Pick<
   DeviceSession,
   | "state"
   | "onChange"
+  | "onDeletionEnded"
   | "refresh"
   | "readRecordAgain"
   | "close"
@@ -954,6 +955,11 @@ export function createAccountService(
    */
   let accountReads = 0;
   /**
+   * Counts the ended deletions of a device that was gone. The account that a
+   * sign-in returned is not taken when one ended since that sign-in started.
+   */
+  let deletionsEnded = 0;
+  /**
    * Counts the changes that may end what a workspace read is for: every
    * action of the person that may change the account or the device (a
    * sign-in, a sign-out, "This is not me", a device removal, an unlock)
@@ -1189,6 +1195,31 @@ export function createAccountService(
   }
 
   /**
+   * Takes the account and the key's replacement again as they are after a
+   * sign-in started or ended; the caller publishes them. `known` is the
+   * account that the sign-in returned, if any. A read that another one
+   * overtook is read once more, because the session may have deleted the
+   * record meanwhile.
+   */
+  async function readAfterSignIn(
+    opened: AccountSystem,
+    known: Account | null = null,
+  ): Promise<void> {
+    accountReads += 1;
+    const read = accountReads;
+    const next = known ?? (await readAccount(opened));
+    const pending = await readReplacementPending(opened);
+    if (read !== accountReads) {
+      return readAfterSignIn(opened);
+    }
+    account = next;
+    replacementPending = pending;
+    if (!replacementPending) {
+      dropLostKeyWait();
+    }
+  }
+
+  /**
    * Reads the end of the wait after a first refusal of both keys of the
    * pending replacement again (#303), and publishes it when it changed. It
    * runs on its own, after the session changed and after a start that the
@@ -1252,7 +1283,8 @@ export function createAccountService(
       // The device is gone at the API for good. The session publishes this
       // before it deletes the key and the record, so the account is not
       // read now but signed out at once, and what the flow keeps of it is
-      // forgotten.
+      // forgotten. Once the deletion has ended, the account is read again
+      // (`onDeletionEnded`).
       accountReads += 1;
       account = SIGNED_OUT;
       replacementPending = false;
@@ -1472,6 +1504,12 @@ export function createAccountService(
         created.close();
       }
       created.onChange(sessionChanged);
+      created.onDeletionEnded(() => {
+        deletionsEnded += 1;
+        void refreshAccount().catch(() => {
+          report("The account could not be read.");
+        });
+      });
       const state = created.state();
       device = deviceStateOf(state);
       deviceSignedOut = signedOutOf(state);
@@ -1656,6 +1694,7 @@ export function createAccountService(
     opened: AccountSystem,
     held: AccountSession | null,
     outcome: SignInOutcome,
+    deletionsBefore: number,
   ): Promise<void> {
     // A cancel or the timeout of the browser part changed neither the key
     // nor the record, so a renewal's reads go on; every other outcome
@@ -1664,19 +1703,15 @@ export function createAccountService(
       pauseReadsOfAttempt();
     }
     await sessionSignInFinished(held, outcome);
-    accountReads += 1;
     const view = signInOutcomeView(outcome);
     // The flow may have written or deleted the record and the key, for
     // example after `device_revoked`.
-    const next =
-      outcome.kind === "signed_in"
+    await readAfterSignIn(
+      opened,
+      outcome.kind === "signed_in" && deletionsEnded === deletionsBefore
         ? signedIn(outcome.account)
-        : await readAccount(opened);
-    replacementPending = await readReplacementPending(opened);
-    if (!replacementPending) {
-      dropLostKeyWait();
-    }
-    account = next;
+        : null,
+    );
     attempt = null;
     attemptKeepsReads = false;
     signIn = IDLE;
@@ -1708,6 +1743,7 @@ export function createAccountService(
     generation += 1;
     callbackArrived = false;
     const current = generation;
+    const deletionsBefore = deletionsEnded;
     signIn = STARTING;
     lastOutcome = null;
     publish();
@@ -1755,12 +1791,7 @@ export function createAccountService(
             : refusedView;
         // A start that failed may have written a record that the flow kept
         // or deleted a leftover key.
-        accountReads += 1;
-        account = await readAccount(opened);
-        replacementPending = await readReplacementPending(opened);
-        if (!replacementPending) {
-          dropLostKeyWait();
-        }
+        await readAfterSignIn(opened);
         signIn = IDLE;
         lastOutcome = view;
         publish();
@@ -1779,12 +1810,7 @@ export function createAccountService(
         // is resolved: by the authentication above, or by the flow itself,
         // which writes a record that it kept. So the status and `renewing`
         // must not use the value from before the start.
-        accountReads += 1;
-        account = await readAccount(opened);
-        replacementPending = await readReplacementPending(opened);
-        if (!replacementPending) {
-          dropLostKeyWait();
-        }
+        await readAfterSignIn(opened);
       }
       attempt = Object.freeze({ cancel: started.cancel });
       // #233: the reads and writes of a renewal go on while the browser is
@@ -1817,7 +1843,7 @@ export function createAccountService(
       const { outcome } = started;
       void outcome
         .catch((): SignInOutcome => ({ kind: "failed", reason: "unexpected" }))
-        .then((value) => finish(opened, held, value))
+        .then((value) => finish(opened, held, value, deletionsBefore))
         .catch(() => report("The sign-in outcome could not be recorded."));
       if (cancelRequested) {
         started.cancel();

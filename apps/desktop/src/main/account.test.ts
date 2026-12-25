@@ -398,6 +398,7 @@ function harness(
           sessionListeners.delete(listener);
         };
       },
+      onDeletionEnded: () => () => undefined,
       refresh: async () => {
         state.log.push("session refresh");
         if (state.refreshTo !== undefined) {
