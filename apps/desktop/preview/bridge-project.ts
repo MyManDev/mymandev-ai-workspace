@@ -191,6 +191,25 @@ export function projectParts(store: Store): ProjectParts {
   ): void {
     change(projectId, (project) => ({
       ...project,
+      // An open question of the run closes with it.
+      decisions: project.decisions.map((decision) =>
+        decision.state === "open" &&
+        project.unfinishedRuns.some(
+          (run) =>
+            run.id === runId &&
+            project.agents.some(
+              ({ id, name }) =>
+                id === run.agentId && name === decision.agentName,
+            ),
+        )
+          ? {
+              ...decision,
+              state: "ended",
+              answerableHere: false,
+              closedAt: inDays(0),
+            }
+          : decision,
+      ),
       unfinishedRuns: project.unfinishedRuns.filter(({ id }) => id !== runId),
       finishedRuns: [
         ...project.unfinishedRuns

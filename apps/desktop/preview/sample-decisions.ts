@@ -25,25 +25,24 @@ function question(
   };
 }
 
-/** Questions that wait, and earlier ones with each way that one can close. */
+/**
+ * Questions that wait, each one of a run in `sample-project.ts`, and earlier
+ * ones with each way that one can close.
+ */
 export function sampleDecisions(): readonly DecisionView[] {
   return [
     question(
       "The pricing section needs a currency for the plans.\nThe design shows euros, but the text in the repository says US dollars.\n\nWhich one should I use?",
       6,
       {
+        agentName: "Reviewer",
         choices: ["Euro (€)", "US dollar ($)", "Both, with a switch"],
         message: {
           authorName: "Ayla",
-          text: "@Builder please add the pricing section with three plans, and check it on a small screen.",
+          text: "@Reviewer please check the pricing section with the three plans, also on a small screen.",
           cut: false,
         },
       },
-    ),
-    question(
-      "I found two places for the new icons: src/icons and public/icons. What should the folder be?",
-      41,
-      { agentName: "Reviewer" },
     ),
     question("Should the notes name the people who reported each fault?", 95, {
       agentName: "Release notes",
