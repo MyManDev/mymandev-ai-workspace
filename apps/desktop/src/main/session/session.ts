@@ -855,6 +855,13 @@ export function createDeviceSession(
    * marker wait for them.
    */
   let markerChanges: Promise<void> = Promise.resolve();
+  /**
+   * The write of a confirmed key into the record (`keyHeld`) and the
+   * deletion of the record of a device that is gone, one after the other, so
+   * that such a write never brings a deleted record back. They too wait for
+   * the disk only.
+   */
+  let recordChanges: Promise<unknown> = Promise.resolve();
   /** The report of a sign-out that runs or waits in the key queue. */
   let reporting: Promise<SessionResult<"reported" | "pending">> | null = null;
   /** When `askAboutReplacement` last asked, by the monotonic clock. */
@@ -870,6 +877,13 @@ export function createDeviceSession(
   function changeMarker(change: () => Promise<void>): Promise<void> {
     markerChanges = markerChanges.then(change);
     return markerChanges;
+  }
+
+  /** Runs after the record's earlier changes (`recordChanges`). */
+  function changeRecord<T>(change: () => Promise<T>): Promise<T> {
+    const result = recordChanges.then(change);
+    recordChanges = result.catch(() => undefined);
+    return result;
   }
 
   /**
@@ -1551,6 +1565,27 @@ export function createDeviceSession(
   }
 
   /**
+   * The record, while the installation still holds the device and the keys
+   * of `facts`; otherwise why it does not.
+   */
+  async function recordStillHeld(
+    facts: ReadyFacts,
+  ): Promise<DeviceRecord | SessionFailure> {
+    let read: DeviceRecordRead;
+    try {
+      read = await deps.deviceRecords.read();
+    } catch {
+      return failure("record_unreadable");
+    }
+    return gone === null &&
+      read.kind === "record" &&
+      read.record.deviceId === facts.record.deviceId &&
+      keysUnchanged(facts)
+      ? read.record
+      : failure("no_device");
+  }
+
+  /**
    * The API verified a signature by `key`, so it holds that key: resolves a
    * pending replacement. The new key is confirmed only after the record
    * names it, so a confirmed key never sits next to a record that names the
@@ -1561,7 +1596,9 @@ export function createDeviceSession(
    * again, and nothing is written or changed when it is gone, names another
    * device, or the key store no longer holds these keys, for example after
    * "This is not me" deleted the record and the key meanwhile. Writing the
-   * record from `facts` then would bring that account back.
+   * record from `facts` then would bring that account back. The same is
+   * checked again right before the write, and a deletion that begins during
+   * the write follows it (`recordChanges`).
    */
   async function keyHeld(
     facts: ReadyFacts,
@@ -1569,30 +1606,26 @@ export function createDeviceSession(
     keepBoth = false,
   ): Promise<SessionFailure | null> {
     const { keys } = facts;
-    let read: DeviceRecordRead;
-    try {
-      read = await deps.deviceRecords.read();
-    } catch {
-      return failure("record_unreadable");
+    const record = await recordStillHeld(facts);
+    if ("ok" in record) {
+      return record;
     }
-    const held = deps.keyStore.keys();
-    if (
-      read.kind !== "record" ||
-      read.record.deviceId !== facts.record.deviceId ||
-      held === null ||
-      held.current.publicKey !== keys.current.publicKey ||
-      held.previous?.publicKey !== keys.previous?.publicKey
-    ) {
-      return failure("no_device");
-    }
-    const record = read.record;
     // The API holds a key, so an earlier refusal of both keys was not about
     // them: the wait starts again at the next refusal.
     await changeNotes((notes) => ({ ...notes, keysRefused: null }));
     if (key === keys.current) {
       if (record.publicKey !== key.publicKey) {
-        if (!(await writeRecord({ ...record, publicKey: key.publicKey }))) {
-          return failure("record_not_saved");
+        const notSaved = await changeRecord(async () => {
+          const latest = await recordStillHeld(facts);
+          if ("ok" in latest) {
+            return latest;
+          }
+          return (await writeRecord({ ...latest, publicKey: key.publicKey }))
+            ? null
+            : failure("record_not_saved");
+        });
+        if (notSaved !== null) {
+          return notSaved;
         }
       }
       if (keys.previous !== null && signInsRunning === 0) {
@@ -1670,7 +1703,7 @@ export function createDeviceSession(
     publish();
     try {
       await deps.keyStore.delete();
-      await deps.deviceRecords.delete();
+      await changeRecord(() => deps.deviceRecords.delete());
     } catch {
       report("The device key or record could not be deleted.");
     }
