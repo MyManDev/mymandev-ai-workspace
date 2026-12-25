@@ -1027,9 +1027,11 @@ test("only a model of a kind's closed list, or null, is stored: anything else is
   // is unchanged, so a Codex model is written as any other model is.
   for (const model of [
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "claude-haiku-5-5",
     "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.1-terra",

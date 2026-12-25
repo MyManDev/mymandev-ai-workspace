@@ -2490,9 +2490,11 @@ test("saveKey stores a key only with a model of the connection's own kind: a mod
       "gpt-6.3",
       "GPT-6.3 Astra",
       "claude-fable-5-2",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
-      "claude-haiku-5-5",
     ],
   };
   for (const [id, models_] of Object.entries(refusedFor)) {
@@ -2507,9 +2509,11 @@ test("saveKey stores a key only with a model of the connection's own kind: a mod
 
   for (const model of [
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "claude-haiku-5-5",
   ]) {
     expect(
       await harness.service.saveKey(CONNECTION_1, SENTINEL_KEY, model),
@@ -2529,14 +2533,16 @@ test("saveKey stores a key only with a model of the connection's own kind: a mod
       await harness.service.saveKey(CONNECTION_2, SENTINEL_KEY, model),
     ).toEqual({ outcome: "ok" });
     await settle();
-    expect(models(harness)).toEqual(["claude-haiku-5-5", model]);
+    expect(models(harness)).toEqual(["claude-sonnet-5-5", model]);
     expect(statuses(harness)).toEqual(["not_checked", "not_checked"]);
   }
   expect(keys.calls.filter((call) => call.startsWith("save:"))).toEqual([
     `save:${CONNECTION_1}:claude-fable-5-2`,
+    `save:${CONNECTION_1}:claude-opus-5-6`,
+    `save:${CONNECTION_1}:claude-sonnet-5-6`,
+    `save:${CONNECTION_1}:claude-haiku-5-5`,
     `save:${CONNECTION_1}:claude-opus-5-5`,
     `save:${CONNECTION_1}:claude-sonnet-5-5`,
-    `save:${CONNECTION_1}:claude-haiku-5-5`,
     `save:${CONNECTION_2}:gpt-6.3-astra`,
     `save:${CONNECTION_2}:gpt-6.2-sol`,
     `save:${CONNECTION_2}:gpt-6.1-terra`,
@@ -2692,9 +2698,11 @@ test("a Codex connection offers its own four models and no Claude one: each is s
   // No Claude model reaches the store, and the stored one stays as it was.
   for (const model of [
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "claude-haiku-5-5",
   ]) {
     expect(await harness.service.setModel(CONNECTION_2, model), model).toEqual({
       outcome: "refused",
