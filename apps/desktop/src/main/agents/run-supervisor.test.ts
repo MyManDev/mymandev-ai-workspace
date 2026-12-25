@@ -370,6 +370,7 @@ class Harness {
   readonly grantListeners = new Set<() => void>();
   readonly supervisor: RunSupervisor;
   #nextEvent = 0;
+  #serverEvents = 0;
 
   constructor(options: HarnessOptions = {}) {
     this.runs = [...(options.runs ?? [])];
@@ -730,6 +731,40 @@ class Harness {
       throw new Error("The refusal does not decode");
     }
     this.receive({ kind: "frame", frame: decoded.frame });
+  }
+
+  /**
+   * The server relays an `agent.run.state_changed` of run `n` that it made
+   * itself, as the cancellation of a disabled agent's runs, while the agent
+   * activity does not change, as for a run whose project is not open.
+   */
+  serverRelays(
+    n: number,
+    previousState: RunState,
+    state: RunState,
+    workspaceId: WorkspaceId = WS_A,
+  ): void {
+    this.#serverEvents += 1;
+    const decoded = decodeServerMessage({
+      protocolVersion: 0,
+      id: eventId(0x9000 + this.#serverEvents),
+      occurredAt: new Date(AT).toISOString(),
+      workspaceId,
+      actor: { kind: "system" },
+      deviceId: null,
+      type: "agent.run.state_changed",
+      payload: {
+        runId: runId(n),
+        agentId: AGENT_A,
+        previousState,
+        state,
+        ...(state === "cancelled" ? { reason: "agent_disabled" } : {}),
+      },
+    });
+    if (!decoded.ok || decoded.kind !== "event") {
+      throw new Error("The server's event does not decode");
+    }
+    this.receive({ kind: "event", event: decoded.event });
   }
 
   /** Answers the oldest read of the provider connections. */
@@ -1643,6 +1678,84 @@ test("the server finishing a run aborts its execution and sends nothing", async 
   await settle();
   h.advance(10 * STEP);
   expect(h.sent).toHaveLength(1);
+});
+
+test("the server finishing a run while another project, or none, is open aborts its execution from the run's own event, and sends nothing", async () => {
+  for (const open of [PROJECT_2, null]) {
+    const h = await started();
+    h.openProject(open);
+    h.advance(10 * STEP);
+    expect(h.claude.last.execution.signal.aborted).toBe(false);
+    h.setRun(runId(1), "cancelled");
+    h.serverRelays(1, "running", "cancelled");
+    expect(h.claude.last.execution.signal.aborted).toBe(true);
+    expect(h.logs).toContain(
+      "The server finished a run that ran on this device.",
+    );
+    h.claude.last.resolve({ outcome: "completed" });
+    await settle();
+    // Its project, opened again, shows the run finished.
+    h.openProject(PROJECT_1);
+    h.advance(10 * STEP);
+    expect(h.sent).toHaveLength(1);
+    expect(h.violations).toEqual([]);
+  }
+});
+
+test("the server finishing a run whose end is due behind another transition drops that end, whether its project is open or not", async () => {
+  for (const open of [PROJECT_1, PROJECT_2]) {
+    const h = new Harness({
+      runs: [run(1, "queued"), run(2, "queued", { agent: AGENT_B })],
+    });
+    await h.answerProviders();
+    h.ackAndStep();
+    h.ackAndStep();
+    h.openProject(open);
+    h.advance(10 * STEP);
+    // Run 2's end is on its way, and run 1's end is due behind it.
+    h.claude.calls[1]!.resolve({ outcome: "completed" });
+    await settle();
+    h.claude.calls[0]!.resolve({ outcome: "completed" });
+    await settle();
+    expect(h.walk().at(-1)).toBe("2 running>completed");
+    // The server cancels run 1 meanwhile: the activity shows it only while
+    // its project is open, and the run's own event comes either way.
+    h.setRun(runId(1), "cancelled");
+    if (open === PROJECT_1) {
+      h.changed();
+    }
+    h.serverRelays(1, "running", "cancelled");
+    h.ack();
+    h.advance(10 * STEP);
+    expect(h.walk()).toEqual([
+      "1 queued>running",
+      "2 queued>running",
+      "2 running>completed",
+    ]);
+    expect(h.violations).toEqual([]);
+  }
+});
+
+test("the device's own end of a run, relayed back as its acknowledgement, is no end of the server's, and the server's end of a run that this device does not hold changes nothing", async () => {
+  for (const open of [PROJECT_1, PROJECT_2]) {
+    const h = await started();
+    h.openProject(open);
+    h.advance(10 * STEP);
+    h.serverRelays(7, "running", "cancelled");
+    expect(h.claude.last.execution.signal.aborted).toBe(false);
+    h.claude.last.resolve({ outcome: "completed" });
+    await settle();
+    h.advance(STEP);
+    expect(h.walk().at(-1)).toBe("1 running>completed");
+    h.ack();
+    h.advance(10 * STEP);
+    expect(h.runState(1)).toBe("completed");
+    expect(h.logs).not.toContain(
+      "The server finished a run that ran on this device.",
+    );
+    expect(h.sent).toHaveLength(2);
+    expect(h.violations).toEqual([]);
+  }
 });
 
 // Interrupted runs.
@@ -4517,6 +4630,87 @@ test("the server finishing a run that waits for its answer ends the wait and sen
   await settle();
   h.advance(60_000);
   expect(h.sent).toHaveLength(2);
+});
+
+test("the server finishing a run that waits for its answer while another project, or none, is open ends the wait from the run's own event, and sends nothing", async () => {
+  for (const open of [PROJECT_2, null]) {
+    const w = await waitingRun();
+    const { h } = w;
+    h.openProject(open);
+    h.advance(60_000);
+    expect(w.asked.outcome).toBeUndefined();
+    expect(w.execution.signal.aborted).toBe(false);
+    h.setRun(runId(1), "cancelled");
+    h.serverRelays(1, "awaiting_input", "cancelled");
+    await expectWaitEnded(w);
+    expect(h.logs).toContain(
+      "The server finished a run that ran on this device.",
+    );
+    h.claude.last.resolve({ outcome: "completed" });
+    await settle();
+    // Its project, opened again, shows the run finished.
+    h.openProject(PROJECT_1);
+    h.advance(60_000);
+    expect(h.sent).toHaveLength(2);
+    expect(h.violations).toEqual([]);
+  }
+});
+
+test("a run's event that does not finish it, or that names another workspace, and the end of a run that this device does not hold leave a wait for an answer as it was", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  h.openProject(PROJECT_2);
+  h.serverRelays(1, "awaiting_input", "cancelled", WS_B);
+  h.serverRelays(1, "awaiting_input", "running");
+  h.serverRelays(7, "awaiting_input", "cancelled");
+  await settle();
+  expect(w.asked.outcome).toBeUndefined();
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(w.questions.lastWait.signal.aborted).toBe(false);
+  expect(waitTimers(h, w.storedAt)).not.toEqual([]);
+  expect(h.logs).not.toContain(
+    "The server finished a run that ran on this device.",
+  );
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  expect(h.violations).toEqual([]);
+});
+
+test("the server's end of a run whose project is not open, while a transition of its wait is on its way, lets the next transition go at once", async () => {
+  const questions = new FakeQuestions();
+  const h = new Harness({
+    runs: [run(1, "queued"), run(2, "queued", { agent: AGENT_B })],
+    questions,
+  });
+  await h.answerProviders();
+  h.ackAndStep();
+  h.ackAndStep();
+  expect(h.claude.calls).toHaveLength(2);
+  h.openProject(PROJECT_2);
+  h.advance(STEP);
+  const asked = follow(h.claude.calls[0]!.execution.ask(QUESTION));
+  await settle();
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  // Run 2 ends while run 1's transition is on its way: its end waits.
+  h.claude.calls[1]!.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(4 * STEP);
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  // The server cancels run 1: its transition is abandoned, and run 2's end
+  // goes without waiting for anything else.
+  h.setRun(runId(1), "cancelled");
+  h.serverRelays(1, "running", "cancelled");
+  await settle();
+  expect(asked.outcome).toEqual(ENDED);
+  expect(h.walk().at(-1)).toBe("2 running>completed");
+  h.ackAndStep();
+  h.claude.calls[0]!.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(4);
+  expect(h.violations).toEqual([]);
 });
 
 test("another device drops a run that waits for its answer: the wait ends, and nothing is sent", async () => {
