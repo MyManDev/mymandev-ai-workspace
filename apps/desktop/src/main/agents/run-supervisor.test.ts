@@ -538,10 +538,10 @@ class Harness {
         if (!this.createdByEvent.has(item.id)) {
           return item;
         }
-        // Built from the event's payload: neither field is in it.
+        // Built from the event's payload, which holds the input message
+        // but no provider connection, as the agent activity keeps it.
         const copy: Record<string, unknown> = { ...item };
         delete copy.providerConnectionId;
-        delete copy.inputMessageId;
         return Object.freeze(copy) as AgentRunListItem;
       });
     const newestFirst = (a: AgentRunListItem, b: AgentRunListItem) =>
