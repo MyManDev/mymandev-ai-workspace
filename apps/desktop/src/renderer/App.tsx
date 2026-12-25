@@ -490,6 +490,7 @@ export function App({
           panel={open.view.panel}
           projectId={open.project.id}
           dispatch={dispatch}
+          focusAfterShow={focusAfterShow}
           agents={agents}
           agentForms={agentForms}
           repositories={repositories}
@@ -791,11 +792,13 @@ function useWorkspaces(
  * for a button that leaves the page with its own screen, where the focus
  * would drop to the page. The returned function names the element by its
  * ID before the button changes the view; each change of the view takes the
- * request, also when the element is not there. A screen that scrolls on its
- * own is not scrolled by the focus (`preventScroll`).
+ * request, also when the element is not there. A request for a view that is
+ * shown already changes no view and is taken at once. A screen that scrolls on
+ * its own is not scrolled by the focus (`preventScroll`).
  */
 function useFocusAfterShow(view: ShellView): FocusAfterShow {
   const pending = useRef<Parameters<FocusAfterShow> | undefined>(undefined);
+  const [requests, setRequests] = useState(0);
   useEffect(() => {
     const request = pending.current;
     pending.current = undefined;
@@ -803,9 +806,10 @@ function useFocusAfterShow(view: ShellView): FocusAfterShow {
       const [id, options] = request;
       document.getElementById(id)?.focus(options);
     }
-  }, [view]);
+  }, [view, requests]);
   return useCallback((...request: Parameters<FocusAfterShow>) => {
     pending.current = request;
+    setRequests((count) => count + 1);
   }, []);
 }
 
