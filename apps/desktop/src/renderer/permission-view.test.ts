@@ -351,7 +351,8 @@ test("each capability says what it allows", () => {
     "repo.write": "Change the files of the repository.",
     "terminal.execute": "Run a shell that starts in the repository.",
     "git.commit": "Create commits in the repository.",
-    "git.push": "Push commits from the repository to its remotes.",
+    "git.push":
+      "Push the current branch to its upstream, with the Git access of the agent's device.",
     "provider.use":
       "Send requests to the AI provider of the connection, with the connection's credentials on the agent's device.",
   });
