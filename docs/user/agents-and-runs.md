@@ -120,7 +120,7 @@ The application also ends a command after 10 minutes, or when it has written mor
 
 An agent can ask you a question in the middle of a run, when it cannot go on well without a decision from you. The run then shows as "Waiting for input", and it goes on when you have answered. The agent itself decides whether it asks. In one run it can ask at most 3 questions, one after the other.
 
-**You find the question on the project's "Decisions" screen**, under "Waiting for an answer". A number beside "Decisions" in the sidebar says how many questions of the open project wait for an answer from this computer. The application does not notify you in another way.
+**You find the question on the project's "Decisions" screen**, under "Waiting for an answer". A number beside "Decisions", at the top of the project, says how many questions of the open project wait for an answer from this computer. The application does not notify you in another way.
 
 To answer, choose one of the answers that the agent offers, if it offers any, or write your own with at most 4,000 characters. Then choose "Send answer". You cannot change an answer later.
 
