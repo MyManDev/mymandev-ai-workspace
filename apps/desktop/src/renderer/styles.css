@@ -1134,6 +1134,11 @@ textarea:disabled {
   margin-block-start: var(--space-4);
 }
 
+/* The panel's first title, as high as the first one of the agent panel. */
+.panel-content > h2 + .repository-section > .repository-section-title {
+  margin-block-start: var(--space-1);
+}
+
 /* The live regions of the project's repositories take no room while empty. */
 .repository-status:empty {
   margin: 0;
