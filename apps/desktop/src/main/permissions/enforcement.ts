@@ -1,7 +1,9 @@
 // The permission enforcement point of the main process (#55, ADR 0015,
 // "Rules for the enforcement point"). This is its core: one synchronous
 // check that every later tool call and process start of an agent passes
-// through, immediately before it acts.
+// through, immediately before it acts. The one exception is a call of
+// `ask_person`, which reads and changes nothing on the device: no check is
+// made for it, and it leaves no record (`ask-person.ts`).
 //
 // The check owns every input of the decision. The agent and the scope come
 // from the run that the caller holds, the grant records from one read of
