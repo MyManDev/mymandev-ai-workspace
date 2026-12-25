@@ -61,6 +61,7 @@ import {
   createSignInFlow,
   SIGN_IN_FAILURE_REASONS,
   type SignInOutcome,
+  type SignInStart,
   UNCERTAIN_REFUSAL_CODES,
 } from "../sign-in/flow.ts";
 import { createRegistrationMarkerStore } from "../sign-in/registration-marker.ts";
@@ -7864,22 +7865,87 @@ describe("answers that arrive after the device was forgotten", () => {
 });
 
 describe("a device that goes while its new key is being confirmed", () => {
-  /**
-   * What is left. `account` is what the running application shows. The
-   * revocations leave it out, because the application can still show the
-   * account until its next change or a restart.
-   */
+  /** What is left. `account` is what the running application shows. */
   interface Left {
     readonly device: string;
     readonly restarted: string;
     readonly files: readonly string[];
-    readonly account?: string;
+    readonly account: string;
   }
 
-  const GONE = { restarted: "no_device", files: [] } as const;
+  const GONE = {
+    account: "signed_out",
+    restarted: "no_device",
+    files: [],
+  } as const;
 
   type Leave = (h: Harness, service: AccountService) => Promise<unknown>;
   type Use = (service: AccountService) => Promise<unknown>;
+  type StartFlow = (h: Harness) => Promise<SignInStart>;
+
+  /** A flow that starts nothing while a key replacement is pending. */
+  const refusedStart: StartFlow = async () => ({
+    started: false,
+    outcome: { kind: "failed", reason: "replacement_pending" },
+  });
+
+  /** A flow that opens the browser once no key replacement is pending. */
+  function startThatEnds(outcome: SignInOutcome): StartFlow {
+    return async (h) => {
+      const status = await h.keyStore.status();
+      return status.protection !== "none" && status.replacementPending
+        ? refusedStart(h)
+        : {
+            started: true,
+            opened: true,
+            pairingCode: "ABCD-EFGH",
+            cancel: () => undefined,
+            outcome: Promise.resolve(outcome),
+          };
+    };
+  }
+
+  /** The account service over the session and the stores of `h`. */
+  async function accountServiceOver(
+    h: Harness,
+    startFlow: StartFlow,
+  ): Promise<AccountService> {
+    const service = createAccountService({
+      apiOrigin: { ok: true, origin: API_ORIGIN },
+      openSystem: () => ({
+        keyStore: h.keyStore,
+        deviceRecords: h.records,
+        registrationMarkers: { delete: async () => undefined },
+        createFlow: () => ({ start: () => startFlow(h), reset: () => true }),
+        createSession: () => h.session,
+      }),
+      focusWindow: () => undefined,
+      confirmForget: async () => true,
+      confirmRemoveDevice: async () => true,
+      confirmRevokeDevice: async () => false,
+      confirmLiftRegistrationLock: async () => false,
+      now: () => mono.now,
+      scheduleTimer: () => () => undefined,
+    });
+    await service.initialize();
+    return service;
+  }
+
+  /** Starts a sign-in and waits until it has ended. */
+  async function signInToItsEnd(service: AccountService): Promise<void> {
+    await service.startSignIn();
+    if (service.status().signIn.kind === "idle") {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const stop = service.onStatusChange((status) => {
+        if (status.signIn.kind === "idle") {
+          stop();
+          resolve();
+        }
+      });
+    });
+  }
 
   function revoke(h: Harness, service: AccountService): Promise<unknown> {
     h.api.deviceState = "revoked";
@@ -7892,12 +7958,12 @@ describe("a device that goes while its new key is being confirmed", () => {
     [
       "Remove this device",
       (_h, service) => service.removeDevice(),
-      { ...GONE, account: "signed_out", device: "removed" },
+      { ...GONE, device: "removed" },
     ],
     [
       "This is not me",
       (_h, service) => service.forgetAccount(),
-      { ...GONE, account: "signed_out", device: "removed" },
+      { ...GONE, device: "removed" },
     ],
     [
       "This is not me without an answer to the removal",
@@ -7908,7 +7974,7 @@ describe("a device that goes while its new key is being confirmed", () => {
             : undefined;
         return service.forgetAccount();
       },
-      { ...GONE, account: "signed_out", device: "no_device" },
+      { ...GONE, device: "no_device" },
     ],
     [
       "a sign-out",
@@ -7930,6 +7996,7 @@ describe("a device that goes while its new key is being confirmed", () => {
     use: Use,
     leave: Leave,
     expected: Left,
+    startFlow: StartFlow = refusedStart,
   ): Promise<void> {
     // In the last round `use` has ended before the device goes.
     let endedBefore = false;
@@ -7938,30 +8005,7 @@ describe("a device that goes while its new key is being confirmed", () => {
       const h = harness();
       const { current } = await pendingReplacement(h);
       h.api.publicKey = current;
-      const service = createAccountService({
-        apiOrigin: { ok: true, origin: API_ORIGIN },
-        openSystem: () => ({
-          keyStore: h.keyStore,
-          deviceRecords: h.records,
-          registrationMarkers: { delete: async () => undefined },
-          createFlow: () => ({
-            start: async () => ({
-              started: false,
-              outcome: { kind: "failed", reason: "replacement_pending" },
-            }),
-            reset: () => true,
-          }),
-          createSession: () => h.session,
-        }),
-        focusWindow: () => undefined,
-        confirmForget: async () => true,
-        confirmRemoveDevice: async () => true,
-        confirmRevokeDevice: async () => false,
-        confirmLiftRegistrationLock: async () => false,
-        now: () => mono.now,
-        scheduleTimer: () => () => undefined,
-      });
-      await service.initialize();
+      const service = await accountServiceOver(h, startFlow);
 
       let ended = false;
       const using = use(service).then(() => {
@@ -7980,17 +8024,10 @@ describe("a device that goes while its new key is being confirmed", () => {
       const restarted = (await restart(h)).session.state().kind;
       const moment = `after ${String(turns)} turns`;
       expect(
-        {
-          device,
-          restarted,
-          files,
-          ...(expected.account === undefined ? {} : { account: account.kind }),
-        },
+        { account: account.kind, device, restarted, files },
         moment,
       ).toEqual(expected);
-      if (expected.account !== undefined) {
-        expect(replacementPending, moment).toBe(false);
-      }
+      expect(replacementPending, moment).toBe(false);
       expect(turns).toBeLessThan(200);
     }
   }
@@ -8006,6 +8043,217 @@ describe("a device that goes while its new key is being confirmed", () => {
       ...GONE,
       device: "revoked",
     }));
+
+  const ends: [string, SignInOutcome][] = [
+    ["was cancelled", { kind: "cancelled" }],
+    ["failed", { kind: "failed", reason: "no_answer" }],
+  ];
+
+  test.each(ends)(
+    "a revocation holds at any moment of a sign-in that %s, also after a restart",
+    (_name, outcome) =>
+      goesAtAnyMoment(
+        signInToItsEnd,
+        revoke,
+        { ...GONE, device: "revoked" },
+        startThatEnds(outcome),
+      ),
+  );
+
+  test.each<[string, SignInStart]>([
+    [
+      "the start of a sign-in that failed",
+      {
+        started: false,
+        outcome: { kind: "failed", reason: "listener_unavailable" },
+      },
+    ],
+    [
+      "the end of a sign-in that was cancelled",
+      {
+        started: true,
+        opened: true,
+        pairingCode: "ABCD-EFGH",
+        cancel: () => undefined,
+        outcome: Promise.resolve({ kind: "cancelled" }),
+      },
+    ],
+  ])(
+    "a revocation holds when it ends before a slow read of the record after %s",
+    async (_name, start) => {
+      const h = harness();
+      await existingDevice(h);
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holdNext = false;
+      let held = false;
+      const records: DeviceRecordStore = {
+        ...h.records,
+        read: async () => {
+          const read = await h.records.read();
+          if (holdNext) {
+            holdNext = false;
+            held = true;
+            await gate;
+          }
+          return read;
+        },
+      };
+      const service = await accountServiceOver({ ...h, records }, async () => {
+        holdNext = true;
+        return start;
+      });
+
+      const signingIn = signInToItsEnd(service);
+      await eventually(() => expect(held).toBe(true));
+      await revoke(h, service);
+      await idle();
+      release();
+      await signingIn;
+      await idle();
+
+      expect(service.status()).toMatchObject({
+        account: { kind: "signed_out" },
+        device: "revoked",
+        signIn: { kind: "idle" },
+      });
+    },
+  );
+
+  test("a revocation holds when it ends after a renewal succeeded and before the session took its end", async () => {
+    const h = harness();
+    const publicKey = await existingDevice(h);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    const session: DeviceSession = {
+      ...h.session,
+      signInFinished: async (outcome) => {
+        held = true;
+        await gate;
+        return h.session.signInFinished(outcome);
+      },
+    };
+    const service = await accountServiceOver(
+      { ...h, session },
+      startThatEnds({
+        kind: "signed_in",
+        account: deviceRecord(publicKey),
+        newDevice: false,
+        login: "octocat",
+      }),
+    );
+
+    const signingIn = signInToItsEnd(service);
+    await eventually(() => expect(held).toBe(true));
+    await revoke(h, service);
+    await idle();
+    release();
+    await signingIn;
+    await idle();
+
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_out" },
+      signIn: { kind: "idle" },
+    });
+    expect(await keyFiles()).toEqual([]);
+  });
+
+  test("a revoked device whose key could not be deleted is shown, so that This is not me ends its key replacement", async () => {
+    const h = harness(fakeApi(), {}, (store) => ({
+      ...store,
+      delete: () => Promise.reject(fileError("EBUSY", "unlink", "key")),
+    }));
+    await pendingReplacement(h);
+    const service = await accountServiceOver(
+      h,
+      startThatEnds({ kind: "cancelled" }),
+    );
+
+    await revoke(h, service);
+    await idle();
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_in", login: "octocat" },
+      device: "revoked",
+      replacementPending: true,
+    });
+
+    expect(await service.startSignIn()).toEqual({
+      outcome: "failed",
+      code: "replacement_pending",
+    });
+    await idle();
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_in", login: "octocat" },
+      device: "revoked",
+      replacementPending: true,
+    });
+
+    expect(await service.forgetAccount()).toMatchObject({
+      outcome: "forgotten",
+    });
+    await idle();
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_out" },
+      replacementPending: false,
+    });
+    expect(await keyFiles()).toEqual([]);
+    expect(await service.startSignIn()).toEqual({ outcome: "started" });
+  });
+
+  test.each<[string, SignInStart]>([
+    [
+      "does not start",
+      {
+        started: false,
+        outcome: { kind: "failed", reason: "listener_unavailable" },
+      },
+    ],
+    [
+      "is cancelled",
+      {
+        started: true,
+        opened: true,
+        pairingCode: "ABCD-EFGH",
+        cancel: () => undefined,
+        outcome: Promise.resolve({ kind: "cancelled" }),
+      },
+    ],
+  ])(
+    "a new device whose kept record a sign-in saves is shown, also when that sign-in %s",
+    async (_name, start) => {
+      const h = harness();
+      await existingDevice(h);
+      const service = await accountServiceOver(h, async () => {
+        // The record of the sign-in after the revocation, which could not be
+        // saved then.
+        const key = await h.keyStore.create({ kind: "system" });
+        await h.records.write({
+          ...deviceRecord(key.publicKey),
+          deviceId: OTHER_DEVICE_ID,
+        });
+        return start;
+      });
+      await revoke(h, service);
+      await idle();
+      expect(service.status()).toMatchObject({
+        account: { kind: "signed_out" },
+        device: "revoked",
+      });
+
+      await signInToItsEnd(service);
+      await idle();
+
+      expect(service.status().account).toMatchObject({
+        kind: "signed_in",
+        deviceId: OTHER_DEVICE_ID,
+      });
+    },
+  );
 });
 
 describe("provider keys (#33)", () => {

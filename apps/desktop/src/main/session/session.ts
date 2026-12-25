@@ -389,6 +389,13 @@ export interface DeviceSession {
     listener: (state: DeviceSessionState) => void,
   ) => () => void;
   /**
+   * Calls `listener` whenever the deletion of the key and the record of a
+   * device that is `revoked` or `removed` has ended, also when it failed;
+   * `onChange` tells the state before it begins. Returns a function that
+   * ends the subscription. An error that the listener throws is ignored.
+   */
+  readonly onDeletionEnded: (listener: () => void) => () => void;
+  /**
    * Reads the record, the keys, and the sign-out marker again, and forgets
    * the tokens and the API's last refusal (`sign_in_required`,
    * `auth_failed`) and `account_mismatch`. Call it at startup after the key
@@ -772,6 +779,7 @@ export function createDeviceSession(
 
   let current: DeviceSessionState = Object.freeze({ kind: "starting" });
   const listeners = new Set<(state: DeviceSessionState) => void>();
+  const deletionListeners = new Set<() => void>();
   let lastFacts: Facts | null = null;
   let settleSequence = 0;
   let publishedSequence = 0;
@@ -1694,6 +1702,7 @@ export function createDeviceSession(
    * Stops the device: publishes `revoked` or `removed` first, so the caller
    * stops local execution, then deletes the key, then the record, then the
    * sign-out marker. The record stays when the key could not be deleted.
+   * The listeners of `onDeletionEnded` are told right after the record.
    */
   async function deviceGone(kind: "revoked" | "removed"): Promise<void> {
     gone = kind;
@@ -1706,6 +1715,13 @@ export function createDeviceSession(
       await changeRecord(() => deps.deviceRecords.delete());
     } catch {
       report("The device key or record could not be deleted.");
+    }
+    for (const listener of [...deletionListeners]) {
+      try {
+        listener();
+      } catch {
+        report("A deletion listener failed.");
+      }
     }
     await dropMarker();
     await setNotes(NO_SESSION_NOTES);
@@ -3038,6 +3054,12 @@ export function createDeviceSession(
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    onDeletionEnded: (listener: () => void) => {
+      deletionListeners.add(listener);
+      return () => {
+        deletionListeners.delete(listener);
       };
     },
     refresh,
