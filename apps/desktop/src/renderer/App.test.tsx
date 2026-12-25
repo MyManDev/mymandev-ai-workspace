@@ -1039,6 +1039,7 @@ test("the project panel's content gives the repository panel the repository brid
   const props = {
     projectId: "project-b",
     dispatch: () => undefined,
+    focusAfterShow: () => undefined,
     agents,
     repositories,
     mounts,
@@ -1057,10 +1058,11 @@ test("the project panel's content gives the repository panel the repository brid
   // The agents tab shows the agents, and the repository panel leaves; the
   // project's repositories stay with the project panel, which passes the
   // same controls again on a switch back.
-  const dispatched: ShellAction[] = [];
+  const dispatched: (ShellAction | string)[] = [];
   const agentsTab = ProjectPanelContent({
     ...props,
     dispatch: (action: ShellAction) => dispatched.push(action),
+    focusAfterShow: (id: string) => dispatched.push(id),
     panel: "agents",
   });
   expect(propsOf(agentsTab, RepositoryPanel)).toEqual([]);
@@ -1071,10 +1073,14 @@ test("the project panel's content gives the repository panel the repository brid
     { agents, projectId: "project-b", onOpenPermissions: expect.any(Function) },
   ]);
   // "Open Permissions" after a created agent only shows the Permissions
-  // screen of the open project; it grants nothing.
+  // screen of the open project, with the focus on its title, also when that
+  // screen is shown already; it grants nothing.
   expect(dispatched).toEqual([]);
   agentPanels[0]?.onOpenPermissions?.();
-  expect(dispatched).toEqual([{ type: "show-screen", screen: "permissions" }]);
+  expect(dispatched).toEqual([
+    "permissions-title",
+    { type: "show-screen", screen: "permissions" },
+  ]);
   const [back] = propsOf(
     ProjectPanelContent({ ...props, panel: "repositories" }),
     RepositoryPanel,
@@ -1102,7 +1108,7 @@ test("the project panel follows the mount list and the project's repositories fo
   expect(content).toBeGreaterThan(start);
   const panel = code.slice(start, content);
   expect(panel).toContain(
-    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} agents={agents} agentForms={agentForms} repositories={repositories} mounts={mounts} project={project} />); }",
+    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} focusAfterShow={focusAfterShow} agents={agents} agentForms={agentForms} repositories={repositories} mounts={mounts} project={project} />); }",
   );
   // The content, which switches the tabs, calls no hook, so a switch keeps
   // what the project panel holds.
@@ -1128,7 +1134,7 @@ test("the shell renders the project panel once, in one place, and without a key,
     .replace(/,? \)/g, ")");
   const elements = code.match(/<ProjectPanel\b[^>]*\/>/g) ?? [];
   expect(elements).toEqual([
-    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} agents={agents} agentForms={agentForms} repositories={repositories} projectRepositories={projectRepositories} />",
+    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} focusAfterShow={focusAfterShow} agents={agents} agentForms={agentForms} repositories={repositories} projectRepositories={projectRepositories} />",
   ]);
   // A key, also one passed in a spread, would mount a new panel, with a
   // new, idle controller, whenever it changes.
@@ -1185,6 +1191,17 @@ test("the shell keeps the text of each project's chat above the chat screen, whi
     "decisions={window.desktop?.decisions}",
   );
   expect(code).toContain("drafts={chatDrafts}");
+});
+
+test('a request for the focus runs the hook\'s effect also when the view stays the same, so that "Open Permissions" shows a screen that is chosen already', () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  const start = code.indexOf("function useFocusAfterShow(");
+  expect(start).toBeGreaterThan(-1);
+  const hook = code.slice(start, code.indexOf("function useFocusAfterKeep("));
+  expect(hook).toContain("}, [view, requests]);");
+  expect(hook).toContain(
+    "pending.current = request; setRequests((count) => count + 1);",
+  );
 });
 
 test("the home screen and the connection status follow the same wait for a new sign-in", () => {

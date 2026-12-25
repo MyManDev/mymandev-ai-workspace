@@ -243,6 +243,7 @@ function projectPanel(
     panel,
     projectId: "project-a",
     dispatch,
+    focusAfterShow: () => undefined,
     mounts: { kind: "pending" },
     project: {
       model: describeProjectRepositories(
