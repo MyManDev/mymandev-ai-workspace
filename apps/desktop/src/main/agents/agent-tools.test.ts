@@ -117,6 +117,9 @@ function offering(
       asked.push(asIs);
       return decide(asIs) as RunActionOffer;
     },
+    // No tool asks a question yet (#42, part C).
+    ask: () =>
+      Promise.resolve({ outcome: "refused", reason: "unavailable" } as const),
   });
   return { asked, execution };
 }

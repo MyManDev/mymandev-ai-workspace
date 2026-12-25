@@ -3470,9 +3470,10 @@ export type RunRequestOutcome = z.infer<typeof RunRequestOutcomeSchema>;
  *   is not one whose runs this device runs: another device hosts it, its
  *   host is not known, the account does not own it, it is disabled, or, in
  *   a development build, the development agent switch moves its runs.
- * - `not_active`: the run is neither queued nor running on this device: it
- *   waits for input, or it is running without this device running it, as
- *   after a restart, which the next reload reports.
+ * - `not_active`: the run is neither queued nor running on this device, nor
+ *   waiting here for its owner's answer: it waits for input that this
+ *   device does not hold, or it is running without this device running it,
+ *   as after a restart, which the next reload reports.
  * - `ending`: the run's end is already due, on its way to the server, or
  *   held until the next reload, for example because its executor finished.
  */

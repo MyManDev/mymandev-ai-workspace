@@ -849,7 +849,10 @@ function start(): void {
   // microtasks, after the other services closed in the same loop. Only the
   // enforcement recorder waits for that (`closeAfterDrain`), so that the
   // record of a tool call or a context walk that the abort ended is still
-  // written.
+  // written. A run asks its agent's owner a question with the decision
+  // service's `runQuestions` (#42), created above, and waits for the answer
+  // in `awaiting_input`, at most `DECISION_LIFETIME_MS` and one minute from
+  // the reply that stored the question.
   // `enforcement-wiring.test.ts` guards this wiring. It never touches the
   // runs of the development switch's agent. The logs are fixed text with a
   // code at most, never an ID.
@@ -864,6 +867,7 @@ function start(): void {
     }),
     enforcement,
     beforeStart: createProviderUseStartCheck(enforcement),
+    questions: decisions.runQuestions,
     reservedAgentIds:
       devAgentSettings === null ? [] : [devAgentSettings.agentId],
     log: (message) => console.info(message),

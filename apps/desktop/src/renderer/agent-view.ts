@@ -107,13 +107,15 @@ const AI_PROVIDERS = "on the Account screen under AI providers";
 
 /**
  * The texts of the codes that the agent's host device writes as the reason
- * of a run that it ends as `failed` or `cancelled`: the host run
- * supervisor's own codes (`HOST_RUN_REASONS`), the codes of a run context
- * that could not be built (`RUN_CONTEXT_FAILURES`), and the codes of the
- * provider executors, of the credential of their connection, of the
- * provider's answers, and of posting the answer to the chat. Only codes
- * that end a run are here: a refusal that goes back to the AI during a
- * run, such as `tool_call_limit`, is never a run's reason. Each says what
+ * of a run that it ends as `failed` or `cancelled`, or of a run that waits
+ * for its owner's answer: the host run supervisor's own codes
+ * (`HOST_RUN_REASONS`), the codes of a run context that could not be built
+ * (`RUN_CONTEXT_FAILURES`), and the codes of the provider executors, of the
+ * credential of their connection, of the provider's answers, and of
+ * posting the answer to the chat. Only codes that end a run are here, and
+ * the supervisor's `waiting_for_answer` of a run that waits (#42): a
+ * refusal that goes back to the AI during a run, such as
+ * `tool_call_limit`, is never a run's reason. Each says what
  * happened and what a person can do. Every member of the workspace reads
  * them, so each one names the device that hosts the agent as "the agent's
  * device". The renderer cannot import the main process's lists, so the
@@ -146,6 +148,13 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     // part).
     stopped_on_host:
       "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
+    // The run waits for its owner's answer (#42). It has not ended, so the
+    // text says what happens while it waits.
+    waiting_for_answer:
+      "The agent asked its owner a question and waits for the answer. The owner answers it on the Decisions screen on the agent's device. Wait for the answer; without one within 24 hours, the run fails.",
+    // No answer came in time (#42).
+    no_answer:
+      "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
     executor_failed:
       "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
     // The run context.
@@ -314,9 +323,16 @@ function isRunCancelCode(reason: string): reason is RunCancelCode {
 }
 
 /**
- * The reason of a run: a known cancellation code of a cancelled run, and a
- * known code of the host device of a failed or cancelled run, as its own
- * text; any other reason as the text it is, or null without one.
+ * The host device's code of a run that waits for its owner's answer (#42),
+ * the one code of `RUN_HOST_MESSAGES` that a run that has not ended shows.
+ */
+const WAITING_FOR_ANSWER = "waiting_for_answer";
+
+/**
+ * The reason of a run: a known cancellation code of a cancelled run, a
+ * known code of the host device of a failed or cancelled run, and
+ * `waiting_for_answer` of a run that waits for input, as its own text; any
+ * other reason as the text it is, or null without one.
  */
 export function describeRunReason(run: AgentRunView): RunReason | null {
   if (run.reason === null) {
@@ -330,8 +346,9 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
     };
   }
   if (
-    (run.state === "failed" || run.state === "cancelled") &&
-    Object.hasOwn(RUN_HOST_MESSAGES, run.reason)
+    ((run.state === "failed" || run.state === "cancelled") &&
+      Object.hasOwn(RUN_HOST_MESSAGES, run.reason)) ||
+    (run.state === "awaiting_input" && run.reason === WAITING_FOR_ANSWER)
   ) {
     return {
       kind: "host_code",
