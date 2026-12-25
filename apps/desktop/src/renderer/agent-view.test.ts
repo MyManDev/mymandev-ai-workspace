@@ -563,13 +563,17 @@ test("a known code of the host device of a failed or cancelled run is its own te
         text: RUN_HOST_MESSAGES[code],
       });
     }
-    // A code of a run that has not ended, or that completed, is text.
+    // A code of a run that has not ended, or that completed, is text, except
+    // `waiting_for_answer` of a run that waits for input (see below).
     for (const state of [
       "queued",
       "running",
       "awaiting_input",
       "completed",
     ] as const) {
+      if (state === "awaiting_input" && code === "waiting_for_answer") {
+        continue;
+      }
       expect(reason(state, code)).toEqual({ kind: "text", text: code });
     }
   }
@@ -590,6 +594,34 @@ test("a known code of the host device of a failed or cancelled run is its own te
   }
   // The server's cancellation codes keep their own texts.
   expect(reason("cancelled", "agent_disabled")?.kind).toBe("cancel_code");
+});
+
+test("a run that waits for its owner's answer shows `waiting_for_answer` as its own text, and one that got none in time `no_answer`", () => {
+  const reason = (state: AgentRunStateView, text: string | null) =>
+    describeRunReason(run("f103", BUILDER, state, text));
+
+  expect(reason("awaiting_input", "waiting_for_answer")).toEqual({
+    kind: "host_code",
+    code: "waiting_for_answer",
+    text: "The agent asked its owner a question and waits for the answer. The owner answers it on the Decisions screen on the agent's device. Wait for the answer; without one within 24 hours, the run fails.",
+  });
+  expect(reason("failed", "no_answer")).toEqual({
+    kind: "host_code",
+    code: "no_answer",
+    text: "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
+  });
+  // Another code of the host device while the run waits, another case, and
+  // the code in another state that has not ended are text.
+  for (const [state, text] of [
+    ["awaiting_input", "no_answer"],
+    ["awaiting_input", "stopped_on_host"],
+    ["awaiting_input", "WAITING_FOR_ANSWER"],
+    ["awaiting_input", " waiting_for_answer"],
+    ["running", "waiting_for_answer"],
+    ["queued", "waiting_for_answer"],
+  ] as const) {
+    expect(reason(state, text)).toEqual({ kind: "text", text });
+  }
 });
 
 test("every code of the host device has a sentence that says what to do", () => {
