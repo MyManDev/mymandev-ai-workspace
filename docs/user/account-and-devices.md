@@ -32,7 +32,7 @@ If your browser does not open after "Sign in with GitHub", the application shows
 
 After a sign-in, the "This device" part shows the GitHub login of this device. If it is not your account, for example because the browser was signed in to someone else's GitHub account, choose "This is not me".
 
-The application asks first, with "Remove from this installation" and "Keep". "Remove from this installation" removes the device from that GitHub account on the server, when it can. Then it deletes the device's key and the account on this computer. After that, you can sign in with your own GitHub account.
+The application asks first, with "Remove from this installation" and "Keep". "Remove from this installation" removes the device from that GitHub account on the server, when it can. When the server does so, the agents on this computer are disabled for good. In either case, the application then deletes the device's key, the account, and the API keys of your AI provider connections on this computer. After that, you can sign in with your own GitHub account.
 
 ## Renew the sign-in
 
@@ -46,7 +46,7 @@ A sign-in lasts 30 days. "Signed in until" shows when it ends.
 ## Sign out and remove this device
 
 - "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out. A run that is at work on this computer ends. Your agents here can work again after you sign in.
-- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device. Your agents on this computer are disabled for good, and you have to create new ones.
+- "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device. Your agents on this computer are disabled for good, and this computer's AI provider connections and their API keys are gone. You have to set up new ones.
 
 This computer holds one account at a time. To sign in here with another GitHub account, first remove this device, or choose "This is not me".
 

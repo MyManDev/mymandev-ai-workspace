@@ -560,9 +560,9 @@ export const FORGET_CONFIRMATION_DETAILS: Readonly<
   Record<ForgetRemoval, string>
 > = Object.freeze({
   server_first:
-    "This device is signed in, so it is first removed from that GitHub account on the server. If the server cannot be reached or does not remove it, the device stays listed for that account, without a key. Either way, the device key and the account are then deleted on this computer, and you can sign in with your own GitHub account.",
+    "This device is signed in, so it is first removed from that GitHub account on the server, which disables its agents for good. If the server cannot be reached or does not remove it, the device stays listed for that account, without a key. Either way, the device key, the account, and the API keys of its AI provider connections are then deleted on this computer, and you can sign in with your own GitHub account.",
   local_only:
-    'This device cannot use its key with the server now, so the server cannot remove it from that GitHub account: it stays listed for that account, without a key. To remove it there, choose Keep; whoever owns the account then enters the passphrase of the device key or signs in with that account on this device, as the panel asks, and chooses "Remove this device". Otherwise, the device key and the account are deleted on this computer only, and you can sign in with your own GitHub account. Either way, whoever owns the account can also remove this device from another of their devices, with "Remove" in the device list on the Account screen.',
+    'This device cannot use its key with the server now, so the server cannot remove it from that GitHub account: it stays listed for that account, without a key. To remove it there, choose Keep; whoever owns the account then enters the passphrase of the device key or signs in with that account on this device, as the panel asks, and chooses "Remove this device". Otherwise, the device key, the account, and the API keys of its AI provider connections are deleted on this computer only, and you can sign in with your own GitHub account. Either way, whoever owns the account can also remove this device from another of their devices, with "Remove" in the device list on the Account screen.',
 });
 
 /** The detail of the confirmation for the case. */
