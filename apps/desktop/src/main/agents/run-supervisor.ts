@@ -119,6 +119,22 @@
 //   logged. The activity of such a workspace is not live, so none of its
 //   runs is adopted or stopped until its next `workspace.subscribed`. The
 //   runs of other workspaces go on.
+// - The server's end of a run. Once the supervisor hears that the server
+//   finished a run, for example cancelled it when its agent was disabled, it
+//   reports nothing of its own for the run: an execution is aborted without
+//   a report, also while it waits for an answer, and a transition that is
+//   due or owed is dropped. A transition of a wait that is on its way is
+//   abandoned with its execution; any other transition on its way is left to
+//   its answer. The supervisor hears the end from the run's
+//   `agent.run.state_changed`, which the device gets for every project of
+//   the selected workspace, so also when the run's project is not open, and
+//   from the activity of the open project. The device gets no event of the
+//   server or of another device from a workspace that is not selected, so
+//   the end of a run there is heard only once its project is open again;
+//   until then, a run there that waits for an answer goes on waiting, at
+//   most until the end of its wait. The device's own report of a run's end
+//   comes back as the same event while it is on its way, so it changes
+//   nothing.
 // - Interrupted runs (default 6 of 2026-11-24). A lost connection aborts
 //   every run, which is reported `failed` with `host_interrupted`. After
 //   each reload of the runs, a run of an adopted agent in `running` or
@@ -1937,6 +1953,32 @@ export function createRunSupervisor(
     }
   }
 
+  /**
+   * Follows the server's end of a run from the run's own
+   * `agent.run.state_changed`, as `followFinished` does from the activity of
+   * the open project: the device gets these events for every project of the
+   * selected workspace, so a run whose project is not open is followed too.
+   * The device's own report of a run's end comes back as the same event
+   * while it is on its way, so it changes nothing. Answers whether anything
+   * was dropped.
+   */
+  function followServerEnd(workspaceId: WorkspaceId, runId: RunId): boolean {
+    const entry = entries.get(runId);
+    if (entry === undefined || entry.workspaceId !== workspaceId) {
+      return false;
+    }
+    if (liveExecutionOf(entry) !== null) {
+      log("The server finished a run that ran on this device.");
+      abortExecution(entry, null, "due");
+      return true;
+    }
+    if (entry.stage.kind === "sending") {
+      return false;
+    }
+    entries.delete(entry.runId);
+    return true;
+  }
+
   function readProviderConnections(): void {
     providerReadInFlight = true;
     const asked = epoch;
@@ -2863,6 +2905,15 @@ export function createRunSupervisor(
       // The connection recorded the end of a membership before any listener
       // heard its frame: the executions of that workspace stop at once.
       if (message.kind === "frame" && letGoOfEndedMemberships()) {
+        evaluate();
+      }
+      // A run that the server finished, also one whose project is not open.
+      if (
+        message.kind === "event" &&
+        message.event.type === "agent.run.state_changed" &&
+        isTerminalRunState(message.event.payload.state) &&
+        followServerEnd(message.event.workspaceId, message.event.payload.runId)
+      ) {
         evaluate();
       }
     }),
