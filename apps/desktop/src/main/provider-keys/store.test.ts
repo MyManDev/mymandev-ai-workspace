@@ -839,6 +839,75 @@ test("remove deletes one connection's file and its temporary files; removeAll de
   await store.remove(CONNECTION_1);
 });
 
+test("removeUnlisted deletes the files of every connection that the list does not hold, and decrypts nothing", async () => {
+  const fake = fakeSafeStorage();
+  const store = storeWith(fake);
+  // Without a folder there is nothing to delete, and none is made.
+  await store.removeUnlisted([]);
+  await expect(readdir(keyFolder)).rejects.toThrow();
+
+  await store.save(BINDING_1, SENTINEL_KEY, null);
+  await store.save(BINDING_2, OTHER_KEY, null);
+  const stray1 = `${CONNECTION_1}.json.0123456789abcdef.tmp`;
+  const stray2 = `${CONNECTION_2}.json.fedcba9876543210.tmp`;
+  await writeFile(path.join(keyFolder, stray1), "partial");
+  await writeFile(path.join(keyFolder, stray2), "partial");
+  await writeFile(path.join(keyFolder, "notes.txt"), "not a key file");
+  const everyFile = (await readdir(keyFolder)).sort();
+  fake.calls.length = 0;
+
+  await store.removeUnlisted([CONNECTION_2, CONNECTION_1]);
+  expect((await readdir(keyFolder)).sort()).toEqual(everyFile);
+  // A list that holds anything but connection IDs deletes nothing.
+  for (const listed of [[""], [CONNECTION_2, CONNECTION_1.toUpperCase()]]) {
+    await expectRejection(
+      () => store.removeUnlisted(listed),
+      "invalid_binding",
+    );
+    expect((await readdir(keyFolder)).sort()).toEqual(everyFile);
+  }
+
+  await store.removeUnlisted([CONNECTION_2]);
+  expect((await readdir(keyFolder)).sort()).toEqual(
+    [`${CONNECTION_2}.json`, stray2, "notes.txt"].sort(),
+  );
+  await store.removeUnlisted([]);
+  expect(await readdir(keyFolder)).toEqual(["notes.txt"]);
+  expect(fake.calls).toEqual([]);
+});
+
+test("removeUnlisted waits for the write before it, and never deletes a key that is stored after it", async () => {
+  const store = storeWith(fakeSafeStorage());
+  await Promise.all([
+    store.save(BINDING_1, SENTINEL_KEY, null),
+    store.removeUnlisted([]),
+    store.save(BINDING_2, OTHER_KEY, null),
+  ]);
+  expect(await readdir(keyFolder)).toEqual([`${CONNECTION_2}.json`]);
+});
+
+test("removeUnlisted tries every file, fails when one stays, and deletes it the next time", async () => {
+  let held = true;
+  const store = storeWith(fakeSafeStorage(), {
+    fileSystem: {
+      ...nodeProviderKeyFileSystem,
+      unlink: async (file) => {
+        if (held && file.endsWith(`${CONNECTION_1}.json`)) {
+          throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+        }
+        await nodeKeyFileSystem.unlink(file);
+      },
+    },
+  });
+  await store.save(BINDING_1, SENTINEL_KEY, null);
+  await store.save(BINDING_2, OTHER_KEY, null);
+  await expectRejection(() => store.removeUnlisted([]), "delete_failed");
+  expect(await readdir(keyFolder)).toEqual([`${CONNECTION_1}.json`]);
+  held = false;
+  await store.removeUnlisted([]);
+  expect(await readdir(keyFolder)).toEqual([]);
+});
+
 test("a file that cannot be deleted fails the deletion after every other file was tried", async () => {
   const store0 = storeWith(fakeSafeStorage());
   await store0.save(BINDING_1, SENTINEL_KEY, null);

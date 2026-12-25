@@ -183,6 +183,17 @@ export interface ProviderKeyStore {
    */
   readonly remove: (providerConnectionId: string) => Promise<void>;
   /**
+   * Deletes the key files and temporary files of every connection that
+   * `listed` does not name: the IDs of a list of this device's connections
+   * that the server answered. Other names are left alone, and no file is
+   * decrypted, because that can bring up a system prompt. The folder only
+   * holds keys of the device signed in now, or of one that no longer exists
+   * (device-removal.ts), so the file name is enough. Rejects with
+   * `invalid_binding` for anything but connection IDs, before it deletes
+   * one, and as `removeAll`.
+   */
+  readonly removeUnlisted: (listed: readonly string[]) => Promise<void>;
+  /**
    * Deletes every key file and temporary file of the folder, with the
    * device key. Other names are left alone. Rejects with
    * `folder_unavailable` or `delete_failed` after it tried every file.
@@ -219,13 +230,16 @@ const secretServicePrefix = Buffer.from(
   "ascii",
 );
 
-/** Whether a temporary file name belongs to a key file of `folder`. */
-function isKeyTemporaryFile(name: string): boolean {
+/**
+ * The connection ID that the name of a key file or of one of its temporary
+ * files holds, or null for another name.
+ */
+function connectionOfKeyFile(name: string): string | null {
   // `<connection ID>.json.<16 hexadecimal characters>.tmp`
   const target = name.slice(0, -".0123456789abcdef.tmp".length);
-  return (
-    connectionOfFileName(target) !== null && isTemporaryFileOf(name, target)
-  );
+  return isTemporaryFileOf(name, target)
+    ? connectionOfFileName(target)
+    : connectionOfFileName(name);
 }
 
 export function createProviderKeyStore(
@@ -561,15 +575,24 @@ export function createProviderKeyStore(
     ]);
   }
 
+  async function removeUnlisted(listed: readonly string[]): Promise<void> {
+    const kept = new Set(listed.map(checkConnectionId));
+    const folder = keyFolder();
+    const unlisted = (await namesInFolder(folder)).filter((name) => {
+      const id = connectionOfKeyFile(name);
+      return id !== null && !kept.has(id);
+    });
+    if (unlisted.length > 0) {
+      await removeNames(folder, unlisted);
+    }
+  }
+
   async function removeAll(): Promise<void> {
     const folder = keyFolder();
     const names = await namesInFolder(folder);
     await removeNames(
       folder,
-      names.filter(
-        (name) =>
-          connectionOfFileName(name) !== null || isKeyTemporaryFile(name),
-      ),
+      names.filter((name) => connectionOfKeyFile(name) !== null),
     );
   }
 
@@ -586,6 +609,8 @@ export function createProviderKeyStore(
     read: (binding: ProviderKeyBinding) => exclusive(() => read(binding)),
     remove: (providerConnectionId: string) =>
       exclusive(() => remove(providerConnectionId)),
+    removeUnlisted: (listed: readonly string[]) =>
+      exclusive(() => removeUnlisted(listed)),
     removeAll: () => exclusive(removeAll),
   });
 }

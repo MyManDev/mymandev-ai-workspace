@@ -1256,6 +1256,17 @@ class FakeKeys implements ProviderConnectionKeys {
     await this.gate("remove");
     this.files.delete(providerConnectionId);
   };
+
+  /** Names in `calls` only the files that it deletes, as `remove` does. */
+  readonly removeUnlisted = async (
+    listed: readonly string[],
+  ): Promise<void> => {
+    for (const id of [...this.files.keys()]) {
+      if (!listed.includes(id)) {
+        await this.remove(id);
+      }
+    }
+  };
 }
 
 function statuses(harness: Harness): string[] {
@@ -1916,6 +1927,118 @@ test("a removal deletes the key file only after the server confirmed it; a refus
   expect(keys.calls).toEqual([]);
   expect(keys.files.has(CONNECTION_2)).toBe(true);
   expect(exposed(harness)).not.toContain(SENTINEL_KEY);
+});
+
+/** Both listed connections with a key each, and no call noted yet. */
+async function bothWithKeys(): Promise<{ keys: FakeKeys; harness: Harness }> {
+  const keys = bothKeys();
+  const harness = new Harness(accountStatus(), "connected", keys);
+  await harness.ready(TWO);
+  await settle();
+  keys.calls.length = 0;
+  return { keys, harness };
+}
+
+test("when the answer to a removal is lost, the key file goes with the first list that was read without the connection, and no other key does", async () => {
+  const { keys, harness } = await bothWithKeys();
+  const pending = harness.service.remove(CONNECTION_1);
+  harness.writes
+    .at(-1)
+    ?.answer(workspaceActionSent(workspaceActionFailed("unknown")));
+  expect(await pending).toEqual({ outcome: "unknown" });
+
+  // Nothing but a list says that the connection is gone.
+  for (const reason of ["unavailable", "failed", "not_found"] as const) {
+    await harness.answer(failure(reason));
+    harness.fire();
+  }
+  await harness.answer({ ok: false, reason: "unavailable", heldBack: true });
+  harness.resumeReads();
+  await harness.answer({ ok: false, reason: "unavailable", overtaken: true });
+  harness.resumeReads();
+  expect([...keys.files.keys()]).toEqual([CONNECTION_1, CONNECTION_2]);
+
+  await harness.ready(listOf(connection(CONNECTION_2, "Personal", "codex")));
+  expect([...keys.files.keys()]).toEqual([CONNECTION_2]);
+  expect(keys.calls.filter((call) => call.startsWith("remove:"))).toEqual([
+    `remove:${CONNECTION_1}`,
+  ]);
+  expect(statuses(harness)).toEqual(["not_checked"]);
+  expect(harness.logs.join("\n")).not.toContain(CONNECTION_1);
+});
+
+test("a list that still holds the connection after a lost answer keeps its key, and one read after a restart deletes the key of a connection that is gone", async () => {
+  const { keys, harness } = await bothWithKeys();
+  const pending = harness.service.remove(CONNECTION_1);
+  harness.writes.at(-1)?.fail(new Error("network"));
+  expect(await pending).toEqual({ outcome: "unknown" });
+  await harness.ready(TWO);
+  expect([...keys.files.keys()]).toEqual([CONNECTION_1, CONNECTION_2]);
+  harness.service.close();
+
+  const restarted = new Harness(accountStatus(), "connected", keys);
+  await settle();
+  expect([...keys.files.keys()]).toEqual([CONNECTION_1, CONNECTION_2]);
+  await restarted.ready(listOf());
+  expect(keys.files.size).toBe(0);
+});
+
+test("an answer that no longer counts deletes no key: of a list asked for before a registration, before a sign-out, for another device, or before the close", async () => {
+  const { keys, harness } = await bothWithKeys();
+  const kept = [CONNECTION_1, CONNECTION_2];
+  const readAgain = () => {
+    harness.setConnection("offline");
+    harness.setConnection("connected");
+  };
+
+  // The list was asked for before the registration, so it may be older.
+  readAgain();
+  const registration = harness.service.register("claude", "Third");
+  harness.writes.at(-1)?.answer(registeredAnswer("claude", "Third"));
+  await registration;
+  await harness.answer(ok(listOf()));
+  expect([...keys.files.keys()]).toEqual(kept);
+  await harness.ready(TWO);
+
+  // The device signs out while the list is on its way.
+  readAgain();
+  harness.setAccount(SIGNED_OUT);
+  await harness.answer(ok(listOf()));
+  expect([...keys.files.keys()]).toEqual(kept);
+  harness.setAccount(accountStatus());
+  await harness.ready(TWO);
+
+  // Another device signs in while the list of this one is on its way.
+  readAgain();
+  harness.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+  await harness.answer(ok(listOf()));
+  expect([...keys.files.keys()]).toEqual(kept);
+
+  harness.service.close();
+  await harness.answer(ok(listOf()));
+  expect([...keys.files.keys()]).toEqual(kept);
+  expect(keys.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
+});
+
+test("a key file of a connection that is gone and that could not be deleted is logged by its code only, and tried again with the next list", async () => {
+  const { keys, harness } = await bothWithKeys();
+  keys.failures.remove = "delete_failed";
+  const removal = harness.service.remove(CONNECTION_1);
+  harness.writes.at(-1)?.answer({ ok: true, value: null });
+  expect(await removal).toEqual({ outcome: "ok" });
+  const personal = listOf(connection(CONNECTION_2, "Personal", "codex"));
+  await harness.ready(personal);
+  expect(harness.logs).toContain(
+    "The provider keys of connections that are gone could not be deleted (delete_failed).",
+  );
+  expect(harness.logs.join("\n")).not.toContain(CONNECTION_1);
+  expect([...keys.files.keys()]).toEqual([CONNECTION_1, CONNECTION_2]);
+
+  keys.failures.remove = undefined;
+  harness.setConnection("offline");
+  harness.setConnection("connected");
+  await harness.ready(personal);
+  expect([...keys.files.keys()]).toEqual([CONNECTION_2]);
 });
 
 test("connectionKind names the kind of a listed connection only, and the Claude credential loader reads no key of a removed, unlisted, or other connection", async () => {
@@ -3847,7 +3970,8 @@ test("while a replacement waits for the check file, a connection that was remove
       { outcome: "refused", reason: "not_listed" },
       undefined,
     ],
-    ["left the list", { outcome: "refused", reason: "not_listed" }, "old"],
+    // The list says that the connection is gone, so its old key goes too.
+    ["left the list", { outcome: "refused", reason: "not_listed" }, undefined],
     ["other device", { outcome: "refused", reason: "not_signed_in" }, "old"],
     ["signed out", { outcome: "ok" }, "new"],
   ] as const) {
