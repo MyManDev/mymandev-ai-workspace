@@ -603,7 +603,7 @@ test("a run that waits for its owner's answer shows `waiting_for_answer` as its 
   expect(reason("awaiting_input", "waiting_for_answer")).toEqual({
     kind: "host_code",
     code: "waiting_for_answer",
-    text: "The agent asked its owner a question and waits for the answer. The owner answers it on the Decisions screen on the agent's device. Wait for the answer; without one within 24 hours, the run fails.",
+    text: "The agent asked a question. Its owner can answer it on the Decisions screen within 24 hours.",
   });
   expect(reason("failed", "no_answer")).toEqual({
     kind: "host_code",
@@ -666,7 +666,9 @@ test("every code of the host device has a sentence that says what to do", () => 
     expect(text).toMatch(/^[A-Z].*\.$/);
     // Each one names a step that a person can take.
     expect(text).toMatch(
-      /\b(Ask|Add|Choose|Grant|Sign in|Restart|Check|Replace|Raise|Wait|Save|Rephrase)\b/,
+      code === "waiting_for_answer"
+        ? /\bcan answer it on the Decisions screen\b/
+        : /\b(Ask|Add|Choose|Grant|Sign in|Restart|Check|Replace|Raise|Wait|Save|Rephrase)\b/,
     );
     expect(text).not.toContain("_");
   }

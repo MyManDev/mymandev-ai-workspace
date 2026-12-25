@@ -149,9 +149,11 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     stopped_on_host:
       "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
     // The run waits for its owner's answer (#42). It has not ended, so the
-    // text says what happens while it waits.
+    // text says what happens while it waits. It is short, because each
+    // waiting run shows it in the narrow side panel; the Decisions screen
+    // says that only the device that hosts the agent takes the answer.
     waiting_for_answer:
-      "The agent asked its owner a question and waits for the answer. The owner answers it on the Decisions screen on the agent's device. Wait for the answer; without one within 24 hours, the run fails.",
+      "The agent asked a question. Its owner can answer it on the Decisions screen within 24 hours.",
     // No answer came in time (#42).
     no_answer:
       "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
