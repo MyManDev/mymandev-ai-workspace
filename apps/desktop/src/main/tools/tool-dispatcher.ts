@@ -1,9 +1,12 @@
 // The tool registry and dispatcher of the desktop's main process (#36; the
 // read tools came first, by the Project Manager's decision of 2026-11-25,
 // and the write, Git, and shell tools followed). The executor of a provider
-// kind (the Claude executor of #30, the Codex executor of #31) hands every
-// tool call of its agent to `call`, with what the host run supervisor gave
+// kind (the Claude executor of #30, the Codex executor of #31) hands the
+// tool calls of its agent to `call`, with what the host run supervisor gave
 // it (`RunExecution`): the held run, its `check`, and its `AbortSignal`.
+// The calls that it refuses itself, beyond its limits, do not come here,
+// and neither do the calls of a reply that asks the agent's owner
+// (`ask-person.ts`).
 // `index.ts` creates the one dispatcher, with the read, write, Git, and
 // shell tools and the enforcement point's recorder.
 //
