@@ -2007,6 +2007,13 @@ textarea:disabled {
   margin-block-start: var(--space-5);
 }
 
+/* The first title of a part below a divider, whose padding keeps the space. */
+.recent-claims > .people-heading:first-child,
+.invitations > .people-heading:first-child,
+.join-requests > .people-heading:first-child {
+  margin-block-start: 0;
+}
+
 /* The live ownership offer; a long name wraps. */
 .people-offer {
   overflow-wrap: anywhere;

@@ -423,6 +423,15 @@ test("the first title of the repository panel stands as high as the first one of
   );
 });
 
+test("the first title of each part of the People screen stands as close to its divider as on the other screens", () => {
+  for (const part of [".recent-claims", ".invitations", ".join-requests"]) {
+    expect(
+      rulesWith(`${part} > .people-heading:first-child`)[0],
+      part,
+    ).toContain("margin-block-start: 0;");
+  }
+});
+
 test("only the side panel's own title is out of sight, not the title of a dialog inside the panel", () => {
   expect(rulesWith(".panel-content > h2")[0]).toContain("position: absolute;");
   expect(rulesWith(".project-panel h2")).toEqual([]);
