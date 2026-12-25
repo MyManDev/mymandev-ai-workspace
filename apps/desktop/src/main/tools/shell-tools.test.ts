@@ -1076,6 +1076,113 @@ test("the folder is replaced where a line puts punctuation in front of it, which
   );
 });
 
+test("the folder is replaced right after a complete escape sequence of a terminal, whose last character is a letter, while a folder glued to a letter, a sibling, and a folder after a sequence cut after a digit are left alone", async () => {
+  // A colour is usually off on a pipe, and on with FORCE_COLOR,
+  // `--color=always`, or `color.ui=always`. The letter that ends a sequence
+  // counted as a part of a name, so a folder right after a colour code cost
+  // the long spelling an `answer_has_path` refusal and leaked the short
+  // one, which the dispatcher's rule cannot see.
+  expect(await hidden(LINK, `\u001b[1m${REAL_FOLDER}/a.ts\u001b[0m`)).toBe(
+    `\u001b[1m${SHELL_FOLDER_PLACEHOLDER}/a.ts\u001b[0m`,
+  );
+  // `grep --color` writes two sequences before a match, the second ending
+  // with `K`, and eslint's stylish formatter underlines a file's path. The
+  // other sequences have no parameter byte, a private one, several, and an
+  // intermediate byte (a space).
+  const short = "C:\\Users\\dev\\Projects\\SHELL-~1";
+  for (const before of [
+    "\u001b[35m",
+    "\u001b[35m\u001b[K",
+    "\u001b[4m",
+    "\u001b[m",
+    "\u001b[?25h",
+    "\u001b[38;5;208m",
+    "\u001b[0 q",
+  ]) {
+    for (const [where, folder, below] of [
+      [LINK, REAL_FOLDER, "/a.ts"],
+      [LINK, FOLDER, ""],
+      [WINDOWS, WINDOWS.real, "\\a.ts"],
+      [WINDOWS, short, ""],
+    ] as const) {
+      const line = `${before}${folder}${below}\u001b[m`;
+      expect(await hidden(where, line), JSON.stringify(line)).toBe(
+        `${before}${SHELL_FOLDER_PLACEHOLDER}${below}\u001b[m`,
+      );
+    }
+  }
+  // A spelling that begins with a separator is replaced from the first
+  // separator of its run, as it is after a space, and none is left before
+  // the placeholder.
+  const share: Repository = {
+    folder: "\\\\server\\share\\shell-link",
+    real: "\\\\server\\share\\shell-tool",
+    platform: "win32",
+  };
+  expect(await hidden(share, `\u001b[1m${share.real}\\src`)).toBe(
+    `\u001b[1m${SHELL_FOLDER_PLACEHOLDER}\\src`,
+  );
+  expect(await hidden(WINDOWS, `\u001b[1m\\\\?\\${WINDOWS.real}\\src`)).toBe(
+    `\u001b[1m${SHELL_FOLDER_PLACEHOLDER}\\src`,
+  );
+  expect(await hidden(LINK, `\u001b[1m/${REAL_FOLDER}/a.ts`)).toBe(
+    `\u001b[1m${SHELL_FOLDER_PLACEHOLDER}/a.ts`,
+  );
+  // Left alone: a folder glued to a letter, the tail of a longer path, also
+  // after `[a`, which is a sequence only after an ESC; a sibling after a
+  // sequence; and a folder after a sequence that has not ended, where the
+  // `1` before the folder is a parameter byte, which ends no sequence, and
+  // a digit, which continues a name.
+  for (const [where, line] of [
+    [LINK, `x${REAL_FOLDER}`],
+    [LINK, `/srv/[a${FOLDER}/x`],
+    [LINK, `\u001b[1m${REAL_FOLDER}-old`],
+    [WINDOWS, `\u001b[1m${WINDOWS.real}-old\\a.ts`],
+    [LINK, `\u001b[1${REAL_FOLDER}`],
+  ] as const) {
+    expect(await hidden(where, line), JSON.stringify(line)).toBe(line);
+  }
+});
+
+test("runs of 64 Ki parameter bytes before a letter, many escape sequences in a row, and a run of 64 Ki separators after a sequence are each answered in under a second", async () => {
+  // The look-behind of a sequence is read from right to left, from the
+  // letter that ends it over the parameter bytes before it, so a run of
+  // digits is read back once, from the letter that follows it, and the
+  // time stays linear. V8 reads the look-behind only where the rest of the
+  // text is at least as long as the shortest spelling of the folder and
+  // begins as one can: on Linux `/real` after the letter does and a lone
+  // slash does not, and on Windows it takes 30 characters that begin like
+  // the folder. So each run of digits, and each pair of sequences, is
+  // followed by a near miss of the folder, its real path without the last
+  // character; in the last two texts a run of separators, with which a
+  // spelling can begin, follows the sequence.
+  // A few milliseconds on a developer machine.
+  const digits = "1".repeat(64 * 1024);
+  for (const where of [LINK, WINDOWS]) {
+    const miss = where.real.slice(0, -1);
+    for (const [label, text] of [
+      ["digits", `${digits}m${miss}`.repeat(3)],
+      ["sequences of digits", `\u001b[${digits}m${miss}`.repeat(3)],
+      // 4,000, so that the answer's JSON, in which an ESC takes six bytes,
+      // stays within its bound with the Windows folder.
+      ["sequences", `\u001b[35m\u001b[K${miss}`.repeat(4_000)],
+      ["slashes", `\u001b[1m${"/".repeat(64 * 1024)}`],
+      ["backslashes", `\u001b[1m${"\\".repeat(64 * 1024)}`],
+    ] as const) {
+      const started = performance.now();
+      expect(await hidden(where, text)).toBe(text);
+      expect(
+        performance.now() - started,
+        `${where.real} ${label}`,
+      ).toBeLessThan(1_000);
+    }
+  }
+  // The folder after a sequence of that many parameter bytes is replaced.
+  expect(await hidden(LINK, `\u001b[${digits}m${REAL_FOLDER}/a.ts`)).toBe(
+    `\u001b[${digits}m${SHELL_FOLDER_PLACEHOLDER}/a.ts`,
+  );
+});
+
 test("the folder is replaced where a line closes it with a backtick, a typographic quote, or a run of periods before a closing character, while a period that continues a name leaves it alone", async () => {
   // cargo's own line, which puts the folder in backticks. The dispatcher's
   // rule refused the whole answer while the closing backtick counted as a
@@ -1961,8 +2068,6 @@ test("where the last L units begin inside a whole spelling of the folder that th
   const lines = [
     // A compiler's include folder, glued to its flag.
     { kept: `cl ${flags}-I`, rest: `${WINDOWS.real}\\include a.c` },
-    // The escape sequence of a colour right before the folder.
-    { kept: `${flags}\u001b[36m`, rest: `${WINDOWS.real}\u001b[0m` },
     // A sibling whose name begins with the folder's own.
     { kept: `copying ${flags}`, rest: `${WINDOWS.real}-old\\dist\\a.js` },
     // The same flag in a JSON file, which doubles every separator.
