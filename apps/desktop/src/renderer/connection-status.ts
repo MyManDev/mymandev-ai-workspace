@@ -88,7 +88,7 @@ const STOP_DETAILS: Readonly<Record<ConnectionStopReason, string>> = {
   auth_failed:
     "The server did not accept the device key. Sign in with GitHub again.",
   device_revoked:
-    "This device was removed from the account. Sign in with GitHub to add it again.",
+    "This device was removed from the account. Sign in with GitHub to add this computer as a new device.",
   sign_in_required:
     "Sign in with GitHub on the Account screen to connect again.",
   connection_replaced:
