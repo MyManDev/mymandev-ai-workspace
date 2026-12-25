@@ -130,8 +130,35 @@ const NAME_CHARACTER = `(?:[^${CLOSING}\\\\/.]|\\.(?!\\.*(?:[${CLOSING}]|$)))`;
  * see either. Unlike the characters of `CLOSING`, this punctuation stays
  * part of a name in `NAME_CHARACTER`, where making it a boundary would
  * replace a sibling folder such as `app+1`.
+ *
+ * The letter that ends an escape sequence of a terminal, such as the `m`
+ * of a colour, is in this class but ends no name. A colour code
+ * (`\u001b[1m`), the `\u001b[35m\u001b[K` that `grep --color` writes, and
+ * the underline that eslint writes around a path each put one right before
+ * the folder, where it blocked the match as the punctuation above did, at
+ * the same cost. The folder therefore also starts right after a complete
+ * sequence (`ESCAPE_SEQUENCE`), a place that the pattern of the folder
+ * accepts besides those that this class leaves open (`folderPatterns`); a
+ * letter anywhere else still continues a name.
  */
 const SEGMENT_END = `[^${CLOSING}\\\\/=@#$%&+!^~]`;
+
+/**
+ * A complete CSI escape sequence of a terminal, as it is written in a
+ * pattern: ESC and `[`, its parameter bytes (`0` to `?`), its intermediate
+ * bytes (a space to `/`), and the final byte that ends it (`@` to `~`). A
+ * sequence that has not ended is none, so in `\u001b[1/real/repo` the
+ * folder is not replaced: the `1` before it is a parameter byte, which ends
+ * no sequence, and a digit, which continues a name.
+ *
+ * In the look-behind before the folder it is read from right to left: from
+ * a final byte over the intermediate and parameter bytes before it, none
+ * of which is a final byte. So a character is read back from one place at
+ * most, the place after the final byte that follows it, and the time stays
+ * linear: a run of 64 Ki digits is read back once, from the letter after
+ * it.
+ */
+const ESCAPE_SEQUENCE = "\\u001b\\[[0-?]*[ -/]*[@-~]";
 
 /** Escapes the characters that a regular expression reads as syntax. */
 function escaped(text: string): string {
@@ -399,7 +426,10 @@ function segmentPattern(segment: string, shortNames: boolean): string {
  * the matches are the same as where every place was tried. Tried at every
  * place, each try read to the run's end before it failed, which took time
  * that grew with the square of the run: 64 Ki slashes in a command's
- * output held the main process for 20 seconds or more.
+ * output held the main process for 20 seconds or more. Right after a
+ * complete escape sequence (`ESCAPE_SEQUENCE`) the folder's look-behind
+ * accepts the first as well; the second is then tried only where the first
+ * failed, so such a run is read twice, which stays linear.
  */
 function spellingPattern(spelling: string, shortNames: boolean): string | null {
   if (spelling === "" || /[\\/]$/.test(spelling)) {
@@ -454,16 +484,24 @@ function spellingsOf(folder: string, windows: boolean): readonly string[] {
 
 /** The patterns of the repository's folder in a command's output. */
 interface FolderPatterns {
-  /** The folder between the boundaries: what the replacement replaces. */
+  /**
+   * The folder between the boundaries: what the replacement replaces. It
+   * starts at the start of the text, after a character that is no
+   * `SEGMENT_END`, or right after a complete escape sequence
+   * (`ESCAPE_SEQUENCE`), and it ends where no `NAME_CHARACTER` follows it.
+   * After a sequence, a spelling that begins with a separator matches from
+   * the first separator of a run, as it does after a space
+   * (`spellingPattern`).
+   */
   readonly folder: RegExp;
   /**
    * A whole spelling of the folder without the boundaries around it, so also
    * one that a name's character continues before or after it, which the
-   * replacement leaves as it is: `-I<folder>`, the folder right after the
-   * escape sequence of a colour, and a sibling `<folder>-old`. A cut moves
-   * back to the start of one that spans it (`beforeWholeSpelling`). The
-   * look-behind before a first separator (`spellingPattern`) stays, so that
-   * a run of separators is still read once.
+   * replacement leaves as it is: `-I<folder>` and a sibling `<folder>-old`.
+   * A cut moves back to the start of one that spans it
+   * (`beforeWholeSpelling`). The look-behind before a first separator
+   * (`spellingPattern`) stays, so that a run of separators is read at most
+   * twice.
    */
   readonly wholeSpelling: RegExp;
 }
@@ -498,7 +536,7 @@ function folderPatterns(
   const flags = windows || platform === "darwin" ? "gi" : "g";
   return {
     folder: new RegExp(
-      `(?<!${SEGMENT_END})${spelling}(?!${NAME_CHARACTER})`,
+      `(?:(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE}))${spelling}(?!${NAME_CHARACTER})`,
       flags,
     ),
     wholeSpelling: new RegExp(spelling, flags),
