@@ -301,6 +301,11 @@ interface Harness {
     code: string,
     deviceId: DeviceId,
   ) => Promise<DeviceRefusalResult>;
+  /** What the session's `deviceAccepted` does and answers. */
+  acceptDevice: (
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ) => Promise<boolean>;
   createSession: () => AccountSession;
 }
 
@@ -379,6 +384,7 @@ function harness(
       state: SESSION_SIGNED_IN,
       refusal: "stands",
     }),
+    acceptDevice: async () => false,
   } as unknown as Omit<Harness, "service">;
   const sessionListeners = new Set<(state: DeviceSessionState) => void>();
   state.emit = (next) => {
@@ -468,6 +474,10 @@ function harness(
       deviceRefused: async (code, deviceId) => {
         state.log.push(`session deviceRefused ${code}`);
         return state.refuseDevice(code, deviceId);
+      },
+      deviceAccepted: async (deviceId, signInExpiresAt) => {
+        state.log.push(`session deviceAccepted ${signInExpiresAt}`);
+        return state.acceptDevice(deviceId, signInExpiresAt);
       },
       request: async (call) => {
         state.log.push(`session request ${call.route.path}`);
@@ -7212,4 +7222,118 @@ test("a renewal whose browser posted before the start returned pauses reads at o
   expect(h.service.status().signIn).toMatchObject({ kind: "waiting" });
   await expect(readList(h)).resolves.toEqual(LISTED);
   second.settle({ kind: "cancelled" });
+});
+
+// ---- The end of the sign-in that a connection brings ---------------------
+
+const LATER_END = "2026-12-20T10:00:00.000Z";
+
+/** The session takes the end: it writes the record, as the real one does. */
+function takeEnds(h: Harness): void {
+  h.acceptDevice = async (_deviceId, signInExpiresAt) => {
+    h.record = { kind: "record", record: { ...RECORD, signInExpiresAt } };
+    return true;
+  };
+}
+
+test("a later end of the sign-in that a connection brought is published once, and one that the session does not take publishes nothing", async () => {
+  const h = harness();
+  await expect(
+    h.service.deviceAccepted(DEVICE_ID, LATER_END),
+    "before the session exists",
+  ).resolves.toBeUndefined();
+  await h.service.initialize();
+  h.statuses.length = 0;
+
+  await h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  expect(h.log).toContain(`session deviceAccepted ${LATER_END}`);
+  expect(h.statuses).toEqual([]);
+
+  takeEnds(h);
+  await h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  expect(h.statuses).toHaveLength(1);
+  expect(h.service.status()).toMatchObject({
+    account: {
+      kind: "signed_in",
+      deviceId: DEVICE_ID,
+      signInExpiresAt: LATER_END,
+    },
+    device: "signed_in",
+  });
+
+  // The end that the account holds now, an earlier one, one that is not a
+  // time, and one of another device do not even reach the session.
+  h.log.length = 0;
+  for (const end of [LATER_END, RECORD.signInExpiresAt, "not a time"]) {
+    await h.service.deviceAccepted(DEVICE_ID, end);
+  }
+  await h.service.deviceAccepted(OTHER_DEVICE_ID, "2026-12-30T10:00:00.000Z");
+  expect(h.log).toEqual([]);
+
+  h.acceptDevice = () => Promise.reject(new Error("broken"));
+  await h.service.deviceAccepted(DEVICE_ID, "2026-12-30T10:00:00.000Z");
+  expect(h.statuses).toHaveLength(1);
+  expect(h.errors).toEqual([
+    "The end of the sign-in could not be taken from the connection.",
+  ]);
+});
+
+test("a read and a write on their way when a connection brings a later end keep their answers", async () => {
+  const h = harness();
+  await h.service.initialize();
+  answerAll(h);
+  takeEnds(h);
+  const finishRead = holdOne(h);
+  const read = readList(h);
+  await settle();
+  const finishWrite = holdOne(h);
+  const write = leave(h);
+  await settle();
+  expect(h.requests).toHaveLength(2);
+
+  await h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  finishRead(LISTED);
+  finishWrite(LEFT);
+
+  await expect(read).resolves.toEqual(LISTED);
+  await expect(write).resolves.toEqual(LEFT);
+});
+
+test("no end is taken while a sign-in or an action runs, and This is not me waits for one that is being written", async () => {
+  const h = harness();
+  const attempt = await openRenewal(h);
+  h.log.length = 0;
+  await h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  expect(h.log).toEqual([]);
+  const idle = nextStatus(h, (status) => status.signIn.kind === "idle");
+  attempt.settle({ kind: "cancelled" });
+  await idle;
+
+  let finishSignOut: () => void = () => undefined;
+  h.signOut = () =>
+    new Promise((resolve) => {
+      finishSignOut = () => resolve({ ok: false, reason: "key_store_failed" });
+    });
+  const signingOut = h.service.signOut();
+  await settle();
+  h.log.length = 0;
+  await h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  expect(h.log).toEqual([]);
+  finishSignOut();
+  await signingOut;
+
+  let finishWrite: () => void = () => undefined;
+  h.acceptDevice = () =>
+    new Promise((resolve) => {
+      finishWrite = () => resolve(true);
+    });
+  const accepted = h.service.deviceAccepted(DEVICE_ID, LATER_END);
+  const forgotten = h.service.forgetAccount();
+  await settle();
+  expect(h.log).not.toContain("delete record");
+  finishWrite();
+  await accepted;
+  await expect(forgotten).resolves.toMatchObject({ outcome: "forgotten" });
+  expect(h.log).toContain("delete record");
+  expect(h.service.status().account).toEqual({ kind: "signed_out" });
 });

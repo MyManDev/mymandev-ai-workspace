@@ -232,7 +232,8 @@ export const AccountSchema = z.discriminatedUnion("kind", [
     deviceId: z.uuid(),
     /**
      * The end of the device's sign-in, as the last GitHub sign-in that this
-     * installation saw answered it (D4 on #95). The Account screen asks the
+     * installation saw answered it (D4 on #95), or a later one that a
+     * connection to the server brought. The Account screen asks the
      * person to renew it from day 25 of the 30 days, 6 days before.
      */
     signInExpiresAt: SignInExpirySchema,

@@ -244,6 +244,7 @@ function harness(
   const statuses: ConnectionStatus[] = [];
   const logs: string[] = [];
   const refusals: [DeviceRefusalCode, DeviceId][] = [];
+  const accepted: [DeviceId, string][] = [];
   const challenges: AuthChallengeFrame[] = [];
   const accountListeners = new Set<(status: AccountStatus) => void>();
   let status = options.status ?? accountStatus();
@@ -271,6 +272,9 @@ function harness(
       deviceRefused: async (code, deviceId) => {
         refusals.push([code, deviceId]);
         return state.refused;
+      },
+      deviceAccepted: async (deviceId, signInExpiresAt) => {
+        accepted.push([deviceId, signInExpiresAt]);
       },
     },
     openSocket: (url, events) => {
@@ -368,6 +372,7 @@ function harness(
     statuses,
     logs,
     refusals,
+    accepted,
     challenges,
     state,
     advance,
@@ -436,6 +441,31 @@ test("a signed-in device connects, answers the challenge with one signed frame, 
   expect(h.client.sendAs(chatSendAs)).toBe("sent");
   expect(socket.sentJson()[1]).toEqual(chatSend());
   expect(h.logs).toEqual(["The connection to the API is authenticated."]);
+});
+
+test("each auth.ok of the current socket passes the end of the sign-in on once, and one of an earlier socket or for another device passes nothing", async () => {
+  const h = harness();
+  const first = h.last();
+  await h.authenticate();
+  expect(h.accepted).toEqual([[DEVICE_ID, AUTH_OK.signInExpiresAt]]);
+
+  // The socket closed; its `auth.ok` arrives late.
+  first.closed(1006);
+  first.receiveJson({
+    ...AUTH_OK,
+    signInExpiresAt: "2026-12-30T10:00:00.000Z",
+  });
+  expect(h.accepted).toHaveLength(1);
+
+  h.advance(1_000);
+  const second = h.last();
+  expect(second).not.toBe(first);
+  second.open();
+  second.receiveJson(CHALLENGE);
+  await flush();
+  second.receiveJson({ ...AUTH_OK, deviceId: OTHER_DEVICE_ID });
+  expect(h.accepted).toHaveLength(1);
+  expect(second.closes).toEqual([1000]);
 });
 
 test("no socket opens without a signed-in device with a loaded key or without an API origin", () => {

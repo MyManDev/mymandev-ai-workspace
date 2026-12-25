@@ -129,6 +129,7 @@ export type AccountSession = Pick<
   | "lostKeyWaitEnd"
   | "signWebSocketChallenge"
   | "deviceRefused"
+  | "deviceAccepted"
   | "request"
 >;
 
@@ -383,6 +384,19 @@ export interface AccountService {
     code: DeviceRefusalCode,
     deviceId: DeviceId,
   ) => Promise<"still_signed_in" | undefined>;
+  /**
+   * Takes the end of the sign-in from the `auth.ok` of the WebSocket, for
+   * the device that the connection authenticated as, when it is later than
+   * the account's and the session writes it into the record, and publishes
+   * the account with it. It is left out while a sign-in or an action runs,
+   * because those may write or delete the record themselves; the next
+   * connection brings it again. An action waits for it, for the disk only.
+   * Never rejects.
+   */
+  readonly deviceAccepted: (
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ) => Promise<void>;
   /**
    * Sends one read of the allowlist in `api-reads.ts` with the device
    * session, for the main process only (#27, #28); never for the renderer.
@@ -735,6 +749,13 @@ function signedIn(
   });
 }
 
+/** Whether both name the same account and device; the end may differ. */
+function sameAccount(a: Account, b: Account): boolean {
+  const withoutEnd = (account: Account) =>
+    JSON.stringify({ ...account, signInExpiresAt: null });
+  return withoutEnd(a) === withoutEnd(b);
+}
+
 /**
  * Whether `load` rejected because of a file and not because of the key: the
  * store passes the errors of the file system on, which carry a code. It
@@ -966,8 +987,9 @@ export function createAccountService(
    * when it begins, the code of a renewal whose reads went on until then
    * (`pauseReadsOfAttempt`), and every published change of the account,
    * the key's state, or the device, except a device that becomes signed
-   * in. A read takes it before its request and drops the answer when it
-   * changed, also when the action that changed it has ended meanwhile.
+   * in and a new end of the same account's sign-in. A read takes it before
+   * its request and drops the answer when it changed, also when the action
+   * that changed it has ended meanwhile.
    */
   let accountChanges = 0;
   let revision = 0;
@@ -1012,7 +1034,7 @@ export function createAccountService(
     // The account itself counts, not whether the status hides it, which
     // follows the device and the sign-out (`accountHidden`).
     if (
-      JSON.stringify(previousAccount) !== JSON.stringify(account) ||
+      !sameAccount(previousAccount, account) ||
       previous.deviceKey !== current.deviceKey ||
       (previous.device !== current.device && current.device !== "signed_in")
     ) {
@@ -2568,6 +2590,43 @@ export function createAccountService(
     }
   }
 
+  async function takeSignInEnd(
+    held: AccountSession,
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ): Promise<void> {
+    try {
+      const taken = await held.deviceAccepted(deviceId, signInExpiresAt);
+      // The device may be gone by now, and its record not deleted yet.
+      if (taken && device === "signed_in") {
+        await refreshAccount();
+      }
+    } catch {
+      report("The end of the sign-in could not be taken from the connection.");
+    }
+  }
+
+  async function deviceAccepted(
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ): Promise<void> {
+    const held = session;
+    if (
+      held === null ||
+      operation !== null ||
+      attempt !== null ||
+      account.kind !== "signed_in" ||
+      account.deviceId !== deviceId ||
+      // Almost every connection brings the end that the account holds.
+      !(Date.parse(signInExpiresAt) > Date.parse(account.signInExpiresAt))
+    ) {
+      return;
+    }
+    // A sign-in and an action wait for it, so that it never writes back a
+    // record that they replaced or deleted. It does not use the network.
+    await inBackground(takeSignInEnd(held, deviceId, signInExpiresAt));
+  }
+
   // ---- Workspace actions (#95, D1 and D2) --------------------------------
 
   /** When each write within the budget's window was sent, the oldest first. */
@@ -2745,6 +2804,7 @@ export function createAccountService(
     },
     signWebSocketChallenge,
     deviceRefused,
+    deviceAccepted,
     readWorkspaceData,
     readDeviceList,
     sendWorkspaceAction:

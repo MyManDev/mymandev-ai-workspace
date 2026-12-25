@@ -251,7 +251,11 @@ export type OpenSocket = (
 /** The part of the account service that the client uses. */
 export type ConnectionAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "signWebSocketChallenge" | "deviceRefused"
+  | "status"
+  | "onStatusChange"
+  | "signWebSocketChallenge"
+  | "deviceRefused"
+  | "deviceAccepted"
 >;
 
 /** An event that a device sends: never one that only the server sends. */
@@ -893,6 +897,10 @@ export function createConnectionClient(
             userId: decoded.frame.userId,
             deviceId: decoded.frame.deviceId,
           });
+          void account.deviceAccepted(
+            decoded.frame.deviceId,
+            decoded.frame.signInExpiresAt,
+          );
           return;
         }
         refuseMessage(record);
