@@ -92,12 +92,14 @@ function expectNoKeyIn(result: ClaudeCredentialResult): void {
   }
 }
 
-test("the closed list of Claude models is the contract's, Fable 5.2 and the current Opus, Sonnet, and Haiku, and nothing else is a model", () => {
+test("the closed list of Claude models is the contract's, Fable 5.2, the current Opus, Sonnet, and Haiku, and the Opus and Sonnet before them, and nothing else is a model", () => {
   expect(CLAUDE_MODELS).toEqual([
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "claude-haiku-5-5",
   ]);
   expect(CLAUDE_MODELS).toBe(CLAUDE_MODEL_VIEWS);
   expect(Object.isFrozen(CLAUDE_MODELS)).toBe(true);

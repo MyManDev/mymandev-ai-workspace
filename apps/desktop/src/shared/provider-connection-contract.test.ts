@@ -286,9 +286,11 @@ const SENTINEL_KEY = "FAKE-PROVIDER-KEY-SENTINEL-0123456789";
 test("the models of the contract are each kind's own closed list, and the lists are disjoint", () => {
   expect([...CLAUDE_MODEL_VIEWS]).toEqual([
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "claude-haiku-5-5",
   ]);
   // One model of each tier of the Codex provider's current family, the
   // newest of each, from the most capable to the fastest (#31).

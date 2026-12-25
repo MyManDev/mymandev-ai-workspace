@@ -132,9 +132,11 @@ test("the section's values match the protocol's", () => {
   ]);
   expect(CLAUDE_MODELS_OFFERED.map((model) => model.name)).toEqual([
     "Claude Fable 5.2",
+    "Claude Opus 5.6",
+    "Claude Sonnet 5.6",
+    "Claude Haiku 5.5",
     "Claude Opus 5.5",
     "Claude Sonnet 5.5",
-    "Claude Haiku 5.5",
   ]);
   expect(CODEX_MODELS_OFFERED.map((model) => model.id)).toEqual([
     ...CODEX_MODEL_VIEWS,
@@ -999,11 +1001,11 @@ test("opening the key form of another connection never carries over what was typ
 
 // ---- The model of a connection, of its own kind (#30, #31) ---------------
 
-test("a connection of each kind offers exactly its own four models, in order, and no model of the other kind", () => {
+test("a connection of each kind offers exactly its own models, in order, and no model of the other kind", () => {
   // The crux in the renderer: each kind's select is built from its own list.
   expect(modelsOffered("claude")).toBe(CLAUDE_MODELS_OFFERED);
   expect(modelsOffered("codex")).toBe(CODEX_MODELS_OFFERED);
-  expect(modelsOffered("claude")).toHaveLength(4);
+  expect(modelsOffered("claude")).toHaveLength(6);
   expect(modelsOffered("codex")).toHaveLength(4);
   for (const kind of ["claude", "codex"] as const) {
     expect(kindNeedsModel(kind)).toBe(true);
