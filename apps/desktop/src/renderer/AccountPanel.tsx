@@ -82,7 +82,8 @@ const RENEWAL_NOTE_ID = "renewal-ends-runs";
  * (`aria-disabled`), like the device actions there, so that a native dialog
  * gives the focus back to the button that opened it. Once the button of an
  * action has left the page, the focus goes to the panel's title
- * (`movesFocusToTitle`).
+ * (`movesFocusToTitle`), as it does when a step of a sign-in takes the
+ * control with the focus away.
  */
 export function AccountPanel({
   account,
@@ -116,6 +117,8 @@ export interface AccountPanelContentProps {
    */
   readonly anotherBrowserReady: boolean;
   readonly onCancelSignIn: () => void;
+  /** Tells which control got the focus while a sign-in is open. */
+  readonly onSignInFocus?: ((control: Element) => void) | undefined;
   readonly onUnlock: (passphrase: string) => void;
   /**
    * "This is not me": the main process asks for confirmation in a native
@@ -141,8 +144,14 @@ export interface AccountPanelContentProps {
 }
 
 export function AccountPanelContent(props: AccountPanelContentProps) {
+  const { view, onSignInFocus } = props;
+  const signingIn = view.kind === "known" && view.status.signIn.kind !== "idle";
   return (
-    <section className="account-panel" aria-labelledby={ACCOUNT_TITLE_ID}>
+    <section
+      className="account-panel"
+      aria-labelledby={ACCOUNT_TITLE_ID}
+      onFocus={signingIn ? (event) => onSignInFocus?.(event.target) : undefined}
+    >
       <h3 id={ACCOUNT_TITLE_ID} tabIndex={-1}>
         This device
       </h3>
@@ -506,8 +515,9 @@ function SignInProgress({
   // that browser, so a new attempt starts, once the main process accepts
   // a new start.
   const offersAnotherBrowser = signIn.kind === "waiting" && signIn.opened;
+  // The key keeps "Cancel", and the focus on it, from one step to the next.
   const cancel = (
-    <div className="account-actions">
+    <div className="account-actions" key="cancel">
       {offersAnotherBrowser ? (
         <button
           type="button"
@@ -752,6 +762,11 @@ function useAccountPanel(
   /** Whether the last action can still take it away, until its answer says that nothing changed. */
   const [mayLeave, setMayLeave] = useState(false);
   useEffect(() => rememberRunningButton(acted, busy, pressed.current), [busy]);
+  /** The control that got the focus last during a sign-in, whose steps go on without the person. */
+  const inSignIn = useRef<Element | null>(null);
+  const onSignInFocus = useCallback((control: Element) => {
+    inSignIn.current = control;
+  }, []);
   useEffect(() => {
     if (
       movesFocusToTitle(acted, mayLeave, document.activeElement, document.body)
@@ -759,6 +774,19 @@ function useAccountPanel(
       document.getElementById(ACCOUNT_TITLE_ID)?.focus();
     }
   }, [view, mayLeave]);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        inSignIn,
+        false,
+        false,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      document.getElementById(ACCOUNT_TITLE_ID)?.focus();
+    }
+  }, [view]);
 
   /** Runs one action at a time and shows the message that its result names. */
   const run = useCallback(
@@ -863,6 +891,7 @@ function useAccountPanel(
     anotherBrowserReady,
     now,
     onCancelSignIn,
+    onSignInFocus,
     onUnlock,
     onForget,
     onSignOut,

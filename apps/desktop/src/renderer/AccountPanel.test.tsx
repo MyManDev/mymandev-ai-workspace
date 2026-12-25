@@ -670,6 +670,57 @@ test("the panel remembers the control with the focus when an action starts, and 
   );
 });
 
+const waiting: AccountStatus["signIn"] = {
+  kind: "waiting",
+  pairingCode: "042137",
+  opened: true,
+};
+
+test('"Cancel" stays the same button from the start of a sign-in to its wait, so that it keeps the focus', () => {
+  const cancelKey = (signIn: AccountStatus["signIn"]) =>
+    elementsOf(AccountPanelContent(props({ view: known({ signIn }) }))).find(
+      ({ props: { children } }) =>
+        Array.isArray(children) &&
+        children.some(
+          (child: ReactNode) =>
+            isValidElement<HostProps>(child) &&
+            child.props.children === "Cancel",
+        ),
+    )?.key;
+  expect(cancelKey({ kind: "starting" })).toBe("cancel");
+  expect(cancelKey(waiting)).toBe("cancel");
+  expect(cancelKey({ kind: "completing" })).toBeUndefined();
+});
+
+test("while a sign-in is open, the panel notes the control with the focus, and the title takes the focus once a step took that control away", () => {
+  const noted: unknown[] = [];
+  const focusOn = (signIn: AccountStatus["signIn"], control: string) => {
+    const [section] = elementsOf(
+      AccountPanelContent(
+        props({
+          view: known({ signIn }),
+          onSignInFocus: (element) => noted.push(element),
+        }),
+      ),
+    );
+    const { onFocus } = section?.props as {
+      readonly onFocus?: (event: { readonly target: unknown }) => void;
+    };
+    onFocus?.({ target: control });
+  };
+  focusOn({ kind: "idle" }, "Sign in with GitHub");
+  focusOn({ kind: "starting" }, "Cancel");
+  focusOn(waiting, "Select the address");
+  expect(noted).toEqual(["Cancel", "Select the address"]);
+  // The hook needs a DOM to run.
+  expect(wiringOf(SOURCES["./AccountPanel.tsx"] ?? "")).toContain(
+    "const onSignInFocus = useCallback((control: Element) => { inSignIn.current = control; }, []);",
+  );
+  expect(wiringOf(SOURCES["./AccountPanel.tsx"] ?? "")).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(inSignIn, false, false, document.activeElement, document.body)) { document.getElementById(ACCOUNT_TITLE_ID)?.focus(); } }, [view]);",
+  );
+});
+
 test("a key that cannot be used shows why", () => {
   for (const [deviceKey, text] of Object.entries(DEVICE_KEY_PROBLEM_MESSAGES)) {
     expect(
