@@ -55,8 +55,9 @@
 //   refused.
 // - The change signal. `onGrantsChanged` calls its listeners whenever the
 //   records change, the store becomes unusable, or a held grant reaches its
-//   `expiresAt`. The future runtime re-checks its running work with the
-//   enforcement point on each call and stops what is denied.
+//   `expiresAt`. The host run supervisor checks every held action again
+//   with the enforcement point on each call and aborts each run with a
+//   denial.
 //
 // The logs are fixed text with a failure code at most, never an ID.
 import {
@@ -174,12 +175,11 @@ export interface GrantStoreService extends GrantStore {
    * `expiresAt`. The result removes the listener. A listener that throws is
    * logged and changes nothing.
    *
-   * The future runtime uses it to stop work that is no longer allowed
-   * (decision of 2026-11-19): on each call it checks every running action
-   * and process again with the enforcement point's `check`, for the run
-   * that it holds, and kills the process tree and aborts the provider calls
-   * of each one that is denied, reporting the run as cancelled. It never
-   * takes records from the signal, and it never keeps a decision.
+   * The host run supervisor uses it to stop work that is no longer allowed
+   * (decision of 2026-11-19): on each call it checks every held action
+   * again with the enforcement point's `recheck`, for the run that it holds,
+   * and aborts and reports each run with a denial. It never takes records
+   * from the signal, and it never keeps a decision.
    */
   readonly onGrantsChanged: (listener: () => void) => () => void;
   /**

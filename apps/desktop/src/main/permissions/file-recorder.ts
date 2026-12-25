@@ -114,7 +114,7 @@
 //   1.24 ms against 0.077 ms for a tool call, about sixteen times, and the
 //   second flush that is now left out cost about 0.25 ms, roughly 17 per cent
 //   of what an action cost before. So moving the recorder off the main
-//   process should be considered before the write tools ship.
+//   process should be considered.
 //   A denial, an allowed
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
