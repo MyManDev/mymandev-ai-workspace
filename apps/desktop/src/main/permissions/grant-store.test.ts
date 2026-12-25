@@ -476,12 +476,21 @@ function setup(rereadIntervalMs: number | null = REREAD_MS) {
     setIdentity(next: ConnectionIdentity | null) {
       identity = next;
     },
-    setWorkspaces(next: {
-      status?: WorkspaceState["status"];
-      selected?: WorkspaceId | null;
-    }) {
+    /**
+     * Changes the workspace service's state and tells its listeners; `first`
+     * runs before them, as a listener of the service that runs before the
+     * store's own.
+     */
+    setWorkspaces(
+      next: {
+        status?: WorkspaceState["status"];
+        selected?: WorkspaceId | null;
+      },
+      first?: () => void,
+    ) {
       workspaceStatus = next.status ?? workspaceStatus;
       selected = next.selected === undefined ? selected : next.selected;
+      first?.();
       for (const listener of [...workspaceListeners]) {
         listener();
       }
@@ -1055,6 +1064,56 @@ test("only the selected workspace's records are kept", async () => {
   expect(h.store.read().records).toEqual([record()]);
 });
 
+test("workspaceId() names the selected workspace, whose records alone a usable read gives, and the store signals once it is usable for another one or the same one again", async () => {
+  const elsewhere = record({
+    grantId: SECOND_GRANT,
+    workspaceId: OTHER_WORKSPACE,
+  });
+  const h = await live(record(), elsewhere);
+  expect(h.store.workspaceId()).toBe(WORKSPACE);
+  expect(h.signals()).toBe(1);
+  // Another workspace is named at once; its records count only once they
+  // were read since its `workspace.subscribed`.
+  h.setWorkspaces({ selected: OTHER_WORKSPACE });
+  expect(h.store.workspaceId()).toBe(OTHER_WORKSPACE);
+  expect(h.store.read().usable).toBe(false);
+  expect(h.signals()).toBe(2);
+  h.receive(subscribed(OTHER_WORKSPACE));
+  await h.answer(1, list(record(), elsewhere));
+  expect(h.store.read()).toEqual({ usable: true, records: [elsewhere] });
+  expect(h.signals()).toBe(3);
+  // Back: unusable until the records were read again, and a signal once
+  // they were, also when they are the ones held before the switch.
+  h.setWorkspaces({ selected: WORKSPACE });
+  expect(h.store.workspaceId()).toBe(WORKSPACE);
+  expect(h.store.read().usable).toBe(false);
+  expect(h.signals()).toBe(4);
+  h.receive(subscribed());
+  await h.answer(2, list(record(), elsewhere));
+  expect(h.store.read()).toEqual({ usable: true, records: [record()] });
+  expect(h.signals()).toBe(5);
+  // None without a selected workspace, also once the workspace service
+  // signed out.
+  h.setWorkspaces({ selected: null });
+  expect(h.store.workspaceId()).toBeNull();
+  h.setWorkspaces({ selected: WORKSPACE });
+  h.setWorkspaces({ status: "signed_out" });
+  expect(h.store.workspaceId()).toBeNull();
+});
+
+test("workspaceId() goes with read(): a listener of the workspace service that runs before the store's own still gets the workspace whose records the store holds", async () => {
+  const h = await live();
+  let seen: unknown = null;
+  // The agents service listens to the workspace service before the store
+  // does, and the host run supervisor may read the store in between.
+  h.setWorkspaces({ selected: OTHER_WORKSPACE }, () => {
+    seen = [h.store.workspaceId(), h.store.read()];
+  });
+  expect(seen).toEqual([WORKSPACE, { usable: true, records: [record()] }]);
+  expect(h.store.workspaceId()).toBe(OTHER_WORKSPACE);
+  expect(h.store.read()).toEqual({ usable: false, records: [] });
+});
+
 test("an event never adds or changes a record; only the read's answer does", async () => {
   const h = await live();
   const before = h.store.read();
@@ -1387,6 +1446,63 @@ test("the wall clock ends the bound of held-back reads before a late timer, and 
     "The grant records wait for the account.",
     "The grant records waited too long for the account.",
   ]);
+});
+
+test("a read that ends a late bound while an answer with the same records is on its way signals once, so that a reader that saw the store unusable hears that it is usable again", async () => {
+  const h = await live();
+  h.receive(DEVICE_REVOKED());
+  expect(h.reads).toHaveLength(2);
+  await h.answer(1, heldBack());
+  expect(h.pending()).toEqual([GRANT_READ_GRACE_MS]);
+  h.resume();
+  expect(h.reads).toHaveLength(3);
+  // The bound's end passed on the wall clock, and its timer is late. The
+  // read that went on answers with the records held before, and a reader
+  // reads the store between the steps of that answer, as the host run
+  // supervisor may.
+  h.setClock(NOW + GRANT_READ_GRACE_MS + 1);
+  let seen: unknown = null;
+  h.reads[2]!.resolve(list(record()));
+  queueMicrotask(() => {
+    seen = h.store.read();
+  });
+  await settle();
+  expect(seen).toEqual({ usable: false, records: [] });
+  // The answer gave the same records before the listeners heard that the
+  // store was unusable: they hear once that it is usable.
+  expect(h.store.read()).toEqual({ usable: true, records: [record()] });
+  expect(h.signals()).toBe(2);
+  await settle();
+  expect(h.signals()).toBe(2);
+  expect(h.logs).toEqual([
+    "The grant records wait for the account.",
+    "The grant records waited too long for the account.",
+  ]);
+});
+
+test("a read that ends a late bound once the store is unusable and the listeners were told signals nothing", async () => {
+  const h = await inGrace("unavailable");
+  // The retry, 10 seconds later, is held back: the grace and the bound of
+  // the held-back reads both run.
+  h.setClock(NOW + 10_000);
+  h.fireDelay(WORKSPACE_RETRY_BASE_MS);
+  expect(h.reads).toHaveLength(3);
+  await h.answer(2, heldBack());
+  expect(h.pending()).toEqual([GRANT_READ_GRACE_MS, GRANT_READ_GRACE_MS]);
+  expect(h.signals()).toBe(1);
+  // The grace's end passed, and its timer is late: a read ends it, and the
+  // listeners hear once that the store is unusable.
+  h.setClock(NOW + GRANT_READ_GRACE_MS + 1);
+  expect(h.store.read().usable).toBe(false);
+  await settle();
+  expect(h.signals()).toBe(2);
+  // The end of the held-back reads' bound passed as well: a read ends it,
+  // but the store was unusable already, and the listeners were told.
+  h.setClock(NOW + 10_000 + GRANT_READ_GRACE_MS + 1);
+  expect(h.store.read().usable).toBe(false);
+  await settle();
+  expect(h.signals()).toBe(2);
+  expect(h.pending()).toEqual([]);
 });
 
 test("a held-back first read after workspace.subscribed leaves it unusable until a read succeeds", async () => {

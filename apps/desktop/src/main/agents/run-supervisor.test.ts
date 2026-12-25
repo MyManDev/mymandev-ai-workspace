@@ -50,6 +50,7 @@ import {
   ENFORCEMENT_DENIAL_REASONS,
   type EnforcementDecision,
   type EnforcementDenialReason,
+  type GrantStore,
   type HeldRun,
   type PermissionEnforcement,
 } from "../permissions/enforcement.ts";
@@ -307,6 +308,12 @@ interface HarnessOptions {
   readonly projectId?: ProjectId | null;
   /** Where the runs' questions go; none by default. */
   readonly questions?: RunQuestions;
+  /**
+   * The grant store that the supervisor reads, such as the one of the real
+   * enforcement point; by default one without records that is usable while
+   * `grantsUsable` is true.
+   */
+  readonly grantStore?: GrantStore;
 }
 
 class Harness {
@@ -354,6 +361,10 @@ class Harness {
   ) => void)[] = [];
   /** What the fake enforcement point answers. */
   enforcementAnswer: EnforcementDenialReason | null = null;
+  /** Whether the grant store's `read()` is usable. */
+  grantsUsable = true;
+  /** The workspace whose records the grant store holds (`workspaceId`). */
+  grantsWorkspace: WorkspaceId | null = WS_A;
   readonly enforcementCalls: {
     run: HeldRun;
     request: unknown;
@@ -435,6 +446,12 @@ class Harness {
             this.grantListeners.delete(listener);
           };
         },
+        read: () =>
+          options.grantStore?.read() ?? {
+            usable: this.grantsUsable,
+            records: [],
+          },
+        workspaceId: () => this.grantsWorkspace,
       },
       executors: createRunExecutorRegistry(executors),
       ...(options.withoutEnforcement === true
@@ -2923,23 +2940,25 @@ function providerUseGrant(agentId: AgentId): GrantRecord {
 
 /**
  * A harness wired as `index.ts` wires the supervisor: the real enforcement
- * point with a grant store whose records the test sets, the device
- * session's state of the harness's account, the device from the account
- * status, the harness's wall clock, the memory recorder in place of the
- * file recorder, so that the test reads the records back, and the check of
- * `provider.use` as `beforeStart`.
+ * point with a grant store whose records the test sets, which the
+ * supervisor reads as well, the device session's state of the harness's
+ * account, the device from the account status, the harness's wall clock,
+ * the memory recorder in place of the file recorder, so that the test reads
+ * the records back, and the check of `provider.use` as `beforeStart`.
  */
 function wiredHarness(options: {
   readonly runs: readonly AgentRunListItem[];
   readonly records: readonly GrantRecord[];
   readonly signInEnd?: number;
+  readonly questions?: RunQuestions;
 }) {
   const store = { usable: true, records: options.records };
+  const grantStore: GrantStore = { read: () => ({ ...store }) };
   const recorder = createMemoryEnforcementRecorder();
   let h: Harness | null = null;
   const enforcement = createPermissionEnforcement({
     now: () => new Date(WALL_START + (h?.time ?? 0)),
-    grantStore: { read: () => ({ ...store }) },
+    grantStore,
     sessionState: (): DeviceSessionState => {
       const account = h?.accountStatus.account;
       if (account?.kind !== "signed_in") {
@@ -2967,6 +2986,10 @@ function wiredHarness(options: {
     accountStatus: accountStatus(DEVICE_ID, options.signInEnd),
     enforcement,
     beforeStart: createProviderUseStartCheck(enforcement),
+    grantStore,
+    ...(options.questions === undefined
+      ? {}
+      : { questions: options.questions }),
   });
   return { h, store, recorder };
 }
@@ -3873,6 +3896,7 @@ const UNAVAILABLE: RunQuestionOutcome = Object.freeze({
 const WAITING = `running>awaiting_input ${HOST_RUN_REASONS.waitingForAnswer}`;
 const RESUMED = "awaiting_input>running";
 const NO_ANSWER = `awaiting_input>failed ${HOST_RUN_REASONS.noAnswer}`;
+const NOT_CHECKED = `awaiting_input>failed ${HOST_RUN_REASONS.grantCheckUnavailable}`;
 const WAITS_ON =
   "A run's question got an answer that could not be read; the run waits on.";
 /** How long a stored question waits for its answer, from its HTTP answer. */
@@ -4446,12 +4470,11 @@ test("an answer one millisecond before the end of the wait wins: no no_answer, a
   h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
   w.questions.lastWait.resolve(ANSWER);
   await settle();
-  // The answer stops the timer of the wait.
-  expect(waitTimers(h, w.storedAt)).toEqual([]);
   expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
   // The end passes while awaiting_input -> running is on its way.
   h.advance(1);
   expect(w.execution.signal.aborted).toBe(false);
+  expect(waitTimers(h, w.storedAt)).toEqual([]);
   h.ack();
   await settle();
   expect(w.asked.outcome).toEqual(ANSWERED);
@@ -5192,6 +5215,522 @@ test("awaiting_input -> running refused with conflict drops the run: its ask ans
   h.ack();
   h.advance(10 * STEP);
   expect(h.sent).toHaveLength(4);
+  expect(h.violations).toEqual([]);
+});
+
+// The return of a run whose answer came waits until the grant store can
+// check the run's grants: the execution checks them again before it goes
+// on.
+
+/**
+ * Run 1 waits for its answer, as `waitingRun` leaves it; then the grant
+ * store becomes unusable, as when the owner selected another workspace and
+ * came back, and the answer comes: its `awaiting_input -> running` is held.
+ */
+async function heldReturn() {
+  const w = await waitingRun();
+  const { h } = w;
+  h.grantsUsable = false;
+  h.grantsChanged();
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(w.asked.outcome).toBeUndefined();
+  return w;
+}
+
+test("an answer while the grant store is unusable holds awaiting_input -> running until the store tells that it is usable: nothing else is sent meanwhile, the ask waits, and then the run goes on", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // The owner selected another workspace and came back: the store is
+  // unusable until it read the records again, and it told of the change.
+  h.grantsUsable = false;
+  h.grantsChanged();
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.logs).toContain("A run's question was answered.");
+  // Held, whatever else is evaluated meanwhile, up to the end of the wait's
+  // time, and a reload does not report the run as interrupted.
+  h.changed();
+  h.reload();
+  h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(h.runState(1)).toBe("awaiting_input");
+  expect(w.asked.outcome).toBeUndefined();
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(w.questions.lastWait.signal.aborted).toBe(false);
+  expect(waitTimers(h, w.storedAt)).toHaveLength(1);
+  // The store tells that it is usable: the return goes at once.
+  h.grantsUsable = true;
+  h.grantsChanged();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  expect(w.asked.outcome).toBeUndefined();
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  expect(waitTimers(h, w.storedAt)).toEqual([]);
+  expect(w.execution.signal.aborted).toBe(false);
+  // The same execution goes on, and completes.
+  h.claude.last.resolve({ outcome: "completed" });
+  await settle();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe("1 running>completed");
+  expect(h.claude.calls).toHaveLength(1);
+  expect(h.violations).toEqual([]);
+
+  // Also when the answer came before running -> awaiting_input was
+  // acknowledged: the return is held from that acknowledgement on.
+  const g = await askingHarness();
+  g.h.advance(1_000);
+  const early = follow(g.execution.ask(QUESTION));
+  g.questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(g.h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  g.h.grantsUsable = false;
+  g.h.grantsChanged();
+  g.questions.lastWait.resolve(ANSWER);
+  await settle();
+  g.h.ack();
+  g.h.advance(60_000);
+  expect(g.h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(early.outcome).toBeUndefined();
+  g.h.grantsUsable = true;
+  g.h.grantsChanged();
+  expect(g.h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  g.h.ack();
+  await settle();
+  expect(early.outcome).toEqual(ANSWERED);
+  expect(g.h.violations).toEqual([]);
+});
+
+test("a held return goes on the grant store's one signal that it is usable, also when only the supervisor's own read saw the store unusable", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // A bound of the store ended late at the supervisor's read: the store
+  // has told nothing yet.
+  h.grantsUsable = false;
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(w.asked.outcome).toBeUndefined();
+  // The store's answer gives the same records again, and the store signals
+  // once: the return goes, without any other event.
+  h.grantsUsable = true;
+  h.grantsChanged();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  expect(h.violations).toEqual([]);
+});
+
+test("a question stored while the grant store cannot check the run's grants sends running -> awaiting_input all the same: only the return waits for the store", async () => {
+  for (const store of ["unusable", "holding another workspace"]) {
+    const { h, questions, execution } = await askingHarness();
+    if (store === "unusable") {
+      h.grantsUsable = false;
+    } else {
+      h.grantsWorkspace = WS_B;
+    }
+    h.grantsChanged();
+    h.advance(1_000);
+    const asked = follow(execution.ask(QUESTION));
+    questions.lastAsked.resolve(storedAnswer());
+    await settle();
+    expect(h.walk(), store).toEqual(["1 queued>running", `1 ${WAITING}`]);
+    h.ack();
+    h.advance(STEP);
+    expect(h.runState(1), store).toBe("awaiting_input");
+    questions.lastWait.resolve(ANSWER);
+    await settle();
+    h.advance(60_000);
+    expect(h.sent, store).toHaveLength(2);
+    expect(asked.outcome, store).toBeUndefined();
+    h.grantsUsable = true;
+    h.grantsWorkspace = WS_A;
+    h.grantsChanged();
+    expect(h.walk().at(-1), store).toBe(`1 ${RESUMED}`);
+    h.ack();
+    await settle();
+    expect(asked.outcome, store).toEqual(ANSWERED);
+    expect(h.violations, store).toEqual([]);
+  }
+});
+
+test("an answer while the grant store can check the run's grants sends awaiting_input -> running at once, also after the store was unusable before the answer", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // The owner went to another workspace and came back, and the store read
+  // the records again before the answer came.
+  h.grantsWorkspace = WS_B;
+  h.grantsUsable = false;
+  h.grantsChanged();
+  h.grantsUsable = true;
+  h.grantsChanged();
+  h.grantsWorkspace = WS_A;
+  h.grantsUsable = false;
+  h.grantsChanged();
+  h.grantsUsable = true;
+  h.grantsChanged();
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+});
+
+test("an answer while another workspace is selected holds awaiting_input -> running, also once the grant store is usable for that workspace, until the store holds the run's workspace again", async () => {
+  const w = await waitingRun();
+  const { h } = w;
+  // The owner selects workspace B: the store drops the records of A, and
+  // then holds those of B.
+  h.workspaceId = WS_B;
+  h.openProject(PROJECT_2);
+  h.grantsWorkspace = WS_B;
+  h.grantsUsable = false;
+  h.grantsChanged();
+  h.grantsUsable = true;
+  h.grantsChanged();
+  // The reply to the answer that the owner gave before the switch comes
+  // now: a check in the records of B would find no grant for the run.
+  w.questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.changed();
+  h.advance(60_000);
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(w.asked.outcome).toBeUndefined();
+  expect(w.execution.signal.aborted).toBe(false);
+  // Back in A: held until the store read the records of A again.
+  h.workspaceId = WS_A;
+  h.openProject(PROJECT_1);
+  h.grantsWorkspace = WS_A;
+  h.grantsUsable = false;
+  h.grantsChanged();
+  h.advance(60_000);
+  expect(h.sent).toHaveLength(2);
+  h.grantsUsable = true;
+  h.grantsChanged();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 ${RESUMED}`,
+  ]);
+  h.ack();
+  await settle();
+  expect(w.asked.outcome).toEqual(ANSWERED);
+  expect(w.execution.signal.aborted).toBe(false);
+  expect(h.violations).toEqual([]);
+});
+
+test("a held awaiting_input -> running holds no other run's transition", async () => {
+  const questions = new FakeQuestions();
+  const h = new Harness({
+    runs: [run(1, "queued"), run(2, "queued", { agent: AGENT_B })],
+    questions,
+  });
+  await h.answerProviders();
+  h.ackAndStep();
+  h.ackAndStep();
+  expect(h.claude.calls).toHaveLength(2);
+  const asked = follow(h.claude.calls[0]!.execution.ask(QUESTION));
+  await settle();
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  h.ackAndStep();
+  h.grantsUsable = false;
+  h.grantsChanged();
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  // Run 2 ends meanwhile: its end goes at once, past run 1's held return.
+  h.claude.calls[1]!.resolve({ outcome: "completed" });
+  await settle();
+  expect(h.walk()).toEqual([
+    "1 queued>running",
+    "2 queued>running",
+    `1 ${WAITING}`,
+    "2 running>completed",
+  ]);
+  h.ackAndStep();
+  expect(asked.outcome).toBeUndefined();
+  // Then the store is usable, and run 1 goes on.
+  h.grantsUsable = true;
+  h.grantsChanged();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  expect(h.violations).toEqual([]);
+});
+
+test("a held return ends with the time of the wait: the run is reported failed with grant_check_unavailable, and the store usable again changes nothing", async () => {
+  for (const store of ["unusable", "holding another workspace"]) {
+    const w = await heldReturn();
+    const { h } = w;
+    if (store === "holding another workspace") {
+      h.workspaceId = WS_B;
+      h.openProject(PROJECT_2);
+      h.grantsUsable = true;
+      h.grantsWorkspace = WS_B;
+      h.grantsChanged();
+    }
+    h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+    await settle();
+    expect(h.sent, store).toHaveLength(2);
+    expect(w.execution.signal.aborted, store).toBe(false);
+    h.advance(1);
+    await expectWaitEnded(w);
+    expect(h.walk(), store).toEqual([
+      "1 queued>running",
+      `1 ${WAITING}`,
+      `1 ${NOT_CHECKED}`,
+    ]);
+    h.ack();
+    h.grantsUsable = true;
+    h.grantsWorkspace = WS_A;
+    h.grantsChanged();
+    h.advance(60_000);
+    expect(h.sent, store).toHaveLength(3);
+    expect(h.violations, store).toEqual([]);
+  }
+});
+
+test("a held return whose answer came before running -> awaiting_input was acknowledged ends with the time of the wait too", async () => {
+  const { h, questions, execution } = await askingHarness();
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  const storedAt = h.time;
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  h.grantsUsable = false;
+  h.grantsChanged();
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.ack();
+  h.advance(storedAt + ANSWER_WAIT - 1 - h.time);
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(asked.outcome).toBeUndefined();
+  h.advance(1);
+  await expectWaitEnded({ h, questions, execution, asked, storedAt });
+  expect(h.walk().at(-1)).toBe(`1 ${NOT_CHECKED}`);
+  expect(h.violations).toEqual([]);
+});
+
+test("a return that is due after the time of the wait goes while the store can check, and ends the run once it cannot", async () => {
+  // Refused with rate_limited just before the end of the time: the return
+  // is due again only after it.
+  for (const checkable of [true, false]) {
+    const w = await waitingRun();
+    const { h } = w;
+    h.advance(w.storedAt + ANSWER_WAIT - 1 - h.time);
+    w.questions.lastWait.resolve(ANSWER);
+    await settle();
+    expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+    h.refuse("rate_limited");
+    h.advance(1);
+    await settle();
+    expect(h.sent).toHaveLength(3);
+    expect(w.execution.signal.aborted).toBe(false);
+    if (!checkable) {
+      h.grantsUsable = false;
+      h.grantsChanged();
+      await expectWaitEnded(w);
+    }
+    h.advance(RUN_SUPERVISOR_RETRY_DELAY_MS);
+    expect(h.walk().at(-1)).toBe(`1 ${checkable ? RESUMED : NOT_CHECKED}`);
+    expect(h.sent).toHaveLength(4);
+    h.ack();
+    await settle();
+    expect(w.asked.outcome).toEqual(checkable ? ANSWERED : ENDED);
+    expect(h.violations).toEqual([]);
+  }
+});
+
+test("the owner's stop, and the server's end of the run, end a run whose awaiting_input -> running is held as they end a run that waits for its answer", async () => {
+  // The stop goes at once, from awaiting_input, while the store is still
+  // unusable.
+  const s = await heldReturn();
+  expect(s.h.supervisor.stop(runId(1))).toEqual({ outcome: "ok" });
+  await settle();
+  expect(s.asked.outcome).toEqual(ENDED);
+  expect(s.execution.signal.aborted).toBe(true);
+  expect(s.questions.lastWait.signal.aborted).toBe(true);
+  expect(s.h.walk()).toEqual([
+    "1 queued>running",
+    `1 ${WAITING}`,
+    `1 awaiting_input>cancelled ${HOST_RUN_REASONS.stoppedOnHost}`,
+  ]);
+  s.h.ack();
+  s.h.grantsUsable = true;
+  s.h.grantsChanged();
+  s.h.advance(60_000);
+  expect(s.h.sent).toHaveLength(3);
+  expect(s.h.violations).toEqual([]);
+
+  // The server's end, heard from the run's own event or from the activity
+  // of the open project: nothing is sent.
+  for (const heard of ["the run's event", "the activity"]) {
+    const e = await heldReturn();
+    e.h.setRun(runId(1), "cancelled");
+    if (heard === "the run's event") {
+      e.h.serverRelays(1, "awaiting_input", "cancelled");
+    } else {
+      e.h.changed();
+    }
+    await settle();
+    expect(e.asked.outcome, heard).toEqual(ENDED);
+    expect(e.execution.signal.aborted, heard).toBe(true);
+    expect(e.questions.lastWait.signal.aborted, heard).toBe(true);
+    expect(e.h.logs).toContain(
+      "The server finished a run that ran on this device.",
+    );
+    e.h.claude.last.resolve({ outcome: "completed" });
+    await settle();
+    e.h.grantsUsable = true;
+    e.h.grantsChanged();
+    e.h.advance(60_000);
+    expect(e.h.sent, heard).toHaveLength(2);
+    expect(e.h.violations).toEqual([]);
+  }
+});
+
+test("every other end of a run whose awaiting_input -> running is held goes as for a run that waits for its answer", async () => {
+  const ends: readonly (readonly [string, (h: Harness) => void, string])[] = [
+    [
+      "a sign-out",
+      (h) => {
+        h.setAccount(SIGNED_OUT);
+        h.setConnection(OFFLINE);
+        h.advance(60_000);
+        h.setAccount(accountStatus());
+        h.reconnect();
+      },
+      `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+    ],
+    [
+      "offline",
+      (h) => {
+        h.setConnection(OFFLINE);
+        h.advance(60_000);
+        h.reconnect();
+      },
+      `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+    ],
+    [
+      "the end of the sign-in",
+      (h) => {
+        h.setAccount(accountStatus(DEVICE_ID, WALL_START + h.time + 1_000));
+        h.advance(1_000);
+      },
+      `1 awaiting_input>cancelled ${HOST_RUN_REASONS.signedOut}`,
+    ],
+    [
+      "a lost connection",
+      (h) => {
+        h.setConnection(LOST);
+        h.advance(60_000);
+        h.reconnect();
+      },
+      `1 awaiting_input>failed ${HOST_RUN_REASONS.hostInterrupted}`,
+    ],
+    ["another device", (h) => h.setAccount(accountStatus(OTHER_DEVICE_ID)), ""],
+    ["the end of the membership", (h) => h.endMembership(WS_A), ""],
+    ["the close", (h) => h.supervisor.close(), ""],
+  ];
+  for (const [end, act, report] of ends) {
+    const w = await heldReturn();
+    const { h } = w;
+    act(h);
+    await settle();
+    expect(w.asked.outcome, end).toEqual(ENDED);
+    expect(w.execution.signal.aborted, end).toBe(true);
+    expect(w.questions.lastWait.signal.aborted, end).toBe(true);
+    h.advance(STEP);
+    const reported = report === "" ? [] : [report];
+    expect(h.walk(), end).toEqual([
+      "1 queued>running",
+      `1 ${WAITING}`,
+      ...reported,
+    ]);
+    if (report !== "") {
+      h.ack();
+    }
+    // The store usable again sends nothing more for the run.
+    h.grantsUsable = true;
+    h.grantsChanged();
+    h.advance(60_000);
+    expect(h.sent, end).toHaveLength(2 + reported.length);
+    expect(h.violations, end).toEqual([]);
+  }
+});
+
+test("wired: an answer while the grant store cannot be read holds the run's return, and once it goes, the run's next check of provider.use is allowed", async () => {
+  const questions = new FakeQuestions();
+  const { h, store, recorder } = wiredHarness({
+    runs: [run(1, "queued")],
+    records: [providerUseGrant(AGENT_A)],
+    questions,
+  });
+  await h.answerProviders();
+  h.ack();
+  expect(h.claude.calls).toHaveLength(1);
+  const { execution } = h.claude.last;
+  h.advance(1_000);
+  const asked = follow(execution.ask(QUESTION));
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  h.ackAndStep();
+  expect(h.runState(1)).toBe("awaiting_input");
+  // The owner selected another workspace and came back: the store cannot
+  // be read until it read the records again, and the answer comes first.
+  store.usable = false;
+  h.grantsChanged();
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(60_000);
+  expect(h.walk()).toEqual(["1 queued>running", `1 ${WAITING}`]);
+  expect(asked.outcome).toBeUndefined();
+  store.usable = true;
+  h.grantsChanged();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  // The executor checks provider.use again before its next request.
+  const check = execution.check(
+    {
+      capability: "provider.use",
+      agentId: AGENT_A,
+      providerConnectionId: CLAUDE_CONNECTION,
+    },
+    undefined,
+  );
+  expect(check.allowed).toBe(true);
+  // Nothing was denied, so nothing was recorded.
+  expect(recorder.records()).toEqual([]);
   expect(h.violations).toEqual([]);
 });
 
