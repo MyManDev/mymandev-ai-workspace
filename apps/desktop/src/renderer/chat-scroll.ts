@@ -89,7 +89,7 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  *   wider one wraps fewer lines.
  * - A person who scrolled away from the end stays where they are.
  *   `onNewMessages` says whether another author's message came meanwhile; it
- *   ends once the end is reached.
+ *   ends once the end is reached, or passed by a scroll.
  * - A message that the person sent goes to the end, wherever they were.
  * - While a form that the person opened below a message is open, new
  *   messages are not followed, wherever the page is, so that none moves the
@@ -159,7 +159,7 @@ export function createChatScroll(
       ? { id, below: 0, above: -start / (bottom - start) }
       : { id, below: start, above: 0 };
   };
-  const read = () => {
+  const read = (byScroll = false) => {
     scroller = page.scroller();
     top = page.top();
     distance = distanceNow();
@@ -167,7 +167,10 @@ export function createChatScroll(
     atEnd = near && !formOpen;
     // Below the chat there is no message to come back to.
     reading = atEnd || distance < -NEAR_END ? undefined : readMessage();
-    if (near) {
+    // One step of the person can pass the place where the end is near. A
+    // change of the layout that moves the end above the window shows nobody
+    // the new message.
+    if (near || (byScroll && distance < 0)) {
       onNewMessages(false);
     }
   };
@@ -287,7 +290,7 @@ export function createChatScroll(
       // that is known, the page can only have grown since: the person did not
       // leave the end, and `resized` goes there.
       if (!atEnd || page.top() !== top) {
-        read();
+        read(true);
       }
     },
     showNewest: goToEnd,

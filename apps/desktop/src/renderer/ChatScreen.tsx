@@ -289,7 +289,7 @@ export interface RunFocus extends Pick<RunFormFocus, "first" | "noted"> {
  * (`dir="auto"`), and a body keeps its line breaks. A person's body shows as
  * it was typed, and an agent's with its format. "Retry", "Discard", and
  * "Load older messages" leave the page with a state of the chat, and "New
- * messages" once the end is reached; when one has the focus then, the
+ * messages" once the end is reached or passed; when one has the focus then, the
  * element after it takes the focus without a tab stop (`tabIndex={-1}`,
  * `keepFocus`).
  */

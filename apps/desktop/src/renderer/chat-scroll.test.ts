@@ -221,6 +221,32 @@ test("the report of new messages ends when a shorter composer brings the end to 
   expect(chat.newMessages()).toBe(false);
 });
 
+test("the report of new messages ends too when one step takes the person past the end, to the side panel", () => {
+  const chat = openChat();
+  chat.resize({ panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() - 200);
+  chat.show(messages(1, 41));
+  expect(chat.newMessages()).toBe(true);
+
+  chat.scrollTo(chat.end() + NEAR_END + 100);
+  expect(chat.newMessages()).toBe(false);
+});
+
+test("the report of new messages stays when only the layout moves the end above the person", () => {
+  const chat = openChat();
+  chat.resize({ composer: 400, panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() - 100);
+  chat.show(messages(1, 41));
+  expect(chat.newMessages()).toBe(true);
+
+  chat.resize({ composer: 120 });
+  chat.scroll.resized();
+  expect(chat.top()).toBeGreaterThan(chat.end() + NEAR_END);
+  expect(chat.newMessages()).toBe(true);
+});
+
 test("a message that comes between a scroll and its event does not bring the person back to the end", () => {
   const chat = openChat();
   chat.show(messages(1, 40));
