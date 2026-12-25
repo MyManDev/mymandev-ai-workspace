@@ -33,9 +33,12 @@ export const PROVIDER_CONNECTIONS_TITLE_ID = "provider-connections-title";
 /** The ID of the status paragraph of the section's actions. */
 export const PROVIDER_CONNECTION_MESSAGE_ID = "provider-connection-message";
 
-/** The element ID of a connection's label, by its place in the list, never its ID. */
-export function providerConnectionLabelId(index: number): string {
-  return `provider-connection-label-${String(index)}`;
+/**
+ * The element ID of what names a connection, its label and its provider, by
+ * its place in the list, never its ID.
+ */
+export function providerConnectionNameId(index: number): string {
+  return `provider-connection-name-${String(index)}`;
 }
 
 /** The form of a connection: of its key, or of its model without the key. */
@@ -106,7 +109,8 @@ export interface ProviderConnectionsContentProps {
  * with its sentence, which one hint above the list describes
  * (`aria-describedby`), so that nobody takes a verdict of an earlier check
  * for what the provider says now; a status that a check decided also shows
- * when that check answered. Its buttons are described by the label: "Check
+ * when that check answered. Its buttons are described by the label and the
+ * provider, because two providers may have one label: "Check
  * the connection" while a key and its model are stored (#32), "Enter an API
  * key" (or "Replace the API key" once one is stored), "Remove the API key"
  * while one may be stored, and "Remove". The key form opens under its
@@ -196,13 +200,13 @@ function ConnectionItem({
   readonly handlers: ProviderConnectionHandlers | undefined;
 }) {
   const { running } = actions;
-  const labelId = providerConnectionLabelId(index);
+  const nameId = providerConnectionNameId(index);
   const keyOpen = actions.keyFor?.id === row.id;
   const modelOpen = actions.modelFor?.id === row.id;
   return (
     <li>
-      <p className="device-name">
-        <span className="device-label" id={labelId} dir="auto" translate="no">
+      <p className="device-name" id={nameId}>
+        <span className="device-label" dir="auto" translate="no">
           {row.label}
         </span>
         {row.kindName === null ? null : (
@@ -246,7 +250,7 @@ function ConnectionItem({
             <button
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={
                 running
@@ -262,7 +266,7 @@ function ConnectionItem({
               id={providerFormOpenerId("key", index)}
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={running ? undefined : () => handlers.onAskKey(row)}
             >
@@ -276,7 +280,7 @@ function ConnectionItem({
               id={providerFormOpenerId("model", index)}
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={running ? undefined : () => handlers.onAskModel(row)}
             >
@@ -289,7 +293,7 @@ function ConnectionItem({
             <button
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={
                 running
@@ -303,7 +307,7 @@ function ConnectionItem({
           <button
             type="button"
             className="panel-action"
-            aria-describedby={labelId}
+            aria-describedby={nameId}
             aria-disabled={running ? "true" : undefined}
             onClick={
               running
