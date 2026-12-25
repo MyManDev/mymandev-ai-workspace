@@ -411,6 +411,18 @@ test("the first heading of the agent panel moves up only while the live regions 
   ]);
 });
 
+test("the first title of the repository panel stands as high as the first one of the agent panel", () => {
+  const start = "margin-block-start: var(--space-1);";
+  expect(
+    rulesWith(
+      ".panel-content > h2 + .repository-section > .repository-section-title",
+    )[0],
+  ).toContain(start);
+  expect(rulesWith(".agent-status:empty + .agent-runs-heading")[0]).toContain(
+    start,
+  );
+});
+
 test("only the side panel's own title is out of sight, not the title of a dialog inside the panel", () => {
   expect(rulesWith(".panel-content > h2")[0]).toContain("position: absolute;");
   expect(rulesWith(".project-panel h2")).toEqual([]);

@@ -503,7 +503,7 @@ export function DecisionsScreenContent({
       >
         Decisions
       </h2>
-      <p className="decision-note">{DECISION_MESSAGES.intro}</p>
+      <p>{DECISION_MESSAGES.intro}</p>
       <p className="decisions-status" role="status">
         {describeDecisionsStatus(view, projectId)}
       </p>
