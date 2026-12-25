@@ -1,7 +1,7 @@
 // The answer of the shell tool, made ready to leave the device (#36, third
-// slice; security review of 2026-12-18, defects 1 and 2). Two rules, both of
-// the tool's own and neither of the dispatcher's, applied in this order to
-// the texts that a command wrote:
+// slice; security review of 2026-12-18, defects 1 and 2). Three rules, all
+// of them the tool's own and none of them the dispatcher's, applied in this
+// order to the texts that a command wrote:
 //
 // 1. **The repository's folder is replaced by a placeholder**
 //    (`SHELL_FOLDER_PLACEHOLDER`, Project Manager decision of 2026-12-18).
@@ -11,12 +11,25 @@
 //    device. The folder is therefore replaced here, before the texts are put
 //    into JSON, and what the provider sees is `<repository>/src/a.ts` where
 //    the command wrote the whole path.
-// 2. **The answer is cut to the bound that the tool promises**
+// 2. **An unfinished last line is dropped** (`withoutUnfinishedLine`; found
+//    by the final check of #564). A stream can stop in the middle of a
+//    write, and its text can then end with the start of the folder,
+//    `/home/<name>/Proj`, which the replacement does not see, because it
+//    matches whole spellings only, and which the dispatcher's rule does not
+//    refuse either. The line is dropped where the answer says that its
+//    streams may have stopped so (`mayBeUnfinished`): `truncated` is true,
+//    `result` is not `exited`, or `exitCode` is null. An answer that is
+//    `exited` with an exit code and not `truncated` is not touched.
+// 3. **The answer is cut to the bound that the tool promises**
 //    (`fitShellAnswer`). The bound is a bound of the answer's own JSON text,
 //    measured, not of the bytes of output that were read: JSON escaping
 //    makes 256 KiB of a real log into more than 256 KiB of JSON, and an
 //    answer larger than the caller's budget is dropped whole, so the agent
 //    would get nothing of a command that ran.
+//
+// Both cuts, the drop of rule 2 and the cut of rule 3, move back to the
+// start of a whole spelling of the folder that the replacement left and
+// that spans the cut, as `beforeWholeSpelling` finds one.
 //
 // Why here and not in the dispatcher's `answer_has_path` rule. That rule
 // can only refuse a whole answer, which would refuse the ordinary answer
@@ -363,16 +376,32 @@ function spellingsOf(folder: string, windows: boolean): readonly string[] {
   return spellings;
 }
 
+/** The patterns of the repository's folder in a command's output. */
+interface FolderPatterns {
+  /** The folder between the boundaries: what the replacement replaces. */
+  readonly folder: RegExp;
+  /**
+   * A whole spelling of the folder without the boundaries around it, so also
+   * one that a name's character continues before or after it, which the
+   * replacement leaves as it is: `-I<folder>`, the folder right after the
+   * escape sequence of a colour, and a sibling `<folder>-old`. A cut moves
+   * back to the start of one that spans it (`beforeWholeSpelling`). The
+   * look-behind before a first separator (`spellingPattern`) stays, so that
+   * a run of separators is still read once.
+   */
+  readonly wholeSpelling: RegExp;
+}
+
 /**
- * The pattern that matches the repository's folder in a command's output, or
+ * The patterns that match the repository's folder in a command's output, or
  * null when none of the folders has a spelling worth matching. Windows and
- * macOS ignore the case of a path, so the pattern does there too; Linux does
+ * macOS ignore the case of a path, so the patterns do there too; Linux does
  * not, where two spellings that differ in case are two folders.
  */
-function folderPattern(
+function folderPatterns(
   folders: readonly string[],
   platform: NodeJS.Platform,
-): RegExp | null {
+): FolderPatterns | null {
   const windows = platform === "win32";
   const spellings = new Set<string>();
   for (const folder of folders) {
@@ -389,10 +418,197 @@ function folderPattern(
   if (patterns.length === 0) {
     return null;
   }
-  return new RegExp(
-    `(?<!${SEGMENT_END})(?:${patterns.join("|")})(?!${NAME_CHARACTER})`,
-    windows || platform === "darwin" ? "gi" : "g",
+  const spelling = `(?:${patterns.join("|")})`;
+  const flags = windows || platform === "darwin" ? "gi" : "g";
+  return {
+    folder: new RegExp(
+      `(?<!${SEGMENT_END})${spelling}(?!${NAME_CHARACTER})`,
+      flags,
+    ),
+    wholeSpelling: new RegExp(spelling, flags),
+  };
+}
+
+/**
+ * A text of a command with the repository's folder replaced, and the places
+ * where the replacement wrote the placeholder, which the drop of an
+ * unfinished last line must not split (`withoutUnfinishedLine`).
+ */
+interface ReplacedText {
+  readonly text: string;
+  /** The index in `text` at which each placeholder starts, in order. */
+  readonly placeholders: readonly number[];
+}
+
+/**
+ * `text` with every match of `pattern` replaced by the placeholder: the text
+ * that `text.replace(pattern, SHELL_FOLDER_PLACEHOLDER)` gives, with the
+ * places of the placeholders kept.
+ */
+function replaceFolder(text: string, pattern: RegExp): ReplacedText {
+  const placeholders: number[] = [];
+  let replaced = "";
+  let end = 0;
+  for (const match of text.matchAll(pattern)) {
+    replaced += text.slice(end, match.index);
+    placeholders.push(replaced.length);
+    replaced += SHELL_FOLDER_PLACEHOLDER;
+    end = match.index + match[0].length;
+  }
+  return { text: replaced + text.slice(end), placeholders };
+}
+
+/**
+ * Whether the streams of an answer may have stopped in the middle of a
+ * write, so that a text can end with the start of the folder: the runner's
+ * output bound cut them (`truncated`); the runner killed the process tree at
+ * a bound (`timeout`, `output_limit`), and a program that buffers its output
+ * writes it in blocks, so its last write before the kill can end at any
+ * byte; or the process that the runner started ended without an exit code
+ * (`exitCode` null). Any other answer, `exited` with an exit code and
+ * `truncated: false`, is taken as written to its end.
+ */
+function mayBeUnfinished(answer: ShellAnswer): boolean {
+  return (
+    answer.truncated || answer.result !== "exited" || answer.exitCode === null
   );
+}
+
+/**
+ * How a text of an answer is cut, for one repository: by the drop of an
+ * unfinished last line, and by the cut to the answer bound.
+ */
+interface CutRule {
+  /**
+   * L: the UTF-16 units that the drop takes from a last line longer than
+   * that, before its cut moves back (`withoutUnfinishedLine`), and how far
+   * before a cut a whole spelling that spans it is looked for
+   * (`beforeWholeSpelling`).
+   */
+  readonly bound: number;
+  /** Whether a spelling of the folder holds a line end of its own. */
+  readonly acrossLines: boolean;
+  /** `FolderPatterns.wholeSpelling`. */
+  readonly wholeSpelling: RegExp;
+}
+
+/**
+ * The cuts of a text for the folders of one repository.
+ *
+ * L is eight units for each unit of the longest spelling of the folder, its
+ * prefixed forms included, and 64 more. It is chosen to hold a start of a
+ * match, and a match can be longer than its spelling: a separator that a
+ * command doubled for its own quoting takes two units, and four where it
+ * was doubled again (a path in JSON inside JSON); a unit of a run of
+ * characters of U+0080 and above takes at most four (`aboveAsciiPattern`);
+ * and a short (8.3) name takes at most twelve characters (eight, a period
+ * and three), which is at most eight for each unit of the name that it
+ * stands for (`_1A2B~1` for a name `ğ` of one unit). Eight units for each
+ * unit cover all of these together, and the 64 units are a margin.
+ */
+function cutRule(
+  folders: readonly string[],
+  windows: boolean,
+  wholeSpelling: RegExp,
+): CutRule {
+  const spellings = folders.flatMap((folder) => spellingsOf(folder, windows));
+  const longest = Math.max(0, ...spellings.map((spelling) => spelling.length));
+  return {
+    bound: 8 * longest + 64,
+    acrossLines: spellings.some((spelling) => /[\n\r]/.test(spelling)),
+    wholeSpelling,
+  };
+}
+
+/**
+ * Where a cut of `text` at `cut` falls: at `cut`, or at the start of a whole
+ * spelling of the folder that spans it, so that what the cut keeps does not
+ * end in the start of that spelling. The replacement leaves a spelling that
+ * a name's character continues before or after it
+ * (`FolderPatterns.wholeSpelling`), and a cut inside it would keep its
+ * start, which neither the replacement nor the dispatcher's rule sees.
+ *
+ * A whole spelling is looked for from L units before the cut, also where it
+ * starts inside an earlier one, and spellings that overlap are taken
+ * together: the cut moves back to the start of the first of them, and the
+ * search repeats from there until no whole spelling spans the cut. Moving
+ * back only keeps less, so a text that fitted a bound still fits it.
+ */
+function beforeWholeSpelling(text: string, cut: number, rule: CutRule): number {
+  const pattern = rule.wholeSpelling;
+  let moved = cut;
+  do {
+    cut = moved;
+    // The start and the end of the spellings found so far that overlap.
+    let start = 0;
+    let end = 0;
+    pattern.lastIndex = Math.max(0, cut - rule.bound);
+    for (
+      let match = pattern.exec(text);
+      match !== null && match.index < cut;
+      match = pattern.exec(text)
+    ) {
+      if (match.index >= end) {
+        start = match.index;
+      }
+      end = Math.max(end, match.index + match[0].length);
+      if (end > cut) {
+        moved = start;
+        break;
+      }
+      // The next spelling can start inside this one.
+      pattern.lastIndex = match.index + 1;
+    }
+  } while (moved < cut);
+  return cut;
+}
+
+/**
+ * A text of an answer that may be unfinished (`mayBeUnfinished`), without
+ * its unfinished last line: what follows its last line end (`\n` or `\r`),
+ * and of a line longer than L only the last L units.
+ *
+ * A match of the folder holds no line end, unless a spelling of the folder
+ * holds one itself, so a start of the folder that a stream stopped in
+ * begins on the stream's last line; and such a start is shorter than a
+ * match, which L is chosen to hold (`cutRule`). Of a longer line only the
+ * last L units go, and more only where the cut moves back (below), because
+ * output that a command writes without a line end, such as a minified file
+ * or a program's own bytes, can be most of an answer. Where a spelling of
+ * the folder holds a line end, the last L units are dropped whatever lines
+ * they hold.
+ *
+ * The cut moves back to the start of a whole spelling of the folder that
+ * spans it (`beforeWholeSpelling`), then to the start of a placeholder that
+ * the replacement wrote, where it would split one, and to the start of a
+ * surrogate pair, so that what is kept never ends in a part of a
+ * placeholder, which a reader would take for output, or in half of a
+ * character.
+ */
+function withoutUnfinishedLine(replaced: ReplacedText, rule: CutRule): string {
+  const { text, placeholders } = replaced;
+  const lineEnd = rule.acrossLines
+    ? -1
+    : Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
+  let cut = Math.max(lineEnd + 1, text.length - rule.bound);
+  cut = beforeWholeSpelling(text, cut, rule);
+  const split = placeholders.find(
+    (start) => start < cut && cut < start + SHELL_FOLDER_PLACEHOLDER.length,
+  );
+  if (split !== undefined) {
+    cut = split;
+  }
+  const before = text.charCodeAt(cut - 1);
+  const after = text.charCodeAt(cut);
+  if (
+    before >= 0xd800 &&
+    before <= 0xdbff &&
+    after >= 0xdc00 &&
+    after <= 0xdfff
+  ) {
+    cut -= 1;
+  }
+  return text.slice(0, cut);
 }
 
 /**
@@ -486,8 +702,18 @@ function answerBytes(answer: ShellAnswer): number {
  * encoded size of this very answer, with the JSON wrapper and every escape
  * counted, and the result is measured again, so no ratio between the bytes
  * of output and the bytes of JSON is assumed anywhere.
+ *
+ * A cut that lands inside a whole spelling of the folder that the
+ * replacement left moves back to its start (`beforeWholeSpelling`), where a
+ * `rule` is given: the start of it that the cut would keep is seen neither
+ * by the replacement nor by the dispatcher's rule. A shorter text fits as
+ * well.
  */
-function fitShellAnswer(answer: ShellAnswer, maxBytes: number): ShellAnswer {
+function fitShellAnswer(
+  answer: ShellAnswer,
+  maxBytes: number,
+  rule: CutRule | null,
+): ShellAnswer {
   if (answerBytes(answer) <= maxBytes) {
     return answer;
   }
@@ -495,13 +721,23 @@ function fitShellAnswer(answer: ShellAnswer, maxBytes: number): ShellAnswer {
   // the answer, the four quotes of the two texts included.
   const wrapper = answerBytes({ ...answer, stdout: "", stderr: "" });
   const room = maxBytes - wrapper;
+  /**
+   * `text` cut to `budget` bytes inside a JSON string, and back to the start
+   * of a whole spelling of the folder that spans the cut.
+   */
+  const cut = (text: string, budget: number): string => {
+    const kept = cutToEncoded(text, budget);
+    return rule === null || kept.length === text.length
+      ? kept
+      : text.slice(0, beforeWholeSpelling(text, kept.length, rule));
+  };
   let { stdout, stderr } = answer;
   const errorBytes = encodedLength(stderr);
   if (errorBytes > room) {
-    stderr = cutToEncoded(stderr, room);
+    stderr = cut(stderr, room);
     stdout = "";
   } else {
-    stdout = cutToEncoded(stdout, room - errorBytes);
+    stdout = cut(stdout, room - errorBytes);
   }
   // Measured again, and cut further while it does not fit: the costs above
   // are this engine's, and a bound that is checked is worth more than a bound
@@ -513,9 +749,9 @@ function fitShellAnswer(answer: ShellAnswer, maxBytes: number): ShellAnswer {
       break;
     }
     if (stdout === "") {
-      stderr = cutToEncoded(stderr, Math.max(0, encodedLength(stderr) - over));
+      stderr = cut(stderr, Math.max(0, encodedLength(stderr) - over));
     } else {
-      stdout = cutToEncoded(stdout, Math.max(0, encodedLength(stdout) - over));
+      stdout = cut(stdout, Math.max(0, encodedLength(stdout) - over));
     }
   }
   return Object.freeze({
@@ -529,9 +765,16 @@ function fitShellAnswer(answer: ShellAnswer, maxBytes: number): ShellAnswer {
 
 /**
  * The answer of a command, ready to leave the device: the repository's
- * folder replaced by the placeholder in both texts, and then the answer cut
- * to `maxBytes` of its own JSON text. The replacement comes first, because
- * it changes the size of the texts.
+ * folder replaced by the placeholder in both texts, the unfinished last
+ * line of each dropped where the answer says that the streams may have
+ * stopped in the middle of a write (`mayBeUnfinished`), and then the answer
+ * cut to `maxBytes` of its own JSON text. The replacement comes first: a
+ * whole match is then one placeholder, which the drop never splits, where a
+ * drop of the raw text could cut a match in two and keep its start; and the
+ * replacement changes the size of the texts, which the cut measures. A
+ * spelling of the folder that the replacement left, because a name's
+ * character continues it, is text that either cut could split, so both
+ * look for one across the cut (`beforeWholeSpelling`).
  */
 export function shellAnswerOf(options: {
   readonly answer: ShellAnswer;
@@ -540,15 +783,43 @@ export function shellAnswerOf(options: {
   readonly platform: NodeJS.Platform;
   readonly maxBytes: number;
 }): ShellAnswer {
-  const pattern = folderPattern(options.folders, options.platform);
-  const hide = (text: string) =>
-    pattern === null ? text : text.replace(pattern, SHELL_FOLDER_PLACEHOLDER);
+  const { answer } = options;
+  const patterns = folderPatterns(options.folders, options.platform);
+  if (patterns === null) {
+    // No spelling of the folder is worth matching (a drive root, which
+    // starts every path on the drive), so there is no start of one to drop
+    // either.
+    return fitShellAnswer(answer, options.maxBytes, null);
+  }
+  const rule = cutRule(
+    options.folders,
+    options.platform === "win32",
+    patterns.wholeSpelling,
+  );
+  const stdout = replaceFolder(answer.stdout, patterns.folder);
+  const stderr = replaceFolder(answer.stderr, patterns.folder);
+  if (!mayBeUnfinished(answer)) {
+    return fitShellAnswer(
+      { ...answer, stdout: stdout.text, stderr: stderr.text },
+      options.maxBytes,
+      rule,
+    );
+  }
+  const keptStdout = withoutUnfinishedLine(stdout, rule);
+  const keptStderr = withoutUnfinishedLine(stderr, rule);
   return fitShellAnswer(
     {
-      ...options.answer,
-      stdout: hide(options.answer.stdout),
-      stderr: hide(options.answer.stderr),
+      ...answer,
+      stdout: keptStdout,
+      stderr: keptStderr,
+      // Texts that lost a line are less than what the command wrote, and
+      // the agent must not read the answer as whole.
+      truncated:
+        answer.truncated ||
+        keptStdout.length < stdout.text.length ||
+        keptStderr.length < stderr.text.length,
     },
     options.maxBytes,
+    rule,
   );
 }

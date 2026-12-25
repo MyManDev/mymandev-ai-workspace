@@ -324,10 +324,12 @@ test("a run whose signal aborted before the folder was checked starts nothing", 
 });
 
 test("each way a command ends is answered, and a cut output says so", async () => {
+  // Whole lines: the unfinished last line of a command that a bound ended is
+  // dropped, which the tests of that rule below cover.
   const timedOut = setup({
     outcome: ended({
       exitCode: null,
-      stdout: "half a log",
+      stdout: "half a log\n",
       end: "timeout",
     }),
   });
@@ -335,7 +337,7 @@ test("each way a command ends is answered, and a cut output says so", async () =
     ok: true,
     result: {
       exitCode: null,
-      stdout: "half a log",
+      stdout: "half a log\n",
       stderr: "",
       truncated: false,
       result: "timeout",
@@ -345,8 +347,8 @@ test("each way a command ends is answered, and a cut output says so", async () =
   const tooMuch = setup({
     outcome: ended({
       exitCode: null,
-      stdout: "the first 256 KiB",
-      stderr: "and of this too",
+      stdout: "the first 256 KiB\n",
+      stderr: "and of this too\n",
       truncated: true,
       end: "output_limit",
     }),
@@ -355,8 +357,8 @@ test("each way a command ends is answered, and a cut output says so", async () =
     ok: true,
     result: {
       exitCode: null,
-      stdout: "the first 256 KiB",
-      stderr: "and of this too",
+      stdout: "the first 256 KiB\n",
+      stderr: "and of this too\n",
       truncated: true,
       result: "output_limit",
     },
@@ -924,7 +926,8 @@ test("an answer that holds the repository's folder carries it as a placeholder, 
 /**
  * The answer of one command whose output is given, for a repository whose
  * resolved folder is `folder` and whose real path is `real`: what the tool
- * hands the dispatcher, after the placeholder and the trim.
+ * hands the dispatcher, after the placeholder and the trim. The command ran
+ * to its end with code 0 unless `exitCode` and `end` say otherwise.
  */
 async function answered(options: {
   readonly folder: string;
@@ -933,6 +936,8 @@ async function answered(options: {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly truncated?: boolean;
+  readonly exitCode?: number | null;
+  readonly end?: Extract<ShellOutcome, { ok: true }>["end"];
   readonly maxAnswerBytes?: number;
 }) {
   const files: ShellToolFileSystem = Object.freeze({
@@ -946,9 +951,11 @@ async function answered(options: {
   const tools = createShellTools({
     runner: runnerDouble(
       ended({
+        exitCode: options.exitCode === undefined ? 0 : options.exitCode,
         stdout: options.stdout ?? "",
         stderr: options.stderr ?? "",
         truncated: options.truncated ?? false,
+        end: options.end ?? "exited",
       }),
     ).runner,
     files,
@@ -1753,6 +1760,331 @@ test("the dispatcher's own ceiling is out of reach from this tool, whatever a co
     );
   }
   expect(run.records[2]).toMatchObject({ result: "ok" });
+});
+
+// A stream can stop in the middle of a write, and its last line can then
+// end with the start of the folder, which no spelling matches and the
+// dispatcher's rule does not refuse either. That line is dropped where the
+// answer says that the streams may have stopped so: they were cut, the
+// command ended at a bound, or the answer has no exit code (found by the
+// final check of #564).
+
+/**
+ * What the runner keeps of `text` when its output bound cuts it after
+ * `bytes` bytes, decoded as the runner decodes it.
+ */
+function cutAt(text: string, bytes: number): string {
+  return new TextDecoder("utf-8").decode(
+    Buffer.from(text, "utf8").subarray(0, bytes),
+  );
+}
+
+/** How the runner answers a command whose output passed its bound. */
+const OUTPUT_LIMIT = Object.freeze({
+  exitCode: null,
+  truncated: true,
+  end: "output_limit",
+} as const);
+
+/**
+ * L for `WINDOWS`: eight units for each unit of its longest spelling, which
+ * is the `\\?\` form of its real path, and 64 more.
+ */
+const WINDOWS_BOUND = 8 * `\\\\?\\${WINDOWS.real}`.length + 64;
+
+/** The start of the folder of `WINDOWS`, as a cut can leave it. */
+const WINDOWS_START = WINDOWS.real.slice(0, 20);
+
+test("where the output bound cut the folder, nothing of its start is answered, in its first occurrence and in a second one after a whole one", async () => {
+  // The case of the final check: a command printed the folder twice, with
+  // the CRLF of `cmd.exe`, and the bound cut the first occurrence, or the
+  // second one after a whole first; each answer ended with the start of the
+  // folder.
+  const printed = `${WINDOWS.real}\r\n${WINDOWS.real}\r\n`;
+  const first = WINDOWS.real.length;
+  for (let bytes = 1; bytes <= first; bytes += 1) {
+    expect(
+      await answered({
+        ...WINDOWS,
+        ...OUTPUT_LIMIT,
+        stdout: cutAt(printed, bytes),
+      }),
+      `cut after ${bytes} bytes`,
+    ).toEqual({
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      truncated: true,
+      result: "output_limit",
+    });
+  }
+  // The second occurrence begins after the first and its CRLF. A cut
+  // between the CR and the LF keeps the CR, which ends a line as well.
+  const second = first + 2;
+  for (let bytes = first + 1; bytes <= second + first; bytes += 1) {
+    const answer = await answered({
+      ...WINDOWS,
+      ...OUTPUT_LIMIT,
+      stdout: cutAt(printed, bytes),
+    });
+    expect(answer.stdout, `cut after ${bytes} bytes`).toBe(
+      bytes === first + 1
+        ? `${SHELL_FOLDER_PLACEHOLDER}\r`
+        : `${SHELL_FOLDER_PLACEHOLDER}\r\n`,
+    );
+    expect(answer.truncated).toBe(true);
+  }
+});
+
+test("where the wall clock ended a command, the unfinished last line of each stream is dropped, and the answer says that its texts were cut", async () => {
+  // A program that buffers its output wrote the start of the folder in the
+  // last block that it flushed before the kill.
+  const timedOut = { ...WINDOWS, exitCode: null, end: "timeout" } as const;
+  expect(
+    await answered({
+      ...timedOut,
+      stdout: `compiling\r\nwriting ${WINDOWS_START}`,
+    }),
+  ).toEqual({
+    exitCode: null,
+    stdout: "compiling\r\n",
+    stderr: "",
+    truncated: true,
+    result: "timeout",
+  });
+  expect(
+    await answered({
+      ...timedOut,
+      stdout: "compiling\r\n",
+      stderr: `warning: ${WINDOWS_START}`,
+    }),
+  ).toEqual({
+    exitCode: null,
+    stdout: "compiling\r\n",
+    stderr: "",
+    truncated: true,
+    result: "timeout",
+  });
+});
+
+test("where the answer has no exit code, its unfinished last line is dropped as well", async () => {
+  // The runner answers no exit code where a signal ended the process that
+  // it started.
+  expect(
+    await answered({
+      ...LINK,
+      exitCode: null,
+      stdout: `done\n${REAL_FOLDER.slice(0, 7)}`,
+    }),
+  ).toEqual({
+    exitCode: null,
+    stdout: "done\n",
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+});
+
+test("where the output bound cut the output of a command that exited with a code, its unfinished last line is dropped", async () => {
+  // The runner answers `exited` with a code and `truncated: true` where the
+  // output passed its bound while it read the streams after the exit
+  // (`SHELL_EXIT_DRAIN_MS`).
+  expect(
+    await answered({
+      ...WINDOWS,
+      exitCode: 0,
+      truncated: true,
+      stdout: `ok\r\n${WINDOWS_START}`,
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: "ok\r\n",
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+});
+
+test("a command that ended by itself with a code keeps its last line as it wrote it, also without a line end", async () => {
+  // Only an answer whose streams may have stopped in the middle of a write
+  // loses its last line: this one is the whole output of the command.
+  for (const exitCode of [0, 2]) {
+    expect(
+      await answered({
+        ...WINDOWS,
+        exitCode,
+        stdout: `done\r\n${WINDOWS_START}`,
+      }),
+    ).toEqual({
+      exitCode,
+      stdout: `done\r\n${WINDOWS_START}`,
+      stderr: "",
+      truncated: false,
+      result: "exited",
+    });
+  }
+});
+
+test("a last line longer than L loses only its last L units, and a placeholder or a surrogate pair at the cut is dropped whole", async () => {
+  // A line as long as a minified file or a program's own bytes can be.
+  const line = "x".repeat(1_000);
+  expect(
+    (await answered({ ...WINDOWS, ...OUTPUT_LIMIT, stdout: `ok\r\n${line}` }))
+      .stdout,
+  ).toBe(`ok\r\n${line.slice(0, line.length - WINDOWS_BOUND)}`);
+
+  // The last L units begin inside a placeholder that the replacement wrote:
+  // the cut moves back to its start rather than leave a part of it.
+  const kept = `${"x".repeat(99)} `;
+  const placeholder = await answered({
+    ...WINDOWS,
+    ...OUTPUT_LIMIT,
+    stdout: `${kept}${WINDOWS.real}\\${"y".repeat(WINDOWS_BOUND - 7)}`,
+  });
+  expect(placeholder.stdout).toBe(kept);
+  expect(placeholder.truncated).toBe(true);
+
+  // They begin between the two halves of a surrogate pair: the pair goes.
+  const pair = await answered({
+    ...WINDOWS,
+    ...OUTPUT_LIMIT,
+    stdout: `${kept}\u{1f600}${"y".repeat(WINDOWS_BOUND - 1)}`,
+  });
+  expect(pair.stdout).toBe(kept);
+});
+
+test("where the last L units begin inside a whole spelling of the folder that the replacement left, the cut moves back to its start", async () => {
+  // The replacement leaves a spelling that a name's character continues
+  // before or after it, and a cut inside it would keep only its start,
+  // which neither the replacement nor the dispatcher's rule sees.
+  const flags = "/DX ".repeat(100);
+  const lines = [
+    // A compiler's include folder, glued to its flag.
+    { kept: `cl ${flags}-I`, rest: `${WINDOWS.real}\\include a.c` },
+    // The escape sequence of a colour right before the folder.
+    { kept: `${flags}\u001b[36m`, rest: `${WINDOWS.real}\u001b[0m` },
+    // A sibling whose name begins with the folder's own.
+    { kept: `copying ${flags}`, rest: `${WINDOWS.real}-old\\dist\\a.js` },
+    // The same flag in a JSON file, which doubles every separator.
+    {
+      kept: `"command": "cl ${flags}-I`,
+      rest: `${WINDOWS.real.replaceAll("\\", "\\\\")}\\\\include a.c",`,
+    },
+  ];
+  for (const { kept, rest } of lines) {
+    // The last L units begin 16 units into the spelling.
+    const stdout = `${kept}${rest} ${"y".repeat(WINDOWS_BOUND + 15 - rest.length)}`;
+    const answer = await answered({ ...WINDOWS, ...OUTPUT_LIMIT, stdout });
+    expect(answer.stdout).toBe(kept);
+    expect(answer.truncated).toBe(true);
+  }
+  // Spellings that overlap, of a folder that ends as it begins, are taken
+  // together, also where they reach further back than L: the cut moves back
+  // to the start of the first of them.
+  const twice: Repository = {
+    folder: "/srv/srv",
+    real: "/srv/srv",
+    platform: "linux",
+  };
+  const chain = `cp -I${"/srv".repeat(50)}`;
+  // L is 128 here, and the last L units begin 4 units into the last
+  // spelling.
+  const overlapping = await answered({
+    ...twice,
+    ...OUTPUT_LIMIT,
+    stdout: `${chain} ${"y".repeat(123)}`,
+  });
+  expect(overlapping.stdout).toBe("cp -I");
+});
+
+test("where the cut to the answer bound falls inside a whole spelling of the folder that the replacement left, it moves back to its start", async () => {
+  // A finished answer, too large for its bound: the cut that fits it falls
+  // 16 units into the folder, which a flag is glued to, and kept the start
+  // of the folder, which the dispatcher's rule does not refuse.
+  const kept = `${"a".repeat(4_001)}-I`;
+  expect(
+    await answered({
+      ...WINDOWS,
+      stdout: `${kept}${WINDOWS.real}\\include ${"b".repeat(8_000)}`,
+      maxAnswerBytes: 4_096,
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: kept,
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+});
+
+test("the cut to the answer bound moves back in the same way on the error output", async () => {
+  // The same text on the error output alone: its own cut must not keep the
+  // start of the folder either.
+  const kept = `${"a".repeat(4_001)}-I`;
+  expect(
+    await answered({
+      ...WINDOWS,
+      stderr: `${kept}${WINDOWS.real}\\include ${"b".repeat(8_000)}`,
+      maxAnswerBytes: 4_096,
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: "",
+    stderr: kept,
+    truncated: true,
+    result: "exited",
+  });
+});
+
+test("L is taken from the longest spelling of both folders, so the start of a real path much longer than its link is dropped", async () => {
+  // A link of a few characters to a real path of many: an L of the link's
+  // spellings alone would keep the beginning of a start of the real path.
+  const real = `/home/dev/src/${"a-long-name-".repeat(12)}repository`;
+  const linked: Repository = { folder: "/link", real, platform: "linux" };
+  const bound = 8 * real.length + 64;
+  const text = `ok\n${"x".repeat(bound)}${real.slice(0, -1)}`;
+  const answer = await answered({ ...linked, ...OUTPUT_LIMIT, stdout: text });
+  expect(answer.stdout).toBe(text.slice(0, text.length - bound));
+  expect(answer.stdout).not.toContain("/home");
+});
+
+test("where a name of the folder holds a line end itself, the last L units are dropped whatever lines they hold", async () => {
+  // Linux allows a line feed in a name, and a start of such a folder then
+  // spans two lines: dropping the last line alone would keep the first.
+  const folder = "/home/dev/line\nbreak";
+  const named: Repository = { folder, real: folder, platform: "linux" };
+  const bound = 8 * folder.length + 64;
+  const text = `${"a\n".repeat(200)}${folder.slice(0, 17)}`;
+  const answer = await answered({ ...named, ...OUTPUT_LIMIT, stdout: text });
+  expect(answer.stdout).toBe(text.slice(0, text.length - bound));
+  // A whole spelling that the replacement left, glued to a flag, where the
+  // last L units begin 9 units into it: the cut moves back to its start.
+  const glued = "make[1]: Entering directory\ngcc -c -o a.o -I";
+  const rest = `${folder}/include a.c\n`;
+  const across = await answered({
+    ...named,
+    ...OUTPUT_LIMIT,
+    stdout: `${glued}${rest}${"y".repeat(bound + 9 - rest.length)}`,
+  });
+  expect(across.stdout).toBe(glued);
+});
+
+test("a folder with no spelling worth matching, a drive's root, has nothing dropped from an unfinished answer", async () => {
+  const root: Repository = { folder: "C:\\", real: "C:\\", platform: "win32" };
+  expect(
+    await answered({
+      ...root,
+      exitCode: null,
+      end: "timeout",
+      stdout: "done\r\nhalf a li",
+    }),
+  ).toEqual({
+    exitCode: null,
+    stdout: "done\r\nhalf a li",
+    stderr: "",
+    truncated: false,
+    result: "timeout",
+  });
 });
 
 // What a person sees while a command runs, and the stop button (#36). The
