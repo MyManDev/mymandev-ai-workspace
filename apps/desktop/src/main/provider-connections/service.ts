@@ -74,9 +74,11 @@
 //   leaves it for the new key; a write that failed holds no key back and is
 //   tried again.
 // - Removal. A connection's key file is deleted only after the server
-//   confirmed its removal (`ok`); every other answer keeps it. From that
-//   answer on, every key action for the connection is refused as
-//   `not_listed`, also while the list read after it waits.
+//   confirmed its removal: with the `ok` of the removal, or, when that
+//   answer was lost or the file could not be deleted, with a list read that
+//   no longer holds the connection (`removeUnlistedKeys`). Every other
+//   answer keeps it. From the `ok` on, every key action for the connection
+//   is refused as `not_listed`, also while the list read after it waits.
 // - Reads. The list loads once a device is signed in with a ready key, and
 //   again when the device or the account changes, when the connection
 //   reaches `connected`, and after every write that may have reached the
@@ -397,7 +399,7 @@ export type ProviderConnectionConnection = Pick<
 /** The part of the provider key store that the service uses; no way to read a key. */
 export type ProviderConnectionKeys = Pick<
   ProviderKeyStore,
-  "save" | "setModel" | "check" | "remove"
+  "save" | "setModel" | "check" | "remove" | "removeUnlisted"
 >;
 
 export interface ProviderConnectionServiceOptions {
@@ -1209,7 +1211,31 @@ export function createProviderConnectionService(
     rateLimitedUntil = null;
     touch();
     endListWaits(true);
+    removeUnlistedKeys();
     checkNewKeys();
+  }
+
+  /**
+   * Deletes the key files of connections that the list read just now does
+   * not hold. The server lists every connection of this device that is not
+   * removed and never gives an ID again, and an answer that is cut short is
+   * a failed read, so such a connection is gone for good. No key of a
+   * newer connection is taken: a key is stored only for a connection of a
+   * list held before, and each list is asked for after the one before it.
+   * A run at work keeps the key that it holds. A file that could not be
+   * deleted is tried again with the next list.
+   */
+  function removeUnlistedKeys(): void {
+    if (keys === undefined || list === null) {
+      return;
+    }
+    void keys
+      .removeUnlisted(list.map((item) => item.id))
+      .catch((error: unknown) => {
+        log(
+          `The provider keys of connections that are gone could not be deleted (${failureCode(error)}).`,
+        );
+      });
   }
 
   /**
@@ -1531,7 +1557,7 @@ export function createProviderConnectionService(
     abortCheck(providerConnectionId);
     // The server confirmed the removal: only now is the key file deleted
     // (D4). A failure is logged; the file stays bound to a connection that
-    // no longer exists, and the device's removal deletes it.
+    // no longer exists, and the next list read tries to delete it again.
     if (keys !== undefined) {
       try {
         await keys.remove(providerConnectionId);
