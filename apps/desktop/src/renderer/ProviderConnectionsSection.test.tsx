@@ -19,7 +19,7 @@ import {
   ProviderConnectionQuestionContent,
   ProviderConnectionsContent,
   providerConnectionHandlers,
-  providerConnectionLabelId,
+  providerConnectionNameId,
   providerFormOpenerId,
   REMOVE_KEY_QUESTION_MESSAGES,
   REMOVE_QUESTION_MESSAGES,
@@ -186,7 +186,7 @@ test("the section lists each connection's label as text, its provider, when it w
   // The label stays text, takes its direction from its content, and is
   // never translated.
   expect(html).toContain(
-    '<span class="device-label" id="provider-connection-label-0" dir="auto" translate="no">&lt;b&gt;Work&lt;/b&gt; account</span>',
+    '<p class="device-name" id="provider-connection-name-0"><span class="device-label" dir="auto" translate="no">&lt;b&gt;Work&lt;/b&gt; account</span> <span class="device-mark">Claude</span></p>',
   );
   expect(html).not.toContain("<b>Work</b>");
   expect(html).toContain('<span class="device-mark">Claude</span>');
@@ -198,20 +198,21 @@ test("the section lists each connection's label as text, its provider, when it w
   expect(html).toContain(
     `Unknown<!-- -->. <!-- -->${htmlText(PROVIDER_CONNECTION_STATUS_TEXTS.unknown.text)}`,
   );
-  // Each button is described by its connection's label. A connection
-  // without a key offers to enter one; one whose key is unknown also offers
+  // Each button is described by its connection's label and provider, so that
+  // two connections with one label and different providers are told apart. A
+  // connection without a key offers to enter one; one whose key is unknown also offers
   // to remove it.
   expect(html).toContain(
-    '<button id="provider-key-open-0" type="button" class="panel-action" aria-describedby="provider-connection-label-0">Enter an API key</button><button type="button" class="panel-action" aria-describedby="provider-connection-label-0">Remove</button>',
+    '<button id="provider-key-open-0" type="button" class="panel-action" aria-describedby="provider-connection-name-0">Enter an API key</button><button type="button" class="panel-action" aria-describedby="provider-connection-name-0">Remove</button>',
   );
   expect(html).toContain(
-    '<button id="provider-key-open-1" type="button" class="panel-action" aria-describedby="provider-connection-label-1">Enter an API key</button><button type="button" class="panel-action" aria-describedby="provider-connection-label-1">Remove the API key</button>',
+    '<button id="provider-key-open-1" type="button" class="panel-action" aria-describedby="provider-connection-name-1">Enter an API key</button><button type="button" class="panel-action" aria-describedby="provider-connection-name-1">Remove the API key</button>',
   );
   expect(html).toContain(
-    '<button type="button" class="panel-action" aria-describedby="provider-connection-label-0">Remove</button>',
+    '<button type="button" class="panel-action" aria-describedby="provider-connection-name-0">Remove</button>',
   );
   expect(html).toContain(
-    '<button type="button" class="panel-action" aria-describedby="provider-connection-label-1">Remove</button>',
+    '<button type="button" class="panel-action" aria-describedby="provider-connection-name-1">Remove</button>',
   );
   // The form: a provider and a label, both labelled, and nothing else.
   expect(html).toContain(
@@ -464,13 +465,13 @@ test("connections with the same label and provider show their number in the list
     { ...work, id: ID_2 },
   ]);
   const html = renderToString(content(both));
-  // The label describes the buttons of its row by its ID.
+  // The name with its number describes the buttons of its row.
   for (const [index, label] of [
     "Work (Claude) (1)",
     "Work (Claude) (2)",
   ].entries()) {
     expect(html).toContain(
-      `<span class="device-label" id="${providerConnectionLabelId(index)}" dir="auto" translate="no">${label}</span></p>`,
+      `<p class="device-name" id="${providerConnectionNameId(index)}"><span class="device-label" dir="auto" translate="no">${label}</span></p>`,
     );
   }
   expect(html).not.toContain("device-mark");
@@ -639,7 +640,7 @@ test("each action whose button can leave the page remembers the pressed button",
   for (const element of elements) {
     if (
       element.type === "button" &&
-      element.props["aria-describedby"] === "provider-connection-label-0"
+      element.props["aria-describedby"] === "provider-connection-name-0"
     ) {
       element.props.onClick?.({ currentTarget: pressed });
     }
@@ -795,10 +796,10 @@ test("the key form is one password field, never prefilled, under its connection,
   // Its "Enter an API key" button gives way to the form; the other row
   // keeps its own.
   expect(html).not.toContain(
-    'aria-describedby="provider-connection-label-0">Enter an API key</button>',
+    'aria-describedby="provider-connection-name-0">Enter an API key</button>',
   );
   expect(html).toContain(
-    'aria-describedby="provider-connection-label-1">Enter an API key</button>',
+    'aria-describedby="provider-connection-name-1">Enter an API key</button>',
   );
   const elements = elementsOf(content(known(), open, handlers));
   const input = elements.find(
@@ -1068,7 +1069,7 @@ test("a Claude connection shows its model, and offers to change it without the k
     '<dt>Model</dt><dd translate="no">Claude Opus 5.5</dd>',
   );
   expect(ready).toContain(
-    'aria-describedby="provider-connection-label-0">Change the model</button>',
+    'aria-describedby="provider-connection-name-0">Change the model</button>',
   );
   // The Codex connection shows the model of its own kind, and offers to
   // change it the same way (#31).
@@ -1088,7 +1089,7 @@ test("a Claude connection shows its model, and offers to change it without the k
     '<dt>Model</dt><dd translate="no">None chosen</dd>',
   );
   expect(missing).toContain(
-    'aria-describedby="provider-connection-label-0">Choose the model</button>',
+    'aria-describedby="provider-connection-name-0">Choose the model</button>',
   );
   expect(missing).toContain(">Replace the API key</button>");
 
@@ -1134,10 +1135,10 @@ test("the model form holds the select only, with no key field, and submits, canc
   // Its "Change the model" button gives way to the form; the other
   // connection, of the other kind, keeps its own.
   expect(html).not.toContain(
-    'aria-describedby="provider-connection-label-0">Change the model</button>',
+    'aria-describedby="provider-connection-name-0">Change the model</button>',
   );
   expect(html).toContain(
-    'aria-describedby="provider-connection-label-1">Change the model</button>',
+    'aria-describedby="provider-connection-name-1">Change the model</button>',
   );
 
   const elements = elementsOf(content(view, open, handlers));
@@ -1253,7 +1254,7 @@ test("a connection with a key and a model offers a check first, and a checked on
   expect(html.split("<dt>Checked</dt>")).toHaveLength(2);
   expect(html.split(">Check the connection</button>")).toHaveLength(2);
   expect(html).toContain(
-    '<div class="account-actions"><button type="button" class="panel-action" aria-describedby="provider-connection-label-0">Check the connection</button>',
+    '<div class="account-actions"><button type="button" class="panel-action" aria-describedby="provider-connection-name-0">Check the connection</button>',
   );
   const elements = elementsOf(content(checked, undefined, handlers));
   for (const element of elements) {
