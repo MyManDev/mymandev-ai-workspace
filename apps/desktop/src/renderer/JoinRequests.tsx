@@ -93,6 +93,7 @@ function ActionButton({
           : (event: { readonly currentTarget: Element | null }) =>
               onClick(event.currentTarget)
       }
+      onKeyDown={keepHeldEnter}
     >
       {label}
     </button>
