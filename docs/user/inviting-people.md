@@ -9,7 +9,7 @@ Only the owner and the admins see the parts of the "People" screen on this page.
 
 ## Invite a person
 
-1. Add the person first, if they are not listed yet: choose "Add person" and enter their name (see [People and roles](people-and-roles.md)).
+1. Add the person first, if they are not listed yet: enter their name under "Add a person" and choose "Add person" (see [People and roles](people-and-roles.md)).
 2. Choose "Invite" on the person. They must show "Not claimed yet".
 3. Read the question and choose "Create the invitation".
 4. The code shows under "Invitation code". Choose "Select the code", and copy it (Ctrl+C, or Command+C on a Mac).

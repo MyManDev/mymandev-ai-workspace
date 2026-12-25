@@ -22,7 +22,7 @@ An installation holds one account at a time. If one is still signed in to anothe
 
 Two operating system users on one computer, as in [Two clients with one account](../../packages/database/README.md#two-clients-with-one-account), can rehearse the steps, but #29 asks for two physical devices.
 
-The desktop subscribes only to the selected workspace (`apps/desktop/src/main/workspace/service.ts`), so live updates arrive only for it. Keep the workspace of a step selected on both installations, and keep the screen that the step names open.
+The desktop subscribes only to the selected workspace (`apps/desktop/src/main/workspace/service.ts`), so changes in a workspace arrive live only while it is selected. What the API sends to the account arrives whichever workspace is selected, for example the approval of a join request or the removal from a workspace. Keep the workspace of a step selected on both installations, and keep the screen that the step names open.
 
 ## Scenarios
 
@@ -37,9 +37,9 @@ Each step names the installation that acts. "Expected" is what passing looks lik
    - Expected: the workspace is selected and its project is listed in the sidebar. The "People" screen says "The workspace ID was copied."
 3. **Inviting a person; the second account joins with the code.**
    - Before the second account joins, open another screen than "People" on installation 1, such as "Account", for scenario 4.
-   - Installation 1, in the workspace of scenario 2: on "People", choose "Add person" and enter a name. Choose "Invite" on that person, who shows "Not claimed yet", then "Create the invitation". Choose "Select the code", copy it, pass it to the second computer privately, and choose "Close".
+   - Installation 1, in the workspace of scenario 2: on "People", enter a name under "Add a person" and choose "Add person". Choose "Invite" on that person, who shows "Not claimed yet", then "Create the invitation". Choose "Select the code", copy it, pass it to the second computer privately, and choose "Close".
    - Installation 2: on the "Join" screen, paste the code into "Invitation code" and choose "Preview". Check that "Invited by" shows the first account's GitHub login. Choose "Join the workspace", then "Join".
-   - Expected: installation 2 says "You joined the workspace." and lists the workspace and its project. Installation 1 lists the person with the second account's GitHub login.
+   - Expected: installation 2 says "You joined the workspace." and lists the workspace. Its project shows once the workspace is selected; if another workspace was selected before, choose "Open this workspace". Installation 1 lists the person with the second account's GitHub login on "People"; check this in scenario 4, because opening "People" before it would take the sidebar's dot away.
 4. **Recent claims marked "New", and the sidebar's dot.**
    - Expected: on installation 1, the "People" item in the sidebar has a dot. On "People", "Recent claims" shows the claim of scenario 3, marked "New", with "Joined with an invitation". Once the claim was shown, the dot goes away.
 5. **A join request by workspace ID, arriving live, approved.**
@@ -63,7 +63,7 @@ Each step names the installation that acts. "Expected" is what passing looks lik
    - Installation 2 asks to join the same workspace again at once.
    - Expected: the request is pending, and it appears under "Join requests" on installation 1.
 8. **"Deny and invite instead": the requester claims the predefined person.**
-   - Installation 1, in the workspace of scenario 7, with the pending request: choose "Add person" and enter a name, because "Deny and invite instead" is offered only while the workspace has people who have not joined yet. Then choose "Deny and invite instead" on the request, choose that person under "Person to invite", and choose "Create the invitation, then deny". Select and copy the code, and pass it to the second computer privately.
+   - Installation 1, in the workspace of scenario 7, with the pending request: enter a name under "Add a person" and choose "Add person", because "Deny and invite instead" is offered only while the workspace has people who have not joined yet. Then choose "Deny and invite instead" on the request, choose that person under "Person to invite", and choose "Create the invitation, then deny". Select and copy the code, and pass it to the second computer privately.
    - Installation 2: join with the code, as in scenario 3.
    - Expected: installation 2 is a member as the predefined person. On installation 1, "Recent claims" shows the claim with "Joined with an invitation".
 9. **"Make admin", "Make member", an ownership offer, its withdrawal, and its acceptance on the other installation.**
