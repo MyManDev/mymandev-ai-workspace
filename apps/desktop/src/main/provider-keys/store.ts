@@ -30,8 +30,8 @@
 //   connection service before it calls the store.
 // - The plaintext is never cached. `check` decrypts and drops the key,
 //   returning the model only; `read` decrypts and hands the key and the
-//   model to its caller, the adapter that starts a run, which holds the key
-//   for that run only.
+//   model to its caller, the adapter of a run, which holds the key for that
+//   run only and never while the run waits for its owner's answer.
 // - Writes are atomic, as the device key's (atomic-file.ts): a temporary
 //   file, flushed and renamed over the key file, mode 0600 on Linux and
 //   macOS, in a folder for its owner only. A failed write leaves the
@@ -168,10 +168,10 @@ export interface ProviderKeyStore {
   readonly check: (binding: ProviderKeyBinding) => Promise<ProviderKeyCheck>;
   /**
    * Decrypts the connection's key and its model on demand, for the main
-   * process only: the adapter that starts a run calls it at the start and
-   * holds the key for that run only (#30, #31), through
-   * `createClaudeCredentialLoader` (credential.ts) for a listed Claude
-   * connection.
+   * process only: the adapter of a run calls it at the start and again after
+   * each question to the agent's owner, and holds the key for that run only
+   * (#30, #31, #42), through `createClaudeCredentialLoader` (credential.ts)
+   * for a listed Claude connection.
    * Nothing caches it. Rejects as `check`, and with `missing` without a
    * file.
    */

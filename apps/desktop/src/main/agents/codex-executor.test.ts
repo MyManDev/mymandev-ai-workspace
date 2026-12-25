@@ -38,6 +38,7 @@ import {
   CODEX_FAILURES,
   createOpenAIClientFactory,
   type CodexClientFactory,
+  type CodexFetch,
 } from "./codex-client.ts";
 import {
   CODEX_CREDENTIAL_SOURCE_FAILURES,
@@ -61,8 +62,10 @@ import {
   RUN_EXECUTOR_REASON_PATTERN,
   type RunActionCheck,
   type RunActionOffer,
+  type RunAskedQuestion,
   type RunExecution,
   type RunExecutionOutcome,
+  type RunQuestionOutcome,
 } from "./run-executor.ts";
 
 // The Codex executor (#31) gives the Claude executor's guarantees; these
@@ -81,6 +84,7 @@ const MESSAGE_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000d" as MessageId;
 const NOW = Date.parse("2026-12-22T09:00:00.000Z");
 
 const API_KEY = "sk-proj-SECRET-test-key-1234567890abcdef";
+const OTHER_API_KEY = "sk-proj-SECRET-other-key-1234567890abcde";
 const MODEL = "gpt-6.2-sol";
 const FOLDER = "/work/secret-repository";
 
@@ -236,6 +240,8 @@ interface HarnessOptions {
   readonly providerKind?: "claude" | "codex";
   readonly run?: HeldRun;
   readonly client?: CodexClientFactory;
+  /** What becomes of the question with this index; `unavailable` without it. */
+  readonly ask?: (index: number) => Promise<RunQuestionOutcome>;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -250,6 +256,7 @@ function harness(options: HarnessOptions = {}) {
   const posts: RunAnswerPost[] = [];
   const records: EnforcementRecord[] = [];
   const toolRuns: { name: string; path: string }[] = [];
+  const questions: RunAskedQuestion[] = [];
   const credentialReads: string[] = [];
   const events: string[] = [];
   let builds = 0;
@@ -344,13 +351,28 @@ function harness(options: HarnessOptions = {}) {
           size: 9,
           truncated: false,
           binary: false,
-          content: "export {}",
+          content: input.path === "large.ts" ? "x".repeat(30_000) : "export {}",
         },
       };
     },
   });
+  // One mutating tool, for a call that needs a capability of its own.
+  const writeFile = defineTool({
+    name: "write_file",
+    capability: "repo.write",
+    input: z.object({ path: z.string(), content: z.string() }).strict(),
+    recordPath: (input) => input.path,
+    recordSubject: {
+      kind: "path" as const,
+      of: (input: { path: string; content: string }) => input.path,
+    },
+    run: async (input) => {
+      toolRuns.push({ name: "write_file", path: input.path });
+      return { ok: true, result: { path: input.path } };
+    },
+  });
   const dispatcher = createToolDispatcher({
-    registry: createToolRegistry([listDirectory, readFile]),
+    registry: createToolRegistry([listDirectory, readFile, writeFile]),
     resolveFolder: async (repositoryId) => ({
       ok: true,
       repositoryId,
@@ -420,9 +442,16 @@ function harness(options: HarnessOptions = {}) {
     signal: controller.signal,
     check,
     offer,
-    // No tool asks a question yet (#42, part C).
-    ask: () =>
-      Promise.resolve({ outcome: "refused", reason: "unavailable" } as const),
+    ask: async (question: RunAskedQuestion): Promise<RunQuestionOutcome> => {
+      questions.push(question);
+      events.push("ask");
+      return (
+        options.ask?.(questions.length - 1) ?? {
+          outcome: "refused",
+          reason: "unavailable",
+        }
+      );
+    },
   });
 
   return {
@@ -435,6 +464,7 @@ function harness(options: HarnessOptions = {}) {
     posts,
     records,
     toolRuns,
+    questions,
     credentialReads,
     events,
     builds: () => builds,
@@ -488,6 +518,7 @@ const ALWAYS_OFFERED_NAMES = [
   "git_status",
   "git_diff",
   "run_command",
+  "ask_person",
 ];
 const ALL_TOOL_NAMES_OFFERED = [
   ...ALWAYS_OFFERED_NAMES,
@@ -535,14 +566,16 @@ test("a run without a repository asks Codex once, statelessly, with the model of
   const [params] = h.requests;
   expect(params?.model).toBe(MODEL);
   expect(params?.max_output_tokens).toBe(CODEX_RUN_LIMITS.maxOutputTokens);
-  expect(params?.instructions).toBe(agentSystemPrompt([]));
-  expect(params?.instructions).toContain("You have no tools for this request");
+  expect(toolNames(params)).toEqual(["ask_person"]);
+  expect(params?.instructions).toBe(promptOf(params));
+  expect(params?.instructions).toContain(
+    "Your only tool for this request is ask_person",
+  );
   expect(params?.store).toBe(false);
   expect(params?.include).toEqual(["reasoning.encrypted_content"]);
   expect(params).not.toHaveProperty("previous_response_id");
   expect(params).not.toHaveProperty("conversation");
   expect(params).not.toHaveProperty("stream");
-  expect(params).not.toHaveProperty("tools");
   expect(params).not.toHaveProperty("tool_choice");
   expect(params).not.toHaveProperty("reasoning");
   expect(params).not.toHaveProperty("temperature");
@@ -681,6 +714,7 @@ test("every tool's schema is one that a function tool takes without strict mode,
   expect(optional).toEqual([
     "git_diff.path",
     "git_diff.staged",
+    "ask_person.choices",
     "git_commit.paths",
   ]);
 });
@@ -1315,7 +1349,7 @@ async function secondRequests() {
   return { first, firstRequest, whole, omitted };
 }
 
-test("a request whose estimate passes what is left of the run goes as the last request, without tools, reasoning, and the oldest results that hold content until it fits", async () => {
+test("a request whose estimate passes what is left of the run goes as the last request, which allows no tool, without reasoning and the oldest results that hold content until it fits", async () => {
   const { first, whole, omitted } = await secondRequests();
   expect(JSON.stringify(whole)).toContain("ENC-SECOND");
   const maxRunTokens = 100_000;
@@ -1707,7 +1741,7 @@ test("two function calls of one answer with the same call ID fail the run with p
   expect(h.posts).toEqual([]);
 });
 
-test("a tool call when no tool was offered fails the run with provider_answer_invalid", async () => {
+test("a call of a repository's tool in a run without a repository fails the run with provider_answer_invalid", async () => {
   const h = harness({
     context: { ok: true, context: WITHOUT_REPOSITORY },
     reply: () => response([call("call_0", "read_file", { path: "a" })]),
@@ -1716,7 +1750,6 @@ test("a tool call when no tool was offered fails the run with provider_answer_in
     outcome: "failed",
     reason: "provider_answer_invalid",
   });
-  expect(h.requests[0]).not.toHaveProperty("tools");
   expect(h.toolRuns).toEqual([]);
 });
 
@@ -2179,4 +2212,667 @@ test("the client's failure codes are reasons of a run", () => {
   for (const code of CODEX_FAILURES) {
     expect(RUN_EXECUTOR_REASON_PATTERN.test(code), code).toBe(true);
   }
+});
+
+// `ask_person` (#42): the agent asks its owner in the middle of a run and
+// goes on with the answer. The texts of the results are in
+// `ask-person.test.ts`.
+
+const YES: RunQuestionOutcome = Object.freeze({
+  outcome: "answered",
+  body: "Yes, do it.",
+  answeredAt: "2026-12-25T09:00:00.000Z",
+});
+
+/**
+ * The answer that takes the most room in a request: as many characters as the
+ * protocol allows, each of 4 bytes there, where its JSON text is JSON again.
+ */
+const LONGEST_ANSWER: RunQuestionOutcome = Object.freeze({
+  ...YES,
+  body: '"'.repeat(4_000),
+});
+
+/** A model ID as long as one can be. */
+const LONGEST_MODEL = "m".repeat(128);
+
+/** The longest wait of a run for an answer: 24 hours and one minute. */
+const LONGEST_WAIT_MS = 24 * 60 * 60_000 + 60_000;
+
+function askPerson(callId: string): Item {
+  return call(callId, "ask_person", { question: "May I change the build?" });
+}
+
+function readMain(callId: string): Item {
+  return call(callId, "read_file", { path: "src/main.ts" });
+}
+
+/** The code of an output that refuses its call, or null. */
+function refusalCode(output: Item): unknown {
+  const { refused = null } = JSON.parse(String(output.output)) as {
+    refused?: unknown;
+  };
+  return refused;
+}
+
+/** A promise that the test settles. */
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+test("the owner's answer goes back as the output of the call, without a tool record or a check of its own, and the next request offers the same and keeps its reasoning", async () => {
+  const h = harness({
+    // An answer does not count toward the bytes of the tool results.
+    limits: { maxToolResultBytesPerTurn: 1 },
+    ask: async () => YES,
+    reply: (index) =>
+      index === 0
+        ? response([
+            reasoning(),
+            call("call_1", "ask_person", {
+              question: "Which build?",
+              choices: ["The old one", "The new one"],
+            }),
+          ])
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.questions).toEqual([
+    { question: "Which build?", choices: ["The old one", "The new one"] },
+  ]);
+  const [first, second] = h.requests;
+  expect(h.requests).toHaveLength(2);
+  expect(outputsOf(second)).toEqual([
+    {
+      type: "function_call_output",
+      call_id: "call_1",
+      output: JSON.stringify({ answer: "Yes, do it." }),
+    },
+  ]);
+  expect(second?.tools).toEqual(first?.tools);
+  expect(second?.instructions).toBe(first?.instructions);
+  expect(second).not.toHaveProperty("tool_choice");
+  expect(inputOf(second).map((item) => item.type ?? item.role)).toContain(
+    "reasoning",
+  );
+  expect(h.records).toEqual([]);
+  // The question comes once `provider.use` ended. After the answer the
+  // credential is read and every check of a request is made again.
+  const checks = [
+    "check repo.read",
+    "end repo.read",
+    "offer repo.write",
+    "offer git.commit",
+    "offer git.push",
+    "check provider.use",
+  ];
+  const withoutRequests = h.events.filter((event) =>
+    /^(credential|check|end|offer|ask)/.test(event),
+  );
+  expect(withoutRequests).toEqual([
+    "credential",
+    ...checks,
+    "end provider.use",
+    "ask",
+    "credential",
+    ...checks,
+    "end provider.use",
+  ]);
+});
+
+test("a reply that asks runs no other call, whatever becomes of its question, with and without a repository, and each call gets its output in order", async () => {
+  for (const context of [WITH_LIST, WITHOUT_REPOSITORY]) {
+    for (const [question, outcome, code] of [
+      ["May I?", YES, null],
+      ["May I?", { outcome: "refused", reason: "forbidden" }, "forbidden"],
+      ["", YES, "invalid_input"],
+    ] as const) {
+      const h = harness({
+        context: { ok: true, context },
+        ask: async () => outcome,
+        reply: (index) =>
+          index === 0
+            ? response([
+                call("call_1", "write_file", { path: "a", content: "" }),
+                call("call_2", "ask_person", { question }),
+                readMain("call_3"),
+                askPerson("call_4"),
+              ])
+            : FINAL,
+      });
+      const name = `${context.repository.included} ${code}`;
+      await expect(h.start(), name).resolves.toEqual({ outcome: "completed" });
+      expect(h.toolRuns, name).toEqual([]);
+      expect(h.records, name).toEqual([]);
+      expect(h.questions, name).toHaveLength(code === "invalid_input" ? 0 : 1);
+      expect(
+        outputsOf(h.requests[1]).map((output) => [
+          output.call_id,
+          refusalCode(output),
+        ]),
+        name,
+      ).toEqual([
+        ["call_1", "not_run"],
+        ["call_2", code],
+        ["call_3", "not_run"],
+        ["call_4", "not_run"],
+      ]);
+    }
+  }
+});
+
+test("a question whose arguments are not JSON is refused as an input that does not fit, and nobody is asked", async () => {
+  const h = harness({
+    ask: async () => YES,
+    reply: (index) =>
+      index === 0
+        ? response([{ ...askPerson("call_1"), arguments: '{"question": "Wh' }])
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.questions).toEqual([]);
+  expect(outputsOf(h.requests[1]).map(refusalCode)).toEqual(["invalid_input"]);
+});
+
+test("a person's yes allows nothing: a write without a grant is still refused by the check of the dispatcher", async () => {
+  const h = harness({
+    without: ["repo.write"],
+    ask: async () => YES,
+    reply: (index) =>
+      index === 0
+        ? response([askPerson("call_1")])
+        : index === 1
+          ? response([
+              call("call_2", "write_file", {
+                path: "src/main.ts",
+                content: "export {}",
+              }),
+            ])
+          : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.questions).toHaveLength(1);
+  expect(h.toolRuns).toEqual([]);
+  expect(outputsOf(h.requests[2]).at(-1)).toEqual({
+    type: "function_call_output",
+    call_id: "call_2",
+    output: JSON.stringify({ refused: "denied", reason: "no_grant" }),
+  });
+  // The answer offers no write tool either, and the call's own check is the
+  // one that denied it.
+  expect(toolNames(h.requests[1])).not.toContain("write_file");
+  expect(h.events.filter((event) => event.endsWith(" repo.write"))).toEqual([
+    "offer repo.write",
+    "offer repo.write",
+    "check repo.write",
+    "offer repo.write",
+  ]);
+});
+
+test("a run without a repository asks twice, once without an answer, and then answers, with ask_person as its only tool in every request", async () => {
+  const h = harness({
+    context: { ok: true, context: WITHOUT_REPOSITORY },
+    ask: async (index) =>
+      index === 0 ? { outcome: "refused", reason: "unavailable" } : YES,
+    reply: (index) =>
+      index < 2 ? response([askPerson(`call_${index}`)]) : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.questions).toHaveLength(2);
+  expect(h.requests).toHaveLength(3);
+  for (const params of h.requests) {
+    expect(toolNames(params)).toEqual(["ask_person"]);
+    expect(params.instructions).toBe(h.requests[0]?.instructions);
+    expect(params).not.toHaveProperty("tool_choice");
+  }
+  expect(outputsOf(h.requests[2]).map(refusalCode)).toEqual([
+    "unavailable",
+    null,
+  ]);
+  expect(capabilities(h)).toEqual([
+    "provider.use",
+    "provider.use",
+    "provider.use",
+  ]);
+  expect(h.posts).toHaveLength(1);
+});
+
+test("nothing of the run runs while it waits for the answer, however long that takes: no held action, no request, and no timer, also not of the SDK's client", async () => {
+  vi.useFakeTimers();
+  try {
+    const bodies: string[] = [];
+    const fetch: CodexFetch = async (_input, init) => {
+      bodies.push(String(init?.body));
+      return new Response(
+        JSON.stringify(
+          bodies.length === 1 ? response([askPerson("call_1")]) : FINAL,
+        ),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const waiting = deferred<RunQuestionOutcome>();
+    const h = harness({
+      client: createOpenAIClientFactory({ fetch }),
+      ask: () => waiting.promise,
+    });
+    const outcome = h.start();
+    await vi.waitFor(() => {
+      expect(h.questions).toHaveLength(1);
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    const before = [...h.events];
+    expect(before.slice(-3)).toEqual([
+      "check provider.use",
+      "end provider.use",
+      "ask",
+    ]);
+    await vi.advanceTimersByTimeAsync(LONGEST_WAIT_MS);
+    expect(h.events).toEqual(before);
+    expect(bodies).toHaveLength(1);
+
+    waiting.resolve(YES);
+    await expect(outcome).resolves.toEqual({ outcome: "completed" });
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toContain("Yes, do it.");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an abort while the run waits for the answer settles at once and sends nothing, and so does a wait that ended", async () => {
+  const silent = harness({
+    ask: () => new Promise(() => undefined),
+    reply: () => response([askPerson("call_1")]),
+  });
+  const outcome = silent.start();
+  await vi.waitFor(() => {
+    expect(silent.questions).toHaveLength(1);
+  });
+  silent.controller.abort();
+  await expect(outcome).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  const ended = harness({
+    ask: async () => ({ outcome: "ended" }),
+    reply: () => response([askPerson("call_1")]),
+  });
+  await expect(ended.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "aborted",
+  });
+  for (const h of [silent, ended]) {
+    expect(h.requests).toHaveLength(1);
+    expect(h.posts).toEqual([]);
+  }
+});
+
+test("a permission that ended during the wait is refused by the checks after it: provider.use, and repo.read once the history holds content, which an answer is not", async () => {
+  const asksAfterRead = (index: number) =>
+    index === 0
+      ? response([readMain("call_0")])
+      : index === 1
+        ? response([askPerson("call_1")])
+        : FINAL;
+  const asksAtOnce = (index: number) =>
+    index === 0 ? response([askPerson("call_1")]) : FINAL;
+  for (const [capability, reply, outcome, requests] of [
+    [
+      "provider.use",
+      asksAtOnce,
+      { outcome: "failed", reason: "provider_use_refused" },
+      1,
+    ],
+    [
+      "repo.read",
+      asksAfterRead,
+      { outcome: "failed", reason: "repository_revoked" },
+      2,
+    ],
+    ["repo.read", asksAtOnce, { outcome: "completed" }, 2],
+  ] as const) {
+    let waited = false;
+    const h = harness({
+      ask: async () => {
+        waited = true;
+        return YES;
+      },
+      deny: (request) =>
+        waited && request.capability === capability ? "no_grant" : null,
+      reply,
+    });
+    const name = `${capability} ${outcome.outcome}`;
+    await expect(h.start(), name).resolves.toEqual(outcome);
+    expect(h.questions, name).toHaveLength(1);
+    expect(h.requests, name).toHaveLength(requests);
+    if (outcome.outcome === "completed") {
+      // The list is left out, and the answer goes on.
+      expect(firstMessageTexts(h.requests[1])).toHaveLength(1);
+      expect(JSON.stringify(h.requests[1])).toContain("Yes, do it.");
+    }
+  }
+});
+
+test("after a question, answered or refused, the next request goes with the key and the model that are stored then, and the reasoning stays only with the ones it was made with", async () => {
+  const before = { ok: true, apiKey: API_KEY, model: MODEL } as const;
+  for (const outcome of [
+    YES,
+    { outcome: "refused", reason: "unavailable" },
+  ] as const) {
+    for (const [change, after, types] of [
+      [
+        "none",
+        before,
+        ["message", "reasoning", "function_call", "function_call_output"],
+      ],
+      [
+        "the key",
+        { ...before, apiKey: OTHER_API_KEY },
+        ["message", "function_call", "function_call_output"],
+      ],
+      [
+        "the model",
+        { ...before, model: "gpt-6-luna" },
+        ["message", "function_call", "function_call_output"],
+      ],
+    ] as const) {
+      let stored: CodexCredential = before;
+      const sent: { key: string; params: Params }[] = [];
+      const h = harness({
+        credential: async () => stored,
+        ask: async () => {
+          stored = after;
+          return outcome;
+        },
+        client: (key) => ({
+          create: async (params) => {
+            sent.push({ key, params: structuredClone(params) });
+            return sent.length === 1
+              ? response([reasoning(), askPerson("call_1")])
+              : FINAL;
+          },
+        }),
+      });
+      const name = `${outcome.outcome}, changed: ${change}`;
+      await expect(h.start(), name).resolves.toEqual({ outcome: "completed" });
+      expect(
+        sent.map(({ key, params }) => [key, params.model]),
+        name,
+      ).toEqual([
+        [API_KEY, MODEL],
+        [after.apiKey, after.model],
+      ]);
+      expect(
+        inputOf(sent[1]?.params).map((item) => item.type),
+        name,
+      ).toEqual(types);
+    }
+  }
+});
+
+test("a key that is gone after the wait, or cannot be read, ends the run with the loader's code, and nothing is sent", async () => {
+  for (const reason of [
+    "credential_missing",
+    "model_missing",
+    "unreadable",
+  ] as const) {
+    let stored: CodexCredential = { ok: true, apiKey: API_KEY, model: MODEL };
+    const h = harness({
+      credential: async () => stored,
+      ask: async () => {
+        stored = { ok: false, reason };
+        return YES;
+      },
+      reply: (index) => (index === 0 ? response([askPerson("call_1")]) : FINAL),
+    });
+    await expect(h.start(), reason).resolves.toEqual({
+      outcome: "failed",
+      reason,
+    });
+    expect(h.questions, reason).toHaveLength(1);
+    expect(h.requests, reason).toHaveLength(1);
+    expect(h.posts, reason).toEqual([]);
+  }
+});
+
+test("a question is asked only with room for the longest answer and for every tool and model that the wait may bring: with exactly that much the run completes, and with one token less nobody is asked", async () => {
+  const maxRunTokens = 100_000;
+  for (const context of [WITH_LIST, WITHOUT_REPOSITORY]) {
+    const run = async (used: number) => {
+      let waited = false;
+      const h = harness({
+        context: { ok: true, context },
+        limits: { maxOutputTokens: 100, maxRunTokens },
+        credential: async () => ({
+          ok: true,
+          apiKey: API_KEY,
+          model: waited ? LONGEST_MODEL : MODEL,
+        }),
+        deny: ({ capability }) =>
+          !waited && capability !== "repo.read" && capability !== "provider.use"
+            ? "no_grant"
+            : null,
+        ask: async () => {
+          waited = true;
+          return LONGEST_ANSWER;
+        },
+        reply: (index) =>
+          index === 0
+            ? withUsedTokens(
+                response([
+                  readMain("call_0"),
+                  askPerson("call_1"),
+                  askPerson("call_2"),
+                ]),
+                used,
+              )
+            : FINAL,
+      });
+      return { h, outcome: await h.start() };
+    };
+    const name = `repository: ${context.repository.included}`;
+    const roomy = (await run(0)).h.requests[1];
+    assert(roomy !== undefined);
+    expect(toolNames(roomy), name).toEqual(
+      context.repository.included ? ALL_TOOL_NAMES_OFFERED : ["ask_person"],
+    );
+    // The check measures the last request, which also names its tool choice.
+    const used =
+      maxRunTokens -
+      estimateCodexRequestTokens({ ...roomy, tool_choice: "none" });
+
+    const exact = await run(used);
+    expect(exact.outcome, name).toEqual({ outcome: "completed" });
+    expect(exact.h.questions, name).toHaveLength(1);
+    expect(exact.h.requests[1], name).toEqual(roomy);
+
+    const short = await run(used + 1);
+    expect(short.outcome, name).toEqual({
+      outcome: "failed",
+      reason: "token_limit",
+    });
+    expect(short.h.questions, name).toEqual([]);
+    expect(short.h.requests, name).toHaveLength(1);
+  }
+});
+
+test("a question is still asked when the next request fits only without a large tool result, and that request keeps the answer", async () => {
+  const maxRunTokens = 100_000;
+  const run = async (used: number) => {
+    const h = harness({
+      limits: { maxOutputTokens: 100, maxRunTokens },
+      credential: async () => ({
+        ok: true,
+        apiKey: API_KEY,
+        model: LONGEST_MODEL,
+      }),
+      ask: async () => LONGEST_ANSWER,
+      reply: (index) =>
+        index === 0
+          ? withUsedTokens(
+              response([call("call_0", "read_file", { path: "large.ts" })]),
+              0,
+            )
+          : index === 1
+            ? withUsedTokens(response([askPerson("call_1")]), used)
+            : FINAL,
+    });
+    return { h, outcome: await h.start() };
+  };
+  const whole = (await run(0)).h.requests[2];
+  assert(whole !== undefined);
+  const expected = {
+    ...whole,
+    tool_choice: "none",
+    input: inputOf(whole).map((item) =>
+      item.type === "function_call_output" && item.call_id === "call_0"
+        ? { ...item, output: JSON.stringify({ omitted: "token_limit" }) }
+        : item,
+    ),
+  } as unknown as Params;
+  const needed = estimateCodexRequestTokens(expected);
+  expect(estimateCodexRequestTokens(whole) - needed).toBeGreaterThan(9_000);
+
+  const exact = await run(maxRunTokens - needed);
+  expect(exact.outcome).toEqual({ outcome: "completed" });
+  expect(exact.h.questions).toHaveLength(1);
+  expect(exact.h.requests[2]).toEqual(expected);
+  expect(outputsOf(exact.h.requests[2]).at(-1)?.output).toBe(
+    JSON.stringify({ answer: '"'.repeat(4_000) }),
+  );
+
+  const short = await run(maxRunTokens - needed + 1);
+  expect(short.outcome).toEqual({ outcome: "failed", reason: "token_limit" });
+  expect(short.h.questions).toEqual([]);
+});
+
+test("nobody is asked once repo.read is gone while the history holds content, whatever is left of the run's tokens; with the file list alone the question is asked", async () => {
+  for (const [reads, used] of [
+    [true, 0],
+    [true, CODEX_RUN_LIMITS.maxRunTokens],
+    [false, 0],
+  ] as const) {
+    let revoked = false;
+    const h = harness({
+      ask: async () => YES,
+      deny: ({ capability }) =>
+        revoked && capability === "repo.read" ? "no_grant" : null,
+      reply: (index) => {
+        if (reads && index === 0) {
+          return response([readMain("call_0")]);
+        }
+        if (revoked) {
+          return FINAL;
+        }
+        revoked = true;
+        return withUsedTokens(response([askPerson("call_1")]), used);
+      },
+    });
+    const name = `reads: ${reads}, used: ${used}`;
+    await expect(h.start(), name).resolves.toEqual(
+      reads
+        ? { outcome: "failed", reason: "repository_revoked" }
+        : { outcome: "completed" },
+    );
+    expect(h.questions, name).toHaveLength(reads ? 0 : 1);
+    expect(h.requests, name).toHaveLength(2);
+  }
+});
+
+test("the seventh request can ask and the eighth answers, and a question on the last request asks nobody and fails the run with turn_limit", async () => {
+  const reply = (asks: number) => (index: number) =>
+    index === asks
+      ? response([askPerson("call_ask")])
+      : index === CODEX_RUN_LIMITS.maxRequests - 1
+        ? FINAL
+        : response([readMain(`call_${index}`)]);
+  const seventh = harness({ ask: async () => YES, reply: reply(6) });
+  await expect(seventh.start()).resolves.toEqual({ outcome: "completed" });
+  expect(seventh.questions).toHaveLength(1);
+  expect(seventh.requests).toHaveLength(8);
+  expect(seventh.requests[6]).not.toHaveProperty("tool_choice");
+  expect(seventh.requests[7]?.tool_choice).toBe("none");
+  expect(outputsOf(seventh.requests[7]).at(-1)?.output).toBe(
+    JSON.stringify({ answer: "Yes, do it." }),
+  );
+
+  const eighth = harness({ ask: async () => YES, reply: reply(7) });
+  await expect(eighth.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "turn_limit",
+  });
+  expect(eighth.questions).toEqual([]);
+});
+
+test("a question counts as one tool call of the run, and one beyond the limit asks nobody", async () => {
+  for (const [first, second] of [
+    [askPerson("call_1"), readMain("call_2")],
+    [readMain("call_1"), askPerson("call_2")],
+  ] as const) {
+    const h = harness({
+      limits: { maxToolCalls: 1 },
+      ask: async () => YES,
+      reply: (index) =>
+        index < 2 ? response([index === 0 ? first : second]) : FINAL,
+    });
+    await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+    expect(h.questions.length + h.toolRuns.length).toBe(1);
+    expect(outputsOf(h.requests[2]).map(refusalCode)).toEqual([
+      null,
+      "tool_call_limit",
+    ]);
+  }
+});
+
+test("a last request that is shortened leaves out the results of the other tools and keeps the person's answer, also an older one, and also when the request then does not fit", async () => {
+  // Longer than the text that stands for a result that is left out, so that
+  // leaving out the answer would make room.
+  const answered = { ...YES, body: "Yes, do it. ".repeat(50) };
+  const ask = async () => answered;
+  const reply = (used: number) => (index: number) =>
+    index === 0
+      ? withUsedTokens(response([askPerson("call_0")]), 0)
+      : index === 1
+        ? withUsedTokens(response([readMain("call_1")]), used)
+        : FINAL;
+  const maxRunTokens = 100_000;
+  const limits = { maxOutputTokens: 100, maxRunTokens };
+  const roomy = harness({ limits, ask, reply: reply(0) });
+  await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
+  const whole = roomy.requests[2];
+  if (whole === undefined) {
+    throw new Error("The run made no third request.");
+  }
+  const expected = {
+    ...whole,
+    tool_choice: "none",
+    input: inputOf(whole).map((item) =>
+      item.type === "function_call_output" && item.call_id === "call_1"
+        ? { ...item, output: JSON.stringify({ omitted: "token_limit" }) }
+        : item,
+    ),
+  } as unknown as Params;
+  expect(outputsOf(expected).map((item) => item.output)).toEqual([
+    JSON.stringify({ answer: answered.body }),
+    JSON.stringify({ omitted: "token_limit" }),
+  ]);
+
+  // Exactly the room that the request needs with the answer, and one token
+  // less.
+  const used = maxRunTokens - estimateCodexRequestTokens(expected);
+  const fits = harness({ limits, ask, reply: reply(used) });
+  await expect(fits.start()).resolves.toEqual({ outcome: "completed" });
+  expect(fits.requests[2]).toEqual(expected);
+
+  const full = harness({ limits, ask, reply: reply(used + 1) });
+  await expect(full.start()).resolves.toEqual({
+    outcome: "failed",
+    reason: "token_limit",
+  });
+  expect(full.requests).toHaveLength(2);
 });

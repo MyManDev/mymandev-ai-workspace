@@ -1,12 +1,13 @@
 // The steps of a run that every provider executor takes the same way (#30,
 // #31): a failure with its code, settling at once on an abort, the check of
 // `provider.use` before each request, the text of the run's first message,
-// and the size of a request's body. One copy, so that the Claude executor
+// the size of a request's body, and the mark of a credential. One copy, so that the Claude executor
 // (`claude-executor.ts`) and the Codex executor (`codex-executor.ts`) say the
 // same thing to the model, check the same request, and stop the same way.
 //
 // Nothing here knows a wire: each executor puts the texts below in its own
 // provider's blocks. This module must not import a provider SDK.
+import { createHash } from "node:crypto";
 import type { PermissionRequest } from "@mymandev/permissions";
 import type { ProviderConnectionId } from "@mymandev/protocol";
 import type { RunContext } from "./run-context.ts";
@@ -121,3 +122,22 @@ export function tokenCount(value: unknown): number {
     ? value
     : 0;
 }
+
+/**
+ * The mark of a credential: two credentials have the same one only when both
+ * their key and their model are the same. While a run waits for a person, its
+ * executor keeps this in the place of the key, to see afterwards whether the
+ * history still holds what is bound to another key or model.
+ */
+export function credentialMark(apiKey: string, model: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([apiKey, model]))
+    .digest("hex");
+}
+
+/**
+ * A text as long as the longest model ID that either executor sends
+ * (`CLAUDE_MODEL_PATTERN`, `CODEX_MODEL_PATTERN`), to measure a request whose
+ * model is not known yet.
+ */
+export const LONGEST_MODEL_ID = "m".repeat(128);

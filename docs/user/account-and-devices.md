@@ -38,7 +38,7 @@ The application asks first, with "Remove from this installation" and "Keep". "Re
 
 A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
-- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before. It ends the agent runs at work on this computer, so wait for them first.
+- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before. It ends the agent runs at work on this computer, so wait for them first. It also ends a run that waits for your answer, so answer that first.
 - From 6 days before the end, the screen asks you to renew the sign-in.
 - If a renewal uses another GitHub account, it is refused, and this device stays signed in to its own account.
 - After the end, the screen says that the sign-in has ended and asks you to renew it. Once the server refuses this device, the screen offers "Sign in with GitHub" instead. Either way, sign in with the same GitHub account.

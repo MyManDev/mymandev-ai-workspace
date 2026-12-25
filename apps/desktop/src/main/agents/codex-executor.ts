@@ -11,9 +11,14 @@
 // 2. Credential. It asks the injected `CodexCredentialSource` for the API
 //    key and the model of the run's provider connection
 //    (`createCodexCredentialLoader`, which refuses a connection of another
-//    kind as `not_codex`). There is no default model. The key is held for
-//    this run only and reaches only the SDK's client of this run
-//    (`codex-client.ts`); it is never put in an outcome, a record, a
+//    kind as `not_codex`). There is no default model. It asks again after
+//    every question to the owner, as the Claude executor does and for the
+//    same reason: the next requests go with the key and the model that are
+//    stored then, or the run fails with the source's reason, and when either
+//    changed, every reasoning item is left out of the history. Neither the
+//    key nor its client is held across the wait, only a digest of the key and
+//    the model (`credentialMark`). The key reaches only the SDK's clients of
+//    this run (`codex-client.ts`); it is never put in an outcome, a record, a
 //    message, a log, or an error. A client factory that throws, as the SDK's
 //    constructor does for a malformed `OPENAI_CUSTOM_HEADERS`, fails the run
 //    with `provider_failed`, as the Claude executor's does.
@@ -32,20 +37,25 @@
 //    list left out of that request and every later one; the tools of each
 //    request decided by the enforcement point's offering (`offeredTools`);
 //    and every tool call through the one tool dispatcher, which checks the
-//    tool's own capability again and records the call.
+//    tool's own capability again and records the call. `ask_person` is the
+//    executor's own tool here as there: every request of every run offers it,
+//    a reply that calls it runs no other call (`ask-person.ts`), nothing is
+//    held or sent while the run waits for the answer, and an answer is no
+//    repository content.
 //    Tools. A tool of `agent-tools.ts` goes as a function tool
 //    (`OpenAI.Responses.FunctionTool`) with its JSON Schema as it is, and
 //    `strict: false` (`openAITool`). Strict mode needs every property of a
 //    schema in `required`, an optional field written as a union with
-//    `null`; `git_diff` and `git_commit` have optional fields, so strict mode
-//    would need other schemas than the Claude adapter's, and a `null` that
-//    the model then sent for a field it left out would be refused by the
-//    tool's own input schema. The dispatcher's parse of the input is the
-//    check on both wires. A `function_call` of the answer goes to the
-//    dispatcher with its `arguments` parsed as JSON (text that does not
-//    parse goes as it is and is refused as `invalid_input`), and its result
-//    goes back as a `function_call_output` with the dispatcher's JSON text
-//    (`toolAnswerText`).
+//    `null`; `git_diff`, `git_commit`, and `ask_person` have optional fields,
+//    so strict mode would need other schemas than the Claude adapter's, and a
+//    `null` that the model then sent for a field it left out would be refused
+//    by the tool's own input schema. The parse of the input on this device is
+//    the check on both wires. A question goes to `ask-person.ts`, and every
+//    other `function_call` of the answer to the dispatcher, each with its
+//    `arguments` parsed as JSON (text that does not parse goes as it is and
+//    is refused as `invalid_input`). Its result goes back as a
+//    `function_call_output` with its JSON text (`toolAnswerText` for the
+//    dispatcher's).
 //    Reasoning. A reasoning model's reasoning items go back with the next
 //    request so that the model keeps its train of thought. With `store:
 //    false` an item cannot be found by its ID, so every request asks for
@@ -61,7 +71,8 @@
 //    block, every reasoning item is left out once a recheck of `repo.read`
 //    left out the file list, and from the last request when it is trimmed
 //    to fit (below): an encrypted item may hold what the model read of the
-//    repository, and nobody can check what.
+//    repository, and nobody can check what. The same holds once the key or
+//    the model changed during a wait (step 2).
 // 4. Limits (`CODEX_RUN_LIMITS`, the Claude executor's values): at most
 //    `maxRequests` requests, at most `maxOutputTokens` output tokens in
 //    each (`max_output_tokens`, which a reasoning model's reasoning tokens
@@ -82,8 +93,9 @@
 //    `maxToolCallsPerRequest` tool calls of one answer and `maxToolCalls`
 //    over the run are run, and the results of one answer go back with at
 //    most `maxToolResultBytesPerTurn` bytes of content; every other call is
-//    answered as refused. The last request allows no tool (`tool_choice:
-//    "none"`).
+//    answered as refused. A question counts as one tool call, and nobody is
+//    asked without room for the longest answer, as for the Claude executor.
+//    The last request allows no tool (`tool_choice: "none"`).
 // 5. The answer. A response is an answer only when its `status` is
 //    `completed`; every other response, a missing status included, fails
 //    the run with the code of `codexResponseFailureOf`. The one exception
@@ -122,12 +134,20 @@ import type {
 import {
   agentSystemPrompt,
   ALWAYS_OFFERED,
+  MOST_OFFERED,
+  OFFERED_WITHOUT_REPOSITORY,
   offeredTools,
   OMITTED_TOOL_RESULT,
   toolAnswerText,
   toolRefusalText,
   type AgentTool,
 } from "./agent-tools.ts";
+import {
+  asksPerson,
+  longestResultsOfAskingReply,
+  resultsOfAskingReply,
+  type AskingReplyResult,
+} from "./ask-person.ts";
 import {
   codexFailureOf,
   codexResponseFailureOf,
@@ -145,9 +165,11 @@ import type {
 } from "./run-executor.ts";
 import {
   checkedProviderUse,
+  credentialMark,
   fail,
   fileListText,
   jsonBytes,
+  LONGEST_MODEL_ID,
   providerUseRequest,
   requestText,
   RunFailure,
@@ -326,10 +348,11 @@ function estimateRequestTokensOfBytes(
  *   of `codexResponseFailureOf`.
  * - `provider_refused`: an answer's message holds a refusal.
  * - `provider_answer_invalid`: an answer that the executor does not expect:
- *   a function call when no tool was offered, a function call without its
- *   provider's call ID (`call_id`), name, or arguments, two function calls of
- *   one answer with the same `call_id`, or an output item of a kind that no
- *   request of this executor asks for.
+ *   a call of a repository's tool in a run whose context holds no
+ *   repository, a function call without its provider's call ID (`call_id`),
+ *   name, or arguments, two function calls of one answer with the same
+ *   `call_id`, or an output item of a kind that no request of this executor
+ *   asks for.
  * - `answer_empty`: the final answer holds no text that a chat message can
  *   hold.
  * - `executor_failed`: anything else.
@@ -590,13 +613,24 @@ function withoutReasoning(items: readonly InputItem[]): InputItem[] {
   return items.filter((item) => item.type !== "reasoning");
 }
 
-/** A function call's arguments as the dispatcher takes them. */
+/** The outputs of the function calls of a response that asks a person. */
+function askingOutputs(
+  results: readonly AskingReplyResult<FunctionCall>[],
+): FunctionCallOutput[] {
+  return results.map(({ call, text }) => ({
+    type: "function_call_output",
+    call_id: call.call_id,
+    output: text,
+  }));
+}
+
+/** A function call's arguments as its input is parsed on this device. */
 function argumentsOf(call: FunctionCall): unknown {
   try {
     return JSON.parse(call.arguments) as unknown;
   } catch {
-    // Text that is not JSON goes as it is, and the dispatcher refuses it as
-    // `invalid_input`, which it records.
+    // Text that is not JSON goes as it is and is refused as `invalid_input`.
+    // The dispatcher records that; a question leaves no record.
     return call.arguments;
   }
 }
@@ -700,25 +734,33 @@ export function createCodexExecutor(
     }
     const context = built.context;
 
-    const credential = await readCredential(
-      options.credentials,
-      providerConnectionId,
-      signal,
-    );
-    stopIfAborted();
-    let client;
-    try {
-      client = options.client(credential.apiKey);
-    } catch {
-      return fail("provider_failed");
-    }
+    // The client and the model of the next requests, from the credential as
+    // it is stored now. Only the client holds the key.
+    const connect = async () => {
+      const { apiKey, model } = await readCredential(
+        options.credentials,
+        providerConnectionId,
+        signal,
+      );
+      stopIfAborted();
+      try {
+        const client = options.client(apiKey);
+        return { client, model, mark: credentialMark(apiKey, model) };
+      } catch {
+        return fail("provider_failed");
+      }
+    };
+    let connection: Awaited<ReturnType<typeof connect>> | null =
+      await connect();
+    let { model, mark } = connection;
 
     const repository = context.repository;
-    const toolsOffered = repository.included;
-    // The tools of the request that is being built (`offeredTools`), read
-    // by `paramsOf`, which builds a request's body more than once while it
-    // is trimmed to fit.
-    let offered: readonly AgentTool[] = ALWAYS_OFFERED;
+    // The tools of the request that is being built (`offeredTools`, or
+    // `ask_person` alone without a repository), read by `paramsOf`, which
+    // builds a request's body more than once while it is trimmed to fit.
+    let offered: readonly AgentTool[] = repository.included
+      ? ALWAYS_OFFERED
+      : OFFERED_WITHOUT_REPOSITORY;
     // The first message: the file list (while it may be sent), then the
     // request, each its own part, so that the list can be left out.
     const listPart: OpenAI.Responses.ResponseInputText | null =
@@ -738,8 +780,20 @@ export function createCodexExecutor(
       },
     ];
     // The function call outputs of the history that hold content, which a
-    // trimmed last request leaves out from the oldest on.
+    // trimmed last request leaves out from the oldest on. A person's answer
+    // is not among them: it stays, because it cannot be read again.
     const withContent = new Set<InputItem>();
+
+    /**
+     * Leaves every reasoning item out of the history, for good: once the file
+     * list is gone, and once the key or the model is another one, to which
+     * the encrypted content may not belong.
+     */
+    const leaveOutReasoning = () => {
+      const kept = withoutReasoning(input);
+      input.length = 0;
+      input.push(...kept);
+    };
 
     // The scale of the input estimate (`estimateCodexRequestTokens`): 1
     // until a request answered.
@@ -748,9 +802,11 @@ export function createCodexExecutor(
     const paramsOf = (
       history: readonly InputItem[],
       last: boolean,
+      tools = offered,
+      modelId = model,
     ): CodexParams => ({
-      model: credential.model,
-      instructions: agentSystemPrompt(toolsOffered ? offered : []),
+      model: modelId,
+      instructions: agentSystemPrompt(tools),
       input: [...history],
       max_output_tokens: limits.maxOutputTokens,
       // OpenAI keeps no stored copy of the request or its response, which
@@ -758,12 +814,8 @@ export function createCodexExecutor(
       // history, its reasoning items with their encrypted content.
       store: false,
       include: ["reasoning.encrypted_content"],
-      ...(toolsOffered
-        ? {
-            tools: offered.map(openAITool),
-            ...(last ? { tool_choice: "none" as const } : {}),
-          }
-        : {}),
+      tools: tools.map(openAITool),
+      ...(last ? { tool_choice: "none" as const } : {}),
     });
 
     /**
@@ -773,9 +825,13 @@ export function createCodexExecutor(
      * `OMITTED_TOOL_RESULT`) until it fits. Null when it does not fit even
      * without any of them.
      */
-    const lastParamsWithin = (budget: number): CodexParams | null => {
-      const history = withoutReasoning(input);
-      const trimmed = paramsOf(history, true);
+    const lastParamsWithin = (
+      budget: number,
+      history: readonly InputItem[] = input,
+      tools = offered,
+      modelId = model,
+    ): CodexParams | null => {
+      const trimmed = paramsOf(withoutReasoning(history), true, tools, modelId);
       const sent = trimmed.input as InputItem[];
       let bytes = jsonBytes(trimmed);
       const fits = () =>
@@ -807,10 +863,20 @@ export function createCodexExecutor(
     let tokens = 0;
     let toolCalls = 0;
     // Whether the history holds a tool result with repository content: every
-    // result that is not a refusal counts, as for the Claude executor.
+    // result of the dispatcher that is not a refusal counts, as for the Claude
+    // executor.
     let holdsReadContent = false;
     for (let request = 1; ; request += 1) {
       stopIfAborted();
+      // After a question: the key and the model as they are stored now. The
+      // reasoning so far may be bound to the ones before.
+      if (connection === null) {
+        connection = await connect();
+        if (connection.mark !== mark) {
+          ({ model, mark } = connection);
+          leaveOutReasoning();
+        }
+      }
       if (tokens >= limits.maxRunTokens) {
         return fail("token_limit");
       }
@@ -827,18 +893,12 @@ export function createCodexExecutor(
           return fail("repository_revoked");
         }
         listSent = false;
-        const kept = withoutReasoning(input.slice(1));
-        input.length = 0;
-        input.push(
-          {
-            type: "message",
-            role: "user",
-            content: [
-              { type: "input_text", text: requestText(context, false) },
-            ],
-          },
-          ...kept,
-        );
+        input[0] = {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: requestText(context, false) }],
+        };
+        leaveOutReasoning();
       }
       stopIfAborted();
 
@@ -875,7 +935,7 @@ export function createCodexExecutor(
       }
       let answer: CodexResponse;
       try {
-        answer = await client.create(params, { signal });
+        answer = await connection.client.create(params, { signal });
       } catch (error) {
         return fail(codexFailureOf(error, signal));
       } finally {
@@ -930,7 +990,10 @@ export function createCodexExecutor(
       if (calls.length === 0) {
         return textOf(answer);
       }
-      if (!toolsOffered) {
+      const asks = asksPerson(calls);
+      if (!asks && !repository.included) {
+        // No tool of a repository was offered, so no call of one may reach
+        // the dispatcher, which would check only the grant.
         return fail("provider_answer_invalid");
       }
       if (last) {
@@ -938,6 +1001,39 @@ export function createCodexExecutor(
       }
 
       input.push(...historyItemsOf(answer, calls));
+      if (asks) {
+        // Nobody is asked while `repo.read` or the token limit would end the
+        // run before its next request, with the Claude executor's checks: the
+        // last request is measured with the most that the wait can bring.
+        if (holdsReadContent && !recheckRepositoryRead(execution, repository)) {
+          return fail("repository_revoked");
+        }
+        if (
+          lastParamsWithin(
+            limits.maxRunTokens - tokens,
+            [...input, ...askingOutputs(longestResultsOfAskingReply(calls))],
+            repository.included ? MOST_OFFERED : offered,
+            LONGEST_MODEL_ID,
+          ) === null
+        ) {
+          return fail("token_limit");
+        }
+        // The wait for the answer, up to a day. The request above settled and
+        // its `provider.use` ended, so nothing is held or sent and no timer
+        // runs until the results are here. The client is dropped, and the key
+        // with it.
+        connection = null;
+        const results = await resultsOfAskingReply(
+          execution,
+          calls,
+          argumentsOf,
+          toolCalls < limits.maxToolCalls,
+        );
+        stopIfAborted();
+        toolCalls += 1;
+        input.push(...askingOutputs(results));
+        continue;
+      }
       // The content of the results goes back with at most
       // `maxToolResultBytesPerTurn` bytes, as for the Claude executor.
       let resultBytes = 0;

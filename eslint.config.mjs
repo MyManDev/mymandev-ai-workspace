@@ -21,6 +21,7 @@ export default defineConfig(
   {
     files: [
       "**/src/main/agents/agent-tools.ts",
+      "**/src/main/agents/ask-person.ts",
       "**/src/main/agents/provider-request.ts",
       "**/src/main/agents/run-steps.ts",
     ],
