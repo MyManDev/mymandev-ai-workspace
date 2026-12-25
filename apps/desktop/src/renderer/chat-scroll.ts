@@ -84,7 +84,9 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  * - It opens at the end, and at the end again after a time with nothing to
  *   list. While the person is at the end, what comes there stays in view,
  *   also when the composer grows, or something above the chat, or when the
- *   window gets smaller.
+ *   window gets smaller. The end stays in view as well when the chat gets
+ *   shorter above the side panel of a narrow window, for example because a
+ *   wider one wraps fewer lines.
  * - A person who scrolled away from the end stays where they are.
  *   `onNewMessages` says whether another author's message came meanwhile; it
  *   ends once the end is reached.
@@ -195,11 +197,19 @@ export function createChatScroll(
     // The person can have scrolled up, and the event that says so comes only
     // later. A page that got shorter has another end as well.
     const left = page.top() < top - 1 && page.end() >= top + distance - 1;
+    // What the person sees of the side panel below the end keeps its place.
+    // Two pixels or less are a rounded position, which must not add up over
+    // the many sizes of a window that is dragged.
+    const below = distance < -2 ? -distance : 0;
     if (!atEnd || left) {
       read();
     } else if (distanceNow() > distance + 1) {
       // A pixel or less is a rounded position, not growth.
       goToEnd();
+    } else if (page.top() <= top + 1 && distanceNow() < -below - 1) {
+      // The chat's end went up, and the person did not scroll down.
+      page.scrollTo(page.end() + below);
+      read();
     } else if (page.top() < top) {
       // The page got shorter, and the browser moved it to its new end.
       read();

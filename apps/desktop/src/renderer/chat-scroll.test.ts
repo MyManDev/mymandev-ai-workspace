@@ -487,6 +487,85 @@ test("in a narrow window, the chat's end is not the end of the page, and the sid
   expect(chat.newMessages()).toBe(false);
 });
 
+test.each([
+  ["the sidebar leaves the part above the chat", { above: 100 }],
+  ["the composer gets shorter", { composer: 120 }],
+  ["the window gets taller", { window: 800 }],
+])(
+  "in a narrow window, the chat stays at its end when %s; a person further up or at the side panel keeps their place",
+  (_, change) => {
+    const open = () => {
+      const chat = openChat();
+      chat.resize({ above: 700, composer: 260, panel: 2_000 });
+      chat.show(messages(1, 40));
+      return chat;
+    };
+    const atEnd = open();
+    expect(atEnd.top()).toBe(atEnd.end());
+    atEnd.resize(change);
+    expect(atEnd.top()).toBeGreaterThan(atEnd.end());
+    atEnd.scroll.resized();
+    expect(atEnd.top()).toBe(atEnd.end());
+    // The late event of this scroll changes nothing, and the end is followed.
+    atEnd.scroll.scrolled();
+    atEnd.show(messages(1, 41));
+    expect(atEnd.top()).toBe(atEnd.end());
+
+    for (const away of [-500, -NEAR_END - 1, NEAR_END + 1, 500]) {
+      const chat = open();
+      chat.scrollTo(chat.end() + away);
+      const top = chat.top();
+      const scrolls = chat.scrolls();
+      chat.resize(change);
+      chat.scroll.resized();
+      expect(chat.top(), `${away}`).toBe(top);
+      expect(chat.scrolls(), `${away}`).toBe(scrolls);
+    }
+  },
+);
+
+test("a little below the chat's end, the first lines of the side panel keep their place when the chat gets shorter", () => {
+  const chat = openChat();
+  chat.resize({ above: 700, panel: 900 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(chat.end() + 30);
+
+  for (const above of [500, 300, 100]) {
+    chat.resize({ above });
+    chat.scroll.resized();
+    expect(chat.top()).toBe(chat.end() + 30);
+  }
+});
+
+test("the rounded positions of a window that is dragged wider do not move the chat away from its end", () => {
+  const chat = openChat();
+  chat.resize({ above: 700, panel: 2_000 });
+  chat.show(messages(1, 40));
+
+  for (let above = 698.5; above > 100; above -= 1.5) {
+    chat.resize({ above });
+    chat.scroll.resized();
+  }
+  expect(Math.abs(chat.top() - chat.end())).toBeLessThanOrEqual(2);
+});
+
+test("a scroll to the side panel whose event has not come is not taken back when the chat gets another height", () => {
+  for (const change of [{ above: 680 }, { above: 720 }]) {
+    const chat = openChat();
+    chat.resize({ above: 700, panel: 900 });
+    chat.show(messages(1, 40));
+
+    chat.scrollBeforeEvent(chat.end() + 300);
+    const top = chat.top();
+    chat.resize(change);
+    chat.scroll.resized();
+    expect(chat.top()).toBe(top);
+    chat.scroll.scrolled();
+    chat.scroll.resized();
+    expect(chat.top()).toBe(top);
+  }
+});
+
 test("when another width of the window changes what scrolls the chat, it stays at its end and follows new messages", () => {
   const chat = openChat();
   chat.show(messages(1, 40));
