@@ -238,6 +238,39 @@ function bestFit(character: string): {
 const ABOVE_ASCII = /[\u0080-\uffff]+/g;
 
 /**
+ * A character class of `units`, each one UTF-16 unit, written as its escape
+ * so that none of them reads as the syntax of the class.
+ */
+function unitClass(units: Iterable<string>): string {
+  let written = "";
+  for (const unit of units) {
+    written += `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  }
+  return `[${written}]`;
+}
+
+/**
+ * The class that matches a run of characters of U+0080 and above in a
+ * broken spelling (`aboveAsciiPattern`): its members, each one UTF-16 unit,
+ * and the most of them that it matches for the run.
+ */
+function brokenRun(run: string): {
+  readonly units: ReadonlySet<string>;
+  readonly most: number;
+} {
+  const units = new Set<string>(["\ufffd", "?"]);
+  let most = 0;
+  for (const character of run) {
+    const fit = bestFit(character);
+    for (const letter of fit.letters) {
+      units.add(letter);
+    }
+    most += Math.max(4 * character.length, fit.most);
+  }
+  return { units, most };
+}
+
+/**
  * The pattern of a run of characters of U+0080 and above in a name: the run
  * in its own spelling, or written by a command as U+FFFD, as `?`, or as the
  * plain ASCII letters of its best fit (Project Manager decision of
@@ -252,7 +285,7 @@ const ABOVE_ASCII = /[\u0080-\uffff]+/g;
  * How a run is matched is this tool's own: as any text of U+FFFD, `?`, and
  * the letters of the best fit of its characters, of at least one character
  * and at most four for each UTF-16 unit of the run (or the letters of a
- * character's own best fit, where they are more). The bound keeps a match
+ * character's own best fit, where they are more). The bound keeps one run
  * cheap: the class holds no separator, so at one place in a text a run is
  * tried in at most that many ways. The run's own characters are not in the
  * class: what a code page writes for them, read as UTF-8, is not one of
@@ -263,28 +296,71 @@ const ABOVE_ASCII = /[\u0080-\uffff]+/g;
  * letters.
  */
 function aboveAsciiPattern(run: string): string {
-  const members = new Set<string>(["\ufffd", "?"]);
-  let most = 0;
-  for (const character of run) {
-    const fit = bestFit(character);
-    for (const letter of fit.letters) {
-      members.add(letter);
-    }
-    most += Math.max(4 * character.length, fit.most);
+  const broken = brokenRun(run);
+  return `(?:${escaped(run)}|${unitClass(broken.units)}{1,${broken.most}})`;
+}
+
+/**
+ * The look-ahead in front of the long pattern of a name that holds a run of
+ * characters of U+0080 and above, and nothing for a name that holds none:
+ * from `least` to `most` of the characters that the pattern can match, and
+ * then a character that does not continue a name, or the end of the text.
+ *
+ * The class of a run can hold the ASCII letter that follows the run (`ğg`,
+ * where the class of `ğ` holds `g`, and `idée`, where the class of `é`
+ * holds `e`), so a text can be split between the class and the letter in
+ * more than one place. The look-ahead is one class with one bound, so its
+ * own time is linear, and it refuses at once, before any split is tried, a
+ * place where `least` to `most` of the class's characters are followed
+ * neither by a character that ends a name nor by the end of the text.
+ *
+ * It refuses only a place where the pattern fails as well, so the matches
+ * are the same as without it:
+ * - every character that the pattern can match is in the class: the name's
+ *   own characters, and U+FFFD, `?` and the best-fit letters of each run.
+ *   The `i` flag of Windows and macOS folds the case of a class exactly as
+ *   it folds the case of the pattern;
+ * - the pattern matches from `least` to `most` UTF-16 units: each ASCII
+ *   character one, and each run one at least and, at most, the longer of
+ *   the run and the most of its class. The folder's pattern has no `u`
+ *   flag, so a character beyond U+FFFF is two units, in the class as in the
+ *   pattern;
+ * - in a match of the folder, a name is followed by a separator, where it is
+ *   not the folder's last name, and by a place where `NAME_CHARACTER` does
+ *   not match, where it is (`folderPattern`); a separator is no
+ *   `NAME_CHARACTER`.
+ * So wherever the pattern matches and the folder's pattern goes on after
+ * it, the class's characters reach the end of the name's match, and the
+ * look-ahead holds there.
+ */
+function longNameLookAhead(name: string): string {
+  const runs = [...name.matchAll(ABOVE_ASCII)].map((run) => run[0]);
+  if (runs.length === 0) {
+    return "";
   }
-  const written = [...members]
-    .map((member) => `\\u${member.charCodeAt(0).toString(16).padStart(4, "0")}`)
-    .join("");
-  return `(?:${escaped(run)}|[${written}]{1,${most}})`;
+  // `split("")` cuts a text into its UTF-16 units, as a pattern without the
+  // `u` flag reads it.
+  const units = new Set<string>(name.split(""));
+  let least = name.length;
+  let most = name.length;
+  for (const run of runs) {
+    const broken = brokenRun(run);
+    for (const unit of broken.units) {
+      units.add(unit);
+    }
+    least += 1 - run.length;
+    most += Math.max(run.length, broken.most) - run.length;
+  }
+  return `(?=${unitClass(units)}{${least},${most}}(?!${NAME_CHARACTER}))`;
 }
 
 /**
  * The pattern of a name in its long form: its ASCII characters as they are,
  * and each run of characters of U+0080 and above as `aboveAsciiPattern`
- * matches it.
+ * matches it, behind the look-ahead of `longNameLookAhead`.
  */
 function longNamePattern(name: string): string {
-  let pattern = "";
+  let pattern = longNameLookAhead(name);
   let end = 0;
   for (const run of name.matchAll(ABOVE_ASCII)) {
     pattern += escaped(name.slice(end, run.index)) + aboveAsciiPattern(run[0]);
