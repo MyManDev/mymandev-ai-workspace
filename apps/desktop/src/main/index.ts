@@ -767,11 +767,12 @@ function start(): void {
   });
 
   // The API key and the model of a Claude connection for a run (#30, second
-  // slice), read from the provider key store at the run's start, only for a
-  // connection that the provider connection service lists now as a Claude
-  // connection, and only for the device signed in now. A run that starts
-  // before that service read its first list waits for it. Nothing caches the
-  // key. The key check above reads the same loader, through a call that is
+  // slice), read from the provider key store at the run's start and again
+  // after each question to the agent's owner (#42), only for a connection
+  // that the provider connection service lists now as a Claude connection,
+  // and only for the device signed in now. A run that starts before that
+  // service read its first list waits for it. Nothing caches the key. The
+  // key check above reads the same loader, through a call that is
   // made when the person presses the button and never while this starts,
   // because the check needs the service that needs the loader.
   const claudeCredentials = createClaudeCredentialLoader({

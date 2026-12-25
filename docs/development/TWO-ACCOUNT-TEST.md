@@ -125,6 +125,12 @@ What the application gained after the run of 2026-11-20 and only two accounts ca
 6. **An agent's run as the other person sees it.** This needs an API key of an AI provider on installation 1, and the provider bills the run. Both installations open the project of scenario 2.
    - Installation 1 connects the provider, creates an agent, lets it use the connection, and starts a run from a chat message, as [Agents and runs](../user/agents-and-runs.md) describes.
    - Expected: installation 2 lists the agent and the state of its run, without "Stop run", and shows the agent's answer in the chat.
+7. **A question of an agent.** The agent, the project, and the provider of check 6.
+   - Installation 1: send a message that makes the agent ask, for example "Before you answer, ask me whether the title should be blue or green", and start a run from it. The model decides whether it asks. If it does not, write it more clearly and start another run.
+   - Expected: both installations show the run as "Waiting for input" and the question on the "Decisions" screen. Only installation 1 shows the number beside "Decisions" and the form with "Send answer".
+   - Installation 1: answer the question.
+   - Expected: on both installations the question moves to "Earlier decisions" with the answer, the run goes on, and the agent's answer in the chat fits the one that was given.
+   - Record the provider and the model: until this check, the tool behind it was tried only with a stand-in for the provider.
 
 ## Device list checks
 

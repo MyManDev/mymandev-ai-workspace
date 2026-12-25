@@ -89,6 +89,7 @@ The application checks the permission again before every action of an agent, so 
 - **Work in progress stops.** If the agent is doing something with this permission at that moment, for example running a command, that is stopped, and the run ends as "Cancelled".
 - **Without `provider.use`, the run ends**, because the agent can send nothing more to the AI provider.
 - **Without `repo.read`, the run ends** if the agent already did something in the repository, for example read a file or ran a command. If it had only the list of files, the run goes on. The list is not sent again, but the agent can still use its other permissions there. With `terminal.execute`, for example, a command can still read files.
+- **A run that waits for your answer goes on waiting** (see [Questions of an agent](agents-and-runs.md#questions-of-an-agent)). It ends for one of these reasons only after you have answered. To end it at once, stop it.
 - **Without another permission, the run can go on.** The agent can still do what its other permissions allow. While it has `terminal.execute`, revoking `repo.write`, `git.commit`, or `git.push` does not keep it from changing files, committing, or pushing.
 
 **Revoking does not undo or take back anything:**
@@ -107,12 +108,12 @@ Your computer sends the following directly to the AI provider of the connection 
 - The message from which you asked for the run.
 - With `repo.read`: the names of the repository's files, the content of every file that the agent reads, and the Git status and changes that it looks at.
 - The output of the commands that the agent runs. The path of the repository's folder is taken out of it. Other paths, names, and secrets in the output are not.
-- What the agent did earlier in the same run. A run has several steps, and each one sends the earlier ones again.
+- What the agent did earlier in the same run, also its questions to you and your answers. A run has several steps, and each one sends the earlier ones again.
 - Fixed instructions of the application, for example which tools the agent has. They hold nothing about you or your project.
 
 The agent decides which files it looks at. You cannot choose single files, and the application does not ask before a file is sent. What the provider does with the data depends on your agreement with that provider.
 
-The MyManDev server gets the agent's answer, because it is a chat message, but not the files that the agent read. Your API key goes only to its provider.
+The MyManDev server gets the agent's answer, because it is a chat message, and the agent's questions to you with your answers, but not the files that the agent read. Your API key goes only to its provider.
 
 The rest of the chat, the names of the people, and other repositories are not sent, unless they stand in a file or an output that the agent looks at.
 

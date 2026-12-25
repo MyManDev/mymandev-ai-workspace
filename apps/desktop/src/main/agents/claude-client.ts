@@ -125,7 +125,7 @@ export type ClaudeModelReadFactory = (apiKey: string) => ClaudeModelRead;
  */
 export type ClaudeProviderClient = ClaudeMessages & ClaudeModelRead;
 
-/** Builds the one client of a run or of a key check with its API key. */
+/** Builds a client of a run, or the one of a key check, with its API key. */
 export type ClaudeProviderClientFactory = (
   apiKey: string,
 ) => ClaudeProviderClient;

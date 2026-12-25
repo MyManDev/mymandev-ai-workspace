@@ -38,7 +38,7 @@ The application asks first, with "Remove from this installation" and "Keep". "Re
 
 A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
-- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before. It ends the agent runs at work on this computer, so wait for them first.
+- You can choose "Renew the sign-in" at any time. It is a new GitHub sign-in in the browser, with the same pairing code check. Sign in with the same GitHub account as before. It ends the agent runs at work on this computer, so wait for them first. It also ends a run that waits for your answer, so answer that first.
 - From 6 days before the end, the screen asks you to renew the sign-in.
 - If a renewal uses another GitHub account, it is refused, and this device stays signed in to its own account.
 - After the end, the screen says that the sign-in has ended and asks you to renew it. Once the server refuses this device, the screen offers "Sign in with GitHub" instead. Either way, sign in with the same GitHub account.
@@ -103,5 +103,5 @@ An agent can use the connection only with a permission that you grant on the pro
 The key is stored encrypted, on this computer only, and the application sends it only to the provider. It is never sent to the MyManDev server, and the application never shows it again. Only the provider and the label of the connection reach the server.
 
 - "Replace the API key" and "Change the model" change what this computer uses. The second button is called "Choose the model" while no model is chosen, or when the provider refused the chosen one. Check the connection again afterwards.
-- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again.
+- "Remove the API key" deletes the key from this computer. The connection stays, and agents cannot use it here until you enter a key again. A run at work goes on with the old key until it ends or asks you something.
 - "Remove" removes the connection. Every permission that lets an agent use it is revoked, and its key is deleted from this computer. Nothing changes at the provider: to make a key useless, revoke it there.

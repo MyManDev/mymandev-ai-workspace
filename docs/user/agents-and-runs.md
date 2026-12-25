@@ -38,9 +38,9 @@ You ask for a run from one of your own messages, on the computer that runs the a
 
 The run then waits in the queue. It starts by itself when all of this is true:
 
-- The project is open in the application on this computer. A screen outside the project, such as "Home" or "Account", closes it, and a run in the queue then waits until you open the project again. A run that has started goes on when you leave the project, but **it ends when you select another workspace**.
+- The project is open in the application on this computer. A screen outside the project, such as "Home" or "Account", closes it, and a run in the queue then waits until you open the project again. A run that has started goes on when you leave the project, but **it ends when you select another workspace**, unless it waits for your answer.
 - This computer is signed in and connected.
-- The agent has no other run in progress. An agent does one run at a time, the oldest first.
+- The agent has no other run in progress, also not one that waits for your answer. An agent does one run at a time, the oldest first.
 
 If the screen says that it is not known whether the run was created, look at the "Agents" tab before you ask again. Asking again creates another run.
 
@@ -66,14 +66,14 @@ The "Agents" tab shows three lists.
 - "Agents" shows each agent, its owner, and what it does now. "No run" means that it has nothing to do.
 - "Recently finished runs" shows how the last runs ended and when.
 
-| State               | What it means                                                                                                                         |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| "Queued"            | The run was requested and has not started.                                                                                            |
-| "Running"           | The agent is at work.                                                                                                                 |
-| "Waiting for input" | The run waits for an answer from the agent's owner. This does not happen today (see [Questions of an agent](#questions-of-an-agent)). |
-| "Completed"         | The agent finished, and its answer is in the chat.                                                                                    |
-| "Failed"            | The run could not finish. The reason stands below.                                                                                    |
-| "Cancelled"         | The run was stopped, for example by the agent's owner or because a permission ended. The reason stands below.                         |
+| State               | What it means                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| "Queued"            | The run was requested and has not started.                                                                    |
+| "Running"           | The agent is at work.                                                                                         |
+| "Waiting for input" | The run waits for an answer from the agent's owner (see [Questions of an agent](#questions-of-an-agent)).     |
+| "Completed"         | The agent finished, and its answer is in the chat.                                                            |
+| "Failed"            | The run could not finish. The reason stands below.                                                            |
+| "Cancelled"         | The run was stopped, for example by the agent's owner or because a permission ended. The reason stands below. |
 
 Everyone in the workspace sees these states and reasons.
 
@@ -83,9 +83,10 @@ The reason of a run is a sentence that says what happened and what you can do. T
 
 - **A permission is missing or ended.** "Failed before the run started because the agent may not use this AI provider connection" means that `provider.use` is missing. "Stopped because a permission that the run relied on was revoked or expired" means that it ended during the run. Grant it on the "Permissions" screen and ask again.
 - **The computer stopped working on it.** The run ends when the application quits, the computer restarts or goes to sleep, or the connection to the server is lost, also for a short time. It also ends when you sign out or your sign-in ends.
-- **You selected another workspace.** The application can check the permissions of an agent only in the selected workspace. The run then shows as "Failed". Select the workspace again, ask again, and stay in it while the run works.
+- **You selected another workspace.** The application can check the permissions of an agent only in the selected workspace. The run then shows as "Failed". Select the workspace again, ask again, and stay in it while the run works. Only a run that waits for your answer goes on waiting.
 - **The AI provider said no.** The API key was not accepted, there is a billing problem, the provider is overloaded, or it could not be reached. The sentence says which.
-- **The run reached a limit.** In one run an agent can ask the AI provider at most 8 times and use at most 400,000 tokens. Ask for something smaller, or split the work into several requests. An agent can also use its tools at most 40 times in a run. After that it gets no more from them, but the run goes on.
+- **The run reached a limit.** In one run an agent can ask the AI provider at most 8 times and use at most 400,000 tokens. Ask for something smaller, or split the work into several requests. An agent can also use its tools at most 40 times in a run. After that it gets no more from them, but the run goes on. A question to you counts as one use of a tool, and going on after it takes one more of the 8 requests.
+- **You did not answer in time.** The run fails when a question of the agent has no answer after 24 hours.
 - **The answer may be missing.** "The agent finished, but it is not known whether its answer reached the chat" means that you should look in the chat before you ask again.
 - **The agent or its owner is gone.** The run is cancelled when the agent is disabled, for example because its owner was removed from the workspace.
 
@@ -117,22 +118,32 @@ The application also ends a command after 10 minutes, or when it has written mor
 
 ## Questions of an agent
 
-The project's "Decisions" screen is the place where an agent asks its owner a question and waits for the answer. **No agent can ask a question today**, so the screen says "No decisions yet.". An agent that needs to know more writes that in its answer in the chat, and you ask for a new run with a message that says it.
+An agent can ask you a question in the middle of a run, when it cannot go on well without a decision from you. The run then shows as "Waiting for input", and it goes on when you have answered. The agent itself decides whether it asks. In one run it can ask at most 3 questions, one after the other.
 
-This is how it will work once agents can ask:
+**You find the question on the project's "Decisions" screen**, under "Waiting for an answer". A number beside "Decisions" in the sidebar says how many questions of the open project wait for an answer from this computer. The application does not notify you in another way.
 
-- Only the agent's owner answers, on the computer that runs the agent. The others can read the question.
-- An answer gives the agent no permission.
-- Everyone in the workspace can read the answer. It goes to the agent's AI provider, and it cannot be changed later.
+To answer, choose one of the answers that the agent offers, if it offers any, or write your own with at most 4,000 characters. Then choose "Send answer". You cannot change an answer later.
+
+- **Only the agent's owner can answer**, and only on the computer that runs the agent. On your other computers, and for the other people, the screen shows the question without a way to answer it.
+- **You have 24 hours.** Without an answer in that time, the run fails.
+- **An answer gives the agent no permission.** Also after a "Yes", it can do only what its permissions allow. You give those on the "Permissions" screen alone (see [Permissions](permissions.md)).
+- **Everyone in the workspace can read the question and your answer.** Never write a password, a key, or another secret into an answer, also when the agent asks for one.
+- **Your answer goes to the agent's AI provider.** To go on with it, the agent asks the provider once more, and you pay for that request like for every other one.
+
+Leave the application open and connected while a question waits. The run ends when the application quits, the computer restarts or goes to sleep, the connection to the server is lost, also for a short time, or you sign out. It also ends when your sign-in ends or you renew it, so answer first. Your answer then does not reach the agent any more, and the question moves to "Earlier decisions" once the application is connected again and the project is open. Until then, or until the 24 hours have passed, it still shows as waiting. You can open other screens, projects, and workspaces meanwhile, and come back to answer.
+
+If a permission that the run needs ends while a question waits, the run goes on waiting and fails only after your answer. Grant the permission again before you answer, or stop the run. The run also fails after your answer when you removed the API key meanwhile. When you replaced the key or changed the model, it goes on with the new one.
+
+If you do not want to answer, stop the run (see [Stop a run](#stop-a-run)).
 
 ## Limits
 
 - An agent has at most 10 runs that are not finished, and gets at most 100 new runs in 24 hours.
 - Runs with a Codex connection have only been tested with a simulated provider, not with OpenAI's real service, so they can still fail.
+- Questions of an agent have only been tested with a simulated provider as well, for every AI provider.
 
 ## Not possible today
 
 - Renaming, switching off, or removing an agent, and moving it to another computer.
 - Asking another person's agent for a run.
-- Questions of an agent during a run.
 - Continuing a run that ended.
