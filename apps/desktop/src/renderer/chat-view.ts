@@ -372,7 +372,7 @@ export interface ChatTimeFormats {
 /**
  * The formats of the messages' days and times, in the person's locale and
  * time zone. The screen makes new ones for each render, so that a changed
- * time zone of the system shows at the next change.
+ * time zone of the system shows with the next new state of the chat.
  */
 export function chatTimeFormats(): ChatTimeFormats {
   return {

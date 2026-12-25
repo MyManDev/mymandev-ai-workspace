@@ -240,6 +240,18 @@ test("a GitHub login on the people screen and a workspace ID on the join screen 
   expect(rule(".people-workspace")).toContain("overflow-wrap: anywhere;");
 });
 
+test("the messages are no items of a flex or grid column, which would measure each of them again with every key in the composer", () => {
+  const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selectors]) =>
+      /\.message-list(?![\w-])\s*(?:,|$)/.test(selectors ?? ""),
+  );
+  expect(rules.length).toBeGreaterThan(0);
+  for (const [, , declarations] of rules) {
+    expect(declarations).not.toMatch(/\bdisplay: (?:inline-)?(?:flex|grid)/);
+  }
+  expect(rule(".message-list > li + li")).toContain("margin-block-start:");
+});
+
 test("a project's row on the home screen wraps a long name, and its border shows in forced colors", () => {
   const row = rule(".home-project");
   expect(row).toContain("overflow-wrap: anywhere;");

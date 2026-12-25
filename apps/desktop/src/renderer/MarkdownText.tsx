@@ -11,8 +11,8 @@ import {
  * It holds no link, no picture, and no control. Each block takes its
  * direction from its own content (`dir="auto"`), and code is left to right.
  *
- * The chat draws every message again with each key in the composer, so a text
- * is read again only when it changed (`memo`).
+ * The chat draws every message again with each new state of the chat, so a
+ * text is read again only when it changed (`memo`).
  */
 export const MarkdownText = memo(function MarkdownText({
   text,
