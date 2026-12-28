@@ -157,6 +157,7 @@ function setup(
   stats: Readonly<Record<string, ToolFileStat>> = {},
   identity: FileIdentity = IDENTITY,
   reals: Readonly<Record<string, string>> = {},
+  newUuid: (() => string) | null = () => "uuid",
 ): Harness {
   const read = runnerDouble();
   const push = runnerDouble();
@@ -165,6 +166,7 @@ function setup(
     pushRunner: push.runner,
     files: filesDouble(stats, reals),
     pathApi: path.posix,
+    ...(newUuid === null ? {} : { newUuid }),
   });
   return {
     tools: new Map(tools.map((tool) => [tool.name, tool])),
@@ -217,7 +219,7 @@ function changed(code: string, file: string): string {
 }
 
 /** The setting that turns every hook off in the test's folder. */
-const HOOKS_OFF = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`;
+const HOOKS_OFF = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`;
 
 /** The settings that turn off a filter driver named `zz`. */
 const ZZ_OFF = Object.freeze([
@@ -917,9 +919,13 @@ test("git_commit commits what is staged with the hooks off, never amends, never 
   expect(commit.args).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "-c",
     "user.useConfigOnly=true",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
     "commit",
     "--no-verify",
     "--no-gpg-sign",
@@ -1010,7 +1016,7 @@ test("git_commit commits a file that Git does not track yet: only its name goes 
   expect(add.args).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "add",
     "--intent-to-add",
     "--",
@@ -1273,7 +1279,7 @@ test("a commit that failed while HEAD moved puts the index back as well, without
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "reset",
     "-q",
     "HEAD",
@@ -1311,6 +1317,49 @@ test("git_commit refuses a name that the status lists as a change and as an untr
   expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
     false,
   );
+});
+
+test("every command that turns the hooks off names a folder of its own, so none can be there before it", async () => {
+  let made = 0;
+  const harness = setup({ "/repo/fresh.ts": statOf() }, IDENTITY, {}, () => {
+    made += 1;
+    return `uuid-${String(made)}`;
+  });
+  readyToCommit(harness, ["? fresh.ts"]);
+  harness.read.answer("commit", exited(1, "fatal: something"));
+  await call(harness, "git_commit", {
+    message: "feat: fresh",
+    paths: ["fresh.ts"],
+  });
+  const folders = harness.read.calls.flatMap((one) =>
+    commandOf(one)
+      .settings.filter((setting) => setting.startsWith("core.hooksPath="))
+      .map((setting) => [commandOf(one).name, setting]),
+  );
+  const folder = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`;
+  expect(folders).toEqual([
+    ["add", `${folder}-uuid-1`],
+    ["commit", `${folder}-uuid-2`],
+    ["reset", `${folder}-uuid-3`],
+  ]);
+
+  // Without a source of its own, the tools take a random UUID each time.
+  const random = setup({ "/repo/fresh.ts": statOf() }, IDENTITY, {}, null);
+  readyToCommit(random, ["? fresh.ts"]);
+  await call(random, "git_commit", {
+    message: "feat: fresh",
+    paths: ["fresh.ts"],
+  });
+  const names = random.read.calls.flatMap((one) =>
+    commandOf(one).settings.filter((setting) => setting.startsWith(folder)),
+  );
+  expect(names).toHaveLength(2);
+  expect(new Set(names).size).toBe(2);
+  for (const name of names) {
+    expect(name.slice(folder.length)).toMatch(
+      /^-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u,
+    );
+  }
 });
 
 test("a commit of what is staged that was not made runs no reset", async () => {
@@ -1351,7 +1400,7 @@ test("a commit that was not made leaves no index entry of a new file behind", as
   expect(undone.args).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "reset",
     "-q",
     "HEAD",
@@ -1417,7 +1466,7 @@ test("a commit whose HEAD cannot be read afterwards puts the index back all the 
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "reset",
     "-q",
     "HEAD",
@@ -1744,7 +1793,7 @@ test("git_push goes only to the branch's configured upstream, with no force of a
   expect(push.cwd).toBe(FOLDER);
   expect(push.args).toEqual([
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "push",
     "--porcelain",
     "--no-verify",
@@ -2347,9 +2396,13 @@ test("git_commit forbids Git to invent an identity, in the check and in the comm
   expect(commit.args.slice(0, commit.args.indexOf("commit"))).toEqual([
     "--literal-pathspecs",
     "-c",
-    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}-uuid`,
     "-c",
     "user.useConfigOnly=true",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
   ]);
   // Nothing of it sets an identity, here or anywhere else.
   for (const one of harness.read.calls) {

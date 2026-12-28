@@ -35,26 +35,23 @@
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
 //   `pre-push` for a push, and nothing else, so `prepare-commit-msg` and
 //   `post-commit` would still run; `core.hooksPath` pointed at a folder that
-//   does not exist turns off every hook, whatever its name. `core.hooksPath`
-//   is passed to every command that writes the index or a ref (`hooksOff`),
+//   does not exist leaves Git no hook file of any name. `core.hooksPath` is
+//   passed to every command that writes the index or a ref (`hooksOff`),
 //   because Git runs `post-index-change` whenever it writes the index and
 //   `reference-transaction` whenever it changes a ref: a diff of the working
 //   tree, the `git add --intent-to-add` and the `git reset` of a commit as
 //   well as the commit itself, and the push; a staged diff, which writes no
 //   index, gets it as well. `--no-verify` is passed to the commit and the
-//   push, the two commands that take it. The folder is
-//   `<repository>/.git/<NO_HOOKS_FOLDER>`, which the read, write, and Git
-//   tools of an agent cannot create: `.git` is refused for reading and for
-//   writing at every depth. A terminal command can, under
-//   `terminal.execute`, so an agent that creates it holds that capability
-//   already, and a hook placed there would then run in a later command of
-//   these tools, such as the `prepare-commit-msg` or `post-commit` of a
-//   commit, which needs `git.commit` alone. Neither switch reaches the
-//   receiving side of a push to a remote that is a local path or a
-//   `file://` URL: Git starts `git-receive-pack` for that repository on this
-//   machine without the push's `-c` options, so its `pre-receive`, `update`,
-//   `post-receive`, `post-update`, and `reference-transaction` hooks run
-//   here, and whether such a push is refused is open (Project Manager, #450).
+//   push, the two commands that take it. The folder is a name under the
+//   repository's `.git` that ends in a new random UUID for every command
+//   (`NO_HOOKS_FOLDER`), so neither a folder that the repository came with
+//   nor one that an earlier command made can hold hooks there. Neither
+//   switch reaches the receiving side of a push to a remote that is a local
+//   path or a `file://` URL: Git starts `git-receive-pack` for that
+//   repository on this machine without the push's `-c` options, so its
+//   `pre-receive`, `update`, `post-receive`, `post-update`, and
+//   `reference-transaction` hooks run here, and whether such a push is
+//   refused is open (Project Manager, #450).
 // - A push goes only to the branch's configured upstream, with the person's
 //   existing Git credentials, never a force, and no credential is stored.
 //   The remote and the ref come from `branch.<name>.remote` and
@@ -135,19 +132,21 @@
 //   it runs on a second runner built with `GIT_PUSH_GLOBAL_ARGS` and
 //   `buildGitPushEnvironment`: the protocol policy `user` with `ext` still
 //   refused, which is the only difference.
-// - With every configured program that a command would otherwise run turned
-//   off: the file system monitor (`git-process.ts`), for every command; the
-//   filter drivers of the repository (`filterOverrideArgs`, as the
-//   inspection does), for every command that reads the working tree, which
-//   is the status, the diff, and every command of a commit that writes the
-//   index: the commit itself, because `git commit --only` re-stages the
-//   working-tree content and runs a driver's `clean` or `process` program
-//   for it, and the intent-to-add before it and the reset that puts the
-//   index back after it, because whenever Git writes the index, whatever its
-//   version, it reads again each tracked file whose timestamp is not older
-//   than the index (a racily clean entry) and runs a `clean` program for it,
-//   and a reset of Git 2.36 or later also refreshes the index first, which
-//   does the same for a tracked file whose timestamp changed;
+// - Without the maintenance that Git starts by itself after a commit
+//   (`NO_AUTO_MAINTENANCE`), and with the configured programs that a command
+//   would otherwise run turned off: the file system monitor
+//   (`git-process.ts`), for every command; the filter drivers of the
+//   repository (`filterOverrideArgs`, as the inspection does), for every
+//   command that reads the working tree, which is the status, the diff, and
+//   every command of a commit that writes the index: the commit itself,
+//   because `git commit --only` re-stages the working-tree content and runs
+//   a driver's `clean` or `process` program for it, and the intent-to-add
+//   before it and the reset that puts the index back after it, because
+//   whenever Git writes the index, whatever its version, it reads again
+//   each tracked file whose timestamp is not older than the index (a racily
+//   clean entry) and runs a `clean` program for it, and a reset of Git 2.36
+//   or later also refreshes the index first, which does the same for a
+//   tracked file whose timestamp changed;
 //   `.gitattributes`, which chooses the driver, is a file an agent may
 //   write. An external diff driver (`--no-ext-diff`) and a textconv filter
 //   (`--no-textconv`), for the diff, the one command that writes a patch;
@@ -191,6 +190,7 @@
 // pull, merge, rebase, or check anything out, never change a ref other than
 // through the commit and the push above, and never write a configuration
 // value.
+import { randomUUID } from "node:crypto";
 import path, { type PlatformPath } from "node:path";
 import * as z from "zod";
 import { REPOSITORY_LIMITS } from "../../shared/ipc-contract.ts";
@@ -252,15 +252,29 @@ export const GIT_TOOL_NAMES = Object.freeze({
 } as const);
 
 /**
- * The folder that `core.hooksPath` points at while a Git tool runs: a name
- * under the repository's `.git` folder that the desktop never creates, so
- * Git finds no hook of any name. `.git` is refused for reading and for
- * writing at every depth, so the read, write, and Git tools of an agent
- * cannot create it, although a terminal command can, under
- * `terminal.execute` (see the header); a `.git` that is a file, as a linked
- * worktree has, makes the path unreachable as well.
+ * The start of the name of the folder that `core.hooksPath` points at while a
+ * Git tool runs: `<repository>/.git/<NO_HOOKS_FOLDER>-<UUID>`, with a new
+ * random UUID for every command, which the desktop never creates, so Git
+ * finds no hook file there. A fixed name could be there already, with hooks
+ * in it, in a repository that the person got from somebody else. A `.git`
+ * that is a file, as a linked worktree has, makes the path unreachable as
+ * well.
  */
 export const NO_HOOKS_FOLDER = "mymandev-tools-no-hooks";
+
+/**
+ * The settings of a commit that keep Git from starting its maintenance
+ * (`git maintenance run --auto`, and `git gc --auto` before Git 2.29) after
+ * it. Maintenance is a process of its own, which can outlast the commit and
+ * runs programs that the repository's configuration names, and a commit
+ * needs none of it. The person's own commits still start it.
+ */
+const NO_AUTO_MAINTENANCE = Object.freeze([
+  "-c",
+  "maintenance.auto=false",
+  "-c",
+  "gc.auto=0",
+]);
 
 /**
  * The bounds of the Git tools (defaults until the Project Manager
@@ -388,6 +402,11 @@ export interface GitToolOptions {
   readonly files: GitToolFileSystem;
   /** The system's path functions, `node:path` by default. */
   readonly pathApi?: PlatformPath;
+  /**
+   * A new random UUID for the folder of `core.hooksPath` (`hooksOff`),
+   * `randomUUID` of `node:crypto` by default.
+   */
+  readonly newUuid?: () => string;
 }
 
 /** A text of a repository, shortened and with invisible characters removed. */
@@ -657,6 +676,7 @@ export async function resolveGitFolder(
 export function createGitTools(options: GitToolOptions): readonly Tool[] {
   const { runner, pushRunner, files } = options;
   const pathApi = options.pathApi ?? path;
+  const newUuid = options.newUuid ?? randomUUID;
 
   /** The repository's folder for this call (`resolveGitFolder`). */
   function repositoryFolder(context: ToolRunContext): Promise<GitFolder> {
@@ -710,7 +730,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
 
   /**
    * The option that turns every hook off for one command: `core.hooksPath`
-   * pointed at `NO_HOOKS_FOLDER`, where Git finds no hook of any name. Every
+   * pointed at a folder that is not there (`NO_HOOKS_FOLDER`), under a name
+   * of its own for each command, so Git finds no hook file there. Every
    * command of these tools that writes the index or a ref is passed it,
    * because Git runs `post-index-change` whenever it writes the index and
    * `reference-transaction` whenever it changes a ref: both commands of a
@@ -727,7 +748,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   function hooksOff(root: string): readonly string[] {
     return [
       "-c",
-      `core.hooksPath=${pathApi.join(root, ".git", NO_HOOKS_FOLDER)}`,
+      `core.hooksPath=${pathApi.join(root, ".git", `${NO_HOOKS_FOLDER}-${newUuid()}`)}`,
     ];
   }
 
@@ -1486,10 +1507,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         "--literal-pathspecs",
         ...hooksOff(root),
         ...CONFIGURED_IDENTITY_ONLY,
+        ...NO_AUTO_MAINTENANCE,
         ...overrides.args,
         "commit",
         // `--no-verify` alone leaves `prepare-commit-msg` and `post-commit`
-        // running; `core.hooksPath` above turns off every hook. Both are
+        // running; `core.hooksPath` above leaves no hook file. Both are
         // passed, because neither covers the other.
         "--no-verify",
         "--no-gpg-sign",
