@@ -366,10 +366,17 @@ test("each way a command ends is answered, and a cut output says so", async () =
 
   // A command that failed is an answer, not a refusal: its output is what
   // says what happened.
-  const failed = setup({ outcome: ended({ exitCode: 1, stderr: "no such" }) });
+  const failed = setup({
+    outcome: ended({ exitCode: 1, stderr: "no such\n" }),
+  });
   expect(await call(failed)).toMatchObject({
     ok: true,
-    result: { exitCode: 1, stderr: "no such", result: "exited" },
+    result: {
+      exitCode: 1,
+      stderr: "no such\n",
+      truncated: false,
+      result: "exited",
+    },
   });
 });
 
@@ -1951,8 +1958,8 @@ test("the dispatcher's own ceiling is out of reach from this tool, whatever a co
 // end with the start of the folder, which no spelling matches and the
 // dispatcher's rule does not refuse either. That line is dropped where the
 // answer says that the streams may have stopped so: they were cut, the
-// command ended at a bound, or the answer has no exit code (found by the
-// final check of #564).
+// command ended at a bound, or it did not end with the exit code 0 (found by
+// the final check of #564).
 
 /**
  * What the runner keeps of `text` when its output bound cuts it after
@@ -2070,7 +2077,38 @@ test("where the answer has no exit code, its unfinished last line is dropped as 
   });
 });
 
-test("where the output bound cut the output of a command that exited with a code, its unfinished last line is dropped", async () => {
+test("where a command did not end with the exit code 0, the unfinished last line of each stream is dropped, because a crash can end a write at any byte", async () => {
+  // The codes of a failed command, an abort, a kill and an access violation:
+  // the interpreter that the runner started outlives the program.
+  for (const exitCode of [1, 2, 134, 137, 3221225477, -1]) {
+    expect(
+      await answered({
+        ...WINDOWS,
+        exitCode,
+        stdout: `done\r\n${WINDOWS_START}`,
+        stderr: `${WINDOWS.real}\r\nat ${WINDOWS_START}`,
+      }),
+    ).toEqual({
+      exitCode,
+      stdout: "done\r\n",
+      stderr: `${SHELL_FOLDER_PLACEHOLDER}\r\n`,
+      truncated: true,
+      result: "exited",
+    });
+    // Whole lines stay, and nothing says that they were cut.
+    expect(
+      await answered({ ...WINDOWS, exitCode, stderr: "no such file\r\n" }),
+    ).toEqual({
+      exitCode,
+      stdout: "",
+      stderr: "no such file\r\n",
+      truncated: false,
+      result: "exited",
+    });
+  }
+});
+
+test("where the output bound cut the output of a command that exited with 0, its unfinished last line is dropped", async () => {
   // The runner answers `exited` with a code and `truncated: true` where the
   // output passed its bound while it read the streams after the exit
   // (`SHELL_EXIT_DRAIN_MS`).
@@ -2090,24 +2128,22 @@ test("where the output bound cut the output of a command that exited with a code
   });
 });
 
-test("a command that ended by itself with a code keeps its last line as it wrote it, also without a line end", async () => {
+test("a command that ended with the exit code 0 keeps its last line as it wrote it, also without a line end", async () => {
   // Only an answer whose streams may have stopped in the middle of a write
   // loses its last line: this one is the whole output of the command.
-  for (const exitCode of [0, 2]) {
-    expect(
-      await answered({
-        ...WINDOWS,
-        exitCode,
-        stdout: `done\r\n${WINDOWS_START}`,
-      }),
-    ).toEqual({
-      exitCode,
+  expect(
+    await answered({
+      ...WINDOWS,
+      exitCode: 0,
       stdout: `done\r\n${WINDOWS_START}`,
-      stderr: "",
-      truncated: false,
-      result: "exited",
-    });
-  }
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: `done\r\n${WINDOWS_START}`,
+    stderr: "",
+    truncated: false,
+    result: "exited",
+  });
 });
 
 test("a last line longer than L loses only its last L units, and a placeholder or a surrogate pair at the cut is dropped whole", async () => {

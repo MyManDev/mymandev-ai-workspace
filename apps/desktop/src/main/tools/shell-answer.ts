@@ -18,8 +18,8 @@
 //    matches whole spellings only, and which the dispatcher's rule does not
 //    refuse either. The line is dropped where the answer says that its
 //    streams may have stopped so (`mayBeUnfinished`): `truncated` is true,
-//    `result` is not `exited`, or `exitCode` is null. An answer that is
-//    `exited` with an exit code and not `truncated` is not touched.
+//    `result` is not `exited`, or `exitCode` is not 0. An answer that is
+//    `exited` with the exit code 0 and not `truncated` is not touched.
 // 3. **The answer is cut to the bound that the tool promises**
 //    (`fitShellAnswer`). The bound is a bound of the answer's own JSON text,
 //    measured, not of the bytes of output that were read: JSON escaping
@@ -892,13 +892,16 @@ function replaceFolder(text: string, pattern: FolderPattern): ReplacedText {
  * output bound cut them (`truncated`); the runner killed the process tree at
  * a bound (`timeout`, `output_limit`), and a program that buffers its output
  * writes it in blocks, so its last write before the kill can end at any
- * byte; or the process that the runner started ended without an exit code
- * (`exitCode` null). Any other answer, `exited` with an exit code and
- * `truncated: false`, is taken as written to its end.
+ * byte; or the command did not end with the exit code 0. A crash, an abort
+ * or a kill can end a program in the middle of a write, and the interpreter
+ * that the runner started then answers with a code of its own, which no
+ * number tells from the code of a program that failed by itself. Any other
+ * answer, `exited` with the exit code 0 and `truncated: false`, is taken as
+ * written to its end.
  */
 function mayBeUnfinished(answer: ShellAnswer): boolean {
   return (
-    answer.truncated || answer.result !== "exited" || answer.exitCode === null
+    answer.truncated || answer.result !== "exited" || answer.exitCode !== 0
   );
 }
 
@@ -1143,8 +1146,7 @@ interface AnswerCuts {
  * telling of the two, and a command that failed says why it failed there.
  * **A cut is always marked**: `truncated` is true whenever either text was
  * cut here, exactly as it is when the runner's output bound cut them, so an
- * answer with `truncated: false` is the whole output of a command that ran
- * to its end.
+ * answer with `truncated: false` holds all that the runner read.
  *
  * The bound is measured, never estimated: the texts are cut against the
  * encoded size of this very answer, with the JSON wrapper and every escape
