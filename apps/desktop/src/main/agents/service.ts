@@ -10,18 +10,18 @@
 //   agent list is never older than the runs. The events that arrived
 //   meanwhile apply after the reload, in order.
 // - A server cancellation that disabled agents (the model's `agentsStale`),
-//   `workspace.member.removed`, `account.device_revoked`, and
+//   `workspace.member.removed`, `workspace.member.erased` (#545),
+//   `workspace.member.claimed`, `account.device_revoked`, and
 //   `workspace.agent.created` and `workspace.agent.disabled` of the open
-//   project (#294) reload the agent list alone. An event for
-//   a run of a listed agent that the activity does not hold (`unknown_run`)
-//   reloads everything, at most once for each reload, so that data that
-//   stays inconsistent does not reload in a loop. A run created by an event
+//   project (#294) reload the agent list alone. An event for a run of a
+//   listed agent that the activity does not hold (`unknown_run`) reloads
+//   everything, at most once for each reload, so that data that stays
+//   inconsistent does not reload in a loop. A run created by an event
 //   (`previousState: null`) for an agent that this device hosts reloads
-//   everything too, because the event carries neither the run's provider
-//   connection nor its input message, which the host run supervisor needs
-//   (#35). `requestReload` lets the supervisor ask for a full reload while
-//   the gate is live. All of them wait a moment, so that a burst of events
-//   reloads once.
+//   everything too, because the event does not carry the run's provider
+//   connection, which the host run supervisor needs (#35). `requestReload`
+//   lets the supervisor ask for a full reload while the gate is live. All of
+//   them wait a moment, so that a burst of events reloads once.
 // - One reload runs at a time. A failed reload is retried with the
 //   workspace service's backoff.
 // - A sign-out, another device, another workspace, or another project clears
@@ -46,6 +46,12 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   createResyncGate,
@@ -119,7 +125,7 @@ export type AgentConnection = Pick<
 export type AgentWorkspaces = Pick<WorkspaceService, "state" | "onChange">;
 
 export interface AgentActivityServiceOptions {
-  readonly account: WorkspaceAccount;
+  readonly account: WorkspaceAccount & ReadingAccount;
   readonly connection: AgentConnection;
   readonly workspaces: AgentWorkspaces;
   /** Defaults to `setTimeout`. */
@@ -155,8 +161,8 @@ export interface AgentActivityService {
    * them, before any event applied on top: empty before the first one and
    * with no project open. A run that an event created is not in it until
    * the next reload. The host run supervisor (#35) takes a run's provider
-   * connection and input message only from here, because an event carries
-   * neither.
+   * connection and input message only from here, because an event does not
+   * carry the connection.
    */
   readonly reloadedRuns: () => readonly AgentRunListItem[];
   /**
@@ -179,6 +185,8 @@ export type AgentEvent = Extract<
     type:
       | "agent.run.state_changed"
       | "workspace.member.removed"
+      | "workspace.member.erased"
+      | "workspace.member.claimed"
       | "workspace.agent.created"
       | "workspace.agent.disabled";
   }
@@ -188,26 +196,11 @@ function isAgentEvent(event: ReceivedServerEvent): event is AgentEvent {
   return (
     event.type === "agent.run.state_changed" ||
     event.type === "workspace.member.removed" ||
+    event.type === "workspace.member.erased" ||
+    event.type === "workspace.member.claimed" ||
     event.type === "workspace.agent.created" ||
     event.type === "workspace.agent.disabled"
   );
-}
-
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared; it never reaches the state or a
- * log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
 }
 
 function scheduleWithSetTimeout(
@@ -245,7 +238,7 @@ export function createAgentActivityService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -460,9 +453,11 @@ export function createAgentActivityService(
   }
 
   function read<T>(
-    request: Promise<WorkspaceReadResult<T>>,
+    request: () => Promise<WorkspaceReadResult<T>>,
   ): Promise<WorkspaceReadResult<T>> {
-    return request.catch(() => ({ ok: false, reason: "unavailable" }) as const);
+    return answerOnceReadsGoOn(account, request).catch(
+      () => ({ ok: false, reason: "unavailable" }) as const,
+    );
   }
 
   /** Whether the open project is still the one `request` was sent for. */
@@ -478,27 +473,30 @@ export function createAgentActivityService(
   function send(request: ReloadRequest): void {
     const params = { projectId: request.projectId };
     if (request.scope === "part") {
-      void read(account.readWorkspaceData("listAgents", params)).then(
+      void read(() => account.readWorkspaceData("listAgents", params)).then(
         (agents) => run(() => reloadAnswered(request, null, agents)),
       );
       return;
     }
     // The runs first: every agent of a run that they list already exists
     // when the agents are read afterwards.
-    void read(account.readWorkspaceData("listRuns", params)).then((runs) =>
-      run(() => {
-        if (
-          runs.ok &&
-          stillOpen(request) &&
-          request.generation === gate.generation()
-        ) {
-          void read(account.readWorkspaceData("listAgents", params)).then(
-            (agents) => run(() => reloadAnswered(request, runs, agents)),
-          );
-          return;
-        }
-        reloadAnswered(request, runs, null);
-      }),
+    void read(() => account.readWorkspaceData("listRuns", params)).then(
+      (runs) =>
+        run(() => {
+          if (
+            runs.ok &&
+            stillOpen(request) &&
+            request.generation === gate.generation()
+          ) {
+            void read(() =>
+              account.readWorkspaceData("listAgents", params),
+            ).then((agents) =>
+              run(() => reloadAnswered(request, runs, agents)),
+            );
+            return;
+          }
+          reloadAnswered(request, runs, null);
+        }),
     );
   }
 
@@ -531,6 +529,14 @@ export function createAgentActivityService(
     runs: WorkspaceReadResult<AgentRunListResponse> | null,
     agents: WorkspaceReadResult<AgentListResponse> | null,
   ): void {
+    if (isHeldBack(runs) || isHeldBack(agents)) {
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
+      if (gate.reloadFailed(request.generation)) {
+        reload("all");
+      }
+      return;
+    }
     if (runs !== null && !runs.ok) {
       reloadFailed(request.generation, runs.reason);
       return;
@@ -649,6 +655,18 @@ export function createAgentActivityService(
       if (event.type === "workspace.member.removed") {
         // The removal disabled the person's agents. The API also sends
         // workspace.agent.disabled for each of them (#326); the reloads merge.
+        agentsStale = true;
+        continue;
+      }
+      if (event.type === "workspace.member.erased") {
+        // The erasure renamed every agent of the account, also the ones that
+        // were disabled long ago, for which no other event comes.
+        agentsStale = true;
+        continue;
+      }
+      if (event.type === "workspace.member.claimed") {
+        // An account that joined again is a new person, and the server names
+        // that person as the owner of the account's earlier agents.
         agentsStale = true;
         continue;
       }
@@ -786,7 +804,7 @@ export function createAgentActivityService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -803,10 +821,24 @@ export function createAgentActivityService(
       return;
     }
     connected = now;
-    if (!now) {
+    if (now) {
+      return;
+    }
+    if (projectId === null || (activity !== null && problem === null)) {
       // A lost connection ends the subscription; the next
       // `workspace.subscribed` reloads.
       endSubscription();
+      return;
+    }
+    // The panel still needs an activity, and a connection that the server
+    // ended for good brings no `workspace.subscribed` that would load it. So
+    // a retry that waits stays, and a reload on its way, whose answer the
+    // gate drops, begins again, as for a project opened while offline.
+    gate.end();
+    wanted = null;
+    stopFollowUp();
+    if (cancelRetry === null) {
+      reload("all");
     }
   }
 

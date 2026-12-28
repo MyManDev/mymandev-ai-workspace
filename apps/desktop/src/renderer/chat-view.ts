@@ -38,6 +38,7 @@ export const CHAT_MESSAGES = Object.freeze({
   loadingOlder: "Loading older messages…",
   loadOlderFailed: "The older messages could not be loaded.",
   pendingHeading: "Messages waiting to be sent",
+  newMessages: "New messages",
   composerHint: "Enter sends the message, and Shift+Enter adds a line.",
   composerDisabled:
     "Messages can be written once this device is signed in and the project is open.",
@@ -125,6 +126,24 @@ export const PENDING_STATUS_LABELS: Readonly<
   not_sent: "Not sent",
 });
 
+/** The same for a message that the server may have stored already. */
+export const MAY_BE_STORED_STATUS_LABELS: typeof PENDING_STATUS_LABELS =
+  Object.freeze({
+    waiting: "Waiting for the connection, may have been sent already",
+    sending: PENDING_STATUS_LABELS.sending,
+    not_sent: "May have been sent already",
+  });
+
+/**
+ * The text of `waiting` while the device is connected. The server asked to
+ * wait, an earlier message goes out first, or the workspace is not back yet;
+ * the state does not say which. Only a message that may be stored is known
+ * to have been sent before.
+ */
+export const CONNECTED_WAITING_LABEL = "Waiting to be sent";
+export const CONNECTED_MAY_BE_STORED_LABEL =
+  "Waiting to be sent again, may have been sent already";
+
 /** Why a message shows as not sent. */
 export const NOT_SENT_REASON_MESSAGES: Readonly<
   Record<ChatNotSentReasonView, string>
@@ -179,12 +198,30 @@ export interface ChatScreenModel {
   readonly canWrite: boolean;
 }
 
-export function pendingRow(pending: ChatPendingView): PendingRow {
+function pendingStatusLabel(
+  { status, mayBeStored }: ChatPendingView,
+  connected: boolean,
+): string {
+  if (status === "waiting" && connected) {
+    return mayBeStored
+      ? CONNECTED_MAY_BE_STORED_LABEL
+      : CONNECTED_WAITING_LABEL;
+  }
+  return (mayBeStored ? MAY_BE_STORED_STATUS_LABELS : PENDING_STATUS_LABELS)[
+    status
+  ];
+}
+
+/** `connected`: whether the device is known to be connected (`isConnected`). */
+export function pendingRow(
+  pending: ChatPendingView,
+  connected = false,
+): PendingRow {
   return {
     eventId: pending.eventId,
     body: pending.body,
     status: pending.status,
-    statusLabel: PENDING_STATUS_LABELS[pending.status],
+    statusLabel: pendingStatusLabel(pending, connected),
     reason:
       pending.status === "not_sent"
         ? NOT_SENT_REASON_MESSAGES[pending.reason]
@@ -194,7 +231,7 @@ export function pendingRow(pending: ChatPendingView): PendingRow {
   };
 }
 
-function listsOf(state: ChatView): ChatLists {
+function listsOf(state: ChatView, connected: boolean): ChatLists {
   return {
     messages: state.messages,
     moreMessages: state.moreMessages,
@@ -203,7 +240,7 @@ function listsOf(state: ChatView): ChatLists {
       state.olderProblem === undefined
         ? undefined
         : OLDER_PROBLEM_MESSAGES[state.olderProblem],
-    pending: state.pending.map(pendingRow),
+    pending: state.pending.map((pending) => pendingRow(pending, connected)),
     morePending: state.morePending,
   };
 }
@@ -231,10 +268,13 @@ function isEmpty(state: ChatView): boolean {
  * - when `unavailable`, the problem as a fixed text, with what was loaded
  *   before. Without any of it, only the problem shows, because "No
  *   messages yet." would claim what was never loaded.
+ *
+ * `connected` changes only the text of a message that waits (`pendingRow`).
  */
 export function describeChatScreen(
   view: ChatScreenView,
   projectId: string,
+  connected = false,
 ): ChatScreenModel {
   switch (view.kind) {
     case "unavailable":
@@ -255,7 +295,7 @@ export function describeChatScreen(
   if (state.projectId !== projectId) {
     return { status: CHAT_MESSAGES.loading, lists: null, canWrite: false };
   }
-  const lists = isEmpty(state) ? null : listsOf(state);
+  const lists = isEmpty(state) ? null : listsOf(state, connected);
   switch (state.status) {
     case "loading":
       return { status: CHAT_MESSAGES.loading, lists, canWrite: true };
@@ -266,15 +306,22 @@ export function describeChatScreen(
         canWrite: true,
       };
     case "ready":
-      return { status: "", lists: listsOf(state), canWrite: true };
+      return { status: "", lists: listsOf(state, connected), canWrite: true };
   }
 }
 
-/** The note above the messages when older held messages are left out. */
-export function describeMoreMessages(count: number): string {
+/**
+ * The note above the messages when older ones are not shown, with the
+ * count's digits grouped as `format` groups them, by default in the person's
+ * locale ("1,200" in English).
+ */
+export function describeMoreMessages(
+  count: number,
+  format: Intl.NumberFormat = new Intl.NumberFormat(),
+): string {
   return count === 1
     ? "1 older message is not shown."
-    : `${count} older messages are not shown.`;
+    : `${format.format(count)} older messages are not shown.`;
 }
 
 /** The note below the waiting messages when later ones are left out. */
@@ -286,13 +333,18 @@ export function describeMorePending(count: number): string {
 
 /**
  * The note about older messages, or undefined: `none` marks the start of
- * the chat, and `not_shown` says that older messages exist, unless the
- * count of the left-out messages says so already. `available` and
- * `loading` show the button instead.
+ * the chat, and `available` and `loading` show the button instead. When the
+ * view leaves out held messages, or is full (`not_shown`), the note counts
+ * every older message of the chat. `moreMessages` counts only those that the
+ * main process holds, and the server can hold more. The server numbers a
+ * project's messages from 1 without gaps, so the number of the first shown
+ * message tells how many are above it.
  */
 export function describeOlder(lists: ChatLists): string | undefined {
-  if (lists.moreMessages > 0) {
-    return describeMoreMessages(lists.moreMessages);
+  const first = lists.messages[0];
+  const above = first === undefined ? lists.moreMessages : first.seq - 1;
+  if (above > 0 && (lists.moreMessages > 0 || lists.older === "not_shown")) {
+    return describeMoreMessages(above);
   }
   switch (lists.older) {
     case "none":
@@ -307,21 +359,60 @@ export function describeOlder(lists: ChatLists): string | undefined {
   }
 }
 
-const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
+/** How the chat writes the messages' days and times. */
+export interface ChatTimeFormats {
+  /** The day above its first message, for example "Friday, November 6, 2026". */
+  readonly day: Intl.DateTimeFormat;
+  /** The time beside a name, for example "9:30 AM". */
+  readonly time: Intl.DateTimeFormat;
+  /** Both, for the tooltip of a time, for example "Nov 6, 2026, 9:30 AM". */
+  readonly full: Intl.DateTimeFormat;
+}
 
 /**
- * The time of a message in the person's locale and time zone, for example
- * "Nov 6, 2026, 9:30 AM". A timestamp that is not a date stays as it is.
+ * The formats of the messages' days and times, in the person's locale and
+ * time zone. The screen makes new ones for each render, so that a changed
+ * time zone of the system shows with the next new state of the chat.
+ */
+export function chatTimeFormats(): ChatTimeFormats {
+  return {
+    day: new Intl.DateTimeFormat(undefined, { dateStyle: "full" }),
+    time: new Intl.DateTimeFormat(undefined, { timeStyle: "short" }),
+    full: new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }),
+  };
+}
+
+/**
+ * The time of a message in `format`. A timestamp that is not a date stays as
+ * it is.
  */
 export function formatChatTime(
   timestamp: string,
-  format: Intl.DateTimeFormat = TIME_FORMAT,
+  format: Intl.DateTimeFormat,
 ): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);
+}
+
+/**
+ * The day that starts with a message: the text of its day when the message
+ * before it, if there is one, is of another day. Undefined for a message of
+ * the same day, and for a timestamp that is not a date.
+ */
+export function dayBefore(
+  message: Pick<ChatMessageView, "createdAt">,
+  previous: Pick<ChatMessageView, "createdAt"> | undefined,
+  format: Intl.DateTimeFormat,
+): string | undefined {
+  const dayOf = ({ createdAt }: Pick<ChatMessageView, "createdAt">) => {
+    const date = new Date(createdAt);
+    return Number.isNaN(date.getTime()) ? undefined : format.format(date);
+  };
+  const day = dayOf(message);
+  return previous !== undefined && dayOf(previous) === day ? undefined : day;
 }
 
 /** What a key in the composer does. */
@@ -342,7 +433,7 @@ export function composerKeyAction(key: {
     : "none";
 }
 
-/** The composer's state, which the screen's controller keeps. */
+/** The composer's state, which the drafts keep for each project. */
 export interface ChatComposer {
   readonly text: string;
   /** A send waits for its answer; the text cannot change meanwhile. */
@@ -357,11 +448,57 @@ export const EMPTY_COMPOSER: ChatComposer = Object.freeze({
   notice: undefined,
 });
 
+/** The composer of each project: see `createChatDrafts`. */
+export interface ChatDrafts {
+  /** The project's composer, or `EMPTY_COMPOSER` when none is kept. */
+  readonly composer: (projectId: string) => ChatComposer;
+  readonly setComposer: (projectId: string, composer: ChatComposer) => void;
+  /** Calls the listener after every change. Returns the function that ends it. */
+  readonly subscribe: (listener: () => void) => () => void;
+  /** The account's session ended: forgets the composers of all projects. */
+  readonly sessionEnded: () => void;
+}
+
+/**
+ * Keeps the composer of each project while the shell is mounted, so that a
+ * text outlives the chat screen, which leaves the page with every other
+ * screen and project. The texts are only in this page's memory: they end
+ * with the account's session, because another account on this device can
+ * see the same project, and with the page.
+ */
+export function createChatDrafts(): ChatDrafts {
+  const composers = new Map<string, ChatComposer>();
+  const listeners = new Set<() => void>();
+  const changed = () => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+  return Object.freeze({
+    composer: (projectId: string) => composers.get(projectId) ?? EMPTY_COMPOSER,
+    setComposer: (projectId: string, composer: ChatComposer) => {
+      composers.set(projectId, composer);
+      changed();
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    sessionEnded: () => {
+      composers.clear();
+      changed();
+    },
+  });
+}
+
 /** The chat part of the screen, apart from React: see `createChatScreen`. */
 export interface ChatScreenController {
   /**
    * Subscribes to the chat state. Returns the function that ends the
-   * subscription and drops the answers that are still open.
+   * subscription. A send that is still open then keeps its answer for the
+   * project's composer; an open answer about older messages is dropped.
    */
   readonly start: () => () => void;
   /** The person changed the text; ignored while a send waits. */
@@ -384,7 +521,10 @@ export interface ChatScreenController {
  *   `too_long` refusal at once, without a call. The text cannot change
  *   until the answer arrives. It is cleared only when the send is
  *   accepted; a refusal keeps it and shows the refusal as a fixed text,
- *   which the next change of the text clears.
+ *   which the next change of the text clears. The composer is the
+ *   project's in `drafts`, so all of this also holds when the person left
+ *   the chat before the answer, and came back before it. The end of the
+ *   account's session drops the answer.
  * - Retry and discard change nothing here: the next state shows what
  *   followed.
  * - Loading older messages shows the text of its answer, if any, until a
@@ -395,22 +535,20 @@ export function createChatScreen(
     ChatBridge,
     "subscribeState" | "send" | "retry" | "discard" | "loadOlder"
   >,
+  projectId: string,
+  drafts: ChatDrafts,
   onView: (view: ChatScreenView) => void,
-  onComposer: (composer: ChatComposer) => void,
   onOlderNotice: (notice: string | undefined) => void,
 ): ChatScreenController {
   let active = false;
-  let composer = EMPTY_COMPOSER;
   /** The revision of the last state, or -1 before the first one. */
   let revision = -1;
   /** The revision at which the older notice was set, or undefined. */
   let noticeRevision: number | undefined;
   let olderAsked = false;
 
-  const setComposer = (next: ChatComposer) => {
-    composer = next;
-    onComposer(next);
-  };
+  const setComposer = (next: ChatComposer) =>
+    drafts.setComposer(projectId, next);
   const setOlderNotice = (notice: string | undefined) => {
     noticeRevision = notice === undefined ? undefined : revision;
     onOlderNotice(notice);
@@ -435,15 +573,15 @@ export function createChatScreen(
       };
     },
     textChanged: (text: string) => {
-      if (!composer.sending) {
+      if (!drafts.composer(projectId).sending) {
         setComposer({ text, sending: false, notice: undefined });
       }
     },
     send: () => {
-      if (composer.sending) {
+      const { text, sending } = drafts.composer(projectId);
+      if (sending) {
         return;
       }
-      const { text } = composer;
       if (isOverSendLimit(text)) {
         // The bridge refuses it, and trying again would never help.
         setComposer({
@@ -453,30 +591,27 @@ export function createChatScreen(
         });
         return;
       }
-      setComposer({ text, sending: true, notice: undefined });
+      const sent = { text, sending: true, notice: undefined };
+      setComposer(sent);
+      const answered = (next: ChatComposer) => {
+        // Only the end of the session replaces the composer meanwhile.
+        if (drafts.composer(projectId) === sent) {
+          setComposer(next);
+        }
+      };
       chat.send(text).then(
-        (result) => {
-          if (active) {
-            setComposer(
-              result.outcome === "accepted"
-                ? EMPTY_COMPOSER
-                : {
-                    text,
-                    sending: false,
-                    notice: SEND_REFUSAL_MESSAGES[result.reason],
-                  },
-            );
-          }
-        },
-        () => {
-          if (active) {
-            setComposer({
-              text,
-              sending: false,
-              notice: CHAT_MESSAGES.sendFailed,
-            });
-          }
-        },
+        (result) =>
+          answered(
+            result.outcome === "accepted"
+              ? EMPTY_COMPOSER
+              : {
+                  text,
+                  sending: false,
+                  notice: SEND_REFUSAL_MESSAGES[result.reason],
+                },
+          ),
+        () =>
+          answered({ text, sending: false, notice: CHAT_MESSAGES.sendFailed }),
       );
     },
     retry: (eventId: string) => {

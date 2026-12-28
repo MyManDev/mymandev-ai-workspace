@@ -41,6 +41,25 @@ test("every refusal and every problem has a message", () => {
   );
 });
 
+test("the messages about Git itself say what helps", () => {
+  // Windows gives a new PATH only to applications that start after it changed.
+  expect(MOUNT_REFUSAL_MESSAGES["git-missing"]).toMatch(
+    /On Windows, restart the application first\.$/,
+  );
+  // A terminal can find another Git than the application does.
+  expect(MOUNT_REFUSAL_MESSAGES["git-unsupported"]).toMatch(
+    /The application uses the first Git on the PATH that it was started with\.$/,
+  );
+  // The same refusal covers a Git that is old and one that fails.
+  for (const message of [
+    MOUNT_REFUSAL_MESSAGES["git-unsupported"],
+    REPOSITORY_PROBLEM_MESSAGES["git-unsupported"],
+  ]) {
+    expect(message).toContain("is too old or does not work");
+    expect(message).toContain("Git 2.15 or later is needed");
+  }
+});
+
 test("the panel waits for the bridge, or says it is unavailable", () => {
   expect(initialRepositoryView(true)).toEqual({ kind: "pending" });
   expect(initialRepositoryView(false)).toEqual({ kind: "unavailable" });

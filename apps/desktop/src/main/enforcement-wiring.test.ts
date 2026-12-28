@@ -1,11 +1,14 @@
 // The production wiring of the permission enforcement point, the check of
-// `provider.use` before a start (#55, D13 of 2026-11-25), and the Claude
-// executor of the host run supervisor (#30), read from the entry point's
-// source: the entry point starts Electron, so no test runs it. The
-// behaviour of the wired parts is tested in `agents/run-supervisor.test.ts`
-// ("wired:"), on a harness wired as here, and in
-// `agents/claude-executor.test.ts`, with the real dispatcher and the key
-// store's real credential loader.
+// `provider.use` before a start (#55, D13 of 2026-11-25), the Claude and
+// Codex executors of the host run supervisor (#30, #31), and the questions
+// of its runs (#42), read from the entry point's source: the entry point
+// starts Electron, so no test runs it. The behaviour of the wired parts is
+// tested in `agents/run-supervisor.test.ts` ("wired:"), on a harness wired
+// as here, and in `agents/claude-executor.test.ts` and
+// `agents/codex-executor.test.ts`, with the real dispatcher and the key
+// store's real credential loaders; the questions with a fake decision
+// service in `agents/run-supervisor.test.ts`, and the decision service in
+// `decisions/service.test.ts`.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -157,6 +160,24 @@ test("the entry point gives the host run supervisor the enforcement point and th
   );
 });
 
+test("the entry point gives the host run supervisor the questions of its runs from the one decision service, created before it so that it closes after it", () => {
+  const given = lines(callArguments("runSupervisor", "createRunSupervisor"));
+  expect(given).toContain("questions: decisions.runQuestions,");
+  // One decision service, and no other part of the entry point asks with
+  // its questions.
+  callArguments("decisions", "createDecisionService");
+  expect(imports("createDecisionService", "./decisions/service.ts")).toBe(true);
+  expect(ENTRY.match(/\.runQuestions\b/g)).toHaveLength(1);
+  // Created and added to the closables before the supervisor: the
+  // supervisor closes first at quit, and ends its waits while the service
+  // still works.
+  const created = ENTRY.indexOf("const decisions = createDecisionService({");
+  const closed = ENTRY.indexOf("closables.add(decisions);");
+  expect(created).toBeGreaterThan(-1);
+  expect(closed).toBeGreaterThan(created);
+  expect(closed).toBeLessThan(ENTRY.indexOf("const runSupervisor = "));
+});
+
 /**
  * Requires that `create` is called in the entry point only, outside its own
  * module and the tests, and that every call there gives it the enforcement
@@ -218,7 +239,7 @@ function uses(name: string): number {
   return ENTRY.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0;
 }
 
-test("the dispatcher runs the read, write, Git, and shell tools and the builder lists files with the walk, both on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
+test("the dispatcher runs the read, write, Git, and shell tools and the builder lists the files that Git tracks, with the walk where there is no repository, all on the system's file system, resolving each repository with the repository links, with the wall clock", () => {
   const dispatcher = lines(
     callArguments("toolDispatcher", "createToolDispatcher"),
   );
@@ -227,19 +248,30 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   // read tools, the five write tools on the file system that can write, the
   // four Git tools with the two runners, the second of which is the only one
   // that allows a transport, for the push, and the shell tool with the one
-  // shell runner, which the account service stops.
+  // shell runner, which the account service stops, and the one shell
+  // activity, which shows the person the commands that run and carries the
+  // stop of one of them.
   expect(dispatcher).toEqual([
     "registry: createToolRegistry([",
     "...createReadTools({ files: readToolFiles }),",
     "...createWriteTools({ files: writeToolFiles }),",
     "...createGitTools({",
-    "runner: createSystemGitRunner(),",
+    "runner: gitRunner,",
     "pushRunner: createSystemGitPushRunner(),",
     "files: readToolFiles,",
     "}),",
-    "...createShellTools({ runner: shellRunner, files: readToolFiles }),",
+    "...createShellTools({",
+    "runner: shellRunner,",
+    "files: readToolFiles,",
+    "activity: shellActivity,",
+    "}),",
     "]),",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
+    // The real path of a call's folder, read with the same `realpath` that
+    // the tools check the folder with, so that the check of an answer
+    // (`answer_has_path`) knows it as well as the folder the resolution
+    // named: a dispatcher without it would check the named folder only.
+    "realpath: (folder) => readToolFiles.realpath(folder),",
     "recorder: enforcementRecorder,",
     "now: () => new Date(),",
   ]);
@@ -249,7 +281,13 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   expect(builder).toEqual([
     "account,",
     "resolveFolder: (id) => projectRepositories.resolveFolder(id),",
-    "listFiles: createRepositoryWalkLister({ files: readToolFiles }),",
+    // The files that Git tracks, with the runner that allows no protocol,
+    // and the walk only where Git cannot be asked.
+    "listFiles: createTrackedFilesLister({",
+    "runner: gitRunner,",
+    "files: readToolFiles,",
+    "fallback: createRepositoryWalkLister({ files: readToolFiles }),",
+    "}),",
     "recorder: enforcementRecorder,",
     "now: () => new Date(),",
   ]);
@@ -270,6 +308,8 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   // command of the desktop runs with the runner that allows no protocol.
   expect(ENTRY.match(/\bcreateSystemGitPushRunner\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateSystemGitRunner\(/g)).toHaveLength(1);
+  expect(ENTRY).toMatch(/\n {2}const gitRunner = createSystemGitRunner\(\);\n/);
+  expect(ENTRY.match(/\bcreateTrackedFilesLister\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcreateRepositoryWalkLister\(/g)).toHaveLength(1);
   expect(imports("createToolDispatcher", "./tools/tool-dispatcher.ts")).toBe(
     true,
@@ -294,6 +334,9 @@ test("the dispatcher runs the read, write, Git, and shell tools and the builder 
   expect(
     imports("createRepositoryWalkLister", "./tools/repository-files.ts"),
   ).toBe(true);
+  expect(imports("createTrackedFilesLister", "./tools/tracked-files.ts")).toBe(
+    true,
+  );
   expect(imports("createRunContextBuilder", "./agents/run-context.ts")).toBe(
     true,
   );
@@ -336,7 +379,30 @@ test("the one shell runner starts every command of the shell tool, and the accou
   expect(uses("shellRunner")).toBe(4);
 });
 
-test("the host run supervisor registers the Claude executor, which gets the one dispatcher, the one builder, the key store's credential loader, the SDK's client over the fetch of the provider requests' own session, and the answer poster", () => {
+test("the one shell activity shows the commands of the shell tool and carries the stop of one of them: the tool reports to it, the renderer reads it through its own channels, and it reaches the runner through nothing but the tool", () => {
+  expect(ENTRY).toMatch(
+    /\n {2}const shellActivity = createShellActivity\(\{ now: \(\) => new Date\(\) \}\);\n {2}closables\.add\(shellActivity\);\n/,
+  );
+  expect(ENTRY.match(/\bcreateShellActivity\(/g)).toHaveLength(1);
+  expect(imports("createShellActivity", "./shell-activity.ts")).toBe(true);
+  expect(ENTRY).toMatch(
+    /\n {2}const shellActivityIpc = registerShellActivityIpc\(ipcMain, rendererUrl, \{\n {4}activity: shellActivity,\n {2}\}\);\n {2}closables\.add\(shellActivityIpc\);\n/,
+  );
+  expect(ENTRY.match(/\bregisterShellActivityIpc\(/g)).toHaveLength(1);
+  expect(imports("registerShellActivityIpc", "./shell-activity-ipc.ts")).toBe(
+    true,
+  );
+  // The activity is created before the dispatcher that gives it to the tool,
+  // and it is used by exactly those two places and nowhere else: it never
+  // holds the runner, and the runner never holds it.
+  expect(ENTRY.indexOf("const shellActivity = ")).toBeLessThan(
+    ENTRY.indexOf("const toolDispatcher = "),
+  );
+  expect(uses("shellActivity")).toBe(4);
+  expect(uses("shellActivityIpc")).toBe(2);
+});
+
+test("the host run supervisor registers the Claude and Codex executors, which get the one dispatcher, the one builder, the key store's credential loader of their kind, the SDK's client of their provider over the one fetch of the provider requests' own session, and the one answer poster", () => {
   const executor = lines(
     callArguments("claudeExecutor", "createClaudeExecutor"),
   );
@@ -344,46 +410,88 @@ test("the host run supervisor registers the Claude executor, which gets the one 
     "context: runContextBuilder,",
     "dispatcher: toolDispatcher,",
     "credentials: claudeCredentials,",
-    "client: createAnthropicClientFactory({",
-    "fetch: claudeFetchFrom(",
-    "providerSessionFetch((partition) => session.fromPartition(partition)),",
-    "),",
-    "}),",
-    "postAnswer: createRunAnswerPoster(account),",
+    "client: claudeClients,",
+    "postAnswer: runAnswerPoster,",
   ]);
-  // The executor is the only user of the dispatcher and the builder, and
-  // of the credential loader: each is named where it is created and where
-  // the executor gets it.
-  expect(uses("toolDispatcher")).toBe(2);
-  expect(uses("runContextBuilder")).toBe(2);
-  expect(uses("claudeCredentials")).toBe(2);
-  expect(uses("claudeExecutor")).toBe(2);
-  expect(
-    lines(callArguments("claudeCredentials", "createClaudeCredentialLoader")),
-  ).toEqual([
-    "keys: providerKeys,",
-    "deviceId: () => signedInDevice(account.status()),",
-    "connectionKind: (id) => providerConnections.connectionKind(id),",
+  expect(lines(callArguments("codexExecutor", "createCodexExecutor"))).toEqual([
+    "context: runContextBuilder,",
+    "dispatcher: toolDispatcher,",
+    "credentials: codexCredentials,",
+    "client: codexClients,",
+    "postAnswer: runAnswerPoster,",
   ]);
-  expect(ENTRY.match(/\bcreateAnthropicClientFactory\(/g)).toHaveLength(1);
-  expect(ENTRY.match(/\bcreateRunAnswerPoster\(/g)).toHaveLength(1);
-  // The supervisor registers the Claude executor under `claude`, and
-  // nothing else.
-  expect(
-    lines(callArguments("runSupervisor", "createRunSupervisor")),
-  ).toContain(
-    "executors: createRunExecutorRegistry({ claude: claudeExecutor }),",
+  // The one `fetch` of the provider requests' own session, built once and
+  // shared by the client factory of each adapter, so that there is one way
+  // to the providers and no second one to harden.
+  expect(ENTRY).toMatch(
+    /\bconst providerFetch = providerFetchFrom\(\n\s*providerSessionFetch\(\(partition\) => session\.fromPartition\(partition\)\),\n\s*\);/,
   );
+  expect(uses("providerFetch")).toBe(3);
+  // The one client factory of each adapter, which a run's requests and
+  // the Account screen's key check (#32) share.
+  expect(
+    lines(callArguments("claudeClients", "createAnthropicClientFactory")),
+  ).toEqual(["fetch: providerFetch,"]);
+  expect(
+    lines(callArguments("codexClients", "createOpenAIClientFactory")),
+  ).toEqual(["fetch: providerFetch,"]);
+  expect(uses("claudeClients")).toBe(3);
+  expect(uses("codexClients")).toBe(3);
+  // The executors are the only users of the dispatcher and the builder:
+  // each is named where it is created and where each executor gets it. The
+  // credential loader of each kind is also that kind's key check's, so it
+  // is named once more (#32): the check reads a key the same way a run
+  // does. The answer poster is created once and given to both executors.
+  expect(uses("toolDispatcher")).toBe(3);
+  expect(uses("runContextBuilder")).toBe(3);
+  expect(uses("claudeCredentials")).toBe(3);
+  expect(uses("codexCredentials")).toBe(3);
+  expect(uses("claudeExecutor")).toBe(2);
+  expect(uses("codexExecutor")).toBe(2);
+  expect(uses("runAnswerPoster")).toBe(3);
+  for (const [name, create] of [
+    ["claudeCredentials", "createClaudeCredentialLoader"],
+    ["codexCredentials", "createCodexCredentialLoader"],
+  ] as const) {
+    expect(lines(callArguments(name, create)), name).toEqual([
+      "keys: providerKeys,",
+      "deviceId: () => signedInDevice(account.status()),",
+      "connectionKind: (id) => providerConnections.connectionKind(id),",
+      "listKnown: () => providerConnections.listKnown(),",
+    ]);
+  }
+  expect(ENTRY).toMatch(
+    /\bconst runAnswerPoster = createRunAnswerPoster\(account\);/,
+  );
+  expect(ENTRY.match(/\bcreateAnthropicClientFactory\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateOpenAIClientFactory\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateRunAnswerPoster\(/g)).toHaveLength(1);
+  // The supervisor registers the Claude executor under `claude` and the
+  // Codex executor under `codex`, and nothing else.
+  const supervisor = lines(
+    callArguments("runSupervisor", "createRunSupervisor"),
+  );
+  const registry = supervisor.indexOf("executors: createRunExecutorRegistry({");
+  expect(registry).toBeGreaterThan(-1);
+  expect(supervisor.slice(registry, registry + 4)).toEqual([
+    "executors: createRunExecutorRegistry({",
+    "claude: claudeExecutor,",
+    "codex: codexExecutor,",
+    "}),",
+  ]);
   expect(ENTRY.match(/\bcreateRunExecutorRegistry\(/g)).toHaveLength(1);
   expect(ENTRY).not.toMatch(/PRODUCTION_RUN_EXECUTORS/);
   for (const [name, module] of [
     ["createClaudeExecutor", "./agents/claude-executor.ts"],
+    ["createCodexExecutor", "./agents/codex-executor.ts"],
     ["createAnthropicClientFactory", "./agents/claude-client.ts"],
-    ["claudeFetchFrom", "./agents/claude-client.ts"],
-    ["providerSessionFetch", "./agents/claude-client.ts"],
+    ["createOpenAIClientFactory", "./agents/codex-client.ts"],
+    ["providerFetchFrom", "./agents/provider-request.ts"],
+    ["providerSessionFetch", "./agents/provider-request.ts"],
     ["createRunAnswerPoster", "./agents/run-answer.ts"],
     ["createRunExecutorRegistry", "./agents/run-executor.ts"],
     ["createClaudeCredentialLoader", "./provider-keys/credential.ts"],
+    ["createCodexCredentialLoader", "./provider-keys/credential.ts"],
   ] as const) {
     expect(imports(name, module), name).toBe(true);
   }
@@ -394,8 +502,14 @@ test("the host run supervisor registers the Claude executor, which gets the one 
   // `providerSessionFetch`.
   expect(ENTRY).not.toMatch(/\bnet\.fetch\(/);
   expect(ENTRY).not.toMatch(/defaultSession\.fetch\(/);
+  // Exactly one of each, and that is the point rather than a count to keep
+  // current: the two provider adapters share this one session and this one
+  // `fetch` (`providerFetch` above), built once and passed to both client
+  // factories, rather than taking a second of each. If this fails because an
+  // adapter calls them again, share the value instead of allowing two.
   expect(ENTRY.match(/\bsession\.fromPartition\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bproviderSessionFetch\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bproviderFetchFrom\(/g)).toHaveLength(1);
   // The provider key store and the provider connection service are the
   // ones that the Account screen uses.
   expect(ENTRY).toMatch(
@@ -404,6 +518,36 @@ test("the host run supervisor registers the Claude executor, which gets the one 
   expect(ENTRY).toMatch(
     /\bconst providerConnections = createProviderConnectionService\(\{/,
   );
+});
+
+test("the key check of the Account screen has the Claude and the Codex adapters, each with its own kind's credential loader and client factory", () => {
+  // The key check of the Account screen (#32) has an adapter for each kind
+  // that a run has an executor for, and nothing else: the Claude check
+  // under `claude` and the Codex check under `codex`, each with its own
+  // kind's credential loader and its own kind's one client factory, so
+  // that a check reads a key and reaches its provider the way a run of
+  // that kind does.
+  expect(
+    lines(callArguments("checkProviderKey", "createProviderKeyCheckRegistry")),
+  ).toEqual([
+    "claude: createClaudeKeyCheck({",
+    "credentials: (id) => claudeCredentials(id),",
+    "client: claudeClients,",
+    "}),",
+    "codex: createCodexKeyCheck({",
+    "credentials: (id) => codexCredentials(id),",
+    "client: codexClients,",
+    "}),",
+  ]);
+  expect(ENTRY.match(/\bcreateClaudeKeyCheck\(/g)).toHaveLength(1);
+  expect(ENTRY.match(/\bcreateCodexKeyCheck\(/g)).toHaveLength(1);
+  for (const [name, module] of [
+    ["createProviderKeyCheckRegistry", "./provider-connections/key-check.ts"],
+    ["createClaudeKeyCheck", "./provider-connections/claude-check.ts"],
+    ["createCodexKeyCheck", "./provider-connections/codex-check.ts"],
+  ] as const) {
+    expect(imports(name, module), name).toBe(true);
+  }
 });
 
 test("the supervisor and its executor's parts come after every service that they use, so that the supervisor closes first at quit, and after the enforcement point and its recorder", () => {
@@ -433,6 +577,9 @@ test("the supervisor and its executor's parts come after every service that they
     "const runContextBuilder = ",
     "const claudeCredentials = ",
     "const claudeExecutor = ",
+    "const codexCredentials = ",
+    "const codexExecutor = ",
+    "const runAnswerPoster = ",
     "const enforcement = ",
     "const devAgentSettings = ",
   ]) {

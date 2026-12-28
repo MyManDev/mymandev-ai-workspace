@@ -17,33 +17,62 @@
 // (`credentialHeaders`), and an environment variable cannot replace the
 // run's key with another credential. Its other headers still go with the
 // request, which goes to Anthropic's API with the run's key all the same.
-// Every request goes with `PROVIDER_REQUEST_OPTIONS` over whatever the SDK
-// or its caller set: no redirect is followed, no cookie or other credential
-// of a session goes with it, and no cache is read or written. In
-// production, the `fetch` is the one of an in-memory Electron session that
-// only the requests to the provider use (`providerSessionFetch`), never the
-// default session's.
+// The hardening that every provider adapter shares, the options of each
+// request and the session that sends it, is one copy in
+// `provider-request.ts`. This module is where that hardening is applied for
+// Claude: `createAnthropicClientFactory` wraps the `fetch` it was given, or
+// the global `fetch` it falls back to, in `withWholeAnswer`, so that the
+// time limit of a request covers its answer's body, and in
+// `withProviderRequestOptions` last, and hands the result to the SDK's own
+// `fetch` option, whose type checks the hand-off (`ClaudeFetch`).
 // A failure is mapped to a code of `CLAUDE_FAILURES` (`claudeFailureOf`);
-// the SDK's error, whose message is the provider's text, never leaves this
-// module.
+// the SDK's error, whose message is the provider's text, is never read for
+// anything but that code.
+//
+// The same client serves the key check of the Account screen (#32,
+// provider-connections/claude-check.ts): `readModel` is its one request,
+// with the checked connection's own key, through this same hardened path,
+// with a short timeout and no retry because a person is waiting. There is
+// therefore one way to the provider and no second one to harden.
 import Anthropic from "@anthropic-ai/sdk";
+import {
+  withProviderRequestOptions,
+  withWholeAnswer,
+} from "./provider-request.ts";
 
 /** Anthropic's API, set in code so that `ANTHROPIC_BASE_URL` is never read. */
 export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
- * `429`, a `5xx`, or a lost connection (its default; default until the
- * Project Manager decides).
+ * `429`, a `5xx`, or a lost connection, also one that is lost while a good
+ * answer arrives (`withWholeAnswer`) (its default; default until the
+ * Project Manager decides, #450).
  */
 export const CLAUDE_MAX_RETRIES = 2;
 
 /**
- * The time that one request may take, retries not included, in
- * milliseconds: the SDK's default of 10 minutes (default until the Project
- * Manager decides).
+ * The time that one request may take until its whole answer is here,
+ * retries not included, in milliseconds: the SDK's default of 10 minutes
+ * (default until the Project Manager decides, #450). A request that reached
+ * it is retried as one whose connection was lost.
  */
 export const CLAUDE_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * The time that the key check's one request may take until its whole answer
+ * is here, in milliseconds. A person is waiting for it, so it is far
+ * shorter than a run's request (default until the Project Manager decides,
+ * #450).
+ */
+export const CLAUDE_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
+
+/**
+ * The key check's request is not retried: a person pressed a button and is
+ * waiting, and a `429` or a `5xx` is itself the answer that the check could
+ * not be completed.
+ */
+export const CLAUDE_KEY_CHECK_MAX_RETRIES = 0;
 
 /** The Messages API as the executor uses it: one request, not streamed. */
 export interface ClaudeMessages {
@@ -57,8 +86,49 @@ export interface ClaudeMessages {
   ) => Promise<Anthropic.Message>;
 }
 
+/**
+ * The Models API as the key check uses it (#32): `GET /v1/models/{model}`,
+ * the cheapest request of this SDK that proves that the provider accepts a
+ * key. It is authenticated like every other request, sends no body, and
+ * runs no model: it consumes no tokens and is not billed. It names the
+ * chosen model too, and a `404` means that the provider does not offer
+ * that model to this key, so that case is told apart from a key that is
+ * refused. It does not establish that the key's account can pay for a
+ * request: billing and spend limits are checked when a billed request is
+ * sent. `client.messages.create` would prove that too, and be billed;
+ * `client.messages.countTokens` is not billed either but is a `POST` with
+ * a body. The answer's body is discarded: nothing of the provider's own
+ * text ever leaves the adapter.
+ */
+export interface ClaudeModelRead {
+  /**
+   * Reads one model of the key's organization. Resolves when the provider
+   * answered it; rejects with the SDK's error otherwise, which
+   * `claudeFailureOf` maps to a code. `signal` aborts it.
+   */
+  readonly readModel: (
+    model: string,
+    options: { readonly signal: AbortSignal },
+  ) => Promise<void>;
+}
+
 /** Builds the client of one run with its API key. */
 export type ClaudeClientFactory = (apiKey: string) => ClaudeMessages;
+
+/** Builds the client of one key check with the connection's API key. */
+export type ClaudeModelReadFactory = (apiKey: string) => ClaudeModelRead;
+
+/**
+ * The client that `createAnthropicClientFactory` builds: a run's requests
+ * and a key check's one request go through the same hardened client, so
+ * there is one path to the provider and no second one to harden.
+ */
+export type ClaudeProviderClient = ClaudeMessages & ClaudeModelRead;
+
+/** Builds a client of a run, or the one of a key check, with its API key. */
+export type ClaudeProviderClientFactory = (
+  apiKey: string,
+) => ClaudeProviderClient;
 
 /** The `fetch` of the SDK's options. */
 export type ClaudeFetch = NonNullable<
@@ -69,88 +139,17 @@ export interface AnthropicClientFactoryOptions {
   /**
    * The `fetch` that the SDK uses, for example the `fetch` of the provider
    * requests' Electron session (`providerSessionFetch`) through
-   * `claudeFetchFrom`, so that the system's proxy applies. Without it, the
+   * `providerFetchFrom`, so that the system's proxy applies. Without it, the
    * global `fetch`. Either way, each request goes with
    * `PROVIDER_REQUEST_OPTIONS`.
+   *
+   * Its type stays the SDK's own, never `ProviderFetch`: that is what makes
+   * the compiler check the hand-off between the shared shape and this SDK's,
+   * in both directions. Typing it as `ProviderFetch` would read as a tidy-up
+   * and would quietly delete the check (`claude-client.test.ts` holds both
+   * directions so that it cannot).
    */
   readonly fetch?: ClaudeFetch;
-}
-
-/**
- * The options of every request to the provider, set over the SDK's and its
- * caller's, as the API calls of the device session set them
- * (`session/api-call.ts`): a redirect fails the request instead of taking
- * the key to another URL, no cookie or HTTP authentication of a session
- * goes with it (and a `401` asks for no login), and nothing is read from or
- * written to a cache.
- */
-export const PROVIDER_REQUEST_OPTIONS = Object.freeze({
-  redirect: "error",
-  credentials: "omit",
-  cache: "no-store",
-} as const satisfies RequestInit);
-
-/** `fetch` with `PROVIDER_REQUEST_OPTIONS` over the options of each request. */
-export function withProviderRequestOptions(
-  fetch: NonNullable<ClaudeFetch>,
-): NonNullable<ClaudeFetch> {
-  return (input, init) =>
-    fetch(input, { ...init, ...PROVIDER_REQUEST_OPTIONS });
-}
-
-/**
- * The partition of the Electron session that only the requests to the
- * provider use. It has no `persist:` prefix, so the session lives in memory
- * only: none of its cookies, cache, or HTTP authentication reaches the disk
- * or any other session, and the default session's never reach it. Like the
- * default session, it is given no proxy configuration (no `setProxy`), so
- * Electron takes the proxy settings of the operating system for it, unless
- * a command-line switch sets a proxy (Electron's `ProxyConfig`), which the
- * application never does.
- */
-export const PROVIDER_SESSION_PARTITION = "mymandev-provider-requests";
-
-/** The part of an Electron `Session` that `providerSessionFetch` uses. */
-export interface ProviderSession {
-  readonly fetch: TextResourceFetch;
-}
-
-/**
- * The `fetch` of the provider requests' session: `fromPartition` (Electron's
- * `session.fromPartition`) is called with `PROVIDER_SESSION_PARTITION` at
- * the first request, never before, because Electron gives a session only
- * once the application is ready, and its session is then kept for every
- * later request.
- */
-export function providerSessionFetch(
-  fromPartition: (partition: string) => ProviderSession,
-): TextResourceFetch {
-  let held: ProviderSession | null = null;
-  return (input, init) => {
-    held ??= fromPartition(PROVIDER_SESSION_PARTITION);
-    return held.fetch(input, init);
-  };
-}
-
-/**
- * A `fetch` that takes its resource as text or a `Request` only, such as
- * Electron's `net.fetch`, whose type does not take a `URL`.
- */
-export type TextResourceFetch = (
-  input: string | Request,
-  init?: RequestInit,
-) => Promise<Response>;
-
-/**
- * The SDK's `fetch` from `fetch`: a `URL` goes to it as its `href`, every
- * other resource and `init` as they are. The SDK builds each request's URL
- * as text, so this changes the type only.
- */
-export function claudeFetchFrom(
-  fetch: TextResourceFetch,
-): NonNullable<ClaudeFetch> {
-  return (input, init) =>
-    fetch(input instanceof URL ? input.href : input, init);
 }
 
 /**
@@ -177,8 +176,8 @@ const SILENT_LOGGER = Object.freeze({
  */
 export function createAnthropicClientFactory(
   options: AnthropicClientFactoryOptions = {},
-): ClaudeClientFactory {
-  return (apiKey: string): ClaudeMessages => {
+): ClaudeProviderClientFactory {
+  return (apiKey: string): ClaudeProviderClient => {
     const client = new Anthropic({
       apiKey,
       authToken: null,
@@ -191,7 +190,9 @@ export function createAnthropicClientFactory(
       openTelemetry: false,
       defaultHeaders: credentialHeaders(apiKey),
       fetch: withProviderRequestOptions(
-        options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        withWholeAnswer(
+          options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        ),
       ),
     });
     return Object.freeze({
@@ -199,6 +200,18 @@ export function createAnthropicClientFactory(
         params: Anthropic.MessageCreateParamsNonStreaming,
         request: { readonly signal: AbortSignal },
       ) => client.messages.create(params, { signal: request.signal }),
+      readModel: async (
+        model: string,
+        request: { readonly signal: AbortSignal },
+      ): Promise<void> => {
+        // The answer's body is read by the SDK and dropped here: the check
+        // needs only that the provider answered it.
+        await client.models.retrieve(model, null, {
+          signal: request.signal,
+          timeout: CLAUDE_KEY_CHECK_TIMEOUT_MS,
+          maxRetries: CLAUDE_KEY_CHECK_MAX_RETRIES,
+        });
+      },
     });
   };
 }
@@ -215,19 +228,22 @@ export function createAnthropicClientFactory(
  * - `provider_model_unavailable`: `404`, the model does not exist or the
  *   key's organization may not use it.
  * - `provider_context_too_long`: `413`, the request is too large.
- * - `provider_spend_limit`: `429` because the organization reached its
- *   spend limit, which no wait lifts soon.
+ * - `provider_spend_limit`: `429` because the organization reached the
+ *   spend limit of its usage tier or of its contract, which no wait lifts
+ *   soon. A limit that the organization set itself is a `400`, below.
  * - `provider_rate_limited`: another `429`, after the SDK's retries.
  * - `provider_overloaded`: `529`, after the SDK's retries.
  * - `provider_unavailable`: `408` or another `5xx`, after the SDK's
  *   retries.
  * - `provider_timeout`: the request took longer than
- *   `CLAUDE_REQUEST_TIMEOUT_MS`.
+ *   `CLAUDE_REQUEST_TIMEOUT_MS`, after the SDK's retries, or, for the key
+ *   check's `readModel`, than `CLAUDE_KEY_CHECK_TIMEOUT_MS`.
  * - `provider_unreachable`: the connection failed.
  * - `provider_request_invalid`: `400` or another `4xx`. The API answers a
- *   prompt that is longer than the model's context with a `400` that has no
- *   stable code, so it is this code too: the adapter never reads the
- *   provider's text.
+ *   prompt that is longer than the model's context, and a request once the
+ *   organization reached a spend limit that it set itself, with a `400`
+ *   that has no stable code, so both are this code too: the adapter never
+ *   reads the provider's text.
  * - `provider_failed`: anything else.
  */
 export const CLAUDE_FAILURES = Object.freeze([
@@ -248,8 +264,14 @@ export const CLAUDE_FAILURES = Object.freeze([
 ] as const);
 export type ClaudeFailure = (typeof CLAUDE_FAILURES)[number];
 
-/** The SDK's code of a `429` for an organization's spend limit. */
-const SPEND_LIMIT_CODE = "enforced_spend_limit_reached";
+/**
+ * The SDK's codes of a `429` for an organization's spend limit: the one of
+ * its usage tier and the one of its contract.
+ */
+const SPEND_LIMIT_CODES: ReadonlySet<string | null> = new Set([
+  "enforced_spend_limit_reached",
+  "contract_spend_limit_reached",
+]);
 
 /**
  * The code of a failed request: `error` is what `ClaudeMessages.create`
@@ -291,7 +313,7 @@ export function claudeFailureOf(
       case 413:
         return "provider_context_too_long";
       case 429:
-        return error.errorCode === SPEND_LIMIT_CODE
+        return SPEND_LIMIT_CODES.has(error.errorCode)
           ? "provider_spend_limit"
           : "provider_rate_limited";
       case 529:

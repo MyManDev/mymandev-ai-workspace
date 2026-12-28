@@ -324,6 +324,7 @@ function membershipEvents(): Json[] {
       previousOwnerMemberId: MEMBER_ID,
       ownerMemberId: OTHER_MEMBER_ID,
     }),
+    membershipEvent("workspace.member.erased", {}),
   ];
 }
 
@@ -991,8 +992,8 @@ test("membership events come only from the server, with a system actor and no de
   }
   // The project events are tested in `project-api.test.ts`, the repository
   // events in `repository-api.test.ts`, the agent events in
-  // `agent-api.test.ts`, and the join request events in
-  // `membership-api.test.ts`.
+  // `agent-api.test.ts`, the decision events in `decision-api.test.ts`, and
+  // the join request events in `membership-api.test.ts`.
   assert.deepEqual(
     [...SERVER_ONLY_EVENT_TYPES].sort(),
     [...membershipEvents(), chatCreated()]
@@ -1004,6 +1005,8 @@ test("membership events come only from the server, with a system actor and no de
         "workspace.repository.removed",
         "workspace.agent.created",
         "workspace.agent.disabled",
+        "workspace.decision.created",
+        "workspace.decision.answered",
         "workspace.join_request.created",
         "workspace.join_request.resolved",
         "workspace.join_request.unblocked",
@@ -1013,6 +1016,28 @@ test("membership events come only from the server, with a system actor and no de
       ])
       .sort(),
   );
+});
+
+test("workspace.member.erased goes to every member and says nothing about whose names were erased", () => {
+  const erased = membershipEvent("workspace.member.erased", {});
+  assert.equal(SERVER_EVENT_AUDIENCES["workspace.member.erased"], "members");
+  assert.deepEqual(decodeServerMessage(erased), {
+    ok: true,
+    kind: "event",
+    event: erased,
+  });
+  // Whatever a payload held about the person, no receiver sees it.
+  assert.deepEqual(
+    decodeServerMessage({
+      ...erased,
+      payload: { memberId: MEMBER_ID, displayName: "Ada", userId: USER_ID },
+    }),
+    { ok: true, kind: "event", event: erased },
+  );
+  assert.deepEqual(decodeServerMessage({ ...erased, payload: undefined }), {
+    ok: false,
+    code: "invalid_payload",
+  });
 });
 
 test("membership events check the person and the roles", () => {

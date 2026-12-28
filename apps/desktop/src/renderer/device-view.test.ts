@@ -38,6 +38,7 @@ import {
   registrationLockInForce,
   type DeviceSectionView,
 } from "./device-view.ts";
+import type { AccountView } from "./account-view.ts";
 
 const NOW = Date.parse("2026-11-09T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -839,6 +840,131 @@ test("following the device list with the device actions tells them each view fir
   log.length = 0;
   deliver(stateOf(known({ status: "signed_out", devices: [] })));
   expect(log).toEqual(["sentence none", "list signed_out"]);
+});
+
+/** The account status that names `deviceId` as signed in, or none. */
+function account(deviceId: string | null): AccountView {
+  return {
+    kind: "known",
+    status: {
+      account:
+        deviceId === null
+          ? { kind: "hidden" }
+          : {
+              kind: "signed_in",
+              login: "octocat",
+              displayName: "The Octocat",
+              deviceId,
+              signInExpiresAt: THIS_DEVICE.signInExpiresAt,
+            },
+    },
+  } as AccountView;
+}
+
+/** A revocation as lost that still ran as the person left the section. */
+function revokedAndLeft() {
+  const fake = actionBridge();
+  const views: DeviceActionsView[] = [];
+  const actions = createDeviceActions(fake.bridge, (view) => views.push(view));
+  actions.accountChanged(account(THIS_DEVICE.id));
+  actions.listChanged(known({}));
+  const revoking = actions.revoke(NEW_LAPTOP.id, "lost");
+  actions.screenLeft();
+  return {
+    actions,
+    calls: fake.calls,
+    last: () => views.at(-1),
+    answer: async (result: RevokeOtherDeviceResult) => {
+      fake.revoked(result);
+      await revoking;
+    },
+  };
+}
+
+const NOT_REVOKED: RevokeOtherDeviceResult = {
+  outcome: "failed",
+  reason: "failed",
+};
+const NOT_REVOKED_MESSAGE = `${DEVICE_ACTION_RESULT_MESSAGES.revokeNotDone} ${DEVICE_LIST_ACTION_FAILURE_MESSAGES.failed}`;
+
+test("a revocation that still runs when the person leaves the section lets nothing else start until its answer, and the section says that it was refused when it is shown again, once", async () => {
+  // The person comes back before the answer.
+  const back = revokedAndLeft();
+  back.actions.listChanged(known({}));
+  expect(back.last()).toEqual({ running: true, message: undefined });
+  await expect(back.actions.lift()).resolves.toBe(false);
+  expect(back.calls).toHaveLength(1);
+  await back.answer(NOT_REVOKED);
+  expect(back.last()).toEqual({ running: false, message: NOT_REVOKED_MESSAGE });
+
+  // The answer comes first: the sentence waits for the first list, or for
+  // the refused subscription, so that a screen reader announces it.
+  for (const first of [known({}), { kind: "unavailable" } as const]) {
+    const away = revokedAndLeft();
+    await away.answer(NOT_REVOKED);
+    expect(away.last()).toEqual({ running: false, message: undefined });
+    away.actions.listChanged({ kind: "pending" });
+    expect(away.last()?.message).toBeUndefined();
+    away.actions.listChanged(first);
+    expect(away.last()?.message, first.kind).toBe(NOT_REVOKED_MESSAGE);
+    away.actions.screenLeft();
+    expect(away.last()).toEqual({ running: false, message: undefined });
+    away.actions.listChanged(known({}));
+    expect(away.last()?.message).toBeUndefined();
+  }
+});
+
+test("a sentence that waited for the section says that the device was revoked as lost without a number of days", async () => {
+  const { actions, last, answer } = revokedAndLeft();
+  await answer({ outcome: "revoked", reason: "lost" });
+  actions.listChanged(known({ lostDeviceAdvice: true }));
+  expect(last()?.message).toBe(
+    "The device was revoked as lost. Follow the advice below.",
+  );
+});
+
+test("while the section is not shown, a sign-out, another device, and a list that was dropped end the answer of a revocation, before it comes and after it; the same device and an unknown account keep it", async () => {
+  type Actions = ReturnType<typeof revokedAndLeft>["actions"];
+  const other = ANOTHER_THIS_DEVICE.id;
+  const endings: [string, (actions: Actions) => void][] = [
+    ["a sign-out", (actions) => actions.accountChanged(account(null))],
+    ["another device", (actions) => actions.accountChanged(account(other))],
+    [
+      "a sign-out and the same device again",
+      (actions) => {
+        actions.accountChanged(account(null));
+        actions.accountChanged(account(THIS_DEVICE.id));
+      },
+    ],
+  ];
+  for (const [name, end] of endings) {
+    for (const answered of [false, true]) {
+      const { actions, last, answer } = revokedAndLeft();
+      if (answered) {
+        await answer(NOT_REVOKED);
+      }
+      end(actions);
+      await answer(NOT_REVOKED);
+      actions.listChanged(known({}));
+      expect(last(), name).toEqual({ running: false, message: undefined });
+    }
+  }
+  for (const first of [
+    known({ status: "signed_out", devices: [] }),
+    known({ status: "loading", devices: [] }),
+    known({ devices: [ANOTHER_THIS_DEVICE] }),
+  ]) {
+    const { actions, last, answer } = revokedAndLeft();
+    await answer(NOT_REVOKED);
+    actions.listChanged(first);
+    expect(last()).toEqual({ running: false, message: undefined });
+  }
+  const kept = revokedAndLeft();
+  kept.actions.accountChanged({ kind: "unavailable" });
+  kept.actions.accountChanged(account(THIS_DEVICE.id));
+  await kept.answer(NOT_REVOKED);
+  kept.actions.listChanged(known({}));
+  expect(kept.last()?.message).toBe(NOT_REVOKED_MESSAGE);
 });
 
 test("the focus moves to the section's title only after an action whose button leaves the page, while the focus is still on that button or on the page", () => {

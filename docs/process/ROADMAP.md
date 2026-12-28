@@ -202,7 +202,7 @@ Finished when two physical devices can:
 - receive the same project events
 - exchange project chat messages
 
-The two devices sign in with two GitHub accounts, and the second person joins by invitation or by an approved join request. Two physical devices need the API on a public HTTPS address, which a separate decision chooses (#96).
+The two devices sign in with two GitHub accounts, and the second person joins by invitation or by an approved join request. The second device reaches the API of the first through an SSH port forward ([Two-account test on two computers](../development/TWO-ACCOUNT-TEST.md)). Two devices on different networks without a forward need the API on a public HTTPS address, which a separate decision chooses (#96).
 
 ### M2-06 Accounts and devices
 

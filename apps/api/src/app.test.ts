@@ -4,9 +4,19 @@ import {
   RevokeDeviceRequestSchema,
 } from "@mymandev/protocol";
 import assert from "node:assert/strict";
-import { STATUS_CODES } from "node:http";
-import { connect } from "node:net";
+import { once } from "node:events";
+import {
+  Agent,
+  get,
+  type IncomingMessage,
+  request as requestHttp,
+  STATUS_CODES,
+} from "node:http";
+import { connect, type Socket } from "node:net";
+import { text } from "node:stream/consumers";
+import { checkServerIdentity } from "node:tls";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildApp, type BuildAppOptions } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { ApiError } from "./errors.ts";
@@ -260,6 +270,41 @@ test("logs never contain query strings, and errors with query data are redacted"
   assert.equal(plain.statusCode, 500);
 });
 
+test("a network error is logged with its code and without the server's name or address", async () => {
+  const refused = await new Promise<Error>((resolve) => {
+    connect(1, "127.0.0.1").once("error", resolve);
+  });
+  // As Node.js makes it; a real lookup depends on the network's resolver.
+  const unknown = Object.assign(
+    new Error("getaddrinfo ENOTFOUND database.invalid"),
+    {
+      errno: -3008,
+      code: "ENOTFOUND",
+      syscall: "getaddrinfo",
+      hostname: "database.invalid",
+    },
+  );
+  const mismatch = checkServerIdentity("database.invalid", {
+    subject: { CN: "other.invalid" },
+    subjectaltname: "DNS:other.invalid",
+  } as Parameters<typeof checkServerIdentity>[1]);
+  assert.ok(mismatch);
+
+  for (const [error, code] of [
+    [refused, "ECONNREFUSED"],
+    [unknown, "ENOTFOUND"],
+    [mismatch, "ERR_TLS_CERT_ALTNAME_INVALID"],
+  ] as const) {
+    assert.match(error.message, /127\.0\.0\.1|\.invalid/u);
+    const wrapped = new Error(`failed: ${error.message}`, { cause: error });
+    for (const serialized of [serializeError(error), serializeError(wrapped)]) {
+      const text = JSON.stringify(serialized);
+      assert.doesNotMatch(text, /127\.0\.0\.1|\.invalid/u);
+      assert.ok(text.includes(code), text);
+    }
+  }
+});
+
 test("an ApiError answers with its code's fixed status, the status text, and the code", async (t) => {
   const app = await appFor(t);
   const codes = [
@@ -486,7 +531,11 @@ test("an error on the connection itself is answered with a code", async (t) => {
 });
 
 test("a request while the API closes gets 503 with a code", async (t) => {
-  const app = await appFor(t);
+  // Long enough that no connection is ended before its request arrives.
+  const app = await appFor(t, {
+    shutdownGraceMs: 60_000,
+    shutdownRequestsMs: 60_000,
+  });
   app.get("/during-close", async () => ({ ok: true }));
   let release: () => void = () => {};
   const blocked = new Promise<void>((resolve) => {
@@ -504,14 +553,294 @@ test("a request while the API closes gets 503 with a code", async (t) => {
     );
     assert.equal(response.status, 503);
     assert.equal(response.headers.get("connection"), "close");
-    assert.deepEqual(await response.json(), {
+    const body = {
       statusCode: 503,
       error: "Service Unavailable",
       message: "Service Unavailable",
       code: "internal_error",
+    };
+    assert.deepEqual(await response.json(), body);
+
+    // So does a WebSocket handshake, which nothing upgrades any more.
+    const handshake = requestHttp(`http://127.0.0.1:${address.port}/ws`, {
+      agent: false,
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": "AAAAAAAAAAAAAAAAAAAAAA==",
+      },
     });
+    handshake.end();
+    const [answer] = (await once(handshake, "response")) as [IncomingMessage];
+    assert.equal(answer.statusCode, 503);
+    assert.deepEqual(JSON.parse(await text(answer)), body);
   } finally {
     release();
     await closed;
   }
+});
+
+/** Listens on a free port of the loopback address and returns the port. */
+async function listeningPort(app: Awaited<ReturnType<typeof appFor>>) {
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return address.port;
+}
+
+/** Fails when the API takes far longer to close than the test gives it. */
+async function closesSoon(closed: Promise<unknown>): Promise<void> {
+  const timer = new AbortController();
+  const late = delay(15_000, "late", { signal: timer.signal, ref: false });
+  try {
+    assert.notEqual(await Promise.race([closed, late]), "late");
+  } finally {
+    timer.abort();
+    late.catch(() => undefined);
+  }
+}
+
+test("a request that offers another protocol than WebSocket gets the answer of its route, and its connection ends", async (t) => {
+  const app = await appFor(t);
+  app.post("/echo", async (request) => request.body);
+  const address = await app.listen({ host: "127.0.0.1", port: 0 });
+  const agent = new Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  const send = async (
+    method: string,
+    path: string,
+    headers: Readonly<Record<string, string>>,
+    body?: string,
+  ) => {
+    const request = requestHttp(address + path, { agent, method, headers });
+    request.end(body);
+    const [response] = (await once(request, "response")) as [IncomingMessage];
+    return {
+      statusCode: response.statusCode,
+      connection: response.headers.connection,
+      body: await text(response),
+    };
+  };
+
+  const plain = await send("GET", "/health", {});
+  assert.equal(plain.statusCode, 200);
+  assert.equal(plain.connection, "keep-alive");
+  const health = { ...plain, connection: "close" };
+  // What `curl --http2` sends to an address without TLS.
+  const http2 = {
+    connection: "Upgrade, HTTP2-Settings",
+    upgrade: "h2c",
+    "http2-settings": "AAMAAABkAAQAoAAAAAIAAAAA",
+  };
+  assert.deepEqual(await send("GET", "/health", http2), health);
+  assert.deepEqual(
+    await send("GET", "/health", { connection: "Upgrade", upgrade: "other/1" }),
+    health,
+  );
+  const body = JSON.stringify({ text: "hello" });
+  assert.deepEqual(
+    await send(
+      "POST",
+      "/echo",
+      { ...http2, "content-type": "application/json" },
+      body,
+    ),
+    { statusCode: 200, connection: "close", body },
+  );
+
+  // A WebSocket handshake is still refused everywhere but on /ws.
+  const handshake = await send("GET", "/health", {
+    connection: "Upgrade",
+    upgrade: "WebSocket",
+    "sec-websocket-version": "13",
+    "sec-websocket-key": "AAAAAAAAAAAAAAAAAAAAAA==",
+  });
+  assert.equal(handshake.statusCode, 404);
+  assert.equal(
+    ApiErrorBodySchema.parse(JSON.parse(handshake.body)).code,
+    "not_found",
+  );
+});
+
+test("a request sent right behind one that offers another protocol never gets the answer of a later one", async (t) => {
+  // Node.js reads nothing more of what came together with such an offer. On
+  // a connection that stays open, the client would take the next answer for
+  // that of the lost request.
+  const app = await appFor(t);
+  app.get("/lost", async () => "lost");
+  app.get("/later", async () => "later");
+  const port = await listeningPort(app);
+  const crlf = String.fromCharCode(13, 10);
+  const get = (path: string, ...headers: string[]) =>
+    [`GET ${path} HTTP/1.1`, "Host: 127.0.0.1", ...headers, "", ""].join(crlf);
+  for (const [path, status] of [
+    ["/health", 200],
+    ["/no-such-route", 404],
+  ] as const) {
+    const socket = connect(port, "127.0.0.1");
+    t.after(() => socket.destroy());
+    socket.setEncoding("utf8");
+    let raw = "";
+    socket.on("data", (chunk: string) => {
+      // The first answer is there: the client sends its next request.
+      if (raw === "") {
+        socket.write(get("/later", "Connection: close"));
+      }
+      raw += chunk;
+    });
+    // The write above can meet a connection that the server has ended.
+    socket.on("error", () => undefined);
+    const closed = new Promise((resolve) => socket.on("close", resolve));
+    socket.write(
+      get(path, "Connection: Upgrade", "Upgrade: h2c") + get("/lost"),
+    );
+    await closesSoon(closed);
+    assert.deepEqual(
+      [...raw.matchAll(/HTTP\/1\.1 (\d{3}) /gu)].map((match) => match[1]),
+      [String(status)],
+      path,
+    );
+  }
+});
+
+test("every WebSocket handshake that is refused ends its connection, whatever the client does", async (t) => {
+  const app = await appFor(t);
+  app.get("/items/:id", async () => ({ ok: true }));
+  app.get("/slow", async () => {
+    await delay(100);
+    return { ok: true };
+  });
+  const port = await listeningPort(app);
+  const crlf = String.fromCharCode(13, 10);
+  const get = (path: string, ...headers: string[]) =>
+    [`GET ${path} HTTP/1.1`, "Host: 127.0.0.1", ...headers, "", ""].join(crlf);
+  const handshake = (path: string) =>
+    get(
+      path,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==",
+    );
+  const cases: [name: string, sent: string, statuses: number[]][] = [
+    ["another path", handshake("/health"), [404]],
+    ["a malformed URL", handshake("/%zz"), [400]],
+    ["an over-long parameter", handshake(`/items/${"x".repeat(200)}`), [414]],
+    // Sent before the answer to the request in front of it.
+    ["behind a request", get("/slow") + handshake("/ws"), [200, 404]],
+    ["behind a refusal", get("/health", "Expect: x") + handshake("/ws"), [417]],
+  ];
+  for (const [name, sent, statuses] of cases) {
+    const accepted = once(app.server, "connection");
+    // The client never ends the connection by itself.
+    const client = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+    t.after(() => client.destroy());
+    client.on("error", () => undefined);
+    client.setEncoding("utf8");
+    let raw = "";
+    client.on("data", (chunk: string) => {
+      raw += chunk;
+    });
+    const [socket] = (await accepted) as [Socket];
+    const closed = new Promise((resolve) => socket.on("close", resolve));
+    const ended = new Promise((resolve) => client.on("end", resolve));
+    client.write(sent);
+    await closesSoon(closed);
+    await closesSoon(ended);
+    assert.deepEqual(
+      [...raw.matchAll(/HTTP\/1\.1 (\d{3}) /gu)].map((match) =>
+        Number(match[1]),
+      ),
+      statuses,
+      name,
+    );
+    const body = raw.slice(raw.lastIndexOf(crlf + crlf) + 4);
+    assert.equal(
+      ApiErrorBodySchema.parse(JSON.parse(body)).statusCode,
+      statuses.at(-1),
+      name,
+    );
+  }
+});
+
+test("a connection that never sends a request does not hold the shutdown", async (t) => {
+  const app = await appFor(t);
+  let hookRan = false;
+  app.addHook("onClose", async () => {
+    hookRan = true;
+  });
+  const port = await listeningPort(app);
+  const accepted = once(app.server, "connection");
+  const silent = connect(port, "127.0.0.1");
+  // One that has begun a request and stops in the middle of its headers.
+  const unfinished = connect(port, "127.0.0.1");
+  try {
+    await Promise.all(
+      [silent, unfinished].map(async (socket) => {
+        socket.on("error", () => undefined);
+        await once(socket, "connect");
+      }),
+    );
+    await accepted;
+    unfinished.write("GET /health HTTP/1.1\r\nHost: a");
+    await closesSoon(app.close());
+    assert.equal(hookRan, true);
+  } finally {
+    silent.destroy();
+    unfinished.destroy();
+  }
+});
+
+test("a request that runs when the shutdown begins is answered, and its kept-alive connection ends", async (t) => {
+  const app = await appFor(t);
+  let started: () => void = () => {};
+  const running = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let answer: () => void = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  app.get("/slow", async () => {
+    started();
+    await blocked;
+    return { ok: true };
+  });
+  const port = await listeningPort(app);
+  const agent = new Agent({ keepAlive: true });
+  try {
+    const request = get({ agent, host: "127.0.0.1", port, path: "/slow" });
+    const answered = once(request, "response") as Promise<[IncomingMessage]>;
+    await running;
+    const closed = app.close();
+    // Longer than the grace period of the connections without a request.
+    await delay(200);
+    answer();
+    const [response] = await answered;
+    response.resume();
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers.connection, "close");
+    await closesSoon(closed);
+  } finally {
+    agent.destroy();
+  }
+});
+
+test("a request that never ends holds the shutdown only until its own bound", async (t) => {
+  const app = await appFor(t, { shutdownRequestsMs: 200 });
+  let started: () => void = () => {};
+  const running = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  app.get("/stuck", () => {
+    started();
+    return new Promise(() => undefined);
+  });
+  const port = await listeningPort(app);
+  const request = get({ host: "127.0.0.1", port, path: "/stuck" });
+  const cut = once(request, "error");
+  await running;
+  await closesSoon(app.close());
+  await cut;
 });

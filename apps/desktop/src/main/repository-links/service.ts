@@ -65,6 +65,7 @@ import {
   type RepositoryLinkState,
   type UnlinkRepositoryResult,
 } from "../../shared/ipc-contract.ts";
+import { numberedNames } from "../../shared/numbered-names.ts";
 import type { AccountService } from "../account.ts";
 import type {
   WorkspaceActionFailure,
@@ -75,6 +76,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import {
   comparableFolder,
   type MountedFolder,
@@ -228,7 +231,11 @@ export const LINK_CANCEL_PAUSE_MS = 3_000;
 /** The part of the account service that this service uses. */
 export type ProjectRepositoryAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData" | "sendWorkspaceAction"
+  | "status"
+  | "onStatusChange"
+  | "readWorkspaceData"
+  | "onReadsResumed"
+  | "sendWorkspaceAction"
 >;
 
 /** The part of the connection client that this service uses; it cannot send. */
@@ -471,22 +478,6 @@ function isRepositoryEvent(
   );
 }
 
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -538,7 +529,10 @@ interface ProposedLink {
   readonly ownMemberId: MemberId;
   readonly projectId: ProjectId;
   readonly repositoryId: RepositoryId;
-  /** The registered repository's name, for the confirmation only. */
+  /**
+   * The registered repository's name for the confirmation only, with its
+   * number in the project's list when the name repeats.
+   */
   readonly name: string;
   readonly mounted: MountedFolder;
   /** The account's earlier link of the repository, which the new one replaces. */
@@ -1149,8 +1143,11 @@ export function createProjectRepositoryService(
       projectId,
       generation: begun.generation,
     };
-    void account
-      .readWorkspaceData("listRepositories", { projectId: request.projectId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listRepositories", {
+        projectId: request.projectId,
+      }),
+    )
       .catch(() => ({ ok: false, reason: "unavailable" }) as const)
       .then((answer) => run(() => reloadAnswered(request, answer)));
   }
@@ -1183,6 +1180,14 @@ export function createProjectRepositoryService(
       readonly repositories: readonly ProjectRepository[];
     }>,
   ): void {
+    if (isHeldBack(answer)) {
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now.
+      if (gate.reloadFailed(request.generation)) {
+        reload();
+      }
+      return;
+    }
     if (!answer.ok) {
       reloadFailed(request.generation, answer.reason);
       return;
@@ -1330,7 +1335,7 @@ export function createProjectRepositoryService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -1350,8 +1355,21 @@ export function createProjectRepositoryService(
       return;
     }
     connected = now;
-    if (!now) {
+    if (now) {
+      return;
+    }
+    if (projectId === null || (repositories !== null && problem === null)) {
       endSubscription();
+      return;
+    }
+    // The panel still needs the repositories, and a connection that the
+    // server ended for good brings no `workspace.subscribed` that would load
+    // them. So a retry that waits stays, and a load on its way, whose answer
+    // the gate drops, begins again, as for a project opened while offline.
+    gate.end();
+    wanted = null;
+    if (cancelRetry === null) {
+      reload();
     }
   }
 
@@ -1596,7 +1614,7 @@ export function createProjectRepositoryService(
       ownMemberId,
       projectId,
       repositoryId,
-      name: listed.name,
+      name: numberedNames(repositories ?? []).get(repositoryId) ?? listed.name,
       mounted,
       replaces,
       evicts,
@@ -1693,7 +1711,9 @@ export function createProjectRepositoryService(
         if (typeof now === "string") {
           return now;
         }
-        if (!sameProposal(now, first)) {
+        // With a number that moved, the dialog may have named what is now
+        // another repository.
+        if (!sameProposal(now, first) || now.name !== first.name) {
           return "failed";
         }
         const next = Object.freeze([

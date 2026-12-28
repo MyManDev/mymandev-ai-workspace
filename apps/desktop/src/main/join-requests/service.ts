@@ -22,11 +22,12 @@
 //   on each `workspace.member.claimed` of it (a requester who joins with an
 //   invitation leaves the list without an event), on each
 //   `workspace.member.removed` of another person (the decision of
-//   2026-11-09 on #210), and after a decision that answers `ok`, `unknown`,
-//   `not_found`, `conflict`, or `already_member` (`reload`). The screen's
-//   request is refused within `JOIN_REQUEST_LOAD_COOLDOWN_MS` of the last
-//   one that loaded, so that a renderer that misbehaves cannot read the API
-//   in a loop.
+//   2026-11-09 on #210), on each `workspace.member.erased` of it (#545; a
+//   block may still show the name and the login of the erased account), and
+//   after a decision that answers `ok`, `unknown`, `not_found`, `conflict`,
+//   or `already_member` (`reload`). The screen's request is refused within
+//   `JOIN_REQUEST_LOAD_COOLDOWN_MS` of the last one that loaded, so that a
+//   renderer that misbehaves cannot read the API in a loop.
 // - The events of the selected workspace apply to the held list at once:
 //   `workspace.join_request.created` adds a pending request,
 //   `workspace.join_request.resolved` ends one (and `blocked` makes it a
@@ -71,10 +72,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 
@@ -208,7 +213,7 @@ export type JoinRequestConnection = Pick<
 >;
 
 export interface JoinRequestServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: JoinRequestConnection;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -769,8 +774,9 @@ export function createJoinRequestService(
     // Every event so far is part of what this load reads.
     replay = [];
     const sent = epoch;
-    void account
-      .readWorkspaceData("listJoinRequests", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listJoinRequests", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -789,10 +795,13 @@ export function createJoinRequestService(
     inFlight = false;
     const events = replay;
     replay = [];
-    if (again && (result.ok || result.reason !== "rate_limited")) {
-      // A trigger came after this load was sent: only a newer answer
-      // counts. After `rate_limited`, the retry at the end of the wait
-      // reads it instead.
+    if (
+      isHeldBack(result) ||
+      (again && (result.ok || result.reason !== "rate_limited"))
+    ) {
+      // This load was held back or overtaken, and reads go on now; or a
+      // trigger came after it was sent: only a newer answer counts. After
+      // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;
     }
@@ -1001,6 +1010,11 @@ export function createJoinRequestService(
         if (!isOwnPerson(event.payload.memberId)) {
           reloadSelected();
         }
+        return;
+      case "workspace.member.erased":
+        // A block stays after an erasure, without the requester's name and
+        // login; no join request event tells.
+        reloadSelected();
         return;
       default:
         return;

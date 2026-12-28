@@ -13,7 +13,7 @@ import type {
 // there. The two scope constants cannot be: re-exporting a value would import
 // one. They are copies, which `satisfies` holds equal to the protocol's, so
 // that a difference does not compile, and a test compares them. Provisional
-// (#75): see "Open decisions" in the protocol README.
+// (#450): see "Open decisions" in the protocol README.
 
 export type {
   GrantScopeKind,

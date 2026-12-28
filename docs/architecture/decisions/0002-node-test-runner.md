@@ -27,6 +27,7 @@ No test runner exists. The three M1 workspaces run on Node.js. The desktop may l
 - Coverage (`--experimental-test-coverage`) is optional and not a gate.
 - The root `check` script also runs the tests, so the CI workflow proposed in PR #46 runs them on all three operating systems for every pull request that the workflow covers: `"check": "npm run format:check && npm run lint && npm run typecheck && npm test"`.
 - Update of 2026-10-28 (#63, #71): the root `check` script also runs the check for invisible characters, and the tests still run last: `"check": "npm run format:check && npm run text:check && npm run lint && npm run typecheck && npm test"`.
+- Update of 2026-12-24 (#5, #58): the root scripts have tests of their own, `scripts/*.test.mjs`, which use `node:test`. The root `test` script runs them before the tests of the workspaces, so `npm run check` and the CI workflow run them too: `"test": "node --test --test-timeout=120000 \"scripts/*.test.mjs\" && npm run test --workspaces --if-present"`. The Project Manager decided on 2026-12-24 that the rule that nobody runs `node --test` at the root is about a run without a path, which would also execute the Vitest files.
 
 ## Consequences
 

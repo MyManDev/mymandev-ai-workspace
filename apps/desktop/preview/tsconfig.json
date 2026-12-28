@@ -1,0 +1,7 @@
+{
+  "extends": "../src/renderer/tsconfig.json",
+  "compilerOptions": {
+    "types": ["vite/client", "node"]
+  },
+  "include": ["."]
+}

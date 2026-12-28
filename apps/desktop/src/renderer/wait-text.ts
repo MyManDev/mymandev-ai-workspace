@@ -19,3 +19,17 @@ export function describeWait(ms: number): string {
   }
   return count(Math.ceil(minutes / 60), "hour");
 }
+
+/**
+ * `result` as it reads `passed` milliseconds after its answer, for a
+ * sentence that shows only then: with what is left of a refusal's wait. A
+ * wait that is over is the shortest one.
+ */
+export function afterWait<Result extends { readonly outcome: string }>(
+  result: Result,
+  passed: number,
+): Result {
+  return "retryAfterMs" in result && typeof result.retryAfterMs === "number"
+    ? { ...result, retryAfterMs: Math.max(1, result.retryAfterMs - passed) }
+    : result;
+}

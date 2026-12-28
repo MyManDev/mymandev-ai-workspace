@@ -1,12 +1,18 @@
 import {
   ClaimListResponseSchema,
+  decodeServerMessage,
   type MemberId,
   type MemberRole,
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
 import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
+import type { ServerMessage } from "../connection/client.ts";
+import {
+  type PersonState,
   RATE_LIMITED_RETRY_MS,
   WORKSPACE_RETRY_BASE_MS,
   type WorkspaceState,
@@ -18,7 +24,12 @@ import {
   createClaimMarkService,
 } from "./marks.ts";
 import { MAX_SEEN_CLAIMS_PER_ENTRY } from "./seen-store.ts";
-import type { ClaimListState, ClaimState } from "./service.ts";
+import {
+  type ClaimListState,
+  type ClaimServiceOptions,
+  type ClaimState,
+  createClaimService,
+} from "./service.ts";
 
 /** A lowercase UUIDv7 that ends in `n`. */
 function id(n: number): string {
@@ -59,8 +70,9 @@ interface Listed {
 
 /**
  * The workspace service: its list with the account's own person and role in
- * each workspace, the selection, and the list's generation, which the test
- * changes and then reports with `set`.
+ * each workspace, the selection, the list's generation, and the selected
+ * workspace's gate, which the test changes and then reports with `set`. The
+ * people load with the first live gate of a selection.
  */
 function fakeWorkspaces() {
   let revision = 0;
@@ -68,6 +80,8 @@ function fakeWorkspaces() {
   let listed: readonly Listed[] = [];
   let selected: WorkspaceId | null = null;
   let generation = 0;
+  let gateLive = false;
+  let peopleLoaded = false;
   const listeners = new Set<(state: WorkspaceState) => void>();
   const state = (): WorkspaceState =>
     Object.freeze({
@@ -82,7 +96,8 @@ function fakeWorkspaces() {
     });
   const entry = (workspaceId: WorkspaceId) =>
     listed.find((item) => item.id === workspaceId);
-  const workspaces: ClaimMarkServiceOptions["workspaces"] = {
+  const workspaces: ClaimMarkServiceOptions["workspaces"] &
+    ClaimServiceOptions["workspaces"] = {
     state,
     onChange: (listener) => {
       listeners.add(listener);
@@ -96,6 +111,20 @@ function fakeWorkspaces() {
     },
     ownRole: (workspaceId) => entry(workspaceId)?.role ?? null,
     listGeneration: () => generation,
+    people: () =>
+      listed
+        .filter((item) => peopleLoaded && item.id === selected)
+        .map((item): PersonState =>
+          Object.freeze({
+            id: item.own ?? ownOf(item.id),
+            displayName: "Ada Owner",
+            role: item.role,
+            claimed: true,
+            identity: null,
+            removedAt: null,
+          }),
+        ),
+    gateLive: (workspaceId) => workspaceId === selected && gateLive,
   };
   return {
     workspaces,
@@ -107,9 +136,17 @@ function fakeWorkspaces() {
       list?: readonly Listed[];
       /** A change of the list without an answer, such as a lost membership. */
       listedWithoutLoad?: readonly Listed[];
+      /** Whether the selected workspace is subscribed and reloaded. */
+      gateLive?: boolean;
     }) {
       status = next.status ?? status;
-      selected = next.selected === undefined ? selected : next.selected;
+      if (next.selected !== undefined && next.selected !== selected) {
+        selected = next.selected;
+        gateLive = false;
+        peopleLoaded = false;
+      }
+      gateLive = next.gateLive ?? gateLive;
+      peopleLoaded ||= gateLive;
       if (next.list !== undefined) {
         listed = next.list;
         generation += 1;
@@ -166,6 +203,7 @@ function fakeClaims() {
     claims: Object.freeze([]),
   });
   let seen: Map<string, Set<MemberId>> | null = new Map();
+  let leftUnloaded: WorkspaceId | null = null;
   const listeners = new Set<(state: ClaimListState) => void>();
   const asked: string[] = [];
   const claims: ClaimMarkServiceOptions["claims"] = {
@@ -183,6 +221,7 @@ function fakeClaims() {
       }
       return new Set(seen.get(`${workspaceId} ${ownMemberId}`) ?? []);
     },
+    leftUnloaded: () => leftUnloaded,
   };
   const fire = () => {
     for (const listener of [...listeners]) {
@@ -207,6 +246,10 @@ function fakeClaims() {
       seen.set(key, new Set([...(seen.get(key) ?? []), ...memberIds]));
       fire();
     },
+    /** The selection leaves `workspaceId` next, with a load still owed. */
+    leaveUnloaded(workspaceId: WorkspaceId) {
+      leftUnloaded = workspaceId;
+    },
     set(next: Partial<ClaimListState>) {
       state = Object.freeze({
         ...state,
@@ -230,6 +273,7 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (
       name: string,
@@ -238,20 +282,39 @@ function fakeAccount() {
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as ClaimMarkServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
   let state = "connected";
   const listeners = new Set<(status: { state: string }) => void>();
+  const messageListeners = new Set<(message: ServerMessage) => void>();
   const connection = {
     status: () => ({ state, revision: 1 }),
     onStatusChange: (listener: (status: { state: string }) => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-  } as unknown as ClaimMarkServiceOptions["connection"];
+    onMessage: (listener: (message: ServerMessage) => void) => {
+      messageListeners.add(listener);
+      return () => messageListeners.delete(listener);
+    },
+  } as unknown as ClaimServiceOptions["connection"];
   return {
     connection,
     listeners: () => listeners.size,
@@ -259,6 +322,19 @@ function fakeConnection() {
       state = next;
       for (const listener of [...listeners]) {
         listener({ state: next });
+      }
+    },
+    receive(input: Record<string, unknown>) {
+      const result = decodeServerMessage({ protocolVersion: 0, ...input });
+      if (!result.ok) {
+        throw new Error("The test message does not decode");
+      }
+      for (const listener of [...messageListeners]) {
+        listener(
+          result.kind === "frame"
+            ? { kind: "frame", frame: result.frame }
+            : { kind: "event", event: result.event },
+        );
       }
     },
   };
@@ -629,6 +705,37 @@ test("unavailable and rate_limited are retried with the backoff, the reads after
   }
 });
 
+test("a read that the account service held back is no failure: the workspace is read first once reads go on, without a wait, and the others follow", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  expect(live.timers.retries()).toEqual([]);
+  expect(live.logs).toEqual([]);
+  // The others would be held back as well: they wait with it.
+  expect(live.readIds()).toEqual([WS_B]);
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_B]);
+  await live.answer(1, list(WS_B, FIRST));
+  expect(live.marked()).toEqual([WS_B]);
+  expect(live.readIds()).toEqual([WS_B, WS_B, WS_C]);
+  // The first failure in a row: the held-back read does not count.
+  await live.answer(2, { ok: false, reason: "unavailable" });
+  expect(live.timers.retries()).toEqual([WORKSPACE_RETRY_BASE_MS]);
+});
+
+test("a read that was held back is not repeated for a workspace that was selected or left the list meanwhile", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, workspaceReadHeldBack());
+  live.workspaces.set({ selected: WS_B });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C]);
+  await live.answer(1, workspaceReadHeldBack());
+  live.workspaces.set({ list: [{ id: WS_A, role: "owner" }] });
+  await live.account.resumeReads();
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_A]);
+});
+
 test("a transient failure keeps what was held; offline, no retry is scheduled, a lost connection cancels one, and the next list reads again", async () => {
   const live = setup();
   live.workspaces.set({ list: FOUR, selected: WS_A });
@@ -850,6 +957,45 @@ test("any answer for a workspace that was selected while its read was on its way
   }
 });
 
+test("any answer for a workspace that was selected and left again while its read was on its way is ignored: the claims that the claim service loaded meanwhile keep their mark", async () => {
+  const answers: readonly (readonly [string, ListResult])[] = [
+    ["an older list", list(WS_B, FIRST)],
+    ...(
+      [
+        "failed",
+        "not_found",
+        "not_signed_in",
+        "unavailable",
+        "rate_limited",
+      ] as const
+    ).map((reason) => [reason, { ok: false, reason }] as const),
+  ];
+  for (const [step, answer] of answers) {
+    const live = setup();
+    live.workspaces.set({ list: FOUR, selected: WS_A });
+    expect(live.readIds(), step).toEqual([WS_B]);
+    live.workspaces.set({ selected: WS_B });
+    live.claims.set({
+      status: "ready",
+      workspaceId: WS_B,
+      claims: [claimState(SECOND), claimState(FIRST)],
+    });
+    live.claims.see(WS_B, [FIRST]);
+    live.workspaces.set({ selected: WS_A });
+    expect(live.marked(), step).toEqual([WS_B]);
+
+    await live.answer(0, answer);
+    expect(live.marked(), step).toEqual([WS_B]);
+    expect(live.logs, step).toEqual([]);
+    expect(live.timers.retries(), step).toEqual([]);
+    // C follows at once, and B is not read again.
+    expect(live.readIds(), step).toEqual([WS_B, WS_C]);
+    await live.answer(1, list(WS_C));
+    expect(live.readIds(), step).toEqual([WS_B, WS_C]);
+    expect(live.marked(), step).toEqual([WS_B]);
+  }
+});
+
 test("a retried failure for a workspace that was selected while its read was on its way schedules no retry, and the next read starts at once", async () => {
   for (const reason of ["rate_limited", "unavailable"] as const) {
     const live = setup();
@@ -875,6 +1021,292 @@ test("a list that leaves nothing to read starts the backoff again: a failure, a 
   expect(live.readIds()).toEqual([WS_B, WS_B]);
   await live.answer(1, { ok: false, reason: "unavailable" });
   expect(live.timers.retries()).toEqual([WORKSPACE_RETRY_BASE_MS]);
+});
+
+test("a workspace that is left with a load owed is read after the others, also while an earlier read of it is on its way, and only once", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  expect(live.readIds()).toEqual([WS_B]);
+  live.workspaces.set({ selected: WS_B });
+  // B's read may be older than what the claim service missed.
+  live.claims.leaveUnloaded(WS_B);
+  live.workspaces.set({ selected: WS_A });
+  await live.answer(0, list(WS_B, FIRST));
+  await live.answer(1, list(WS_C));
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_B]);
+  // So its answer is ignored, and the newer read marks B.
+  expect(live.marked()).toEqual([]);
+  await live.answer(2, list(WS_B, FIRST));
+  expect(live.marked()).toEqual([WS_B]);
+  await settle();
+  expect(live.readIds()).toHaveLength(3);
+});
+
+test("a workspace that is left with a load owed during a read of it that fails is read again once, after the others, and after a refusal not before the next list", async () => {
+  for (const reason of ["unavailable", "failed"] as const) {
+    const live = setup();
+    live.workspaces.set({ list: FOUR, selected: WS_A });
+    live.workspaces.set({ selected: WS_B });
+    live.claims.leaveUnloaded(WS_B);
+    live.workspaces.set({ selected: WS_A });
+    await live.answer(0, { ok: false, reason });
+    expect(live.timers.retries(), reason).toEqual([]);
+    await live.answer(1, list(WS_C));
+    expect(live.readIds(), reason).toEqual([WS_B, WS_C, WS_B]);
+
+    // A refusal of that read holds until the list loads again.
+    await live.answer(2, { ok: false, reason: "failed" });
+    live.workspaces.set({ selected: WS_B });
+    live.workspaces.set({ selected: WS_A });
+    await settle();
+    expect(live.readIds(), reason).toHaveLength(3);
+    live.workspaces.set({ list: FOUR });
+    expect(live.readIds(), reason).toEqual([WS_B, WS_C, WS_B, WS_B]);
+  }
+});
+
+test("offline, a workspace that is left with a load owed waits for the next answer of the list", async () => {
+  const live = setup();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, list(WS_B));
+  await live.answer(1, list(WS_C));
+  live.connection.setState("offline");
+  live.claims.leaveUnloaded(WS_A);
+  live.workspaces.set({ selected: WS_B });
+  live.connection.setState("connected");
+  await settle();
+  expect(live.readIds()).toEqual([WS_B, WS_C]);
+
+  live.workspaces.set({ list: FOUR });
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_A]);
+});
+
+const TWO: readonly Listed[] = [
+  { id: WS_A, role: "owner" },
+  { id: WS_B, role: "owner" },
+];
+
+/**
+ * This service and the claim service, created and fed as in `index.ts`, with
+ * A selected and the claims of B read. `selectedReads` are the claim
+ * service's reads, and `readIds` this service's.
+ */
+async function setupBoth() {
+  const workspaces = fakeWorkspaces();
+  const connection = fakeConnection();
+  const selectedAccount = fakeAccount();
+  const account = fakeAccount();
+  const selectedTimers = fakeTimers();
+  const claims = createClaimService({
+    account: selectedAccount.account,
+    connection: connection.connection,
+    workspaces: workspaces.workspaces,
+    seen: {
+      read: () => Promise.resolve({ kind: "none" }),
+      write: () => Promise.resolve(),
+    },
+    scheduleTimer: selectedTimers.schedule,
+  });
+  const service = createClaimMarkService({
+    account: account.account,
+    connection: connection.connection,
+    workspaces: workspaces.workspaces,
+    claims,
+    scheduleTimer: fakeTimers().schedule,
+    readIntervalMs: 0,
+  });
+  const answerIn = async (
+    from: ReturnType<typeof fakeAccount>,
+    index: number,
+    result: ListResult,
+  ) => {
+    from.reads[index]?.resolve(result);
+    await settle();
+  };
+  const both = {
+    claims,
+    workspaces,
+    connection,
+    selectedReads: selectedAccount.reads,
+    selectedRetries: selectedTimers.retries,
+    marked: () => service.state().workspaceIds,
+    readIds: () => account.reads.map((read) => read.params.workspaceId),
+    answer: (index: number, result: ListResult) =>
+      answerIn(account, index, result),
+    answerSelected: (index: number, result: ListResult) =>
+      answerIn(selectedAccount, index, result),
+    /** A's claims load, without one. */
+    async loadSelected() {
+      workspaces.set({ gateLive: true });
+      await both.answerSelected(0, list(WS_A));
+      expect(claims.state().status).toBe("ready");
+    },
+    /** The connection comes back, and the list answers before A reloads. */
+    async reconnect() {
+      connection.setState("offline");
+      workspaces.set({ gateLive: false });
+      connection.setState("connected");
+      workspaces.set({ list: TWO });
+      await both.answer(1, list(WS_B));
+      expect(claims.state().status).toBe("ready");
+    },
+    subscribed: () =>
+      connection.receive({
+        type: "workspace.subscribed",
+        workspaceId: WS_A,
+        onlineMemberIds: [],
+      }),
+    event: (type: string, payload: Record<string, unknown>) =>
+      connection.receive({
+        id: id(0x9001),
+        occurredAt: T3,
+        workspaceId: WS_A,
+        actor: { kind: "system" },
+        deviceId: null,
+        type,
+        payload,
+      }),
+    claimed: () =>
+      both.event("workspace.member.claimed", {
+        member: {
+          id: FIRST,
+          workspaceId: WS_A,
+          displayName: "Grace Invitee",
+          role: "member",
+          userId: CLAIMER_USER_ID,
+          identity: { provider: "github", login: LOGIN, verifiedAt: T3 },
+          removedAt: null,
+        },
+      }),
+    /** B is selected; A is then read next, and its new claim marks it. */
+    async leaveAndExpectRead(step: string) {
+      const before = both.readIds();
+      workspaces.set({ selected: WS_B });
+      await settle();
+      expect(both.readIds(), step).toEqual([...before, WS_A]);
+      await both.answer(before.length, list(WS_A, FIRST));
+      expect(both.marked(), step).toEqual([WS_A]);
+      expect(both.readIds(), step).toHaveLength(before.length + 1);
+    },
+    /** B is selected, and nothing is read. */
+    async leaveAndExpectNoRead(step: string) {
+      const before = both.readIds();
+      workspaces.set({ selected: WS_B });
+      await settle();
+      expect(both.readIds(), step).toEqual(before);
+    },
+  };
+  await settle();
+  workspaces.set({ list: TWO, selected: WS_A });
+  await both.answer(0, list(WS_B));
+  expect(both.readIds()).toEqual([WS_B]);
+  return both;
+}
+
+test("with the claim service: a workspace that is left before its claims loaded is read and marked", async () => {
+  const waiting = await setupBoth();
+  await waiting.leaveAndExpectRead("waits for the workspace");
+
+  const loading = await setupBoth();
+  loading.workspaces.set({ gateLive: true });
+  expect(loading.selectedReads).toHaveLength(1);
+  await loading.leaveAndExpectRead("on its way");
+});
+
+test("with the claim service: a workspace that is left after a reconnect, before its claims loaded again, is read and marked", async () => {
+  const unsubscribed = await setupBoth();
+  await unsubscribed.loadSelected();
+  await unsubscribed.reconnect();
+  await unsubscribed.leaveAndExpectRead("not subscribed yet");
+
+  const waiting = await setupBoth();
+  await waiting.loadSelected();
+  await waiting.reconnect();
+  waiting.subscribed();
+  expect(waiting.selectedReads).toHaveLength(1);
+  await waiting.leaveAndExpectRead("waits for the workspace");
+
+  const loading = await setupBoth();
+  await loading.loadSelected();
+  await loading.reconnect();
+  loading.subscribed();
+  loading.workspaces.set({ gateLive: true });
+  expect(loading.selectedReads).toHaveLength(2);
+  await loading.leaveAndExpectRead("on its way");
+});
+
+test("with the claim service: a workspace that is left after a claim, before that load answered, is read and marked", async () => {
+  const both = await setupBoth();
+  await both.loadSelected();
+  both.claimed();
+  expect(both.selectedReads).toHaveLength(2);
+  expect(both.claims.state().status).toBe("ready");
+  await both.leaveAndExpectRead("on its way");
+});
+
+test("with the claim service: a workspace that is left while a failed reload waits for its retry is read and marked", async () => {
+  const both = await setupBoth();
+  await both.loadSelected();
+  both.claimed();
+  await both.answerSelected(1, { ok: false, reason: "rate_limited" });
+  expect(both.selectedRetries()).toEqual([RATE_LIMITED_RETRY_MS]);
+  await both.leaveAndExpectRead("waits for the retry");
+});
+
+test("with the claim service: a workspace whose claims are loaded, also again after a reconnect, is not read once it is left", async () => {
+  const loaded = await setupBoth();
+  await loaded.loadSelected();
+  await loaded.leaveAndExpectNoRead("loaded");
+
+  const again = await setupBoth();
+  await again.loadSelected();
+  await again.reconnect();
+  again.subscribed();
+  again.workspaces.set({ gateLive: true });
+  await again.answerSelected(1, list(WS_A, FIRST));
+  await again.leaveAndExpectNoRead("loaded again");
+  expect(again.marked()).toEqual([WS_A]);
+});
+
+test("with the claim service: a workspace whose new claim loaded while it was selected keeps its mark when an older read of it answers late", async () => {
+  const both = await setupBoth();
+  both.workspaces.set({ list: TWO });
+  expect(both.readIds()).toEqual([WS_B, WS_B]);
+  both.workspaces.set({ selected: WS_B });
+  both.workspaces.set({ gateLive: true });
+  await both.answerSelected(0, list(WS_B, FIRST));
+  expect(both.claims.state().status).toBe("ready");
+  both.workspaces.set({ selected: WS_A });
+  expect(both.marked()).toEqual([WS_B]);
+
+  await both.answer(1, list(WS_B));
+  expect(both.marked()).toEqual([WS_B]);
+  expect(both.readIds()).toHaveLength(2);
+});
+
+test("with the claim service: after a lost role or a sign-out, a workspace that is left is not read", async () => {
+  const demoted = await setupBoth();
+  await demoted.loadSelected();
+  demoted.claimed();
+  demoted.event("workspace.member.role_changed", {
+    memberId: ownOf(WS_A),
+    role: "member",
+  });
+  expect(demoted.claims.state().status).toBe("not_allowed");
+  await demoted.leaveAndExpectNoRead("demoted");
+  // A second visit that ends before the people loaded: the list still names
+  // the old role, but the claims were refused.
+  demoted.workspaces.set({ selected: WS_A });
+  expect(demoted.claims.state().status).toBe("loading");
+  await demoted.leaveAndExpectNoRead("demoted, visited again");
+
+  const signedOut = await setupBoth();
+  await signedOut.loadSelected();
+  signedOut.claimed();
+  signedOut.workspaces.signOut();
+  await settle();
+  expect(signedOut.readIds()).toEqual([WS_B]);
+  expect(signedOut.marked()).toEqual([]);
 });
 
 /** A clock and timers that fire when the clock reaches them. */
@@ -1010,4 +1442,36 @@ test("the pace's wait reads the queue as it is when it ends, skips a workspace s
   expect(closing.time.waits()).toEqual([]);
   closing.time.advance(CLAIM_MARK_READ_INTERVAL_MS);
   expect(closing.readIds()).toEqual([WS_B]);
+});
+
+test("the pace holds for the workspaces that are left with a load owed: quick visits read one a second, each workspace once", async () => {
+  const live = paced();
+  live.workspaces.set({ list: FOUR, selected: WS_A });
+  await live.answer(0, list(WS_B));
+  live.time.advance(CLAIM_MARK_READ_INTERVAL_MS);
+  await live.answer(1, list(WS_C));
+  expect(live.starts).toHaveLength(2);
+
+  for (const left of [WS_A, WS_B, WS_A, WS_B, WS_A]) {
+    live.claims.leaveUnloaded(left);
+    live.workspaces.set({ selected: left === WS_A ? WS_B : WS_A });
+  }
+  live.claims.leaveUnloaded(WS_B);
+  live.workspaces.set({ selected: null });
+  expect(live.starts).toHaveLength(2);
+  live.time.advance(CLAIM_MARK_READ_INTERVAL_MS);
+  await live.answer(2, list(WS_A));
+  expect(live.starts).toHaveLength(3);
+  live.time.advance(CLAIM_MARK_READ_INTERVAL_MS);
+  await live.answer(3, list(WS_B));
+  live.time.advance(CLAIM_MARK_READ_INTERVAL_MS);
+  await settle();
+  expect(live.readIds()).toEqual([WS_B, WS_C, WS_A, WS_B]);
+  for (const [index, start] of live.starts.entries()) {
+    if (index > 0) {
+      expect(start - (live.starts[index - 1] ?? 0)).toBeGreaterThanOrEqual(
+        CLAIM_MARK_READ_INTERVAL_MS,
+      );
+    }
+  }
 });

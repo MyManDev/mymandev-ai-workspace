@@ -20,6 +20,7 @@ import {
   listenerPage,
   originOf,
   sendPage,
+  SUBMIT_ONCE_SCRIPT,
 } from "./pages.ts";
 
 export type GitHubSignInOptions = Readonly<{
@@ -137,7 +138,6 @@ export async function registerGitHubSignIn(
     text: string,
   ): FastifyReply {
     attempts.delete(attempt);
-    reply.header("set-cookie", cookie.clear());
     return sendPage(
       reply,
       200,
@@ -247,6 +247,7 @@ export async function registerGitHubSignIn(
         attempt.phase = "callback";
         const { code, error } = query.data;
         if (error !== undefined || code === undefined) {
+          reply.header("set-cookie", cookie.clear());
           return toListener(
             reply,
             attempt,
@@ -258,6 +259,11 @@ export async function registerGitHubSignIn(
             "GitHub did not complete the sign-in. The MyManDev application shows what to do next.",
           );
         }
+
+        // From here on the answer waits for GitHub, and a newer sign-in may
+        // set its own cookie in this browser meanwhile. So a failure below
+        // does not clear the cookie: that could end the newer sign-in, and
+        // the value opens nothing once its own attempt is gone.
 
         // The earliest moment at which GitHub can confirm the account: a
         // revocation recorded later refuses the sign-in (#115).
@@ -330,6 +336,7 @@ export async function registerGitHubSignIn(
             apiState: attempt.apiState,
           }),
           ["'self'"],
+          SUBMIT_ONCE_SCRIPT,
         );
       },
     );
@@ -358,6 +365,8 @@ export async function registerGitHubSignIn(
         ) {
           return sendPage(reply, 400, INVALID_ATTEMPT);
         }
+        // Every answer below ends the attempt.
+        reply.header("set-cookie", cookie.clear());
         if (form.data.decision === "cancel") {
           return toListener(
             reply,

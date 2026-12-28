@@ -98,12 +98,12 @@ import {
   workspaceActionMayHaveSent,
 } from "../api-actions.ts";
 import type { ChatService } from "../chat/service.ts";
+import { heldDevice, pausedDevice } from "../held-device.ts";
 import {
   agentAccess,
   agentHost,
   grantViewer,
 } from "../permissions/grant-actions.ts";
-import { signedInDevice } from "../permissions/grant-store.ts";
 import type { ProviderConnectionService } from "../provider-connections/service.ts";
 import type { ProjectRepositoryService } from "../repository-links/service.ts";
 import type { WorkspaceService } from "../workspace/service.ts";
@@ -291,7 +291,7 @@ export function createRunRequests(
     }
     kept.delete(projectId.data);
     // Signed out, or another device: nothing kept is this one's.
-    if (entry.deviceId !== signedInDevice(account.status())) {
+    if (entry.deviceId !== heldDevice(entry.deviceId, account.status())) {
       kept.clear();
       return null;
     }
@@ -334,7 +334,9 @@ export function createRunRequests(
     ) {
       return refused("invalid");
     }
-    if (closed) {
+    // While the device is paused, `grantViewer` below knows no device, and
+    // the request could not be sent either.
+    if (closed || pausedDevice(account.status()) !== null) {
       return refused("unavailable");
     }
 

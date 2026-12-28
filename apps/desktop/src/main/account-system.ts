@@ -51,7 +51,8 @@ export interface SystemAccountOptions {
   readonly stopLocalExecution: () => void;
   /**
    * The provider key store (#33): every deletion of the device key also
-   * deletes every provider key file (`deletingProviderKeys`).
+   * deletes every provider key file (`deletingProviderKeys`), and so does a
+   * sign-in that registers a new device.
    */
   readonly providerKeys: Pick<ProviderKeyStore, "removeAll">;
   /** Receives fixed messages; the key store's errors hold no secret. */
@@ -100,6 +101,7 @@ export function createSystemAccountService(
             keyStore,
             deviceRecords,
             registrationMarkers,
+            options.providerKeys,
             (message) => options.onError(message),
           ),
         createSession: () =>

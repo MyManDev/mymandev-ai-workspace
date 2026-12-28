@@ -108,6 +108,19 @@ export function isRelevantChange(
   return !inGitDir || isRelevantGitChange(parts.slice(gitParts.length));
 }
 
+/**
+ * True when the file event `filename` says that the watched folder itself was
+ * deleted. Every other name is relative to that folder; Windows then gives the
+ * folder's absolute path, without an error, and repeats the event as fast as
+ * it can until the watcher is closed.
+ */
+function isWatchedFolderDeleted(
+  filename: string | null,
+  pathApi: PlatformPath,
+): boolean {
+  return filename !== null && pathApi.isAbsolute(filename);
+}
+
 export interface RepositoryWatcherOptions {
   readonly watch: WatchFunction;
   readonly pathApi: PlatformPath;
@@ -118,8 +131,10 @@ export interface RepositoryWatcherOptions {
  * supports it (macOS, Windows, and Linux with Node.js 20 or later), else its
  * top-level folder only. A Git directory outside the working tree (a linked
  * worktree, a submodule) and the common Git directory are watched without
- * their subfolders, which covers HEAD, the index, and packed refs. Returns
- * undefined when the working tree cannot be watched at all.
+ * their subfolders, which covers HEAD, the index, and packed refs, and the
+ * `refs` folder of that common directory with its subfolders, because a push
+ * may change nothing but a ref in there. The object store is never watched
+ * for them. Returns undefined when the working tree cannot be watched at all.
  */
 export function watchRepository(
   location: RepositoryLocation,
@@ -153,8 +168,14 @@ export function watchRepository(
     location.gitDir,
     pathApi,
   );
+  const fail = (error: unknown) => {
+    close();
+    callbacks.onError(error);
+  };
   const onWorkTreeEvent = (_eventType: string, filename: string | null) => {
-    if (isRelevantChange(filename, insideGitDir, pathApi)) {
+    if (isWatchedFolderDeleted(filename, pathApi)) {
+      fail(new Error("The watched folder was deleted."));
+    } else if (isRelevantChange(filename, insideGitDir, pathApi)) {
       report();
     }
   };
@@ -178,41 +199,46 @@ export function watchRepository(
   if (workTree === undefined) {
     return undefined;
   }
-  workTree.on("error", (error) => {
-    close();
-    callbacks.onError(error);
-  });
+  workTree.on("error", fail);
   watchers.push(workTree);
 
-  // Git directories outside the working tree, without their subfolders.
-  const extraFolders = new Set<string>();
+  // Git directories outside the working tree, each with the place of its
+  // events in the Git directory.
+  const extraFolders = new Map<string, readonly string[]>();
   for (const folder of [location.gitDir, location.commonDir]) {
     if (relativeInside(location.topLevel, folder, pathApi) === undefined) {
-      extraFolders.add(folder);
+      extraFolders.set(folder, []);
     }
   }
-  for (const folder of extraFolders) {
+  if (extraFolders.has(location.commonDir)) {
+    extraFolders.set(pathApi.join(location.commonDir, "refs"), ["refs"]);
+  }
+  for (const [folder, place] of extraFolders) {
     try {
-      const watcher = watch(
-        folder,
-        { recursive: false, persistent: false, encoding: "utf8" },
-        (_eventType, filename) => {
-          if (
-            filename === null ||
-            isRelevantGitChange(segments(filename, pathApi))
-          ) {
-            report();
-          }
-        },
-      );
       // The working tree watcher still reports; this one just stops.
-      watcher.on("error", () => {
+      const stop = () => {
         try {
           watcher.close();
         } catch {
           // Already closed.
         }
-      });
+      };
+      const watcher = watch(
+        folder,
+        { recursive: place.length > 0, persistent: false, encoding: "utf8" },
+        (_eventType, filename) => {
+          if (isWatchedFolderDeleted(filename, pathApi)) {
+            stop();
+            report();
+          } else if (
+            filename === null ||
+            isRelevantGitChange([...place, ...segments(filename, pathApi)])
+          ) {
+            report();
+          }
+        },
+      );
+      watcher.on("error", stop);
       watchers.push(watcher);
     } catch {
       // Best effort: the working tree is still watched.

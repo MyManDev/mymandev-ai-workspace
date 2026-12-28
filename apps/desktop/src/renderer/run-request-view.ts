@@ -22,7 +22,11 @@ import type {
   RunRequestView,
 } from "../shared/ipc-contract.ts";
 import { RUN_REQUEST_LOCAL_REFUSALS } from "../shared/run-request-refusals.ts";
-import { PROVIDER_KIND_NAMES } from "./provider-connection-view.ts";
+import {
+  connectionLabels,
+  ownAgentLabels,
+  repositoryLabels,
+} from "./repeated-names.ts";
 import { describeWait } from "./wait-text.ts";
 
 /** The fixed texts of the run request. */
@@ -40,7 +44,7 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    * folder.
    */
   repositoryHint:
-    "Only this project's repositories that you linked to a folder on this device can be chosen. You link one in the Repositories panel.",
+    'Only this project\'s repositories that you linked to a folder on this device can be chosen. You link one on the "Repositories" tab.',
   /**
    * Under the repository list and in the confirmation while a repository
    * is chosen: what of it the run's context carries. Only the names of its
@@ -49,6 +53,18 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
    */
   repositoryFiles:
     "If the agent may read this repository, the names of its files and folders are sent to the AI provider of the chosen connection.",
+  /**
+   * Under the repository list and in the confirmation while the chosen
+   * repository's folder is not in the mount list, as after every start of
+   * the application, in the words of the Repositories panel for the same
+   * state (`linkedNotMounted`). The run may be requested all the same: the
+   * folder can still be added before the run starts.
+   */
+  repositoryNotMounted:
+    'The folder of this repository is not in the list of this device\'s repositories, so the run goes without it unless you first add the folder with "Add a repository" on the "Repositories" tab.',
+  /** The same for a repository offered, before the person chose one. */
+  repositoriesNotMounted:
+    'A run goes without a linked repository whose folder is not in the list of this device\'s repositories, unless you first add the folder with "Add a repository" on the "Repositories" tab.',
   /**
    * In place of the hint when this project's repositories could not be
    * read and none was read before, or the main process refused the
@@ -59,11 +75,12 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
   /**
    * Requesting a run does not start it, and nothing here says that it
    * will run. The note names no provider: this device carries out a run
-   * of a Claude connection (#30) and fails one of a Codex connection
-   * with `no_executor` until #31, and a run can fail for other reasons
-   * too, so it says what a failure looks like instead.
+   * of a Claude connection (#30) and of a Codex connection (#31), a
+   * provider kind without an executor fails with `no_executor`, and a run
+   * can fail for other reasons too, so it says what a failure looks like
+   * instead.
    */
-  note: "Requesting a run does not start it. The run waits in the queue until this device picks it up, and a run that this device cannot carry out fails with a reason in the agent activity, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.",
+  note: 'Requesting a run does not start it. The run waits in the queue until this device picks it up, and it does that only while this project is open here. A run that this device cannot carry out fails with a reason on the "Agents" tab, for example a permission that the agent lacks, a connection without an API key or a model, or an AI provider that this device cannot run yet.',
   continue: "Continue",
   cancel: "Cancel",
   confirmTitle: "Confirm the run request",
@@ -78,15 +95,20 @@ export const RUN_REQUEST_MESSAGES = Object.freeze({
   connectionsPending: "Reading the AI provider connections of this device.",
   connectionsSignedOut:
     "The AI provider connections of this device are known once it is signed in.",
+  connectionsUnavailable:
+    "The AI provider connections of this device cannot be read now. They are read again automatically.",
   noConnections:
     "This device has no AI provider connection. Add one in the AI providers section of the Account screen.",
   repositoriesPending:
     "Reading this project's repositories and the links of this device.",
-  requested:
-    "The run was requested and waits in the queue. Its state shows in the agent activity.",
+  /**
+   * It stays until the next request, and the kept outcome can show it hours
+   * later, so it names no state of the run.
+   */
+  requested: 'The run was requested. Its state shows on the "Agents" tab.',
   notRequested: "The run was not requested.",
   unknown:
-    "Whether the run was created is not known: it may have been. Check the agent activity before you request it again.",
+    'Whether the run was created is not known: it may have been. Check the "Agents" tab before you request it again.',
 });
 
 /** The refusals whose sentence names a wait. */
@@ -166,11 +188,23 @@ export interface RunChoice {
   readonly label: string;
 }
 
+/** A linked repository as a choice of the run form. */
+export interface RunRepositoryChoice extends RunChoice {
+  /**
+   * Whether its folder is in the list of this device's repositories now.
+   * Without that, a run goes without the repository.
+   */
+  readonly mounted: boolean;
+}
+
 /**
  * The agents that this device can run for the project that the chat shows:
  * the enabled agents that the account owns and that this device hosts,
  * which the agent activity marks `grantableHere`, in the server's order.
- * null while the activity is not known for that project.
+ * Names that repeat are numbered by `ownAgentLabels` over all of the
+ * account's own agents of the project, as on the permission screen (the
+ * Project Manager's decision of 2026-12-24), so "Builder (2)" can be offered
+ * alone. null while the activity is not known for that project.
  */
 export function runnableAgents(
   activity: AgentActivityView | undefined,
@@ -184,14 +218,19 @@ export function runnableAgents(
   ) {
     return null;
   }
+  const labels = ownAgentLabels(activity.agents);
   return activity.agents
     .filter((agent) => agent.grantableHere && agent.disabledAt === null)
-    .map((agent) => ({ id: agent.id, label: agent.name }));
+    .map((agent) => ({
+      id: agent.id,
+      label: labels.get(agent.id) ?? agent.name,
+    }));
 }
 
 /**
  * This device's provider connections as choices, "label (provider)", in
- * the list's order. An agent has no provider of its own, so every
+ * the list's order, with a number when both repeat (`connectionLabels`; the
+ * decision of 2026-12-24). An agent has no provider of its own, so every
  * connection of this device is offered; the agent still needs
  * `provider.use` on it before the run starts. null while the list is not
  * known.
@@ -206,9 +245,9 @@ export function runConnections(
   ) {
     return null;
   }
-  return list.connections.map((connection) => ({
-    id: connection.id,
-    label: `${connection.label} (${PROVIDER_KIND_NAMES[connection.kind]})`,
+  return Array.from(connectionLabels(list.connections), ([id, label]) => ({
+    id,
+    label,
   }));
 }
 
@@ -256,18 +295,21 @@ export function repositoriesUnreadable(
  * The repositories that a run can name (#362; the Project Manager's
  * decisions of 2026-11-26): the project's registered repositories that the
  * account linked to a folder on this device (`linked`), in the list's
- * order, the oldest first, each by its name. Names that repeat in this list
- * get a number in its order, "web (1)" and "web (2)"; a name that does not
- * repeat stays as it is. A run runs on the agent's host device, which is
- * this one, so a repository without a folder here is not offered. No path
- * and no mount ID is shown. None when the repositories could not be read
- * (`repositoriesUnreadable`); null while the repositories or the links are
- * not known for that project.
+ * order, the oldest first, each by its name. A run runs on the agent's host
+ * device, which is this one, so a repository without a folder here is not
+ * offered; one whose linked folder is not mounted now is offered as not
+ * `mounted` (the decision of 2026-12-24). No path and no mount ID is shown.
+ * None when the repositories could not be read (`repositoriesUnreadable`);
+ * null while the repositories or the links are not known for that project.
+ *
+ * Names that repeat are numbered by `repositoryLabels` over all of the
+ * project's registered repositories, as on the permission screen (the
+ * decision of 2026-12-24), so "web (2)" can be offered alone.
  */
 export function runRepositories(
   source: RunRepositoriesSource,
   projectId: string,
-): readonly RunChoice[] | null {
+): readonly RunRepositoryChoice[] | null {
   if (repositoriesUnreadable(source, projectId)) {
     return [];
   }
@@ -281,24 +323,14 @@ export function runRepositories(
   ) {
     return null;
   }
-  const linked = source.repositories.filter((repository) => repository.linked);
-  const counts = new Map<string, number>();
-  for (const repository of linked) {
-    counts.set(repository.name, (counts.get(repository.name) ?? 0) + 1);
-  }
-  const numbered = new Map<string, number>();
-  return linked.map((repository) => {
-    const { name } = repository;
-    if ((counts.get(name) ?? 0) < 2) {
-      return { id: repository.repositoryId, label: name };
-    }
-    const number = (numbered.get(name) ?? 0) + 1;
-    numbered.set(name, number);
-    return {
+  const labels = repositoryLabels(source.repositories);
+  return source.repositories
+    .filter((repository) => repository.linked)
+    .map((repository) => ({
       id: repository.repositoryId,
-      label: `${name} (${String(number)})`,
-    };
-  });
+      label: labels.get(repository.repositoryId) ?? repository.name,
+      mounted: repository.mountId !== null,
+    }));
 }
 
 /**
@@ -321,11 +353,14 @@ export interface RunRequestState {
    */
   readonly repositoryChoice: string | null;
   /**
-   * The repository's label that the confirmation showed at Continue, or
-   * null before. A confirmation whose label changed since, for example
+   * The labels of the agent, the connection, and the repository that the
+   * confirmation showed at Continue, or null before. Until the request is
+   * sent, a confirmation with a label that changed since, for example
    * "web (2)" that became "web (1)", goes back to the choice: the person
    * confirms exactly the text that they see.
    */
+  readonly confirmedAgentLabel: string | null;
+  readonly confirmedConnectionLabel: string | null;
   readonly confirmedRepositoryLabel: string | null;
   /** The choice, then the separate confirmation. */
   readonly step: "choose" | "confirm";
@@ -336,10 +371,12 @@ export interface RunRequestState {
   /** The message whose "Run with agent" the focus goes back to, or null. */
   readonly returnFocusTo: string | null;
   /**
-   * Where the focus goes after this state: the message's "Run with agent"
-   * after a cancel, the sentence after an answer, or nowhere.
+   * Where the focus goes after this state: the first control of the form
+   * once the person opened it, went on, or went back, the message's "Run
+   * with agent" after a cancel, the sentence after an answer, unless the
+   * person went on in another place (`RunFormFocus.answered`), or nowhere.
    */
-  readonly focus: "trigger" | "notice" | null;
+  readonly focus: "form" | "trigger" | "notice" | null;
 }
 
 export const IDLE_RUN_REQUEST: RunRequestState = Object.freeze({
@@ -347,6 +384,8 @@ export const IDLE_RUN_REQUEST: RunRequestState = Object.freeze({
   agentId: null,
   connectionId: null,
   repositoryChoice: null,
+  confirmedAgentLabel: null,
+  confirmedConnectionLabel: null,
   confirmedRepositoryLabel: null,
   step: "choose",
   sending: false,
@@ -363,7 +402,7 @@ export interface RunFormModel {
   readonly agents: readonly RunChoice[];
   readonly connections: readonly RunChoice[];
   /** The repositories offered, without "No repository", which is always. */
-  readonly repositories: readonly RunChoice[];
+  readonly repositories: readonly RunRepositoryChoice[];
   /** The chosen agent and connection, or null while there is none. */
   readonly agentId: string | null;
   readonly connectionId: string | null;
@@ -383,6 +422,12 @@ export interface RunFormModel {
    * that they could not be read.
    */
   readonly repositoryHint: string;
+  /**
+   * That a run goes without a repository whose folder is not in this
+   * device's list, and what to do: while such a repository is chosen, or
+   * offered before the person chose; else undefined.
+   */
+  readonly repositoryNotMounted: string | undefined;
   /**
    * While a repository is chosen, that the names of its files and folders
    * are sent to the provider if the agent may read it; else undefined.
@@ -408,18 +453,39 @@ function chosen(
  * their choice while it is still offered, else none: a repository that they
  * chose and that is no longer offered is never replaced by another. A
  * choice of none stays none.
+ *
+ * The one repository is preselected only while its folder is mounted,
+ * because the run would go without it (the Project Manager's decision of
+ * 2026-12-24).
  */
 function chosenRepository(
-  choices: readonly RunChoice[] | null,
+  choices: readonly RunRepositoryChoice[] | null,
   choice: string | null,
-): RunChoice | null {
+): RunRepositoryChoice | null {
   if (choices === null) {
     return null;
   }
   if (choice === null) {
-    return choices.length === 1 ? (choices[0] ?? null) : null;
+    const [only] = choices;
+    return choices.length === 1 && only?.mounted === true ? only : null;
   }
   return choices.find((item) => item.id === choice) ?? null;
+}
+
+/** The model's `repositoryNotMounted`. */
+function notMountedText(
+  choices: readonly RunRepositoryChoice[] | null,
+  choice: string | null,
+  repository: RunRepositoryChoice | null,
+): string | undefined {
+  if (repository !== null) {
+    return repository.mounted
+      ? undefined
+      : RUN_REQUEST_MESSAGES.repositoryNotMounted;
+  }
+  return choice === null && choices?.some((item) => !item.mounted) === true
+    ? RUN_REQUEST_MESSAGES.repositoriesNotMounted
+    : undefined;
 }
 
 /**
@@ -465,7 +531,11 @@ export function describeRunForm(
         ? RUN_REQUEST_MESSAGES.connectionsSignedOut
         : RUN_REQUEST_MESSAGES.connectionsPending;
   } else if (connections.length === 0) {
-    problem = RUN_REQUEST_MESSAGES.noConnections;
+    // As for the agents: with nothing read, the list is not an empty one.
+    problem =
+      connectionList?.status === "unavailable"
+        ? RUN_REQUEST_MESSAGES.connectionsUnavailable
+        : RUN_REQUEST_MESSAGES.noConnections;
   } else if (repositories === null) {
     problem = RUN_REQUEST_MESSAGES.repositoriesPending;
   }
@@ -474,16 +544,20 @@ export function describeRunForm(
     repository?.label ?? RUN_REQUEST_MESSAGES.noRepository;
   // A confirmation shows only the agent, the connection, and the repository
   // that the person chose: when one is no longer offered, it goes back to
-  // the choice rather than confirm another one. So does a repository whose
-  // label changed since Continue, so that the text confirmed is the text
-  // that was shown.
+  // the choice rather than confirm another one. So does one whose label
+  // changed since Continue, so that the text confirmed is the text that was
+  // shown. A request on its way keeps its confirmation when a label changes:
+  // nothing is left to confirm.
   const confirmable =
     ready &&
     state.step === "confirm" &&
     agent.id === state.agentId &&
     connection.id === state.connectionId &&
     (repository?.id ?? NO_REPOSITORY) === state.repositoryChoice &&
-    repositoryLabel === state.confirmedRepositoryLabel;
+    (state.sending ||
+      (agent.label === state.confirmedAgentLabel &&
+        connection.label === state.confirmedConnectionLabel &&
+        repositoryLabel === state.confirmedRepositoryLabel));
   return {
     messageId,
     step: confirmable ? "confirm" : "choose",
@@ -502,6 +576,11 @@ export function describeRunForm(
     repositoryHint: repositoriesUnreadable(repositorySource, projectId)
       ? RUN_REQUEST_MESSAGES.repositoriesUnavailable
       : RUN_REQUEST_MESSAGES.repositoryHint,
+    repositoryNotMounted: notMountedText(
+      repositories,
+      state.repositoryChoice,
+      repository,
+    ),
     repositoryFiles:
       repository === null ? undefined : RUN_REQUEST_MESSAGES.repositoryFiles,
   };
@@ -527,6 +606,7 @@ export function openRunForm(
     ...IDLE_RUN_REQUEST,
     messageId,
     notice: state.notice,
+    focus: "form",
   };
 }
 
@@ -534,14 +614,18 @@ export function chooseRunAgent(
   state: RunRequestState,
   agentId: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, agentId, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, agentId, step: "choose", focus: null };
 }
 
 export function chooseRunConnection(
   state: RunRequestState,
   connectionId: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, connectionId, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, connectionId, step: "choose", focus: null };
 }
 
 /** A repository ID, or `NO_REPOSITORY` for a run without one. */
@@ -549,7 +633,9 @@ export function chooseRunRepository(
   state: RunRequestState,
   repositoryChoice: string,
 ): RunRequestState {
-  return state.sending ? state : { ...state, repositoryChoice, step: "choose" };
+  return state.sending
+    ? state
+    : { ...state, repositoryChoice, step: "choose", focus: null };
 }
 
 /** Goes on to the confirmation when the form is ready. */
@@ -567,8 +653,11 @@ export function continueRunForm(
     // What the form showed becomes the person's choice: also a preselected
     // repository, and none.
     repositoryChoice: model.repositoryId ?? NO_REPOSITORY,
+    confirmedAgentLabel: model.agentLabel,
+    confirmedConnectionLabel: model.connectionLabel,
     confirmedRepositoryLabel: model.repositoryLabel,
     step: "confirm",
+    focus: "form",
   };
 }
 
@@ -585,7 +674,7 @@ export function cancelRunForm(
     return state;
   }
   if (model?.step === "confirm") {
-    return { ...state, step: "choose" };
+    return { ...state, step: "choose", focus: "form" };
   }
   return closeRunForm(state);
 }
@@ -661,6 +750,89 @@ export function finishRunRequest(
   };
 }
 
+/** The focus of the open run form (`createRunFormFocus`). */
+export interface RunFormFocus {
+  /**
+   * The first control of the shown step, the agent list or "Cancel", or
+   * null once it left the page or is no longer the first one.
+   */
+  readonly first: (control: Pick<HTMLElement, "focus"> | null) => void;
+  /** The form's box once the focus is in it, and undefined once it left it. */
+  readonly noted: (box: Pick<Node, "contains"> | undefined) => void;
+  /** Moves the focus to the first control, after the person's own step. */
+  readonly move: () => void;
+  /**
+   * Follows the form after each render, with the page's focused element and
+   * its body: when another control is the first one now, it takes the focus
+   * only if the focus was in the form.
+   */
+  readonly changed: (active: Element | null, body: Element | null) => void;
+  /**
+   * Moves the focus to the sentence of an answer, which closed the form, only
+   * when the focus is nowhere, as after a form that had it. A focus in
+   * another place stays there, and the sentence is only brought into view.
+   */
+  readonly answered: (
+    sentence: Pick<HTMLElement, "focus" | "scrollIntoView"> | null,
+    active: Element | null,
+    body: Element | null,
+  ) => void;
+}
+
+/**
+ * Keeps the focus in the open run form, and never takes it from a place
+ * outside of it. The person's own steps move it (`RunRequestState.focus`).
+ * The form also changes on its own: the lists show once the agents are
+ * read, a confirmation falls back to the choice, and the form leaves and
+ * comes back with its message. The person can be writing a message then, so
+ * the new first control takes the focus only when the focus was in the
+ * form, also when it fell to the page with a control that left. A focus
+ * that went to another place meanwhile stays there, also when the answer
+ * closes the form (`answered`): its sentence then scrolls into view by the
+ * shortest way, as a result on the people screen does (#319).
+ */
+export function createRunFormFocus(): RunFormFocus {
+  let first: Pick<HTMLElement, "focus"> | null = null;
+  /** The first control of the last render that showed the form. */
+  let shown: Pick<HTMLElement, "focus"> | null = null;
+  /**
+   * The form's box while the focus is in it, also once it fell to the page
+   * with a control that left.
+   */
+  let box: Pick<Node, "contains"> | undefined;
+  return Object.freeze({
+    first: (control) => {
+      first = control;
+    },
+    noted: (next) => {
+      box = next;
+    },
+    move: () => first?.focus(),
+    changed: (active, body) => {
+      if (
+        active !== null &&
+        active !== body &&
+        box?.contains(active) !== true
+      ) {
+        box = undefined;
+      }
+      if (first !== null && first !== shown) {
+        shown = first;
+        if (box !== undefined) {
+          first.focus();
+        }
+      }
+    },
+    answered: (sentence, active, body) => {
+      if (active === null || active === body) {
+        sentence?.focus();
+      } else {
+        sentence?.scrollIntoView({ block: "nearest" });
+      }
+    },
+  } satisfies RunFormFocus);
+}
+
 /** The run request part of the chat screen, apart from React. */
 export interface RunRequestController {
   readonly open: (messageId: string) => void;
@@ -692,8 +864,8 @@ export interface RunRequestController {
  *   while it waits, every other action changes nothing, and nothing is
  *   ever sent again on its own, also not after `unknown` or a rejected
  *   call, which may have reached the server too.
- * - Every answer closes the form and shows one sentence; the focus goes
- *   back to the message's action. An answer that the screen showed is
+ * - Every answer closes the form and shows one sentence, which takes the
+ *   focus unless the person went on in another place. An answer that the screen showed is
  *   then taken from the main process, so that it does not show again when
  *   the screen opens later; an answer that came while the controller was
  *   stopped stays there for the next screen.

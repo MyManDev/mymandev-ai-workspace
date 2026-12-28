@@ -15,10 +15,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import { MAX_BUFFERED_EVENTS } from "../workspace/resync.ts";
@@ -38,6 +39,8 @@ const WS_A = "0192f0a0-7b3c-7d4e-8f50-0000000000a1" as WorkspaceId;
 const WS_B = "0192f0a0-7b3c-7d4e-8f50-0000000000a2" as WorkspaceId;
 const OWNER = "0192f0a0-7b3c-7d4e-8f50-0000000000c1";
 const MEMBER = "0192f0a0-7b3c-7d4e-8f50-0000000000c2";
+/** The person of the same account after it joined the workspace again. */
+const MEMBER_AGAIN = "0192f0a0-7b3c-7d4e-8f50-0000000000c3";
 const PROJECT_1 = "0192f0a0-7b3c-7d4e-8f50-0000000000e1" as ProjectId;
 const PROJECT_2 = "0192f0a0-7b3c-7d4e-8f50-0000000000e2" as ProjectId;
 const AGENT_1 = "0192f0a0-7b3c-7d4e-8f50-0000000000f1";
@@ -247,6 +250,7 @@ class Harness {
     openProjectId: null,
   });
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaceListeners = new Set<(state: WorkspaceState) => void>();
@@ -264,6 +268,7 @@ class Harness {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
       },
+      onReadsResumed: () => () => undefined,
       readWorkspaceData: (name, params) =>
         new Promise((resolve) => {
           this.reads.push({
@@ -294,7 +299,13 @@ class Harness {
       },
     };
     this.service = createAgentActivityService({
-      account,
+      account: {
+        ...account,
+        onReadsResumed: (listener) => {
+          this.resumeListeners.add(listener);
+          return () => this.resumeListeners.delete(listener);
+        },
+      },
       connection,
       workspaces,
       scheduleTimer: (callback, delayMs) => {
@@ -314,6 +325,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(state: "connected" | "connecting" | "offline"): void {
@@ -842,6 +861,84 @@ test("workspace.member.removed reloads the agent list alone, also when it waited
   expect(h.state.agents[1]?.disabledAt).toBe(LATER);
 });
 
+test("workspace.member.erased reloads the agent list alone, once for several and also when it waited for a reload, so that no agent keeps a name from before the erasure (#545)", async () => {
+  const erasedIn = (workspaceId: WorkspaceId = WS_A) =>
+    event("workspace.member.erased", {}, { kind: "system" }, workspaceId);
+  // An agent of a person who had left long ago: no other event names it.
+  const listed = (name: string) =>
+    AgentListResponseSchema.parse({
+      agents: agentList([AGENT_1, AGENT_2], PROJECT_1, [AGENT_2]).agents.map(
+        (agent) => (agent.id === AGENT_2 ? { ...agent, name } : agent),
+      ),
+    });
+  const h = await liveHarness();
+  h.receive(erasedIn(WS_B));
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(memberRemoved());
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  expect(h.readNames()).toEqual(["listAgents"]);
+  await h.answer("listAgents", ok(listed("Former agent")));
+  expect(h.state.agents[1]?.name).toBe("Former agent");
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(subscribed());
+  await h.answer("listRuns", ok(runList([run(1, "running")])));
+  h.receive(erasedIn());
+  await h.answer("listAgents", ok(listed("Agent Beta")));
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  await h.answer("listAgents", ok(listed("Former agent")));
+  expect(h.state.agents[1]?.name).toBe("Former agent");
+  expect(h.reads).toEqual([]);
+});
+
+test("workspace.member.claimed reloads the agent list alone, once for several, so that the old agents of a person who joined again show the new person", async () => {
+  const claimedIn = (workspaceId: WorkspaceId = WS_A) =>
+    event(
+      "workspace.member.claimed",
+      {
+        member: {
+          id: MEMBER_AGAIN,
+          workspaceId,
+          userId: "0192f0a0-7b3c-7d4e-8f50-0000000000b2",
+          displayName: "Grace Again",
+          role: "member",
+          identity: { provider: "github", login: "grace", verifiedAt: LATER },
+          removedAt: null,
+        },
+      },
+      { kind: "system" },
+      workspaceId,
+    );
+  const h = await liveHarness();
+  h.receive(claimedIn(WS_B));
+  expect(h.openTimers()).toEqual([]);
+
+  h.receive(claimedIn());
+  h.receive(claimedIn());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  expect(h.readNames()).toEqual(["listAgents"]);
+  const agents = agentList([AGENT_1, AGENT_2], PROJECT_1, [AGENT_2]).agents;
+  await h.answer(
+    "listAgents",
+    ok(
+      AgentListResponseSchema.parse({
+        agents: agents.map((agent) =>
+          agent.id === AGENT_2
+            ? { ...agent, ownerMemberId: MEMBER_AGAIN }
+            : agent,
+        ),
+      }),
+    ),
+  );
+  expect(h.state.agents[1]?.ownerMemberId).toBe(MEMBER_AGAIN);
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.openTimers()).toEqual([]);
+});
+
 function agentEvent(
   type: "workspace.agent.created" | "workspace.agent.disabled",
   projectId: ProjectId = PROJECT_1,
@@ -984,6 +1081,75 @@ test("a failed reload is retried with the workspace service's backoff; events ke
   expect(h.readNames()).toEqual(["listRuns"]);
 });
 
+test("a reload that the account service held back is no failure: the events keep waiting, and one reload goes once reads go on", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  await h.answer("listRuns", workspaceReadHeldBack());
+  expect(h.state.status).toBe("loading");
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.receive(runEvent(2, null, "queued"));
+  await h.resumeReads();
+  expect(h.readNames()).toEqual(["listRuns"]);
+  // An action that starts between the two reads holds the agents back.
+  await h.answerReload(
+    ok(runList([run(1, "running")])),
+    workspaceReadHeldBack(),
+  );
+  expect(h.state.status).toBe("loading");
+  await h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["02 queued", "01 running"]);
+
+  // The agents alone; what was loaded stays.
+  h.receive(memberRemoved());
+  h.fire(AGENT_FOLLOW_UP_DELAY_MS);
+  await h.answer("listAgents", workspaceReadHeldBack());
+  expect(h.state.status).toBe("ready");
+  expect(h.openTimers()).toEqual([]);
+  await h.resumeReads();
+  // The first failure in a row: no held-back reload counts.
+  await h.answer("listRuns", failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  h.fire(2_000);
+  await h.answerReload();
+  expect(h.reads).toEqual([]);
+});
+
+test("a reload that was held back goes only for the project that is still open, and not after a sign-out or, for an activity that is ready, a lost connection", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setWorkspace(WS_A, PROJECT_2);
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_2 },
+  ]);
+
+  // Its activity is missing, so it is asked for again, once.
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setConnection("offline");
+  await h.resumeReads();
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answerReload(ok(runList([])), ok(agentList([], PROJECT_2)));
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setConnection("offline");
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer("listRuns", workspaceReadHeldBack());
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
 test("too many waiting events reload the activity after a backoff", async () => {
   const h = subscribedHarness();
   h.setWorkspace(WS_A, PROJECT_1);
@@ -1022,15 +1188,76 @@ test("a lost connection ends the gate until the next workspace.subscribed", asyn
   await h.answerReload(ok(runList([], [run(1, "completed")])));
   expect(runStates(h.state)).toEqual(["01 completed"]);
 
-  // A lost connection also cancels a retry and a waiting reload of the agents.
+  // A lost connection also cancels a waiting reload of the agents, and the
+  // retry after an overflow, while the activity is ready.
   h.receive(memberRemoved());
   h.setConnection("offline");
   expect(h.openTimers()).toEqual([]);
   h.setConnection("connected");
   h.receive(subscribed());
-  await h.answer("listRuns", failure("unavailable"));
+  for (let n = 0; n <= MAX_BUFFERED_EVENTS; n += 1) {
+    h.receive(runEvent(7, null, "queued", { agentId: OTHER_AGENT }));
+  }
   expect(h.openTimers()).toHaveLength(1);
   h.setConnection("offline");
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a first reload on its way when the connection ends for good is read again, as for a project opened while offline", async () => {
+  const h = subscribedHarness();
+  h.setWorkspace(WS_A, PROJECT_1);
+  h.setConnection("offline");
+  // One reload at a time: the next one waits for the answer that is dropped.
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.state.status).toBe("loading");
+  expect(h.readNames()).toEqual(["listRuns"]);
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["01 running"]);
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+
+  // The same when the connection ends between the runs and the agents.
+  const g = subscribedHarness();
+  g.setWorkspace(WS_A, PROJECT_1);
+  await g.answer("listRuns", ok(runList([run(9, "running")])));
+  g.setConnection("offline");
+  await g.answer("listAgents", ok(agentList([AGENT_1, AGENT_2])));
+  expect(g.state.status).toBe("loading");
+  await g.answerReload();
+  expect(g.state.status).toBe("ready");
+  expect(runStates(g.state)).toEqual(["01 running"]);
+  expect(g.reads).toEqual([]);
+});
+
+test("after a lost connection, an activity that shows a failure still tries again, and one that is ready waits for the next subscription", async () => {
+  const h = await liveHarness();
+  h.receive(subscribed());
+  h.setConnection("offline");
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.reads).toEqual([]);
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer("listRuns", failure("unavailable"));
+  h.setConnection("offline");
+  expect(h.reads).toEqual([]);
+  h.fire(2_000);
+  expect(h.readNames()).toEqual(["listRuns"]);
+  // The retry's own read is dropped with the next connection, and goes again.
+  h.setConnection("connected");
+  h.setConnection("offline");
+  await h.answer("listRuns", ok(runList([run(9, "running")])));
+  expect(h.state.status).toBe("unavailable");
+  // Without a connection, the backoff goes on.
+  await h.answer("listRuns", failure("unavailable"));
+  h.fire(4_000);
+  await h.answerReload(ok(runList([], [run(1, "completed")])));
+  expect(h.state.status).toBe("ready");
+  expect(runStates(h.state)).toEqual(["01 completed"]);
+  expect(h.reads).toEqual([]);
   expect(h.openTimers()).toEqual([]);
 });
 
@@ -1355,6 +1582,25 @@ test("a sign-out clears everything and drops the answers on their way", async ()
   await f.answer("listRuns", failure("unavailable"));
   f.setAccount(SIGNED_OUT);
   expect(f.openTimers()).toEqual([]);
+});
+
+test("while the device record cannot be read, the agents and runs stay and nothing is read, and they load again once the device is back", async () => {
+  const h = await liveHarness();
+  const before = h.state;
+  // The connection client closes the connection for the same status.
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setConnection("offline");
+  expect(h.state).toBe(before);
+  expect(h.reads).toEqual([]);
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answerReload();
+  expect(h.state).toMatchObject({ status: "ready", projectId: PROJECT_1 });
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setAccount(SIGNED_OUT);
+  expect(h.state).toMatchObject({ status: "no_project", agents: [] });
 });
 
 test("another device clears everything, and its reload does not wait for the dropped one", async () => {

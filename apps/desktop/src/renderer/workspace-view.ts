@@ -1,5 +1,6 @@
 import type {
   AccountBridge,
+  ChatBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
@@ -8,12 +9,14 @@ import type {
   WorkspaceSwitchOptions,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
+import { describeWaitingMessages } from "../shared/waiting-messages.ts";
 import {
   ACTION_MESSAGES,
   canStartSignIn,
   startMessage,
   type AccountView,
 } from "./account-view.ts";
+import { SIGN_IN_WAIT_DETAIL } from "./connection-status.ts";
 import type { ShellAction, ShellView } from "./screens.ts";
 
 /** What the sidebar knows about the account's workspaces. */
@@ -53,8 +56,8 @@ export function noDeviceSignedIn(view: WorkspacePanelView): boolean {
 }
 
 /**
- * What the home screen says about the sign-in, with "Go to Account" in both
- * cases that say something (the Project Manager's decision of 2026-11-06),
+ * What the home screen says about the sign-in, with "Go to Account" in every
+ * case that says something (the Project Manager's decision of 2026-11-06),
  * and "Sign in with GitHub" in the first (#219).
  */
 export type HomeSignIn =
@@ -65,6 +68,11 @@ export type HomeSignIn =
    * sign-in that can start now: the home screen offers it too.
    */
   | "sign_in"
+  /**
+   * The same, but the start would be refused until a time that the account
+   * panel shows (`signInMustWait`).
+   */
+  | "must_wait"
   /**
    * No device is signed in and ready, and something else comes first: the
    * first account status, the device key, a sign-in that runs, a removal
@@ -78,6 +86,8 @@ export const HOME_SIGN_IN_MESSAGES: Readonly<
 > = Object.freeze({
   sign_in:
     "Sign in with GitHub to see your workspaces. The sign-in continues on the Account screen.",
+  // As the connection status says it at the same time.
+  must_wait: SIGN_IN_WAIT_DETAIL,
   // True in every case, like the sidebar's text for `signed_out`.
   not_ready: WORKSPACE_MESSAGES.signedOut,
 });
@@ -85,19 +95,23 @@ export const HOME_SIGN_IN_MESSAGES: Readonly<
 /**
  * The home screen's case: nothing unless no device is signed in and ready
  * (`noDeviceSignedIn`); then "sign_in" only while the account panel offers
- * a sign-in that can start now (`canStartSignIn`), and "not_ready" in every
- * other case, also before the first account status and without the bridge.
+ * a sign-in that can start now (`canStartSignIn`), or "must_wait" while that
+ * one cannot start yet (`signInWaits`, from `signInMustWait`), and
+ * "not_ready" in every other case, also before the first account status and
+ * without the bridge.
  */
 export function homeSignIn(
   workspaces: WorkspacePanelView,
   account: AccountView,
+  signInWaits: boolean,
 ): HomeSignIn {
   if (!noDeviceSignedIn(workspaces)) {
     return "none";
   }
-  return account.kind === "known" && canStartSignIn(account.status)
-    ? "sign_in"
-    : "not_ready";
+  if (account.kind !== "known" || !canStartSignIn(account.status)) {
+    return "not_ready";
+  }
+  return signInWaits ? "must_wait" : "sign_in";
 }
 
 /**
@@ -129,8 +143,9 @@ export interface HomeSignInStart {
   /**
    * "Sign in with GitHub" on the home screen: the account panel's
    * `startSignIn()`, once; a click while a start runs changes nothing. The
-   * home screen offers it under the panel's rule (`homeSignIn`), and the
-   * main process applies its own rules to the start as to any other.
+   * home screen offers it under the panel's rule and not while a new
+   * sign-in must wait (`homeSignIn`), and the main process applies its own
+   * rules to the start as to any other.
    */
   readonly start: () => void;
   /**
@@ -265,6 +280,8 @@ export interface SwitchQuestion {
   readonly kind: "workspace" | "project" | "close";
   /** How many chat messages wait to be sent, from 1. */
   readonly count: number;
+  /** How many of them the server may have stored already. */
+  readonly mayBeStoredCount: number;
 }
 
 /** The texts of the question before a switch. */
@@ -290,21 +307,39 @@ const SWITCH_ACTIONS = Object.freeze({
   },
 });
 
-/** The texts of a question: what waits, what the switch does, and the two answers. */
+/**
+ * The texts of a question: what waits, what the switch does, and the two
+ * answers. They mean the same as the main process's dialog before the window
+ * closes (`closeWithWaitingTexts` in `src/main/workspace-ipc.ts`): messages
+ * that may have been sent are not called unsent, and discarding does not
+ * take them back.
+ */
 export function describeSwitchQuestion(
   question: SwitchQuestion,
 ): SwitchQuestionTexts {
   const one = question.count === 1;
   const action = SWITCH_ACTIONS[question.kind];
+  const waits = describeWaitingMessages(question);
+  const discards = `${action.text} ${one ? "it" : "them"}`;
+  const answers = {
+    keep: one ? "Keep the message" : "Keep the messages",
+    discard: action.discard,
+  };
+  if (question.mayBeStoredCount > 0) {
+    return {
+      title: one
+        ? "Discard the waiting message?"
+        : "Discard the waiting messages?",
+      text: `${waits} ${discards}, but does not take back a message that was already sent.`,
+      ...answers,
+    };
+  }
   return {
     title: one
       ? "Discard the message that was not sent?"
       : "Discard the messages that were not sent?",
-    text: one
-      ? `1 message has not been sent yet. ${action.text} it.`
-      : `${question.count} messages have not been sent yet. ${action.text} them.`,
-    keep: one ? "Keep the message" : "Keep the messages",
-    discard: action.discard,
+    text: `${waits} ${discards}.`,
+    ...answers,
   };
 }
 
@@ -318,14 +353,18 @@ export type SwitchAnswer =
   /** Done or refused, with the message to show, or undefined. */
   | { readonly kind: "done"; readonly message: string | undefined }
   /** Nothing changed, because `count` chat messages wait to be sent. */
-  | { readonly kind: "waiting"; readonly count: number };
+  | {
+      readonly kind: "waiting";
+      readonly count: number;
+      readonly mayBeStoredCount: number;
+    };
 
 /**
  * Switches to another workspace and resolves to its answer. Every switch of
  * the shell goes through here. The main process closes the open project,
  * and its next state brings the new workspace's projects. While chat
  * messages wait to be sent, nothing changes and the answer is `waiting`
- * with their count; `{ discardWaiting: true }` repeats the switch and
+ * with their counts; `{ discardWaiting: true }` repeats the switch and
  * drops them.
  */
 export async function switchWorkspace(
@@ -342,7 +381,11 @@ export async function switchWorkspace(
       case "ok":
         return { kind: "done", message: undefined };
       case "waiting":
-        return { kind: "waiting", count: result.count };
+        return {
+          kind: "waiting",
+          count: result.count,
+          mayBeStoredCount: result.mayBeStoredCount,
+        };
       case "refused":
         return {
           kind: "done",
@@ -402,6 +445,12 @@ type WaitingSwitch =
  *   had not changed the shell. Discarding them repeats the switch with
  *   `{ discardWaiting: true }`. A newer switch or report replaces the
  *   question.
+ * - The question follows the chat state while it is open, so its counts are
+ *   those of the messages that still wait. Once none does, because the
+ *   server stored them or the main process dropped them, the question
+ *   closes and the switch is repeated without the option, so it goes on
+ *   and can drop nothing. A sign-out, and a workspace that left the list,
+ *   leave no switch to ask about: the question closes and nothing follows.
  */
 export function createWorkspaceSidebar(
   workspaces: Pick<
@@ -412,6 +461,8 @@ export function createWorkspaceSidebar(
   onView: (view: WorkspacePanelView) => void,
   onMessage: (message: string | undefined) => void,
   onQuestion: (question: SwitchQuestion | undefined) => void,
+  /** The chat that the question follows; required, so that no caller forgets it. */
+  chat: Pick<ChatBridge, "subscribeState"> | undefined,
 ): WorkspaceSidebarController {
   /** The revision of the last state, or -1 before the first one. */
   let revision = -1;
@@ -424,15 +475,50 @@ export function createWorkspaceSidebar(
   let selectToken = 0;
   /** The switch that the shown question belongs to, or undefined. */
   let waiting: WaitingSwitch | undefined;
+  /** Ends the subscription to the chat that the shown question follows. */
+  let stopFollowing: (() => void) | undefined;
 
   const setMessage = (message: string | undefined) => {
     messageRevision = message === undefined ? undefined : revision;
     onMessage(message);
   };
 
-  const ask = (next: WaitingSwitch, count: number) => {
+  /** Asks again whenever a count of the waiting messages changes. */
+  const followWaiting = (asked: WaitingSwitch, question: SwitchQuestion) => {
+    let shown = question;
+    stopFollowing?.();
+    stopFollowing = chat?.subscribeState((state) => {
+      const count = state.pending.length + state.morePending;
+      const { mayBeStoredCount } = state;
+      if (
+        waiting !== asked ||
+        (count === shown.count && mayBeStoredCount === shown.mayBeStoredCount)
+      ) {
+        return;
+      }
+      if (count > 0) {
+        shown = { ...question, count, mayBeStoredCount };
+        onQuestion(shown);
+        return;
+      }
+      closeQuestion();
+      if (asked.kind === "open") {
+        report(asked.projectId);
+      } else {
+        switchTo(asked.workspaceId);
+      }
+    });
+  };
+
+  const ask = (
+    next: WaitingSwitch,
+    {
+      count,
+      mayBeStoredCount,
+    }: Pick<SwitchQuestion, "count" | "mayBeStoredCount">,
+  ) => {
     waiting = next;
-    onQuestion({
+    const question: SwitchQuestion = {
       kind:
         next.kind === "select"
           ? "workspace"
@@ -440,15 +526,26 @@ export function createWorkspaceSidebar(
             ? "close"
             : "project",
       count,
-    });
+      mayBeStoredCount,
+    };
+    onQuestion(question);
+    followWaiting(next, question);
   };
 
   const closeQuestion = () => {
     if (waiting !== undefined) {
       waiting = undefined;
+      stopFollowing?.();
+      stopFollowing = undefined;
       onQuestion(undefined);
     }
   };
+
+  /** Whether the switch of the shown question can still happen in `state`. */
+  const canStillSwitch = (state: WorkspaceView, asked: WaitingSwitch) =>
+    state.status !== "signed_out" &&
+    (asked.kind === "open" ||
+      state.workspaces.some((entry) => entry.id === asked.workspaceId));
 
   const report = (
     projectId: string | null,
@@ -466,7 +563,7 @@ export function createWorkspaceSidebar(
           return;
         }
         if (result.outcome === "waiting") {
-          ask({ kind: "open", projectId }, result.count);
+          ask({ kind: "open", projectId }, result);
         } else if (
           projectId !== null &&
           result.outcome === "refused" &&
@@ -488,7 +585,7 @@ export function createWorkspaceSidebar(
         return;
       }
       if (answer.kind === "waiting") {
-        ask({ kind: "select", workspaceId }, answer.count);
+        ask({ kind: "select", workspaceId }, answer);
       } else {
         setMessage(answer.message);
       }
@@ -501,6 +598,9 @@ export function createWorkspaceSidebar(
         (state) => {
           revision = state.revision;
           mainOpenProjectId = state.openProjectId;
+          if (waiting !== undefined && !canStillSwitch(state, waiting)) {
+            closeQuestion();
+          }
           onView({ kind: "known", state });
           dispatch({ type: "replace-projects", projects: state.projects });
           if (messageRevision !== undefined && revision > messageRevision) {

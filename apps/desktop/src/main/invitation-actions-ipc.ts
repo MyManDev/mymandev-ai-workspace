@@ -27,6 +27,7 @@ import type {
 } from "./api-actions.ts";
 import type { InvitationService } from "./invitations/service.ts";
 import { createInvokeHandler, type IpcRegistry } from "./ipc.ts";
+import type { OwnJoinRequestService } from "./own-join-requests/service.ts";
 import type { WorkspaceService } from "./workspace/service.ts";
 
 /**
@@ -151,6 +152,19 @@ function reloadsAfter(
   }
 }
 
+/**
+ * Whether the answer says that the account is a member of the code's
+ * workspace already. The shown workspace list may not hold it: no account
+ * frame reports a workspace that the account created or joined with an
+ * invitation on another device. An own join request for it may still show
+ * as pending, when it was approved without word of it.
+ */
+function alreadyMember(
+  result: PreviewInvitationResult | AcceptInvitationResult,
+): boolean {
+  return result.outcome === "refused" && result.reason === "already_member";
+}
+
 /** The renderer's invitation actions, in the main process. Each never rejects. */
 export interface InvitationActions {
   readonly create: (
@@ -173,6 +187,7 @@ export interface InvitationActionsOptions {
     "selectedWorkspaceId" | "reloadList"
   >;
   readonly invitations: Pick<InvitationService, "reload">;
+  readonly ownJoinRequests: Pick<OwnJoinRequestService, "reload">;
   /**
    * Receives a fixed message when a write throws, which the account
    * service never does. Defaults to `console.error`.
@@ -195,8 +210,10 @@ export interface InvitationActionsOptions {
  * - A preview and an accept are not tied to the selected workspace, because
  *   the person is joining one. They check the pasted text with the
  *   protocol's `InvitationCodeSchema` exactly, without trimming it. After an
- *   accept that the API confirmed, or whose answer is `unknown`, the
- *   workspace list loads again, so that the joined workspace appears in it.
+ *   accept that the API confirmed, or whose answer is `unknown`, and after
+ *   either of the two that answers `already_member`, the workspace list
+ *   loads again, so that the workspace appears in it. After
+ *   `already_member`, the own join requests load again too.
  *
  * The code (D2) crosses into the main process only in a preview's or an
  * accept's argument and goes on in the body of its write, and comes back
@@ -207,7 +224,7 @@ export interface InvitationActionsOptions {
 export function createInvitationActions(
   options: InvitationActionsOptions,
 ): InvitationActions {
-  const { account, workspaces, invitations } = options;
+  const { account, workspaces, invitations, ownJoinRequests } = options;
   const onError =
     options.onError ?? ((message: string) => console.error(message));
 
@@ -330,7 +347,7 @@ export function createInvitationActions(
       if (code === null) {
         return refused("invalid");
       }
-      return send(
+      const result = await send(
         () => account.sendWorkspaceAction("previewInvitation", {}, { code }),
         (answer: PreviewInvitationResponse): PreviewInvitationResult =>
           Object.freeze({
@@ -351,6 +368,11 @@ export function createInvitationActions(
         JOIN_OUTCOMES,
         "An invitation could not be previewed.",
       );
+      if (alreadyMember(result)) {
+        workspaces.reloadList();
+        ownJoinRequests.reload();
+      }
+      return result;
     },
     accept: async (value: string): Promise<AcceptInvitationResult> => {
       const code = codeOf(value);
@@ -372,9 +394,16 @@ export function createInvitationActions(
         JOIN_OUTCOMES,
         "An invitation could not be accepted.",
       );
-      if (result.outcome === "ok" || result.outcome === "unknown") {
+      if (
+        result.outcome === "ok" ||
+        result.outcome === "unknown" ||
+        alreadyMember(result)
+      ) {
         // No account frame reports the new membership.
         workspaces.reloadList();
+      }
+      if (alreadyMember(result)) {
+        ownJoinRequests.reload();
       }
       return result;
     },

@@ -52,6 +52,10 @@ export const PEOPLE_MESSAGES = Object.freeze({
   neverClaimed: "Never claimed",
   /** A claimed former member whose account's data was erased. */
   noLogin: "No GitHub login",
+  /** An active, claimed person who is online in the workspace (#29). */
+  online: "Online",
+  /** An active, claimed person who is not online in the workspace (#29). */
+  offline: "Offline",
   /**
    * To the owner only, while no active person is an admin and an active,
    * claimed person could become one (#95: "encourage at least one admin
@@ -102,6 +106,13 @@ export interface PersonRow {
    * member), or no login; null with one.
    */
   readonly note: string | null;
+  /**
+   * Whether an active, claimed person is online in the workspace (#29), or
+   * null when the screen shows no presence: while the main process does
+   * not know it, and for an unclaimed person and a former member, who are
+   * never online.
+   */
+  readonly presence: "online" | "offline" | null;
 }
 
 /** What the screen lists. */
@@ -147,6 +158,10 @@ function personRow(person: PersonView, ownMemberId: string | null): PersonRow {
           : person.former
             ? PEOPLE_MESSAGES.neverClaimed
             : PEOPLE_MESSAGES.unclaimed,
+    presence:
+      person.former || !person.claimed || person.presence === "unknown"
+        ? null
+        : person.presence,
   };
 }
 

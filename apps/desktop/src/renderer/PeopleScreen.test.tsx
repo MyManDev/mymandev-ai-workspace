@@ -49,6 +49,8 @@ import {
   endingOtherSentences,
   PeopleScreen,
   PeopleScreenContent,
+  useHeldPeople,
+  useHeldPeopleActions,
   type PeopleScreenActionParts,
 } from "./PeopleScreen.tsx";
 import {
@@ -89,6 +91,7 @@ function person(
     login: "octocat",
     verifiedAt: VERIFIED_AT,
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -192,16 +195,19 @@ test("a ready state lists each person with the name, the role, and the login wit
       HINT +
       '<ul class="people-list" aria-labelledby="people-title">' +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">A</span>' +
       '<p class="person-name"><span dir="auto">Ada</span><span class="person-you"> (you)</span></p>' +
       '<p class="person-meta">Owner</p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">ada-l</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">L</span>' +
       '<p class="person-name"><span dir="auto">Linus</span></p>' +
       '<p class="person-meta">Member</p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">octocat</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">M</span>' +
       '<p class="person-name"><span dir="auto">Margaret</span></p>' +
       '<p class="person-meta">Member</p>' +
       '<p class="person-meta">Not claimed yet</p>' +
@@ -210,16 +216,53 @@ test("a ready state lists each person with the name, the role, and the login wit
       '<h3 class="people-heading" id="former-people-heading">Former members</h3>' +
       '<ul class="people-list" aria-labelledby="former-people-heading">' +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">A</span>' +
       '<p class="person-name"><span dir="auto">Alan</span></p>' +
       '<p class="person-meta">GitHub <span class="person-login" translate="no">alan-t</span>, last verified <time dateTime="2026-11-06T22:30:00.000Z">7 Nov 2026</time></p>' +
       "</li>" +
       '<li class="person">' +
+      '<span class="avatar" aria-hidden="true">B</span>' +
       '<p class="person-name"><span dir="auto">Barbara</span></p>' +
       '<p class="person-meta">Never claimed</p>' +
       "</li>" +
       "</ul>" +
       END,
   );
+});
+
+test("an active, claimed person's presence shows after the role as a dot and a text, and none shows while it is unknown, for an unclaimed person, or for a former member (#29)", () => {
+  const presence = (state: "online" | "offline", text: string) =>
+    `<p class="person-meta person-presence" data-presence="${state}"><span class="person-presence-dot" aria-hidden="true"></span>${text}</p>`;
+  const html = render(
+    known({
+      people: READY.people.map((entry) => ({
+        ...entry,
+        presence: entry.memberId === OWNER ? "online" : "offline",
+      })),
+    }),
+  );
+
+  expect(html).toContain(
+    '<p class="person-meta">Owner</p>' +
+      presence("online", "Online") +
+      '<p class="person-meta">GitHub <span class="person-login" translate="no">ada-l</span>',
+  );
+  expect(html).toContain(
+    '<span dir="auto">Linus</span></p><p class="person-meta">Member</p>' +
+      presence("offline", "Offline") +
+      '<p class="person-meta">GitHub',
+  );
+  // Only the two active, claimed people: not Margaret, Alan, or Barbara.
+  expect(html.match(/ data-presence=/g)).toHaveLength(2);
+  expect(html).toContain(
+    '<span dir="auto">Margaret</span></p><p class="person-meta">Member</p><p class="person-meta">Not claimed yet</p>',
+  );
+  // The text says it; the dot is hidden from assistive technology.
+  expect(
+    html.match(/<span class="person-presence-dot" aria-hidden="true">/g),
+  ).toHaveLength(2);
+  // While the presence is unknown, nobody shows one.
+  expect(render(known())).not.toContain("person-presence");
 });
 
 test("the hint to make someone an admin shows to the owner only, when someone could become an admin", () => {
@@ -339,14 +382,12 @@ test("the screen with a bridge waits for the first people, and without one says 
     getState: () => new Promise<PeopleView>(() => undefined),
     subscribeState: () => () => undefined,
   };
-  expect(
-    renderToString(<PeopleScreen people={people} peopleActions={undefined} />),
-  ).toContain(status("Checking the people."));
-  expect(
-    renderToString(
-      <PeopleScreen people={undefined} peopleActions={undefined} />,
-    ),
-  ).toContain(status("People are not available."));
+  expect(renderToString(<PeopleScreen people={people} />)).toContain(
+    status("Checking the people."),
+  );
+  expect(renderToString(<PeopleScreen people={undefined} />)).toContain(
+    status("People are not available."),
+  );
 });
 
 /** Handlers of every name, each of which records its calls with its arguments. */
@@ -407,6 +448,7 @@ const PROMOTE: PeopleActionRequest = {
   workspaceId: WORKSPACE,
   memberId: MEMBER,
   name: "Linus",
+  login: "octocat",
 };
 
 const REVOKE: InvitationActionRequest = {
@@ -761,28 +803,35 @@ test("the hooks give the end of their sentence with their bridges, and none with
   const ends: Record<string, unknown> = {};
   function Harness({ bridges }: { readonly bridges: boolean }) {
     const view = known();
+    const held = useHeldPeopleActions(
+      useHeldPeople(bridges ? ({} as PeopleActionsBridge) : undefined),
+      bridges
+        ? {
+            invitations: {} as InvitationsBridge,
+            invitationActions: {} as InvitationActionsBridge,
+            joinRequests: {} as JoinRequestsBridge,
+            joinRequestActions: {} as JoinRequestActionsBridge,
+          }
+        : {},
+      true,
+      { kind: "unavailable" },
+    );
     ends["people"] = usePeopleActions(
-      bridges ? ({} as PeopleActionsBridge) : undefined,
+      held.people,
+      held.peopleView,
       view,
       0,
     ).clearMessage;
     ends["invitations"] = useInvitationActions(
-      bridges ? ({} as InvitationActionsBridge) : undefined,
-      bridges ? ({} as InvitationsBridge) : undefined,
+      held.invitations,
+      held.invitationsView,
       view,
       { kind: "unavailable" },
       0,
     ).clearMessage;
     ends["joinRequests"] = useJoinRequestActions(
-      {
-        joinRequestActions: bridges
-          ? ({} as JoinRequestActionsBridge)
-          : undefined,
-        joinRequests: bridges ? ({} as JoinRequestsBridge) : undefined,
-        invitationActions: bridges
-          ? ({} as InvitationActionsBridge)
-          : undefined,
-      },
+      held.joinRequests,
+      held.joinRequestsView,
       view,
       { kind: "unavailable" },
     ).clearMessage;
@@ -803,4 +852,37 @@ test("the hooks give the end of their sentence with their bridges, and none with
   for (const [kind, end] of Object.entries(ends)) {
     expect(typeof end, kind).toBe("function");
   }
+});
+
+// The sources of the shell and of the screen, to check how the shell holds
+// the people, the invitation, and the join request actions.
+const SOURCES = import.meta.glob<string>(["./App.tsx", "./PeopleScreen.tsx"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+/** `source` without its comments, with every run of white space as one space and no space or comma inside a call's brackets. */
+function wiringOf(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+}
+
+test("the shell holds the people, the invitation, and the join request actions while it is mounted, and tells them when it no longer shows the people screen and when the session ends, and the people actions which workspace is selected", () => {
+  const shell = wiringOf(SOURCES["./App.tsx"] ?? "");
+  expect(shell).toContain(
+    'const heldPeopleActions = useHeldPeopleActions(heldPeople, { invitations, invitationActions, joinRequests, joinRequestActions }, state.view.screen === "people", workspaceSidebar.view);',
+  );
+  expect(shell).toContain("heldActions={heldPeopleActions}");
+  const code = wiringOf(SOURCES["./PeopleScreen.tsx"] ?? "");
+  expect(code).toContain(
+    "useEffect(() => { if (!shown) { people?.screenLeft(); invitations?.screenLeft(); joinRequests?.screenLeft(); } }, [shown, people, invitations, joinRequests]); useEffect(() => people?.workspacesChanged(workspaces), [shown, people, workspaces]);",
+  );
+  expect(code).toContain(
+    'const signedOut = workspaces.kind === "known" && workspaces.state.status === "signed_out"; useEffect(() => { if (signedOut) { invitations?.sessionEnded(); joinRequests?.sessionEnded(); } }, [signedOut, invitations, joinRequests]);',
+  );
 });

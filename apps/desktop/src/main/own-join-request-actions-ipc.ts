@@ -19,6 +19,7 @@ import type {
 } from "./api-actions.ts";
 import { createInvokeHandler, type IpcRegistry } from "./ipc.ts";
 import type { OwnJoinRequestService } from "./own-join-requests/service.ts";
+import type { WorkspaceService } from "./workspace/service.ts";
 
 /**
  * Each failure of a create and what the join screen gets. `satisfies`
@@ -133,10 +134,12 @@ function cut(text: string, maxLength: number): string {
 
 /**
  * Whether the own join requests are read again after a create or a
- * withdrawal with `result` (D3: after an action): after `ok`, after a
- * withdrawal whose answer says that the shown list is out of date
- * (`not_found`, `conflict`), and when the answer does not say what
- * happened (`unknown`). Nothing changed after any other refusal.
+ * withdrawal with `result` (D3: after an action): after `ok`, when the
+ * answer says that the shown list may be out of date (a withdrawal's
+ * `not_found` and `conflict`; a create's `already_member`, because a
+ * request that still shows as pending may have been approved without word
+ * of it), and when the answer does not say what happened (`unknown`). Any
+ * other refusal says nothing about the held requests.
  */
 function reloadsAfter(
   result: CreateJoinRequestResult | WithdrawJoinRequestResult,
@@ -146,7 +149,11 @@ function reloadsAfter(
     case "unknown":
       return true;
     case "refused":
-      return result.reason === "not_found" || result.reason === "conflict";
+      return (
+        result.reason === "not_found" ||
+        result.reason === "conflict" ||
+        result.reason === "already_member"
+      );
   }
 }
 
@@ -164,6 +171,7 @@ export interface OwnJoinRequestActions {
 export interface OwnJoinRequestActionsOptions {
   readonly account: Pick<AccountService, "status" | "sendWorkspaceAction">;
   readonly ownJoinRequests: Pick<OwnJoinRequestService, "reload">;
+  readonly workspaces: Pick<WorkspaceService, "reloadList">;
   /**
    * Receives a fixed message when a write throws, which the account
    * service never does. Defaults to `console.error`.
@@ -193,11 +201,13 @@ export interface OwnJoinRequestActionsOptions {
  * own join requests load again (`reloadsAfter`). A confirmed create answers
  * the pending request, also one that was pending already, and only when it
  * names the workspace that was asked; the API's answer holds no user ID.
+ * After a create that answers `already_member`, the workspace list loads
+ * again: the join screen says that the workspace is in it.
  */
 export function createOwnJoinRequestActions(
   options: OwnJoinRequestActionsOptions,
 ): OwnJoinRequestActions {
-  const { account, ownJoinRequests } = options;
+  const { account, ownJoinRequests, workspaces } = options;
   const onError =
     options.onError ?? ((message: string) => console.error(message));
 
@@ -286,6 +296,11 @@ export function createOwnJoinRequestActions(
         CREATE_OUTCOMES,
         "A join request could not be created.",
       );
+      if (result.outcome === "refused" && result.reason === "already_member") {
+        // No account frame reports a workspace that the account created or
+        // joined with an invitation on another device.
+        workspaces.reloadList();
+      }
       return settled(result);
     },
     withdraw: async (

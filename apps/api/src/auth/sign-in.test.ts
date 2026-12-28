@@ -37,6 +37,7 @@ import { loadConfig } from "../config.ts";
 import {
   closedWith,
   connected,
+  interceptingDatabase,
   loggedCloses,
   nextFrame,
   settle,
@@ -687,6 +688,46 @@ test("bad signatures are refused, and an existing device needs its current key a
     .from(devices)
     .where(eq(devices.id, created.deviceId));
   assert.equal(device?.publicKey, key.publicKey, "the key is unchanged");
+});
+
+test("a sign-in whose current key was replaced after its signature was checked is refused, and the newer key stays", async (t) => {
+  const intercepting = interceptingDatabase(database());
+  const app = await signInApp(t, {
+    user: githubUser(1090, "key-race"),
+    database: intercepting.database,
+  });
+  const key = newKey();
+  const created = SignInResponseSchema.parse(
+    (
+      await postSignIn(app, newDeviceRequest(await signInCode(app), key))
+    ).json(),
+  );
+  const request = existingDeviceRequest(
+    await signInCode(app),
+    created.deviceId,
+    key,
+    newKey(),
+  );
+  // Another sign-in of the device commits in between.
+  const newer = newKey();
+  let replaced = false;
+  intercepting.interceptNextTransaction(async () => {
+    await database()
+      .update(devices)
+      .set({ publicKey: newer.publicKey })
+      .where(eq(devices.id, created.deviceId));
+    replaced = true;
+  });
+
+  const response = await postSignIn(app, request);
+  assert.equal(replaced, true);
+  assert.equal(response.statusCode, 401, response.body);
+  assert.equal(codeOf(response), "auth_failed");
+  const [device] = await database()
+    .select()
+    .from(devices)
+    .where(eq(devices.id, created.deviceId));
+  assert.equal(device?.publicKey, newer.publicKey);
 });
 
 test("another account, a revoked device, and a disabled account are refused with their codes", async (t) => {

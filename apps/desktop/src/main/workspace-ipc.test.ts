@@ -1,4 +1,5 @@
 import {
+  decodeServerMessage,
   LIMITS,
   MAX_ANSWER_LIST_ITEMS,
   newUuidV7,
@@ -25,7 +26,12 @@ import {
 } from "./api-reads.ts";
 import { APP_ENTRY_URL } from "./app-protocol.ts";
 import { MAX_PENDING_CHAT_MESSAGES } from "./chat/timeline.ts";
-import type { ChatSwitchOptions, ChatSwitchResult } from "./chat/service.ts";
+import type {
+  ChatSwitchOptions,
+  ChatSwitchResult,
+  WaitingChatMessages,
+} from "./chat/service.ts";
+import type { ServerMessage } from "./connection/client.ts";
 import type {
   IpcFrame,
   IpcInvokeEvent,
@@ -47,7 +53,7 @@ import {
   CLOSE_WITH_WAITING_CONFIRMATION,
   closeProjectWithPage,
   closeWithWaitingConfirmed,
-  closeWithWaitingMessage,
+  closeWithWaitingTexts,
   createWorkspaceActions,
   followQuitRequests,
   NAVIGATION_ABORTED,
@@ -627,15 +633,18 @@ const SIGNED_IN = Object.freeze({
 
 /**
  * The real workspace service with a signed-in device, a connected client
- * that counts its subscriptions, and a list of two workspaces. The reloads
- * of a selected workspace never answer.
+ * that counts its subscriptions and passes on the frames that `receive`
+ * gets, and a list of two workspaces. The reloads of a selected workspace
+ * never answer.
  */
 async function realService() {
   const subscribed: WorkspaceId[] = [];
   const unsubscribed: WorkspaceId[] = [];
+  const messageListeners = new Set<(message: ServerMessage) => void>();
   const account: WorkspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData: ((name: string) =>
       name === "listWorkspaces"
         ? Promise.resolve({
@@ -654,7 +663,10 @@ async function realService() {
   const connection: WorkspaceConnection = {
     status: () => ({ state: "connected", revision: 1 }),
     onStatusChange: () => () => undefined,
-    onMessage: () => () => undefined,
+    onMessage: (listener) => {
+      messageListeners.add(listener);
+      return () => messageListeners.delete(listener);
+    },
     subscribeWorkspace: (workspaceId) => {
       subscribed.push(workspaceId);
     },
@@ -666,8 +678,58 @@ async function realService() {
   for (let index = 0; index < 5; index += 1) {
     await Promise.resolve();
   }
-  return { service, subscribed, unsubscribed };
+  /** A server frame, decoded as the connection client receives it. */
+  const receive = (input: Record<string, unknown>) => {
+    const decoded = decodeServerMessage({ protocolVersion: 0, ...input });
+    if (!decoded.ok || decoded.kind !== "frame") {
+      throw new Error("The test frame does not decode");
+    }
+    for (const listener of [...messageListeners]) {
+      listener({ kind: "frame", frame: decoded.frame });
+    }
+  };
+  return { service, subscribed, unsubscribed, receive };
 }
+
+test("a presence frame does not republish the workspace state, so a message that waits for the next state stays (#29)", async () => {
+  const OTHER_MEMBER_ID = "019a5b2c-3d4e-7f60-aa1b-2c3d4e5f6a7e" as MemberId;
+  const { service, receive } = await realService();
+  const { handlers } = register({ service });
+  const subscriber = receiver();
+  handlers.get(INVOKE_CHANNELS.subscribeWorkspaceState)?.(
+    event(frame(DEV_URL), subscriber),
+  );
+  const workspaceId = service.selectedWorkspaceId();
+  receive({
+    type: "workspace.subscribed",
+    workspaceId,
+    onlineMemberIds: [MEMBER_ID],
+  });
+  const sent = subscriber.sent.length;
+  const revision = service.state().revision;
+
+  for (const [memberId, status] of [
+    [OTHER_MEMBER_ID, "online"],
+    [MEMBER_ID, "offline"],
+    [MEMBER_ID, "online"],
+    [OTHER_MEMBER_ID, "offline"],
+  ] as const) {
+    receive({ type: "presence.changed", workspaceId, memberId, status });
+  }
+  expect(service.onlineMemberIds()).toEqual([MEMBER_ID]);
+  // The renderer ends such a message at the next revision of the state
+  // (`workspace-view.ts`), and no state went out.
+  expect(service.state().revision).toBe(revision);
+  expect(subscriber.sent).toHaveLength(sent);
+  // A change of the state still goes out.
+  expect(
+    service.select(
+      workspaceId === WORKSPACE_ID ? OTHER_WORKSPACE_ID : WORKSPACE_ID,
+    ),
+  ).toBe(true);
+  expect(subscriber.sent).toHaveLength(sent + 1);
+  service.close();
+});
 
 test("a loop of alternating selects reaches the connection only within the budget, and works again after the window", async () => {
   const { service, subscribed, unsubscribed } = await realService();
@@ -747,10 +809,11 @@ test("a refused select of an unknown workspace does not count against the budget
 });
 
 /**
- * The chat service's switch wrappers while `count` messages wait: like the
- * chat service, they answer `waiting` and change nothing for a switch to
- * another workspace or project, unless `discardWaiting` drops the messages
- * first. They record every call with its options.
+ * The chat service's switch wrappers while `count` messages wait, of which
+ * the server may have stored `mayBeStoredCount`: like the chat service, they
+ * answer `waiting` and change nothing for a switch to another workspace or
+ * project, unless `discardWaiting` drops the messages first. They record
+ * every call with its options.
  */
 function waitingSwitcher(
   service: Pick<
@@ -758,6 +821,7 @@ function waitingSwitcher(
     "state" | "select" | "openProject" | "selectedWorkspaceId"
   >,
   count: number,
+  mayBeStoredCount = 0,
 ) {
   let waiting = count;
   const calls: { method: string; id: string | null; options: unknown }[] = [];
@@ -767,7 +831,7 @@ function waitingSwitcher(
     apply: () => boolean,
   ): ChatSwitchResult => {
     if (!unchanged && waiting > 0 && !options.discardWaiting) {
-      return { kind: "waiting", count: waiting };
+      return { kind: "waiting", count: waiting, mayBeStoredCount };
     }
     if (!unchanged) {
       waiting = 0;
@@ -798,20 +862,22 @@ const DISCARD = { discardWaiting: true };
 
 test("every switch asks the chat service's wrappers, and waiting messages hold it until the person discards them", () => {
   const fake = fakeService();
-  const chat = waitingSwitcher(fake.service, 3);
+  const chat = waitingSwitcher(fake.service, 3, 1);
   const { call } = register(fake, DEV_URL, undefined, chat.switcher);
 
   expect(call(INVOKE_CHANNELS.selectWorkspace, OTHER_WORKSPACE_ID)).toEqual({
     outcome: "waiting",
     count: 3,
+    mayBeStoredCount: 1,
   });
   expect(call(INVOKE_CHANNELS.openProject, null)).toEqual({
     outcome: "waiting",
     count: 3,
+    mayBeStoredCount: 1,
   });
   expect(
     call(INVOKE_CHANNELS.selectWorkspace, OTHER_WORKSPACE_ID, KEEP),
-  ).toEqual({ outcome: "waiting", count: 3 });
+  ).toEqual({ outcome: "waiting", count: 3, mayBeStoredCount: 1 });
   // Nothing changed meanwhile, and the open project stays open.
   expect(fake.current()).toBe(STATE);
   // Asking for the open project or the selected workspace is no switch.
@@ -855,6 +921,7 @@ test("open-project passes the discard option on through IPC, and keeps the messa
   expect(call(INVOKE_CHANNELS.openProject, null, KEEP)).toEqual({
     outcome: "waiting",
     count: 2,
+    mayBeStoredCount: 0,
   });
   expect(fake.current().openProjectId).toBe(PROJECT_ID);
   expect(call(INVOKE_CHANNELS.openProject, null, DISCARD)).toEqual({
@@ -875,6 +942,7 @@ test("closing the open project waits too, and goes ahead once the person discard
   expect(actions.openProject(null)).toEqual({
     outcome: "waiting",
     count: MAX_PENDING_CHAT_MESSAGES,
+    mayBeStoredCount: 0,
   });
   expect(fake.current().openProjectId).toBe(PROJECT_ID);
   expect(actions.openProject(null, { discardWaiting: true })).toEqual({
@@ -904,6 +972,7 @@ test("a switch beyond the budget never reaches the wrappers, so no waiting messa
     expect(actions.selectWorkspace(OTHER_WORKSPACE_ID)).toEqual({
       outcome: "waiting",
       count: 2,
+      mayBeStoredCount: 0,
     });
   }
   // The budget is then used up by switches without waiting messages.
@@ -930,21 +999,28 @@ test("a switch beyond the budget never reaches the wrappers, so no waiting messa
   expect(chat.calls).toHaveLength(before);
 });
 
-test("the count of a waiting switch is capped at the most messages that can wait, as the chat service holds them", () => {
+test("the counts of a waiting switch are capped at the most messages that can wait, as the chat service holds them", () => {
   expect(MAX_WAITING_CHAT_MESSAGES).toBe(MAX_PENDING_CHAT_MESSAGES);
   const fake = fakeService();
+  const many = {
+    kind: "waiting",
+    count: 1_000,
+    mayBeStoredCount: 900,
+  } as const;
   const actions = createWorkspaceActions(fake.service, {
-    selectWorkspace: () => ({ kind: "waiting", count: 1_000 }),
-    switchProject: () => ({ kind: "waiting", count: 1_000 }),
+    selectWorkspace: () => many,
+    switchProject: () => many,
   });
 
   expect(actions.selectWorkspace(OTHER_WORKSPACE_ID)).toEqual({
     outcome: "waiting",
     count: MAX_WAITING_CHAT_MESSAGES,
+    mayBeStoredCount: MAX_WAITING_CHAT_MESSAGES,
   });
   expect(actions.openProject(null)).toEqual({
     outcome: "waiting",
     count: MAX_WAITING_CHAT_MESSAGES,
+    mayBeStoredCount: MAX_WAITING_CHAT_MESSAGES,
   });
 });
 
@@ -1157,15 +1233,15 @@ interface Answer {
   readonly reject: (reason: Error) => void;
 }
 
-/** A question that the test answers, recording each count it was asked with. */
+/** A question that the test answers, recording what it was asked with. */
 function fakeQuestion() {
-  const asked: number[] = [];
+  const asked: WaitingChatMessages[] = [];
   const answers: Answer[] = [];
   return {
     asked,
     answers,
-    confirm: (count: number) => {
-      asked.push(count);
+    confirm: (waiting: WaitingChatMessages) => {
+      asked.push(waiting);
       let resolve: (value: boolean) => void = () => undefined;
       let reject: (reason: Error) => void = () => undefined;
       const promise = new Promise<boolean>((onResolve, onReject) => {
@@ -1206,8 +1282,13 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** `count` waiting messages, of which the server may have stored some. */
+function waitingFor(count: number, mayBeStoredCount = 0): WaitingChatMessages {
+  return { count, mayBeStoredCount };
+}
+
 /** The window, its question, and the application, wired as index.ts does. */
-function closing(waiting: () => number) {
+function closing(waiting: () => WaitingChatMessages) {
   const fake = fakeService();
   const page = fakeWindow();
   const question = fakeQuestion();
@@ -1225,7 +1306,7 @@ function closing(waiting: () => number) {
 }
 
 test("without waiting chat messages the window closes at once, and the open project with it", () => {
-  const { fake, page, question } = closing(() => 0);
+  const { fake, page, question } = closing(() => waitingFor(0));
 
   expect(page.tryClose()).toBe(true);
   expect(question.asked).toEqual([]);
@@ -1234,13 +1315,13 @@ test("without waiting chat messages the window closes at once, and the open proj
 });
 
 test("with waiting chat messages the close is held and asked once; keeping them keeps the window open, and the next close asks again", async () => {
-  let waiting = 3;
+  let waiting = waitingFor(3);
   const { fake, page, question } = closing(() => waiting);
 
   expect(page.tryClose()).toBe(false);
   // A second close while the question is open is held without a second one.
   expect(page.tryClose()).toBe(false);
-  expect(question.asked).toEqual([3]);
+  expect(question.asked).toEqual([waitingFor(3)]);
 
   question.answers[0]?.resolve(false);
   await settle();
@@ -1248,20 +1329,20 @@ test("with waiting chat messages the close is held and asked once; keeping them 
   expect(fake.calls).toEqual([]);
   expect(fake.current().openProjectId).toBe(PROJECT_ID);
 
-  waiting = 1;
+  waiting = waitingFor(1, 1);
   expect(page.tryClose()).toBe(false);
-  expect(question.asked).toEqual([3, 1]);
+  expect(question.asked).toEqual([waitingFor(3), waitingFor(1, 1)]);
 });
 
 test("choosing to close closes the window without asking again, and the open project closes with it", async () => {
-  const { fake, page, question, app } = closing(() => 2);
+  const { fake, page, question, app } = closing(() => waitingFor(2));
 
   expect(page.tryClose()).toBe(false);
   question.answers[0]?.resolve(true);
   await settle();
 
   expect(page.closeCalls()).toBe(1);
-  expect(question.asked).toEqual([2]);
+  expect(question.asked).toEqual([waitingFor(2)]);
   expect(fake.calls).toEqual([{ method: "openProject", args: [null] }]);
   expect(fake.current().openProjectId).toBeNull();
   // Without a quit, closing the window does not quit.
@@ -1269,23 +1350,23 @@ test("choosing to close closes the window without asking again, and the open pro
 });
 
 test("the question brings the window to the front first, restoring it when it is minimized", () => {
-  const shown = closing(() => 1);
+  const shown = closing(() => waitingFor(1));
   expect(shown.page.tryClose()).toBe(false);
   expect(shown.page.calls).toEqual(["show", "focus"]);
 
-  const minimized = closing(() => 1);
+  const minimized = closing(() => waitingFor(1));
   minimized.page.minimize();
   expect(minimized.page.tryClose()).toBe(false);
   expect(minimized.page.calls).toEqual(["restore", "show", "focus"]);
-  expect(minimized.question.asked).toEqual([1]);
+  expect(minimized.question.asked).toEqual([waitingFor(1)]);
 });
 
 test("a quit that the held close ended goes ahead after Close, once the window closed", async () => {
-  const { page, question, app } = closing(() => 2);
+  const { page, question, app } = closing(() => waitingFor(2));
 
   app.quit();
   expect(page.events()).toContain("close");
-  expect(question.asked).toEqual([2]);
+  expect(question.asked).toEqual([waitingFor(2)]);
   expect(page.window.isDestroyed()).toBe(false);
 
   question.answers[0]?.resolve(true);
@@ -1296,17 +1377,17 @@ test("a quit that the held close ended goes ahead after Close, once the window c
 
 test("a quit that begins while the question is open counts when it is answered", async () => {
   // The close button, then Cmd+Q while the dialog is open, then Close.
-  const closed = closing(() => 1);
+  const closed = closing(() => waitingFor(1));
   expect(closed.page.tryClose()).toBe(false);
   closed.app.quit();
-  expect(closed.question.asked).toEqual([1]);
+  expect(closed.question.asked).toEqual([waitingFor(1)]);
   closed.question.answers[0]?.resolve(true);
   await settle();
   expect(closed.page.window.isDestroyed()).toBe(true);
   expect(closed.app.quits).toBe(2);
 
   // The same with Keep: the quit is forgotten, so a later Close only closes.
-  const kept = closing(() => 1);
+  const kept = closing(() => waitingFor(1));
   expect(kept.page.tryClose()).toBe(false);
   kept.app.quit();
   kept.question.answers[0]?.resolve(false);
@@ -1320,14 +1401,14 @@ test("a quit that begins while the question is open counts when it is answered",
 });
 
 test("a failed question is reported, the window still closes, and a quit still goes ahead", async () => {
-  const { page, question, errors } = closing(() => 1);
+  const { page, question, errors } = closing(() => waitingFor(1));
   expect(page.tryClose()).toBe(false);
   question.answers[0]?.reject(new Error("The dialog failed."));
   await settle();
   expect(errors).toEqual(["Asking before closing the window failed."]);
   expect(page.closeCalls()).toBe(1);
 
-  const quitting = closing(() => 1);
+  const quitting = closing(() => waitingFor(1));
   quitting.app.quit();
   quitting.question.answers[0]?.reject(new Error("The dialog failed."));
   await settle();
@@ -1336,7 +1417,7 @@ test("a failed question is reported, the window still closes, and a quit still g
 });
 
 test("a window destroyed meanwhile is not closed again, and a quit still goes ahead", async () => {
-  const plain = closing(() => 1);
+  const plain = closing(() => waitingFor(1));
   expect(plain.page.tryClose()).toBe(false);
   plain.page.fire("closed");
   plain.question.answers[0]?.resolve(true);
@@ -1344,7 +1425,7 @@ test("a window destroyed meanwhile is not closed again, and a quit still goes ah
   expect(plain.page.closeCalls()).toBe(0);
   expect(plain.app.quits).toBe(0);
 
-  const quitting = closing(() => 1);
+  const quitting = closing(() => waitingFor(1));
   quitting.app.quit();
   quitting.page.fire("closed");
   quitting.question.answers[0]?.resolve(true);
@@ -1353,17 +1434,56 @@ test("a window destroyed meanwhile is not closed again, and a quit still goes ah
   expect(quitting.app.quits).toBe(2);
 });
 
-test("the confirmation offers Close as the default and Keep as the cancel, with the count in its message", () => {
+test("the confirmation offers Close as the default and Keep as the cancel", () => {
   const { buttons, defaultId, cancelId } = CLOSE_WITH_WAITING_CONFIRMATION;
   expect(buttons[defaultId]).toBe("Close");
   expect(buttons[cancelId]).toBe("Keep");
   expect(closeWithWaitingConfirmed({ response: defaultId })).toBe(true);
   expect(closeWithWaitingConfirmed({ response: cancelId })).toBe(false);
   expect(closeWithWaitingConfirmed({ response: 7 })).toBe(false);
-  expect(closeWithWaitingMessage(1)).toBe(
-    "1 message has not been sent yet. Close the window and discard it?",
-  );
-  expect(closeWithWaitingMessage(MAX_PENDING_CHAT_MESSAGES)).toBe(
+});
+
+test("the confirmation names the count, and says that messages that never left were not sent", () => {
+  expect(closeWithWaitingTexts({ count: 1, mayBeStoredCount: 0 })).toEqual({
+    title: "Messages not sent",
+    message:
+      "1 message has not been sent yet. Close the window and discard it?",
+    detail:
+      "Messages that wait to be sent are kept in memory only, so closing the window discards them. Keep the window open to send them later.",
+  });
+  expect(
+    closeWithWaitingTexts({
+      count: MAX_PENDING_CHAT_MESSAGES,
+      mayBeStoredCount: 0,
+    }).message,
+  ).toBe(
     `${MAX_PENDING_CHAT_MESSAGES} messages have not been sent yet. Close the window and discard them?`,
+  );
+});
+
+test("the confirmation does not say that a message was not sent when it may have been, and says that discarding does not take it back", () => {
+  const detail =
+    "Messages that wait to be sent are kept in memory only, so closing the window discards them, but does not take back a message that was already sent. Keep the window open to send them later.";
+  expect(closeWithWaitingTexts({ count: 1, mayBeStoredCount: 1 })).toEqual({
+    title: "Waiting messages",
+    message:
+      "1 message may have been sent already. Close the window and discard it?",
+    detail,
+  });
+  expect(closeWithWaitingTexts({ count: 3, mayBeStoredCount: 3 })).toEqual({
+    title: "Waiting messages",
+    message:
+      "3 messages may have been sent already. Close the window and discard them?",
+    detail,
+  });
+  // With some of each kind, both are named.
+  expect(closeWithWaitingTexts({ count: 3, mayBeStoredCount: 1 })).toEqual({
+    title: "Waiting messages",
+    message:
+      "2 messages have not been sent yet, and 1 may have been sent already. Close the window and discard them?",
+    detail,
+  });
+  expect(closeWithWaitingTexts({ count: 3, mayBeStoredCount: 2 }).message).toBe(
+    "1 message has not been sent yet, and 2 may have been sent already. Close the window and discard them?",
   );
 });

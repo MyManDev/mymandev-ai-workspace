@@ -32,6 +32,7 @@ import {
   offersSignIn,
   removeDeviceMessage,
   RENEW_SIGN_IN_LABEL,
+  RENEWAL_ENDS_RUNS_NOTE,
   signInEndFormat,
   signInRetryAt,
   signInRetryNote,
@@ -42,15 +43,27 @@ import {
   startInAnotherBrowser,
   showsTwoFactorNote,
   startMessage,
+  tookEffect,
   TWO_FACTOR_NOTE,
   waitingPairingCode,
   watchSignInRetry,
   type AccountView,
+  type ActionAnswer,
   type SignInExpiry,
 } from "./account-view.ts";
+import {
+  decideFocusAfterLeave,
+  rememberRunningButton,
+  type ActionButtonRef,
+} from "./JoinRequests.tsx";
+
+/** The ID of the panel's title, which takes the focus without a tab stop. */
+const ACCOUNT_TITLE_ID = "account-title";
 
 /** The ID of the sentence that asks to renew the sign-in, which describes its button. */
 const RENEWAL_PROMPT_ID = "sign-in-renewal";
+/** The ID of the note that says what a renewal ends, which describes its button too. */
+const RENEWAL_NOTE_ID = "renewal-ends-runs";
 
 /**
  * The account of this installation: sign in with GitHub, in the default
@@ -64,7 +77,13 @@ const RENEWAL_PROMPT_ID = "sign-in-renewal";
  * runs and the panel offers one or the device is signed in, a fixed note
  * recommends two-factor authentication on GitHub (D6 on #95). The main process runs the sign-in and the
  * device session; the panel never sees a sign-in code, a key, or a token.
- * The account's devices are listed beside it (`DevicesSection.tsx`).
+ * The account's devices are listed beside it (`DevicesSection.tsx`). While
+ * an action runs, the buttons stay focusable and do nothing
+ * (`aria-disabled`), like the device actions there, so that a native dialog
+ * gives the focus back to the button that opened it. Once the button of an
+ * action has left the page, the focus goes to the panel's title
+ * (`movesFocusToTitle`), as it does when a step of a sign-in takes the
+ * control with the focus away.
  */
 export function AccountPanel({
   account,
@@ -98,6 +117,8 @@ export interface AccountPanelContentProps {
    */
   readonly anotherBrowserReady: boolean;
   readonly onCancelSignIn: () => void;
+  /** Tells which control has the focus while a sign-in is open, or that none has it any more. */
+  readonly onSignInFocus?: ((control: Element | undefined) => void) | undefined;
   readonly onUnlock: (passphrase: string) => void;
   /**
    * "This is not me": the main process asks for confirmation in a native
@@ -123,9 +144,28 @@ export interface AccountPanelContentProps {
 }
 
 export function AccountPanelContent(props: AccountPanelContentProps) {
+  const { view, onSignInFocus } = props;
+  const signingIn = view.kind === "known" && view.status.signIn.kind !== "idle";
   return (
-    <section className="account-panel" aria-labelledby="account-title">
-      <h3 id="account-title">This device</h3>
+    <section
+      className="account-panel"
+      aria-labelledby={ACCOUNT_TITLE_ID}
+      onFocus={signingIn ? ({ target }) => onSignInFocus?.(target) : undefined}
+      onBlur={
+        signingIn
+          ? ({ target }) => {
+              // As for the stop buttons (`stopFocusHandlers`), a control that
+              // left the page or a window without the focus says nothing.
+              if (target.isConnected && target.ownerDocument.hasFocus()) {
+                onSignInFocus?.(undefined);
+              }
+            }
+          : undefined
+      }
+    >
+      <h3 id={ACCOUNT_TITLE_ID} tabIndex={-1}>
+        This device
+      </h3>
       <AccountBody {...props} />
     </section>
   );
@@ -279,7 +319,8 @@ function DeviceKeyNotice({
 
 /**
  * The passphrase of a device key (Linux). The field is cleared after every
- * attempt; the passphrase leaves the renderer only to the main process.
+ * attempt; the passphrase leaves the renderer only to the main process. It
+ * is read-only while an action runs, so that it keeps the focus.
  */
 function UnlockForm({
   busy,
@@ -289,6 +330,7 @@ function UnlockForm({
   readonly onUnlock: (passphrase: string) => void;
 }) {
   const [passphrase, setPassphrase] = useState("");
+  const field = useRef<HTMLInputElement>(null);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (passphrase === "" || busy) {
@@ -296,6 +338,8 @@ function UnlockForm({
     }
     onUnlock(passphrase);
     setPassphrase("");
+    // The empty field disables "Unlock", which may have the focus.
+    field.current?.focus();
   };
   return (
     <form
@@ -311,20 +355,22 @@ function UnlockForm({
         Passphrase
       </label>
       <input
+        ref={field}
         id="account-passphrase"
         className="account-input"
         type="password"
         autoComplete="off"
         spellCheck={false}
+        readOnly={busy}
         value={passphrase}
-        disabled={busy}
         onChange={(event) => setPassphrase(event.currentTarget.value)}
       />
       <div className="account-actions">
         <button
           type="submit"
           className="panel-action"
-          disabled={busy || passphrase === ""}
+          disabled={passphrase === ""}
+          aria-disabled={busy ? "true" : undefined}
         >
           Unlock
         </button>
@@ -360,7 +406,7 @@ function SignInActions(
     ? apiOriginProblem(status.apiOrigin)
     : undefined;
   // The sign-in is idle here, so this checks the key and the server address.
-  const signInDisabled = busy || !canStartSignIn(status);
+  const signInDisabled = !canStartSignIn(status);
   const signInDescription =
     originProblem === undefined ? undefined : "sign-in-unavailable";
   // D4 on #95: a renewal can start at any time while the device is signed
@@ -380,11 +426,13 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
+            aria-disabled={busy ? "true" : undefined}
             aria-describedby={
-              renewalPrompt === undefined ? undefined : RENEWAL_PROMPT_ID
+              renewalPrompt === undefined
+                ? RENEWAL_NOTE_ID
+                : `${RENEWAL_PROMPT_ID} ${RENEWAL_NOTE_ID}`
             }
-            onClick={props.onStartSignIn}
+            onClick={busy ? undefined : props.onStartSignIn}
           >
             {RENEW_SIGN_IN_LABEL}
           </button>
@@ -393,10 +441,11 @@ function SignInActions(
           <>
             <button
               type="button"
-              className="panel-action"
+              className="panel-action button-primary"
               disabled={signInDisabled}
+              aria-disabled={busy ? "true" : undefined}
               aria-describedby={signInDescription}
-              onClick={props.onStartSignIn}
+              onClick={busy ? undefined : props.onStartSignIn}
             >
               Sign in with GitHub
             </button>
@@ -404,8 +453,9 @@ function SignInActions(
               type="button"
               className="panel-action"
               disabled={signInDisabled}
+              aria-disabled={busy ? "true" : undefined}
               aria-describedby={signInDescription}
-              onClick={props.onUseAnotherBrowser}
+              onClick={busy ? undefined : props.onUseAnotherBrowser}
             >
               Use another browser
             </button>
@@ -415,8 +465,8 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
-            onClick={props.onSignOut}
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onSignOut}
           >
             Sign out
           </button>
@@ -424,9 +474,9 @@ function SignInActions(
         {usable || (signedIn && status.device === "removal_pending") ? (
           <button
             type="button"
-            className="panel-action"
-            disabled={busy}
-            onClick={props.onRemoveDevice}
+            className="panel-action button-danger"
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onRemoveDevice}
           >
             Remove this device
           </button>
@@ -435,13 +485,18 @@ function SignInActions(
           <button
             type="button"
             className="panel-action"
-            disabled={busy}
-            onClick={props.onForget}
+            aria-disabled={busy ? "true" : undefined}
+            onClick={busy ? undefined : props.onForget}
           >
             This is not me
           </button>
         ) : null}
       </div>
+      {renewal ? (
+        <p className="placeholder-note" id={RENEWAL_NOTE_ID}>
+          {RENEWAL_ENDS_RUNS_NOTE}
+        </p>
+      ) : null}
       {originProblem === undefined ? null : (
         <p className="placeholder-note" id="sign-in-unavailable">
           {originProblem}
@@ -471,14 +526,16 @@ function SignInProgress({
   // that browser, so a new attempt starts, once the main process accepts
   // a new start.
   const offersAnotherBrowser = signIn.kind === "waiting" && signIn.opened;
+  // The key keeps "Cancel", and the focus on it, from one step to the next.
   const cancel = (
-    <div className="account-actions">
+    <div className="account-actions" key="cancel">
       {offersAnotherBrowser ? (
         <button
           type="button"
           className="panel-action"
-          disabled={busy || !anotherBrowserReady}
-          onClick={onUseAnotherBrowser}
+          disabled={!anotherBrowserReady}
+          aria-disabled={busy ? "true" : undefined}
+          onClick={busy ? undefined : onUseAnotherBrowser}
         >
           Use another browser
         </button>
@@ -486,8 +543,8 @@ function SignInProgress({
       <button
         type="button"
         className="panel-action"
-        disabled={busy}
-        onClick={onCancel}
+        aria-disabled={busy ? "true" : undefined}
+        onClick={busy ? undefined : onCancel}
       >
         Cancel
       </button>
@@ -581,6 +638,27 @@ function AuthorizeUrl({
       </p>
     </div>
   );
+}
+
+/**
+ * Decides, after each status and each answer, whether the focus moves to the
+ * panel's title (`decideFocusAfterLeave`, #274). It moves at the first status
+ * that takes the action's button away, also while the action still runs, so
+ * that the title is read before the steps that follow, and only once. An
+ * action that took no effect (`mayLeave` is false) is then forgotten: what
+ * takes its button away later is not its doing.
+ */
+export function movesFocusToTitle(
+  acted: ActionButtonRef,
+  mayLeave: boolean,
+  active: Element | null,
+  body: Element | null,
+): boolean {
+  const moves = decideFocusAfterLeave(acted, false, false, active, body);
+  if (!mayLeave) {
+    acted.current = null;
+  }
+  return moves;
 }
 
 /** Follows the account status while the panel is shown. */
@@ -689,9 +767,42 @@ function useAccountPanel(
     };
   }, []);
 
+  /** What had the focus when the last action started: its button, or the passphrase field. */
+  const pressed = useRef<Element | null>(null);
+  const acted = useRef<Element | null>(null);
+  /** Whether the last action can still take it away, until its answer says that nothing changed. */
+  const [mayLeave, setMayLeave] = useState(false);
+  useEffect(() => rememberRunningButton(acted, busy, pressed.current), [busy]);
+  /** The control with the focus during a sign-in, whose steps go on without the person. */
+  const inSignIn = useRef<Element | null>(null);
+  const onSignInFocus = useCallback((control: Element | undefined) => {
+    inSignIn.current = control ?? null;
+  }, []);
+  useEffect(() => {
+    if (
+      movesFocusToTitle(acted, mayLeave, document.activeElement, document.body)
+    ) {
+      document.getElementById(ACCOUNT_TITLE_ID)?.focus();
+    }
+  }, [view, mayLeave]);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        inSignIn,
+        false,
+        false,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      // Without scrolling: the person can have scrolled on since then.
+      document.getElementById(ACCOUNT_TITLE_ID)?.focus({ preventScroll: true });
+    }
+  }, [view]);
+
   /** Runs one action at a time and shows the message that its result names. */
   const run = useCallback(
-    <T,>(
+    <T extends ActionAnswer>(
       action: (bridge: AccountBridge) => Promise<T>,
       messageFor: (result: T) => string | undefined,
       failure: string,
@@ -699,12 +810,20 @@ function useAccountPanel(
       if (bridge === undefined) {
         return;
       }
+      pressed.current = document.activeElement;
+      setMayLeave(true);
       setBusy(true);
       setMessage(undefined);
       action(bridge)
         .then(
-          (result) => setMessage(messageFor(result)),
-          () => setMessage(failure),
+          (result) => {
+            setMessage(messageFor(result));
+            setMayLeave(tookEffect(result));
+          },
+          () => {
+            setMessage(failure);
+            setMayLeave(false);
+          },
         )
         .finally(() => setBusy(false));
     },
@@ -784,6 +903,7 @@ function useAccountPanel(
     anotherBrowserReady,
     now,
     onCancelSignIn,
+    onSignInFocus,
     onUnlock,
     onForget,
     onSignOut,

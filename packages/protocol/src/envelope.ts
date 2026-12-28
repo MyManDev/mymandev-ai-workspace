@@ -5,6 +5,7 @@ import {
   WorkspaceMemberSchema,
 } from "./account.ts";
 import { AgentListItemSchema, AgentRunListItemSchema } from "./agent-api.ts";
+import { DecisionSchema } from "./decision-api.ts";
 import {
   ChatMessageSchema,
   displayText,
@@ -280,6 +281,26 @@ export const WorkspaceOwnershipTransferredEventSchema = z
     }
   });
 
+/**
+ * An account was erased that has a person in the workspace, active or
+ * former, or a blocked join request there whose block was not lifted (#545,
+ * Project Manager decision of 2026-12-24), and fixed placeholders replaced
+ * the names that it had there: its people's display names, its agents'
+ * names, and its requested display name, which the owner's and admins'
+ * block list shows; its GitHub login is gone too. A device that receives it
+ * reads the workspace again and keeps no name from before. The payload is
+ * empty: it holds no name, and it does not say whose names they were, or
+ * whether a person or a block bore them, because a device needs none of it
+ * to read the workspace again. The server sends one event for each
+ * workspace, also when the account had several people or a block there, and
+ * last of the events of the same erasure.
+ */
+export const WorkspaceMemberErasedEventSchema = z.object({
+  ...envelopeHeaderShape,
+  type: z.literal("workspace.member.erased"),
+  payload: z.object({}),
+});
+
 // Project events (#155): the projects of a workspace, which every member
 // sees. Only the server originates them, after the commit, with a `system`
 // actor and `deviceId: null`, like the membership events (see `actorAllowed`).
@@ -407,6 +428,58 @@ export const WorkspaceAgentDisabledEventSchema = z
       });
     }
     refuseHostDevice(event.payload.agent, ctx);
+  });
+
+// Decision events (#43): the questions of agent runs and their answers, which
+// every member of the workspace sees. Only the server originates them, after
+// the commit, with a `system` actor and `deviceId: null`, like the agent
+// events (see `actorAllowed`). The payload is the decision as the decision
+// list shows it, which names no account and no device. A decision that
+// expires sends no event: a receiver reads the list again when its own clock
+// passes the `expiresAt`, because that clock can be wrong. Neither does one
+// whose run finished: the run's own `agent.run.state_changed` reports it.
+
+/**
+ * An agent's host device stored a question of a run. The device stores the
+ * question before it reports the run's `running -> awaiting_input` (ADR
+ * 0007), so this event comes before that one.
+ */
+export const WorkspaceDecisionCreatedEventSchema = z
+  .object({
+    ...envelopeHeaderShape,
+    type: z.literal("workspace.decision.created"),
+    payload: z.object({ decision: DecisionSchema }),
+  })
+  .superRefine((event, ctx) => {
+    if (event.payload.decision.state !== "open") {
+      ctx.addIssue({
+        code: "custom",
+        message: "A new decision is open",
+        path: ["payload", "decision", "state"],
+      });
+    }
+  });
+
+/**
+ * The person whom a decision names answered it. The answer is final. The
+ * event can cross the `agent.run.state_changed` of a run that finished at the
+ * same moment: a receiver shows a decision with an answer as answered,
+ * whatever it showed before.
+ */
+export const WorkspaceDecisionAnsweredEventSchema = z
+  .object({
+    ...envelopeHeaderShape,
+    type: z.literal("workspace.decision.answered"),
+    payload: z.object({ decision: DecisionSchema }),
+  })
+  .superRefine((event, ctx) => {
+    if (event.payload.decision.state !== "answered") {
+      ctx.addIssue({
+        code: "custom",
+        message: "An answered decision has its answer",
+        path: ["payload", "decision", "state"],
+      });
+    }
   });
 
 // Join request events (#210, #227): the pending join requests and the
@@ -586,12 +659,15 @@ export const ProtocolEventSchema = z.discriminatedUnion("type", [
   WorkspaceMemberRemovedEventSchema,
   WorkspaceMemberRoleChangedEventSchema,
   WorkspaceOwnershipTransferredEventSchema,
+  WorkspaceMemberErasedEventSchema,
   WorkspaceProjectCreatedEventSchema,
   WorkspaceProjectRenamedEventSchema,
   WorkspaceRepositoryRegisteredEventSchema,
   WorkspaceRepositoryRemovedEventSchema,
   WorkspaceAgentCreatedEventSchema,
   WorkspaceAgentDisabledEventSchema,
+  WorkspaceDecisionCreatedEventSchema,
+  WorkspaceDecisionAnsweredEventSchema,
   WorkspaceJoinRequestCreatedEventSchema,
   WorkspaceJoinRequestResolvedEventSchema,
   WorkspaceJoinRequestUnblockedEventSchema,
@@ -612,12 +688,15 @@ export const SERVER_ONLY_EVENT_TYPES = Object.freeze([
   "workspace.member.removed",
   "workspace.member.role_changed",
   "workspace.ownership.transferred",
+  "workspace.member.erased",
   "workspace.project.created",
   "workspace.project.renamed",
   "workspace.repository.registered",
   "workspace.repository.removed",
   "workspace.agent.created",
   "workspace.agent.disabled",
+  "workspace.decision.created",
+  "workspace.decision.answered",
   "workspace.join_request.created",
   "workspace.join_request.resolved",
   "workspace.join_request.unblocked",
@@ -675,12 +754,15 @@ export const SERVER_EVENT_AUDIENCES = Object.freeze({
   "workspace.member.removed": "members",
   "workspace.member.role_changed": "members",
   "workspace.ownership.transferred": "members",
+  "workspace.member.erased": "members",
   "workspace.project.created": "members",
   "workspace.project.renamed": "members",
   "workspace.repository.registered": "members",
   "workspace.repository.removed": "members",
   "workspace.agent.created": "members",
   "workspace.agent.disabled": "members",
+  "workspace.decision.created": "members",
+  "workspace.decision.answered": "members",
   "workspace.join_request.created": "approvers",
   "workspace.join_request.resolved": "approvers",
   "workspace.join_request.unblocked": "approvers",
@@ -728,18 +810,21 @@ export function actorAllowed(event: ProtocolEvent): boolean {
     case "workspace.member.removed":
     case "workspace.member.role_changed":
     case "workspace.ownership.transferred":
+    case "workspace.member.erased":
     case "workspace.project.created":
     case "workspace.project.renamed":
     case "workspace.repository.registered":
     case "workspace.repository.removed":
     case "workspace.agent.created":
     case "workspace.agent.disabled":
+    case "workspace.decision.created":
+    case "workspace.decision.answered":
     case "workspace.join_request.created":
     case "workspace.join_request.resolved":
     case "workspace.join_request.unblocked":
     case "chat.message.created":
-      // Only the server reports membership, project, repository, agent, and
-      // join request changes and stored messages.
+      // Only the server reports membership, project, repository, agent,
+      // decision, and join request changes and stored messages.
       return event.actor.kind === "system" && event.deviceId === null;
     case "agent.grant.created":
     case "agent.grant.revoked":

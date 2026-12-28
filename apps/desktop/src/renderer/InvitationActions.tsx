@@ -7,21 +7,18 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type {
-  InvitationActionsBridge,
-  InvitationsBridge,
-} from "../shared/desktop-bridge.ts";
+import type { InvitationsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
-  createInvitationActions,
   describeInvitationQuestion,
   followInvitations,
-  IDLE_INVITATION_ACTIONS,
   initialInvitationsScreenView,
   INVITATION_ACTION_LABELS,
   INVITATION_MESSAGES,
   nextInvitationsChange,
   type InvitationActionRequest,
+  type InvitationActions,
   type InvitationActionsView,
   type InvitationCodeView,
   type InvitationRow,
@@ -61,6 +58,8 @@ export const INVITATION_CODE_MESSAGES = Object.freeze({
    */
   revoked:
     "You are no longer an admin of this workspace, so this code no longer works. It is not shown.",
+  /** Instead of the code, once the invited person was removed. */
+  removed: "This person was removed, so the code no longer works.",
 });
 
 /** What the people screen does on its invitation actions; undefined without the bridges. */
@@ -315,6 +314,7 @@ export function InvitationQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
@@ -329,7 +329,12 @@ export function InvitationQuestionContent({
           <button type="button" className="panel-action" onClick={onCancel}>
             {PEOPLE_ACTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button
+            type="submit"
+            className={
+              texts.danger ? "panel-action button-danger" : "panel-action"
+            }
+          >
             {texts.confirm}
           </button>
         </div>
@@ -352,7 +357,8 @@ export function selectCode(
 export interface InvitationCodeProps {
   /**
    * The code of the invitation just created, or undefined when no dialog is
-   * open; without the code itself once the account was demoted (#266).
+   * open; without the code itself once the account was demoted (#266) or
+   * the invited person was removed.
    */
   readonly code: InvitationCodeView | undefined;
   readonly format: Intl.DateTimeFormat;
@@ -381,11 +387,11 @@ export function showCodeInField(
 
 /**
  * Keeps the focus inside the code's dialog once its code went with the
- * account's demotion (#266): the field and "Select the code" leave the
- * open dialog, and when the focus was on one of them, so that it is no
- * longer inside the dialog (`active`), it moves to "Close". A focus that is
- * still inside stays where it is. A dialog that is not open yet takes the
- * focus by itself as it opens.
+ * account's demotion (#266) or the person's removal: the field and "Select
+ * the code" leave the open dialog, and when the focus was on one of them, so
+ * that it is no longer inside the dialog (`active`), it moves to "Close". A
+ * focus that is still inside stays where it is. A dialog that is not open
+ * yet takes the focus by itself as it opens.
  */
 export function keepFocusInDialog(
   dialog: {
@@ -410,10 +416,11 @@ export function keepFocusInDialog(
  * code: the field is emptied, the dialog is then empty, and nothing in the
  * page holds the code.
  *
- * Once the account was demoted to a member, the view holds no code (#266):
- * the field is emptied and leaves the dialog with "Select the code", the
- * dialog says that the code no longer works, and the focus stays inside
- * (`keepFocusInDialog`). The dialog stays open until the person closes it.
+ * Once the account was demoted to a member (#266) or the invited person was
+ * removed, the view holds no code: the field is emptied and leaves the
+ * dialog with "Select the code", the dialog says why the code no longer
+ * works, and the focus stays inside (`keepFocusInDialog`). The dialog stays
+ * open until the person closes it.
  */
 export function InvitationCodeBox(props: InvitationCodeProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -456,12 +463,12 @@ export function InvitationCodeBox(props: InvitationCodeProps) {
  * `dir="auto"`. The buttons are not in a form, so that Enter in the field
  * closes nothing.
  *
- * A view without the code, after the account's demotion (#266), shows no
- * field, no end, and no "Select the code": the title, the person's name,
- * the sentence that the code no longer works, which then describes the
- * dialog, and "Close". The sentence sits in an alert that is always
- * rendered, empty while the code shows, so that a screen reader announces
- * it when it appears in the open dialog; the page behind is inert.
+ * A view without the code, after the account's demotion (#266) or the
+ * person's removal, shows no field, no end, and no "Select the code": the
+ * title, the person's name, the sentence why the code no longer works, which
+ * then describes the dialog, and "Close". The sentence sits in an alert that
+ * is always rendered, empty while the code shows, so that a screen reader
+ * announces it when it appears in the open dialog; the page behind is inert.
  */
 export function InvitationCodeContent({
   code,
@@ -481,6 +488,10 @@ export function InvitationCodeContent({
     return <dialog ref={dialogRef} className="people-dialog" />;
   }
   const revoked = code.code === null;
+  const reason =
+    code.removed === true
+      ? INVITATION_CODE_MESSAGES.removed
+      : INVITATION_CODE_MESSAGES.revoked;
   return (
     <dialog
       ref={dialogRef}
@@ -491,6 +502,7 @@ export function InvitationCodeContent({
           ? "invitation-code-name invitation-code-revoked"
           : "invitation-code-name invitation-code-text"
       }
+      onKeyDown={keepHeldEnter}
       onCancel={(event) => {
         // Escape closes; the dialog closes with the code.
         event.preventDefault();
@@ -534,7 +546,7 @@ export function InvitationCodeContent({
           </>
         )}
         <p className="panel-message" id="invitation-code-revoked" role="alert">
-          {revoked ? INVITATION_CODE_MESSAGES.revoked : ""}
+          {revoked ? reason : ""}
         </p>
         <div className="people-dialog-actions">
           {revoked ? null : (
@@ -629,20 +641,20 @@ function focusAfterAction(done: boolean, button: Element | null): void {
 }
 
 /**
- * The invitation actions of the screen (`createInvitationActions`) while it
- * is shown, which follow every view of the people and the invitations and
- * every reading of the clock `now`; undefined handlers without both
- * bridges. A question remembers the button that opened it, which the
- * dialogs give the focus back to; when a dialog closes after that button
- * left the page, the focus moves to the screen's title. After an action
- * that ran, also a refused or uncertain one, the focus moves there too once
- * its button left the page, with a state of the people or of the
- * invitations, and the focus fell to the page (`useTitleFocusAfterAction`,
- * #274).
+ * The invitation actions of the screen while it is shown: `controller`
+ * (`createInvitationActions`), which the shell holds with its view
+ * `actions`, follows every view of the people and the invitations and every
+ * reading of the clock `now`; undefined handlers without it. A question
+ * remembers the button that opened it, which the dialogs give the focus
+ * back to; when a dialog closes after that button left the page, the focus
+ * moves to the screen's title. After an action that ran, also a refused or
+ * uncertain one, the focus moves there too once its button left the page,
+ * with a state of the people or of the invitations, and the focus fell to
+ * the page (`useTitleFocusAfterAction`, #274).
  */
 export function useInvitationActions(
-  bridge: InvitationActionsBridge | undefined,
-  list: InvitationsBridge | undefined,
+  controller: InvitationActions | undefined,
+  actions: InvitationActionsView,
   people: PeopleScreenView,
   invitations: InvitationsScreenView,
   now: number,
@@ -652,14 +664,6 @@ export function useInvitationActions(
   /** Ends the sentence of the last action (#319); undefined without the bridges. */
   readonly clearMessage: (() => void) | undefined;
 } {
-  const [actions, setActions] = useState(IDLE_INVITATION_ACTIONS);
-  const controller = useMemo(
-    () =>
-      bridge === undefined || list === undefined
-        ? undefined
-        : createInvitationActions(bridge, list, setActions),
-    [bridge, list],
-  );
   useEffect(
     () => controller?.listChanged(people, invitations, now),
     [controller, people, invitations, now],

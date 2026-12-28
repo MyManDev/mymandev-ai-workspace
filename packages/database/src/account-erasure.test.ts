@@ -20,7 +20,7 @@ import {
   type UserId,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import {
   ARCHIVED_PROJECT_NAME,
   ARCHIVED_REPOSITORY_NAME,
@@ -90,6 +90,7 @@ const DISABLED_ERASED_AT = new Date("2026-11-02T17:00:00.000Z");
 const BLOCKED_ERASED_AT = new Date("2026-11-02T18:00:00.000Z");
 const ENABLE_REFUSED_AT = new Date("2026-11-02T19:00:00.000Z");
 const ARCHIVED_AT = new Date("2026-11-02T20:00:00.000Z");
+const MANY_ERASED_AT = new Date("2026-11-02T21:00:00.000Z");
 const GITHUB_CREATED = new Date("2015-06-01T10:00:00.000Z");
 
 type Account = Readonly<{
@@ -1187,6 +1188,58 @@ test("the owner of workspaces without another active, claimed person is erased: 
       now: LATER,
     }),
     { requested: false, refusal: "workspace_not_found" },
+  );
+});
+
+/** More audit records than fit into one statement: each takes 6 of PostgreSQL's 65,535 parameters. */
+const MANY_INVITATIONS = 11_000;
+
+test("an erasure revokes and audits more open invitations than one statement can record", async () => {
+  const db = database();
+  const erased = await account("Ayla");
+  const { workspaceId } = await workspaceOf(erased);
+  await db.execute(sql`
+    insert into workspace_members (id, workspace_id, display_name, role, added_by_user_id, created_at)
+    select gen_random_uuid(), ${workspaceId}, 'Someone', 'member', ${erased.userId}, ${NOW.toISOString()}::timestamptz
+    from generate_series(1, ${MANY_INVITATIONS})`);
+  await db.execute(sql`
+    insert into workspace_invitations (id, workspace_id, member_id, token_hash, created_by_user_id, created_at, expires_at)
+    select gen_random_uuid(), workspace_id, id, encode(sha256(id::text::bytea), 'hex'), ${erased.userId}, created_at, created_at + interval '168 hours'
+    from workspace_members where workspace_id = ${workspaceId} and user_id is null`);
+
+  const result = await eraseAccount(db, {
+    userId: erased.userId,
+    now: MANY_ERASED_AT,
+  });
+  assert.ok(result.erased);
+  const invitations = await db
+    .select({
+      id: workspaceInvitations.id,
+      revokedAt: workspaceInvitations.revokedAt,
+    })
+    .from(workspaceInvitations)
+    .where(eq(workspaceInvitations.workspaceId, workspaceId));
+  assert.equal(invitations.length, MANY_INVITATIONS);
+  assert.ok(
+    invitations.every(
+      ({ revokedAt }) => revokedAt?.getTime() === MANY_ERASED_AT.getTime(),
+    ),
+  );
+  // Each invitation has exactly one record.
+  const audited = await db
+    .select({ subjectId: auditEvents.subjectId })
+    .from(auditEvents)
+    .where(
+      and(
+        eq(auditEvents.workspaceId, workspaceId),
+        eq(auditEvents.action, "invitation.revoked"),
+        eq(auditEvents.reason, "account_erased"),
+      ),
+    );
+  assert.equal(audited.length, MANY_INVITATIONS);
+  assert.deepEqual(
+    new Set(audited.map((record) => record.subjectId)),
+    new Set(invitations.map((invitation) => invitation.id)),
   );
 });
 

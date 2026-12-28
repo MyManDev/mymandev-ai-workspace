@@ -29,6 +29,11 @@ export function initialConnectionView(
   return bridgeAvailable ? { kind: "pending" } : { kind: "unavailable" };
 }
 
+/** Whether the device is known to be connected to the cloud API. */
+export function isConnected(view: ConnectionView): boolean {
+  return view.kind === "known" && view.status.state === "connected";
+}
+
 const STATE_LABELS: Readonly<Record<ConnectionState, string>> = {
   offline: "Offline",
   connecting: "Connecting",
@@ -42,7 +47,8 @@ const STATE_LABELS: Readonly<Record<ConnectionState, string>> = {
  * The sentences of `offline`. The one of `not_signed_in` holds in every
  * case, also while the account panel offers no sign-in that can start now:
  * while a sign-in runs, a removal waits for the server, or the device key
- * is not ready. Otherwise `OFFLINE_SIGN_IN_DETAIL` replaces it.
+ * is not ready. Otherwise `OFFLINE_SIGN_IN_DETAIL` replaces it, or
+ * `SIGN_IN_WAIT_DETAIL` while that sign-in must wait.
  */
 const OFFLINE_DETAILS: Readonly<Record<ConnectionOfflineReason, string>> = {
   not_signed_in: "This device connects once it is signed in and ready.",
@@ -56,6 +62,14 @@ const OFFLINE_DETAILS: Readonly<Record<ConnectionOfflineReason, string>> = {
  */
 export const OFFLINE_SIGN_IN_DETAIL =
   "Sign in with GitHub on the Account screen to connect.";
+
+/**
+ * What the status says in place of a request for a GitHub sign-in while a
+ * new one cannot start yet (`signInMustWait`, #303). The account panel on
+ * the Account screen shows the time.
+ */
+export const SIGN_IN_WAIT_DETAIL =
+  "A new sign-in cannot start yet. The Account screen says when it can.";
 
 const WAITING_DETAILS: Readonly<Record<ConnectionWaitingReason, string>> = {
   connection_failed: "The server could not be reached.",
@@ -74,7 +88,7 @@ const STOP_DETAILS: Readonly<Record<ConnectionStopReason, string>> = {
   auth_failed:
     "The server did not accept the device key. Sign in with GitHub again.",
   device_revoked:
-    "This device was removed from the account. Sign in with GitHub to add it again.",
+    "This device was removed from the account. Sign in with GitHub to add this computer as a new device.",
   sign_in_required:
     "Sign in with GitHub on the Account screen to connect again.",
   connection_replaced:
@@ -83,6 +97,19 @@ const STOP_DETAILS: Readonly<Record<ConnectionStopReason, string>> = {
     "The server refused this application's messages. Install an update if one is available.",
   update_required:
     "This version is too old for the server. Install the latest version.",
+};
+
+/**
+ * The sentences of the stops that ask for a GitHub sign-in, while a new one
+ * cannot start yet. `device_revoked` has none: the key of a revoked device
+ * is deleted, so no pending replacement holds its sign-in back.
+ */
+const STOP_WAIT_DETAILS: Readonly<
+  Partial<Record<ConnectionStopReason, string>>
+> = {
+  auth_failed: `The server did not accept the device key. ${SIGN_IN_WAIT_DETAIL}`,
+  sign_in_required:
+    "The server asks for a new GitHub sign-in. The Account screen says when it can start.",
 };
 
 /**
@@ -125,12 +152,15 @@ export interface ConnectionIndicator {
  * whether `offline` with `not_signed_in` asks for a sign-in, and whether
  * the actions after `connection_replaced` are offered. While the message of
  * the last removal already asks for the sign-in (`REGISTER_AGAIN_MESSAGE`),
- * `offline` does not ask for it again.
+ * `offline` does not ask for it again. While a new sign-in cannot start yet
+ * (`signInWaits`, from `signInMustWait`), no sentence asks for one, as in
+ * the account panel (#303).
  */
 export function describeConnectionView(
   view: ConnectionView,
   account: AccountView,
   removalMessage?: string | undefined,
+  signInWaits = false,
 ): ConnectionIndicator {
   switch (view.kind) {
     case "unavailable":
@@ -161,6 +191,7 @@ export function describeConnectionView(
           status.reason,
           account,
           removalMessage === REGISTER_AGAIN_MESSAGE,
+          signInWaits,
         ),
         actions: NO_ACTIONS,
       };
@@ -175,7 +206,9 @@ export function describeConnectionView(
       return {
         tone: status.state,
         label,
-        detail: STOP_DETAILS[status.reason],
+        detail:
+          (signInWaits ? STOP_WAIT_DETAILS[status.reason] : undefined) ??
+          STOP_DETAILS[status.reason],
         actions: stopActions(status.reason, account),
       };
     default:
@@ -185,24 +218,29 @@ export function describeConnectionView(
 
 /**
  * The sentence of `offline`: the sign-in only while the account panel
- * offers one that can start now (`canStartSignIn`), so the header never
+ * offers one that can start now (`canStartSignIn`), so the status never
  * asks for a sign-in that the panel does not offer, and not while another
- * sentence of the header asks for it already (`signInNamed`).
+ * sentence of the status asks for it already (`signInNamed`). The panel
+ * also offers one that must wait (`signInWaits`); the sentence then says so.
  */
 function offlineDetail(
   reason: ConnectionOfflineReason | undefined,
   account: AccountView,
   signInNamed: boolean,
+  signInWaits: boolean,
 ): string | null {
   if (reason === undefined) {
     return null;
   }
-  return reason === "not_signed_in" &&
-    !signInNamed &&
-    account.kind === "known" &&
-    canStartSignIn(account.status)
-    ? OFFLINE_SIGN_IN_DETAIL
-    : OFFLINE_DETAILS[reason];
+  if (
+    reason !== "not_signed_in" ||
+    signInNamed ||
+    account.kind !== "known" ||
+    !canStartSignIn(account.status)
+  ) {
+    return OFFLINE_DETAILS[reason];
+  }
+  return signInWaits ? SIGN_IN_WAIT_DETAIL : OFFLINE_SIGN_IN_DETAIL;
 }
 
 /**
@@ -283,7 +321,7 @@ export const REGISTER_AGAIN_MESSAGE =
   "This device was removed from its account, and its key was deleted. Sign in with GitHub on the Account screen to register this computer again as a new device.";
 
 /**
- * While the removal waits for the server. The header hides its buttons
+ * While the removal waits for the server. The status hides its buttons
  * then, so the sentence names the place of the next removal.
  */
 export const REMOVAL_PENDING_MESSAGE =
@@ -291,7 +329,7 @@ export const REMOVAL_PENDING_MESSAGE =
 
 /**
  * The start of the indicator's message after a refused or failed removal,
- * before the account panel's sentence about why: the header shows it next
+ * before the account panel's sentence about why: the status shows it next
  * to the connection's state, which says nothing about the removal.
  */
 export const REMOVAL_NOT_DONE = "This device could not be removed.";
@@ -340,13 +378,13 @@ export interface DeviceRemoval {
    * example after "Remove this device" on the Account screen, it becomes
    * the way to register again when the device is `removed`, or `revoked`
    * because the server had revoked it already and the session deleted its
-   * key, as after `device_revoked` from the header's own removal, and goes
+   * key, as after `device_revoked` from the status's own removal, and goes
    * otherwise. A connection changes nothing, so a refused removal stays
    * shown also when the device connects again.
    */
   readonly accountChanged: (view: AccountView) => void;
   /**
-   * The person chose "Reconnect here once" or "Retry now" in the header:
+   * The person chose "Reconnect here once" or "Retry now" beside the status:
    * the message of the last removal goes, unless a removal runs. The
    * indicator calls it from both buttons, before the reconnect.
    */

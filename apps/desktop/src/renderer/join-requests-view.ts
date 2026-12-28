@@ -14,10 +14,11 @@ import type {
   WorkspaceProblem,
 } from "../shared/ipc-contract.ts";
 import {
+  currentCode,
   describeInvitationActionResult,
   INVITATION_ACTION_NOT_DONE_MESSAGES,
   isDemoted,
-  withoutCode,
+  removedPeople,
   type InvitationCodeView,
 } from "./invitations-view.ts";
 import {
@@ -38,8 +39,9 @@ import type { PeopleScreenView } from "./people-view.ts";
 // an invitation is created for that person and its code shown once (D2),
 // and only then is the request denied. When the invitation is not created
 // or it is uncertain, the request stays pending. A demotion of the account
-// to a member drops the code from the open dialog, which then says that the
-// code no longer works, as for the invitations (#266).
+// to a member and a removal of the invited person drop the code from the
+// open dialog, which then says that the code no longer works, as for the
+// invitations (#266).
 
 /** What the screen knows of the selected workspace's join requests. */
 export type JoinRequestsScreenView =
@@ -205,6 +207,11 @@ export interface JoinRequestQuestion {
   readonly text: string;
   /** The confirming button. */
   readonly confirm: string;
+  /**
+   * Whether the action ends or removes something, so that the confirming
+   * button has the danger color.
+   */
+  readonly danger?: true;
 }
 
 /** The fixed texts of the questions' fields. */
@@ -242,18 +249,21 @@ export function describeJoinRequestQuestion(
         title: "Deny this request?",
         text: "The request ends. The account can ask to join this workspace again later.",
         confirm: "Deny",
+        danger: true,
       };
     case "denyAll":
       return {
         title: "Deny all pending requests?",
         text: "Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.",
         confirm: "Deny all",
+        danger: true,
       };
     case "block":
       return {
         title: "Block this account?",
         text: "The request ends, and this account cannot ask to join this workspace again until it is unblocked.",
         confirm: "Block",
+        danger: true,
       };
     case "unblock":
       return {
@@ -718,7 +728,7 @@ export interface JoinRequestActionsView {
   /**
    * The code of the invitation that "Deny and invite instead" created,
    * while its dialog is open (D2), or undefined; without the code itself
-   * once the account was demoted (#266).
+   * once the account was demoted (#266) or the invited person was removed.
    */
   readonly code: InvitationCodeView | undefined;
 }
@@ -827,13 +837,27 @@ export interface JoinRequestActions {
    *   says so when it is selected again (`INVITE_INSTEAD_MESSAGES.unseen`);
    * - the code of the open dialog goes, and the dialog stays open without
    *   it, once the account is demoted to a member of the workspace
-   *   (`isDemoted`), because the server revoked the invitation (#266);
+   *   (`isDemoted`), because the server revoked the invitation (#266), or
+   *   once the invited person is removed (`removedPeople`);
    * - the refresh's sentence ends with the next state of the join requests.
    */
   readonly listChanged: (
     people: PeopleScreenView,
     joinRequests: JoinRequestsScreenView,
   ) => void;
+  /**
+   * The shell no longer shows the screen, so its views end. It counts as a
+   * switch away: the question, the code, and the sentence go, "Deny and
+   * invite instead" sends no next step, and the code of an invitation that
+   * is on its way is dropped, which its workspace says once the screen
+   * shows it again.
+   */
+  readonly screenLeft: () => void;
+  /**
+   * The account's session ended. The shell passes it on, because the
+   * screen's views, which show a sign-out too, end with the screen.
+   */
+  readonly sessionEnded: () => void;
 }
 
 /**
@@ -848,8 +872,10 @@ export interface JoinRequestActions {
  * into the view of its dialog only (D2), and only then the denial. A step
  * that is refused, uncertain, or fails on its way ends it, and the sentence
  * says how far it came; when the create ends it, the request stays pending.
- * A code whose invitation the server revoked with the account's demotion is
- * dropped at once: the dialog opens, or stays open, without it (#266).
+ * A code whose invitation the server revoked with the account's demotion, or
+ * whose person was removed, is dropped at once: the dialog opens, or stays
+ * open, without it (#266). The shell holds the actions, so that they outlive
+ * the screen (`screenLeft`).
  */
 export function createJoinRequestActions(
   bridges: JoinRequestActionsBridges,
@@ -878,10 +904,18 @@ export function createJoinRequestActions(
    * invitation, and a promotion does not bring it back.
    */
   let demotions = 0;
+  /** The removed people of the latest `ready` people, by member ID. */
+  let removed: ReadonlySet<string> = new Set();
   /**
-   * Grows with every switch of the selected workspace, a drop of it, and a
-   * sign-out, so that an answer counts only when nothing of the kind
-   * happened while it was on its way, also a switch away and back.
+   * The member ID of the person whom the last "Deny and invite instead"
+   * invited; no view holds it.
+   */
+  let invitedId: string | undefined;
+  /**
+   * Grows with every switch of the selected workspace, a drop of it, a
+   * sign-out, and as the person leaves the screen, so that an answer counts
+   * only when nothing of the kind happened while it was on its way, also a
+   * switch away and back.
    */
   let selection = 0;
   /** Grows with every sign-out, so that nothing outlives the account's session. */
@@ -895,11 +929,42 @@ export function createJoinRequestActions(
   let refreshedAt: number | undefined;
   /**
    * The workspace whose invitation of "Deny and invite instead" was created
-   * while another one was selected, until it is shown again. Only its ID is
-   * kept, never the code. The next action, a refresh, and a sign-out end it.
+   * while another one was selected or the screen was not shown, until it is
+   * shown again. Only its ID is kept, never the code. The next action, a
+   * refresh, and a sign-out end it.
    */
   let unseenIn: string | undefined;
   const show = () => onView(Object.freeze({ running, message, dialog, code }));
+
+  /**
+   * Drops the question, the code, and the sentence, which belong to the
+   * workspace that they were about. Returns whether there was one.
+   */
+  function drop(): boolean {
+    const dropped =
+      dialog !== undefined || message !== undefined || code !== undefined;
+    dialog = undefined;
+    message = undefined;
+    code = undefined;
+    refreshedAt = undefined;
+    return dropped;
+  }
+
+  /** Whether the person whom the last "Deny and invite instead" invited was removed. */
+  const isInvitedRemoved = () =>
+    invitedId !== undefined && removed.has(invitedId);
+
+  /** A sign-out ends everything, also the code of an open dialog. */
+  function endSession(): boolean {
+    if (!signedOut) {
+      signedOut = true;
+      selection += 1;
+      session += 1;
+    }
+    selected = null;
+    unseenIn = undefined;
+    return drop();
+  }
 
   /** Whether the action's workspace has stayed selected since `startSelection`. */
   const stillOn = (workspaceId: string, startSelection: number) =>
@@ -986,6 +1051,7 @@ export function createJoinRequestActions(
     const startSession = session;
     const startDemotions = demotions;
     const { memberId, name } = invitee;
+    invitedId = memberId;
     const invite = { kind: "invite", workspaceId, memberId, name } as const;
     let created: CreateInvitationResult | undefined;
     try {
@@ -1015,14 +1081,18 @@ export function createJoinRequestActions(
       end(`${INVITE_INSTEAD_MESSAGES.notDenied} ${reason}`);
       return false;
     }
-    // The code shows at once, before the denial goes. A demotion that
-    // arrived first revoked the new invitation: its dialog opens without
-    // the code.
-    code = Object.freeze({
-      name,
-      code: demoted || demotions !== startDemotions ? null : created.code,
-      expiresAt: created.expiresAt,
-    });
+    // The code shows at once, before the denial goes. A demotion or a
+    // removal of the person that arrived first ended the new invitation:
+    // its dialog opens without the code.
+    code = currentCode(
+      Object.freeze({
+        name,
+        code: created.code,
+        expiresAt: created.expiresAt,
+      }),
+      demoted || demotions !== startDemotions,
+      isInvitedRemoved(),
+    );
     show();
     let denied: JoinRequestActionResult | undefined;
     try {
@@ -1212,29 +1282,13 @@ export function createJoinRequestActions(
         const { state } = people;
         const before = selected;
         if (state.status === "signed_out") {
-          // A sign-out ends everything, also the code of an open dialog.
-          if (!signedOut) {
-            signedOut = true;
-            selection += 1;
-            session += 1;
-          }
-          selected = null;
-          changed ||=
-            dialog !== undefined || message !== undefined || code !== undefined;
-          dialog = undefined;
-          message = undefined;
-          code = undefined;
-          refreshedAt = undefined;
-          unseenIn = undefined;
+          changed = endSession() || changed;
         } else {
           signedOut = false;
           selected = state.workspaceId;
           if (before !== undefined && before !== selected) {
             selection += 1;
-            dialog = undefined;
-            message = undefined;
-            code = undefined;
-            refreshedAt = undefined;
+            drop();
             if (unseenIn !== undefined && unseenIn === selected) {
               message = INVITE_INSTEAD_MESSAGES.unseen;
               unseenIn = undefined;
@@ -1254,13 +1308,29 @@ export function createJoinRequestActions(
       if (demoted && !wasDemoted) {
         demotions += 1;
       }
-      if (demoted && code !== undefined && code.code !== null) {
-        // The server revoked the invitation with the demotion: the code
-        // goes at once, and the open dialog says that it no longer works.
-        code = withoutCode(code);
-        changed = true;
+      removed = removedPeople(people) ?? removed;
+      if (code !== undefined) {
+        // The code no longer works after a demotion or the person's removal:
+        // it goes at once, and the open dialog says so.
+        const current = currentCode(code, demoted, isInvitedRemoved());
+        if (current !== code) {
+          code = current;
+          changed = true;
+        }
       }
       if (changed) {
+        show();
+      }
+    },
+    screenLeft: () => {
+      selection += 1;
+      selected = null;
+      if (drop()) {
+        show();
+      }
+    },
+    sessionEnded: () => {
+      if (endSession()) {
         show();
       }
     },

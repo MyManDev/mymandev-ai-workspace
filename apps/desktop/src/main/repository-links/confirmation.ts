@@ -13,7 +13,10 @@ import { displayText } from "../git-inspector.ts";
 
 /** What the confirmation of a link names. */
 export interface LinkConfirmationRequest {
-  /** The registered repository's name, from the project's list. */
+  /**
+   * The registered repository's name, from the project's list, with its
+   * number there when the name repeats (`numberedNames`).
+   */
   readonly name: string;
   /** The mounted repository's top-level folder, as Git reported it. */
   readonly folder: string;
@@ -36,13 +39,20 @@ export const LINK_CONFIRMATION = Object.freeze({
 } as const);
 
 /**
+ * The most UTF-16 units of the repository's name in the message: a name of
+ * the greatest length, whose characters may take two units each, and its
+ * number, which must never be cut.
+ */
+const MAX_NAME_UNITS = 2 * PROJECT_REPOSITORY_LIMITS.name + " (9999)".length;
+
+/**
  * The message of the confirmation: the repository's name and the folder,
  * each with the characters that could hide or reorder text replaced.
  */
 export function linkConfirmationMessage(
   request: LinkConfirmationRequest,
 ): string {
-  const name = displayText(request.name, PROJECT_REPOSITORY_LIMITS.name);
+  const name = displayText(request.name, MAX_NAME_UNITS);
   const folder = displayText(request.folder, REPOSITORY_LIMITS.path);
   return `Link the repository "${name}" to the folder ${folder}?`;
 }

@@ -10,6 +10,8 @@ import {
   WORKSPACES_HEADING_ID,
   type CreationControls,
 } from "./Creation.tsx";
+import { DECISION_COUNT_MESSAGES } from "./decisions-view.ts";
+import { projectTint } from "./name-mark.ts";
 import {
   isProjectView,
   PROJECT_SCREENS,
@@ -296,9 +298,12 @@ function ProjectList({
           </p>
         )
       ) : (
-        <ul className="nav-list" aria-labelledby={PROJECTS_HEADING_ID}>
+        <ul
+          className="nav-list nav-projects"
+          aria-labelledby={PROJECTS_HEADING_ID}
+        >
           {state.projects.map((project) => (
-            <li key={project.id}>
+            <li key={project.id} data-tint={projectTint(project.id)}>
               <button
                 type="button"
                 className="nav-item"
@@ -346,10 +351,13 @@ function ProjectList({
 export function ProjectNav({
   project,
   screen,
+  decisionsWaiting,
   dispatch,
 }: {
   readonly project: ProjectSummary;
   readonly screen: ProjectScreenId;
+  /** How many questions of agents wait for an answer from this device. */
+  readonly decisionsWaiting: number;
   readonly dispatch: Dispatch<ShellAction>;
 }) {
   return (
@@ -358,18 +366,33 @@ export function ProjectNav({
         {project.name}
       </p>
       <ul className="project-nav-list">
-        {PROJECT_SCREENS.map((item) => (
-          <li key={item.id}>
-            <button
-              type="button"
-              className="nav-item"
-              aria-current={item.id === screen ? "page" : undefined}
-              onClick={() => dispatch({ type: "show-screen", screen: item.id })}
-            >
-              {item.label}
-            </button>
-          </li>
-        ))}
+        {PROJECT_SCREENS.map((item) => {
+          const waiting = item.id === "decisions" ? decisionsWaiting : 0;
+          return (
+            <li key={item.id}>
+              <button
+                type="button"
+                className="nav-item"
+                aria-current={item.id === screen ? "page" : undefined}
+                aria-label={
+                  waiting === 0
+                    ? undefined
+                    : DECISION_COUNT_MESSAGES.label(item.label, waiting)
+                }
+                onClick={() =>
+                  dispatch({ type: "show-screen", screen: item.id })
+                }
+              >
+                {item.label}
+                {waiting === 0 ? null : (
+                  <span className="nav-count" aria-hidden="true">
+                    {waiting}
+                  </span>
+                )}
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </nav>
   );

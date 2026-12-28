@@ -20,9 +20,11 @@
 //   because the sidebar marks unseen claims while the people screen is
 //   closed: once the role allows it, again after each `workspace.subscribed`
 //   of the selected workspace, which also catches up on the claims missed
-//   while offline, and on each `workspace.member.claimed` of it. The event
-//   carries no `via` and no creation date of the GitHub account, so it loads
-//   the list again rather than adding to it. The screen may ask for a load as
+//   while offline, on each `workspace.member.claimed` of it, and on each
+//   `workspace.member.erased` of it (#545), after which the list no longer
+//   holds the login of the erased account. The first event carries no `via`
+//   and no creation date of the GitHub account, and the second carries
+//   nothing, so both load the list again. The screen may ask for a load as
 //   well (`load`), which is refused within `CLAIM_LOAD_COOLDOWN_MS` of the
 //   last one that it asked for, so that a renderer that misbehaves cannot
 //   read the API in a loop.
@@ -64,10 +66,14 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import {
+  answerOnceReadsGoOn,
+  isHeldBack,
+  type ReadingAccount,
+} from "../held-back-reads.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import {
   workspaceRetryDelayMs,
-  type WorkspaceAccount,
   type WorkspaceService,
 } from "../workspace/service.ts";
 import {
@@ -172,7 +178,7 @@ export type ClaimConnection = Pick<
 >;
 
 export interface ClaimServiceOptions {
-  readonly account: Pick<WorkspaceAccount, "readWorkspaceData">;
+  readonly account: ReadingAccount;
   readonly connection: ClaimConnection;
   readonly workspaces: Pick<
     WorkspaceService,
@@ -229,6 +235,15 @@ export interface ClaimService {
     workspaceId: WorkspaceId,
     ownMemberId: MemberId,
   ) => ReadonlySet<MemberId> | null;
+  /**
+   * The workspace that the selection left last, when a load of its claims
+   * was still owed: they had not loaded, the last load had failed, or a load
+   * was on its way or waited, also for the workspace to load again after a
+   * reconnect. Null when nothing was owed, also for a role that may not read
+   * them. The claim marks of the other workspaces (#271) then read it. It is
+   * set before `onChange` reports the next selection.
+   */
+  readonly leftUnloaded: () => WorkspaceId | null;
   /** Stops listening and cancels the timers, for the quit. */
   readonly close: () => void;
 }
@@ -326,9 +341,12 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
   let demoted = false;
   /**
    * A load waits until the workspace service's gate of the selected
-   * workspace is live, so that the role it reads with is current.
+   * workspace is live, so that the role it reads with is current. Also from
+   * a lost connection on: the claims missed until then are still to load.
    */
   let gateWait = false;
+  /** See `leftUnloaded`. */
+  let leftUnloaded: WorkspaceId | null = null;
   /**
    * Changes whenever what was loaded no longer applies: another workspace,
    * a sign-out, another device, another own person, or an access that is no
@@ -451,6 +469,14 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
   function stopRetry(): void {
     cancelRetry?.();
     cancelRetry = null;
+  }
+
+  /** Whether the selected workspace's claims are still to load, or again. */
+  function loadOwed(): boolean {
+    return (
+      access !== "not_allowed" &&
+      (!loaded || problem !== null || inFlight || gateWait)
+    );
   }
 
   /** Drops what was loaded and the answers on their way. */
@@ -627,8 +653,9 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listClaims", { workspaceId })
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listClaims", { workspaceId }),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -645,10 +672,13 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
       return;
     }
     inFlight = false;
-    if (again && (result.ok || result.reason !== "rate_limited")) {
-      // A trigger came after this load was sent: only a newer answer
-      // counts. After `rate_limited`, the retry at the end of the wait
-      // reads it instead.
+    if (
+      isHeldBack(result) ||
+      (again && (result.ok || result.reason !== "rate_limited"))
+    ) {
+      // This load was held back or overtaken, and reads go on now; or a
+      // trigger came after it was sent: only a newer answer counts. After
+      // `rate_limited`, the retry at the end of the wait reads it instead.
       reloadSelected();
       return;
     }
@@ -693,6 +723,7 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     const nextSignedIn = state.status !== "signed_out";
     const nextSelected = nextSignedIn ? state.selectedWorkspaceId : null;
     if (nextSignedIn !== signedIn || nextSelected !== selected) {
+      leftUnloaded = loadOwed() ? selected : null;
       signedIn = nextSignedIn;
       selected = nextSelected;
       access = "unknown";
@@ -787,12 +818,14 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     }
     if (
       event.workspaceId === selected &&
-      event.type === "workspace.member.claimed"
+      (event.type === "workspace.member.claimed" ||
+        event.type === "workspace.member.erased")
     ) {
-      // The role filter: a member's device ignores it, and so does a
-      // device whose role is not known yet (`live`). The event carries no
-      // `via` and no creation date of the GitHub account, so the list
-      // loads again.
+      // The role filter: a member's device ignores them, and so does a
+      // device whose role is not known yet (`live`). The claimed event
+      // carries no `via` and no creation date of the GitHub account, and
+      // the erased one does not say whose login is gone, so the list loads
+      // again.
       reloadSelected();
     }
   }
@@ -805,7 +838,9 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
     connected = isConnected;
     if (!isConnected) {
       // The next `workspace.subscribed` loads; a retry offline would fail.
+      // Without the role nothing waits: a role that is allowed later loads.
       stopRetry();
+      gateWait = live();
     }
   }
 
@@ -866,6 +901,7 @@ export function createClaimService(options: ClaimServiceOptions): ClaimService {
             entries.get(entryKey(workspaceId, ownMemberId))?.seenMemberIds ??
               [],
           ),
+    leftUnloaded: () => leftUnloaded,
     close: () => {
       if (closed) {
         return;

@@ -10,8 +10,14 @@
 // 2. Credential. It asks the injected `ClaudeCredentialSource` for the API
 //    key and the model of the run's provider connection. There is no
 //    default model: the model comes with the credential (decision 2 of
-//    2026-11-26). The key is held for this run only and reaches only the
-//    SDK's client of this run (`claude-client.ts`); it is never put in an
+//    2026-11-26). It asks again after every question to the owner (below),
+//    because the wait can last a day: the next requests go with the key and
+//    the model that are stored then, or the run fails with the source's
+//    reason. When either changed, the thinking blocks of the earlier answers
+//    are left out, because they may be bound to the old one. Neither the key
+//    nor its client is held across the wait, only a digest of the key and
+//    the model to see the change (`credentialMark`). The key reaches only the
+//    SDK's clients of this run (`claude-client.ts`); it is never put in an
 //    outcome, a record, a message, a log, or an error.
 // 3. The loop. Each request to Claude is an action of the run: it is
 //    checked with `provider.use` for the run's agent on the run's provider
@@ -35,8 +41,12 @@
 //    spent on a tool that may not be used; an offering decides as a check
 //    decides and records nothing). The system prompt of a request names the
 //    tools of that request and the rules of the tools it holds
-//    (`agentSystemPrompt`). The shell tool `run_command` goes with the
-//    file list instead, for every request of a run with a repository,
+//    (`agentSystemPrompt`). Claude binds the thinking of an answer to the
+//    system prompt and the tools of its request, and the API may refuse a
+//    request (`400`) that sends it back with others. So a request that
+//    offers something else than the last one goes without the thinking
+//    blocks of every earlier answer. The shell tool `run_command` goes with
+//    the file list instead, for every request of a run with a repository,
 //    because no adapter may ask whether to offer `terminal.execute`: the
 //    enforcement point's offering refuses that capability outright
 //    (decision of 2026-12-16), since a shell tool is asked for together with
@@ -48,21 +58,37 @@
 //    request (`anthropicTool`).
 //    Every tool call goes through the tool dispatcher, which checks the
 //    tool's own capability again and records the call.
+//    One tool is the executor's own: with `ask_person`, the agent asks its
+//    owner a question and goes on with the answer (#42, part C). It needs no
+//    capability, so every request of every run offers it, and it is the only
+//    tool of a run whose context holds no repository. A reply that calls it
+//    runs no other call (`ask-person.ts`). The wait can last a day, and
+//    nothing of the run is held or sent across it; every check above is made
+//    again before the next request. Nobody is asked while the history holds
+//    a tool result with content and `repo.read` is denied: the run then ends
+//    with `repository_revoked`. An answer is no repository content: it never
+//    ends the run with that code, and it stays in the history when results
+//    are left out of the last request.
 // 4. Limits (`CLAUDE_RUN_LIMITS`): at most `maxRequests` requests, at most
 //    `maxOutputTokens` output tokens in each, and at most `maxRunTokens`
 //    input and output tokens over the run. Before each request, its input
 //    is estimated from the size of its body (`estimateRequestTokens`),
-//    scaled up by how far the previous request's reported input tokens
-//    passed its own estimate, so that text which counts more tokens than
-//    its bytes suggest is not undercounted again on every turn; a
+//    scaled up by the furthest that the reported input tokens of a request
+//    of the run so far passed its own estimate, so that text which counts
+//    more tokens than its bytes suggest is not undercounted again on every
+//    turn; a
 //    request whose estimate and `max_tokens` exceed what is left of the run
 //    is replaced by the last request, with the oldest tool results left out
 //    as needed, or the run fails with `token_limit` before anything is
 //    sent. At most `maxToolCallsPerRequest` tool calls of one answer and
 //    `maxToolCalls` over the run are run, and the results of one answer go
 //    back with at most `maxToolResultBytesPerTurn` bytes of content; every
-//    other call is answered as refused. The last request allows no tool
-//    (`tool_choice: none`), so that Claude answers with what it has.
+//    other call is answered as refused. A question counts as one tool call,
+//    and the server alone counts the questions of a run. Nobody is asked
+//    unless the last request would still fit with the longest answer and with
+//    every tool that may be granted during the wait; otherwise the run fails
+//    with `token_limit`. The last request allows no tool (`tool_choice:
+//    none`), so that Claude answers with what it has.
 // 5. The answer. The text of Claude's final answer becomes the body of a
 //    chat message (`chatAnswerBody`), posted as the agent's message with the
 //    injected `RunAnswerPoster` while the run is still `running`; the run is
@@ -77,21 +103,22 @@
 // settles at once with `aborted`, which the supervisor ignores. A post that
 // was already sent may still be stored by the server.
 //
-// Defaults until the Project Manager decides (#30): the limits' values, the
-// estimate of a request's tokens and its scale from the previous request's
-// reported input, the tool results that count as content,
+// Defaults until the Project Manager decides (#450): the limits' values, the
+// estimate of a request's tokens and its scale from the reported input of
+// the run's requests so far, the tool results that count as content, the
 // system prompt's text, the shape of the first message, requests that are
 // not streamed, no `thinking`, `effort`, sampling, or caching parameter
 // (the model is the person's choice, and those differ between models), the
-// tools offered only when the context holds the file list, one check of
-// each of `repo.write`, `git.commit`, and `git.push` per request, the
-// thinking blocks left out of the history once the list is left out or the
-// last request is trimmed, the failure codes, and posting the answer before
-// `running -> completed`. The shell tool is declared for every request of a
-// run with a repository, which is not a default but what the decision of
-// 2026-12-16 leaves (`SHELL_TOOLS`).
+// tools of the repository offered only when the context holds the file list,
+// one check of each of `repo.write`, `git.commit`, and `git.push` per
+// request, the thinking blocks left out of the history once the list is left
+// out, a request offers something else than the last one, or the last request
+// is trimmed, the failure codes, and posting the answer before `running ->
+// completed`. The question to the owner has its own (`ask-person.ts`). The
+// shell tool is declared for every request of a run with a
+// repository, which is not a default but what the decision of 2026-12-16
+// leaves (`SHELL_TOOLS`).
 import type Anthropic from "@anthropic-ai/sdk";
-import type { PermissionRequest } from "@mymandev/permissions";
 import type { ProviderConnectionId } from "@mymandev/protocol";
 import type {
   ToolCallAnswer,
@@ -100,6 +127,8 @@ import type {
 import {
   agentSystemPrompt,
   ALWAYS_OFFERED,
+  MOST_OFFERED,
+  OFFERED_WITHOUT_REPOSITORY,
   offeredTools,
   OMITTED_TOOL_RESULT,
   toolAnswerText,
@@ -107,11 +136,16 @@ import {
   type AgentTool,
   type AgentToolInputSchema,
 } from "./agent-tools.ts";
+import {
+  asksPerson,
+  longestResultsOfAskingReply,
+  resultsOfAskingReply,
+  type AskingReplyResult,
+} from "./ask-person.ts";
 import { claudeFailureOf, type ClaudeClientFactory } from "./claude-client.ts";
 import { chatAnswerBody, type RunAnswerPoster } from "./run-answer.ts";
 import {
   recheckRepositoryRead,
-  type RunContext,
   type RunContextBuilder,
 } from "./run-context.ts";
 import type {
@@ -119,6 +153,19 @@ import type {
   RunExecutionOutcome,
   RunExecutor,
 } from "./run-executor.ts";
+import {
+  checkedProviderUse,
+  credentialMark,
+  fail,
+  fileListText,
+  jsonBytes,
+  LONGEST_MODEL_ID,
+  providerUseRequest,
+  requestText,
+  RunFailure,
+  tokenCount,
+  untilAborted,
+} from "./run-steps.ts";
 
 /**
  * Why the credential of a connection is not usable, a closed list. The
@@ -134,8 +181,9 @@ import type {
  * - `model_missing`: no model of the closed list is stored with the key;
  *   the executor also gives it for a model outside `CLAUDE_MODEL_PATTERN`.
  * - `unreadable`: the key could not be read now.
- * - `credential_unavailable`: the executor's own: the source rejected, or
- *   answered something that is not a credential or a reason of this list.
+ * - `credential_unavailable`: the source rejected, or answered something
+ *   that is not a credential or a reason of this list; the loader also gives
+ *   it when the list of this device's connections was not read in time.
  */
 export const CLAUDE_CREDENTIAL_SOURCE_FAILURES = Object.freeze([
   "invalid_connection",
@@ -166,11 +214,10 @@ export type ClaudeCredential =
  * with the key store (#357), which keeps the model next to the key (the
  * second slice of #30). It reads the key on demand, for the main process
  * only; nothing caches it. The loader of that slice,
- * `createClaudeCredentialLoader({ keys, deviceId, connectionKind })`, fits
- * it as it is: it takes the connection ID as a string and answers `{ ok:
- * true, apiKey, model }` or `{ ok: false, reason }` with one of its seven
- * reasons. A source that rejects fails the run with
- * `credential_unavailable`.
+ * `createClaudeCredentialLoader`, fits it as it is: it takes the connection
+ * ID as a string and answers `{ ok: true, apiKey, model }` or `{ ok: false,
+ * reason }` with one of its closed list of reasons. A source that rejects
+ * fails the run with `credential_unavailable`.
  */
 export type ClaudeCredentialSource = (
   providerConnectionId: ProviderConnectionId,
@@ -207,7 +254,7 @@ export interface ClaudeRunLimits {
 }
 
 /**
- * The limits (defaults until the Project Manager decides): 8 requests,
+ * The limits (defaults until the Project Manager decides, #450): 8 requests,
  * 16,000 output tokens each (the size that a request that is not streamed
  * finishes well within the SDK's timeout), 400,000 tokens over the run,
  * 10 tool calls of one answer and 40 over the run, and 256 KiB of tool
@@ -224,7 +271,7 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
 
 /**
  * The bytes of a request's JSON body that the estimate counts as one input
- * token (default until the Project Manager decides): a conservative upper
+ * token (default until the Project Manager decides, #450): a conservative upper
  * bound, as the security review asked. Claude's tokenizers give about 3 to
  * 4 bytes of English or code per token, the tokenizer of the newer models
  * (Claude Opus 4.7 and later, every model of the closed list) up to a third
@@ -233,8 +280,8 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
  * and line breaks is escaped twice. Text that is mostly rare characters
  * could still count more tokens than its bytes divided by 3; the run's
  * tally then corrects with the counts that Claude reports, and the estimate
- * of every later request is scaled by how far the previous request's
- * reported input passed its estimate (`estimateRequestTokens`). The SDK's
+ * of every later request is scaled by the furthest that the reported input
+ * of a request so far passed its estimate (`estimateRequestTokens`). The SDK's
  * `countTokens` is not used: it is another request to the provider that
  * sends the same repository content, so it would need its own checks of
  * `provider.use` and `repo.read`, and it adds a round trip and its own rate
@@ -245,7 +292,7 @@ export const CLAUDE_ESTIMATE_BYTES_PER_TOKEN = 3;
 /**
  * Tokens added to each estimate for what the API adds to a request, such as
  * the system prompt of tool use (a few hundred tokens), with room to spare
- * (default until the Project Manager decides).
+ * (default until the Project Manager decides, #450).
  */
 export const CLAUDE_ESTIMATE_OVERHEAD_TOKENS = 1_000;
 
@@ -327,7 +374,8 @@ function inputScaleOf(message: Anthropic.Message, bytes: number): number {
  * - `provider_refused`: Claude declined the request (`refusal`).
  * - `provider_answer_invalid`: an answer of a kind that the executor does
  *   not expect, for example `pause_turn`, which no server tool of this
- *   executor asks for, or a tool call when no tool was offered.
+ *   executor asks for, or a call of a repository's tool in a run whose
+ *   context holds no repository.
  * - `answer_empty`: the final answer holds no text that a chat message can
  *   hold.
  * - `executor_failed`: anything else; the supervisor sends the same code.
@@ -361,48 +409,7 @@ export interface ClaudeExecutorOptions {
   readonly limits?: ClaudeRunLimits;
 }
 
-/** A failure of the run with its code; never leaves the executor. */
-class RunFailure extends Error {
-  readonly reason: string;
-
-  constructor(reason: string) {
-    super(reason);
-    this.reason = reason;
-  }
-}
-
-function fail(reason: string): never {
-  throw new RunFailure(reason);
-}
-
 const COMPLETED: RunExecutionOutcome = Object.freeze({ outcome: "completed" });
-
-/** The first message's block of the file list. */
-function fileListText(
-  repository: Extract<RunContext["repository"], { included: true }>,
-): string {
-  return [
-    `<repository_files truncated="${repository.truncated ? "true" : "false"}">`,
-    ...repository.files,
-    "</repository_files>",
-  ].join("\n");
-}
-
-/**
- * The first message's block of the request: `listed` while the file list
- * goes with it, false once a recheck of `repo.read` left it out.
- */
-function requestText(context: RunContext, listed: boolean): string {
-  const repository = context.repository;
-  const about = repository.included
-    ? listed
-      ? "The repository's files are listed above. You may read them with the tools."
-      : "The repository is no longer available to you; its tools answer as refused."
-    : repository.reason === "no_repository"
-      ? "This request has no repository."
-      : "The repository is not available to you.";
-  return [about, "<request>", context.message.body, "</request>"].join("\n");
-}
 
 /**
  * The tool result of a dispatcher's answer, as the Anthropic wire takes it:
@@ -461,18 +468,6 @@ function anthropicTool(offered: AgentTool): Anthropic.Tool {
   });
 }
 
-/** The UTF-8 size of `value`'s JSON text. */
-function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), "utf8");
-}
-
-/** A count of tokens as Claude reports it, or 0 for anything else. */
-function tokenCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? value
-    : 0;
-}
-
 /** The input tokens of one answer, cache reads and writes included. */
 function inputTokensOf(message: Anthropic.Message): number {
   const usage = message.usage;
@@ -506,57 +501,6 @@ function withoutThinking(
         (block) =>
           block.type !== "thinking" && block.type !== "redacted_thinking",
       );
-}
-
-/** The `provider.use` request of the run's agent on its connection. */
-function providerUseRequest(
-  execution: RunExecution,
-  providerConnectionId: ProviderConnectionId,
-): PermissionRequest {
-  return {
-    agentId: execution.run.agentId,
-    capability: "provider.use",
-    providerConnectionId,
-  } as PermissionRequest;
-}
-
-/**
- * `promise`, or a failure with `aborted` as soon as `signal` aborts, so
- * that the executor settles at once after an abort, also while a step that
- * does not take the signal still runs.
- */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    return Promise.reject(new RunFailure("aborted"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new RunFailure("aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error instanceof Error ? error : new Error("rejected"));
-      },
-    );
-  });
-}
-
-/** Whether an allowed check is the `provider.use` of the run's connection. */
-function checkedProviderUse(
-  request: PermissionRequest,
-  execution: RunExecution,
-  providerConnectionId: ProviderConnectionId,
-): boolean {
-  return (
-    request.capability === "provider.use" &&
-    request.agentId === execution.run.agentId &&
-    "providerConnectionId" in request &&
-    request.providerConnectionId === providerConnectionId
-  );
 }
 
 /** Reads the credential defensively. */
@@ -627,27 +571,36 @@ export function createClaudeExecutor(
     }
     const context = built.context;
 
-    const credential = await readCredential(
-      options.credentials,
-      providerConnectionId,
-      signal,
-    );
-    stopIfAborted();
-    let client;
-    try {
-      client = options.client(credential.apiKey);
-    } catch {
-      return fail("provider_failed");
-    }
+    // The client and the model of the next requests, from the credential as
+    // it is stored now. Only the client holds the key.
+    const connect = async () => {
+      const { apiKey, model } = await readCredential(
+        options.credentials,
+        providerConnectionId,
+        signal,
+      );
+      stopIfAborted();
+      try {
+        const client = options.client(apiKey);
+        return { client, model, mark: credentialMark(apiKey, model) };
+      } catch {
+        return fail("provider_failed");
+      }
+    };
+    let connection: Awaited<ReturnType<typeof connect>> | null =
+      await connect();
+    let { model, mark } = connection;
 
     const repository = context.repository;
-    const toolsOffered = repository.included;
     // The tools of the request that is being built: the tools of
     // `repo.read` and, for each further capability that a check allows for
     // that request, its tools as well (`offeredTools`, decided on
-    // 2026-12-15). It is read by `paramsOf`, which builds the body of a
-    // request more than once while it is trimmed to fit.
-    let offered: readonly AgentTool[] = ALWAYS_OFFERED;
+    // 2026-12-15), or `ask_person` alone without a repository. It is read
+    // by `paramsOf`, which builds the body of a request more than once while
+    // it is trimmed to fit.
+    let offered: readonly AgentTool[] = repository.included
+      ? ALWAYS_OFFERED
+      : OFFERED_WITHOUT_REPOSITORY;
     // The first message: the file list (while it may be sent), then the
     // request. The list is its own block, so that it can be left out.
     const listBlock: Anthropic.TextBlockParam | null = repository.included
@@ -666,25 +619,67 @@ export function createClaudeExecutor(
       },
     ];
 
+    // The system prompt and the tools of the last request, as JSON text.
+    let lastOffer: string | null = null;
+
+    /**
+     * Leaves every thinking block out of the history, for good. Each block
+     * is bound to all that its request held before it: the system prompt,
+     * the tools, and the earlier messages. Once one of them changed, the
+     * API may refuse a request that still holds the block, while a history
+     * without any thinking block is valid.
+     */
+    const leaveOutThinking = () => {
+      for (const [index, message] of messages.entries()) {
+        if (message.role === "assistant") {
+          messages[index] = {
+            role: "assistant",
+            content: withoutThinking(message.content),
+          };
+        }
+      }
+    };
+
     // The scale of the input estimate, the highest ratio of the reported
     // input tokens of a request of the run so far (`estimateRequestTokens`):
     // 1 until a request answered.
     let inputScale = 1;
 
     const paramsOf = (
-      history: Anthropic.MessageParam[],
+      history: readonly Anthropic.MessageParam[],
       last: boolean,
+      tools = offered,
+      modelId = model,
     ): Anthropic.MessageCreateParamsNonStreaming => ({
-      model: credential.model,
+      model: modelId,
       max_tokens: limits.maxOutputTokens,
-      system: agentSystemPrompt(toolsOffered ? offered : []),
+      system: agentSystemPrompt(tools),
       messages: [...history],
-      ...(toolsOffered
-        ? {
-            tools: offered.map(anthropicTool),
-            ...(last ? { tool_choice: { type: "none" as const } } : {}),
+      tools: tools.map(anthropicTool),
+      ...(last ? { tool_choice: { type: "none" as const } } : {}),
+    });
+
+    // The IDs of the calls whose result is a person's answer.
+    const personAnswers = new Set<string>();
+
+    /** The message with the results of a reply that asks. */
+    const askingResultsMessage = (
+      results: readonly AskingReplyResult<Anthropic.ToolUseBlock>[],
+    ): Anthropic.MessageParam => ({
+      role: "user",
+      content: results.map(
+        ({ call, text, answered }): Anthropic.ToolResultBlockParam => {
+          if (answered) {
+            personAnswers.add(call.id);
           }
-        : {}),
+          return {
+            type: "tool_result",
+            tool_use_id: call.id,
+            ...(answered ? {} : { is_error: true }),
+            content: text,
+          };
+        },
+      ),
     });
 
     /**
@@ -696,8 +691,11 @@ export function createClaudeExecutor(
      */
     const lastParamsWithin = (
       budget: number,
+      sent: readonly Anthropic.MessageParam[] = messages,
+      tools = offered,
+      modelId = model,
     ): Anthropic.MessageCreateParamsNonStreaming | null => {
-      const history: Anthropic.MessageParam[] = messages.map((message) =>
+      const history: Anthropic.MessageParam[] = sent.map((message) =>
         message.role === "assistant"
           ? { role: "assistant", content: withoutThinking(message.content) }
           : {
@@ -708,7 +706,7 @@ export function createClaudeExecutor(
                   : [...message.content],
             },
       );
-      const trimmed = paramsOf(history, true);
+      const trimmed = paramsOf(history, true, tools, modelId);
       // The body's size, kept exact as results are left out: a block's JSON
       // text is the same inside the body's.
       let bytes = jsonBytes(trimmed);
@@ -728,8 +726,12 @@ export function createClaudeExecutor(
             break;
           }
           // A refusal is a fixed code, so only a result with content is
-          // left out.
-          if (block.type !== "tool_result" || block.is_error === true) {
+          // left out. A person's answer stays: it cannot be read again.
+          if (
+            block.type !== "tool_result" ||
+            block.is_error === true ||
+            personAnswers.has(block.tool_use_id)
+          ) {
             continue;
           }
           const omitted: Anthropic.ToolResultBlockParam = {
@@ -748,13 +750,22 @@ export function createClaudeExecutor(
     let tokens = 0;
     let toolCalls = 0;
     // Whether the history holds a tool result with repository content, a
-    // file's content, a folder's names, or a patch: every result that is
-    // not a refusal counts, also a write's or a commit's, which holds no
-    // content of its own (the default of 2026-11-27, kept because it fails
-    // closed). A refusal is a fixed code (`toolResultOf`).
+    // file's content, a folder's names, or a patch: every result of the
+    // dispatcher that is not a refusal counts, also a write's or a commit's,
+    // which holds no content of its own (the default of 2026-11-27, kept
+    // because it fails closed). A refusal is a fixed code (`toolResultOf`).
     let holdsReadContent = false;
     for (let request = 1; ; request += 1) {
       stopIfAborted();
+      // After a question: the key and the model as they are stored now. The
+      // thinking so far may be bound to the ones before.
+      if (connection === null) {
+        connection = await connect();
+        if (connection.mark !== mark) {
+          ({ model, mark } = connection);
+          leaveOutThinking();
+        }
+      }
       if (tokens >= limits.maxRunTokens) {
         return fail("token_limit");
       }
@@ -765,9 +776,8 @@ export function createClaudeExecutor(
       // (the Project Manager's decision of 2026-11-27). Otherwise the list
       // is left out of this request and every later one, the request's
       // block says that the repository is no longer available, and every
-      // thinking block of the history is left out: each is bound to the
-      // history that held the list, and removing all of them keeps the
-      // history valid for the API. The tools stay declared, because the
+      // thinking block of the history is left out, because each is bound to
+      // the list (`leaveOutThinking`). The tools stay declared, because the
       // history holds their calls; the dispatcher refuses each new call on
       // its own check of `repo.read`, and a result with content that it
       // still gives after the grant came back is checked again before the
@@ -784,15 +794,7 @@ export function createClaudeExecutor(
           role: "user",
           content: [{ type: "text", text: requestText(context, false) }],
         };
-        for (let index = 1; index < messages.length; index += 1) {
-          const message = messages[index] as Anthropic.MessageParam;
-          if (message.role === "assistant") {
-            messages[index] = {
-              role: "assistant",
-              content: withoutThinking(message.content),
-            };
-          }
-        }
+        leaveOutThinking();
       }
       stopIfAborted();
 
@@ -804,7 +806,7 @@ export function createClaudeExecutor(
       // request, through the enforcement point's offering, which decides as
       // a check decides and records nothing, so that a probe of what to
       // offer leaves no `denied` line of its own (decision of 2026-12-15);
-      // a run whose context holds no repository asks nothing. The checks
+      // a run whose context holds no repository asks for none. The checks
       // before a call are unchanged: the dispatcher checks the tool's own
       // capability again when the tool is called, that denial is recorded
       // as it always was, and the records of the calls are its own. It
@@ -822,14 +824,24 @@ export function createClaudeExecutor(
       }
       stopIfAborted();
 
+      let last = request >= limits.maxRequests;
+      let params = paramsOf(messages, last);
+      // The thinking of the earlier answers goes back only with the system
+      // prompt and the tools that it was made with. They are compared as
+      // the request holds them, and `tool_choice` is no part of them.
+      const offer = JSON.stringify([params.system, params.tools]);
+      if (offer !== lastOffer) {
+        lastOffer = offer;
+        leaveOutThinking();
+        params = paramsOf(messages, last);
+      }
+
       // The run's token limit is a cap: a request goes only when its
       // estimate fits what is left of the run. Otherwise the last request,
       // which allows no tool, goes instead, trimmed to fit
       // (`lastParamsWithin`), and when even that does not fit, the run fails
       // before anything is sent.
       const left = limits.maxRunTokens - tokens;
-      let last = request >= limits.maxRequests;
-      let params = paramsOf(messages, last);
       if (estimateRequestTokens(params, inputScale) > left) {
         last = true;
         const within = lastParamsWithin(left);
@@ -839,8 +851,10 @@ export function createClaudeExecutor(
         params = within;
       }
 
+      // The executor's own check, which no tool call makes: no call ID.
       const check = execution.check(
         providerUseRequest(execution, providerConnectionId),
+        undefined,
       );
       if (!check.allowed) {
         return fail(signal.aborted ? "aborted" : "provider_use_refused");
@@ -851,7 +865,7 @@ export function createClaudeExecutor(
       }
       let answer: Anthropic.Message;
       try {
-        answer = await client.create(params, { signal });
+        answer = await connection.client.create(params, { signal });
       } catch (error) {
         return fail(claudeFailureOf(error, signal));
       } finally {
@@ -891,7 +905,10 @@ export function createClaudeExecutor(
       if (toolUses.length === 0) {
         return fail("provider_answer_invalid");
       }
-      if (!toolsOffered) {
+      const asks = asksPerson(toolUses);
+      if (!asks && !repository.included) {
+        // No tool of a repository was offered, so no call of one may reach
+        // the dispatcher, which would check only the grant.
         return fail("provider_answer_invalid");
       }
       if (last) {
@@ -899,6 +916,49 @@ export function createClaudeExecutor(
       }
 
       messages.push({ role: "assistant", content: answer.content });
+      if (asks) {
+        // Nobody is asked while `repo.read` or the token limit would end the
+        // run before its next request: `repo.read` is denied and the history
+        // holds content, or not even the last request without the results that
+        // hold content fits what is left of the run. That request is measured
+        // with the most that the wait can bring: the longest answer, the
+        // tools of every capability, and the longest model ID. A question
+        // beyond the limit of tool calls gets no answer and needs no such
+        // room: the check at the top of the loop measures its refusal.
+        const callLeft = toolCalls < limits.maxToolCalls;
+        if (holdsReadContent && !recheckRepositoryRead(execution, repository)) {
+          return fail("repository_revoked");
+        }
+        const longest = askingResultsMessage(
+          longestResultsOfAskingReply(toolUses),
+        );
+        if (
+          callLeft &&
+          lastParamsWithin(
+            limits.maxRunTokens - tokens,
+            [...messages, longest],
+            repository.included ? MOST_OFFERED : offered,
+            LONGEST_MODEL_ID,
+          ) === null
+        ) {
+          return fail("token_limit");
+        }
+        // The wait for the answer, up to a day. The request above settled and
+        // its `provider.use` ended, so nothing is held or sent and no timer
+        // runs until the results are here. The client is dropped, and the key
+        // with it.
+        connection = null;
+        const results = await resultsOfAskingReply(
+          execution,
+          toolUses,
+          (use) => use.input,
+          callLeft,
+        );
+        stopIfAborted();
+        toolCalls += 1;
+        messages.push(askingResultsMessage(results));
+        continue;
+      }
       // The content of the results goes back with at most
       // `maxToolResultBytesPerTurn` bytes: the first result that would pass
       // it is withheld, and it and every later call of this answer are
@@ -961,6 +1021,7 @@ export function createClaudeExecutor(
             runId: execution.run.runId,
             agentId: execution.run.agentId,
             body,
+            signal: execution.signal,
           }),
           execution.signal,
         );

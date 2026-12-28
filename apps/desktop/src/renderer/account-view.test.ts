@@ -41,6 +41,7 @@ import {
   offersSignIn,
   removeDeviceMessage,
   REPLACEMENT_PENDING_ENDED_MESSAGE,
+  SIGN_IN_BLOCKED_BY_NOTES_MESSAGE,
   SIGN_IN_OUTCOME_MESSAGES,
   signInLimitedMessage,
   signInReadingTime,
@@ -59,6 +60,7 @@ import {
   startMessage,
   SYSTEM_RETRY_CLOCK,
   TWO_FACTOR_NOTE,
+  tookEffect,
   waitingPairingCode,
   watchSignInRetry,
   type AccountView,
@@ -367,6 +369,10 @@ test("a start refused with a time says that it cannot start until then, and that
   });
   expect(describeLastOutcome(plain, at + 60_000)).toEqual(refusal);
   for (const code of SIGN_IN_OUTCOME_CODES) {
+    if (code === "signed_in") {
+      // Shown only while the device is signed in, see below.
+      continue;
+    }
     const outcome = { code };
     expect(describeLastOutcome({ ...IDLE, lastOutcome: outcome }, now)).toEqual(
       describeOutcome(outcome, now),
@@ -379,6 +385,91 @@ test("a start refused with a time says that it cannot start until then, and that
   expect(
     describeLastOutcome({ ...refused, signIn: { kind: "starting" } }, now),
   ).toBeUndefined();
+});
+
+test("no outcome asks for a new sign-in while unreadable notes and a pending replacement let none start", () => {
+  const now = Date.parse("2026-11-06T10:00:00.000Z");
+  const known: AccountStatus = {
+    ...IDLE,
+    account: { kind: "hidden" },
+    device: "unavailable",
+    replacementPending: true,
+  };
+  const pending: AccountStatus = { ...known, deviceNotes: "unreadable" };
+  const asksForStart = /start(ing)? (it|the sign-in) again/i;
+
+  expect(SIGN_IN_BLOCKED_BY_NOTES_MESSAGE).toBe(
+    "The last sign-in did not finish, and a new one cannot start before the notes about this device can be read.",
+  );
+  for (const code of SIGN_IN_OUTCOME_CODES) {
+    const outcome = { code };
+    const status = { ...pending, lastOutcome: outcome };
+    const usual = describeOutcome(outcome, now);
+    if (code === "signed_in") {
+      // Shown only while the device is signed in, see below.
+      continue;
+    }
+    expect(describeLastOutcome(status, now), code).toEqual(
+      asksForStart.test(usual.text) && !offersSignIn(status)
+        ? { role: "alert", text: SIGN_IN_BLOCKED_BY_NOTES_MESSAGE }
+        : usual,
+    );
+    // While the notes are not the reason, the outcome says what happened.
+    expect(
+      describeLastOutcome({ ...known, lastOutcome: outcome }, now),
+      code,
+    ).toEqual(usual);
+  }
+
+  // Neither does the wait of a limit.
+  const limited = {
+    code: "uncertain_refusal",
+    retryAfter: "2026-11-06T10:09:30.000Z",
+  } as const;
+  expect(describeOutcome(limited, now).text).toMatch(asksForStart);
+  expect(
+    describeLastOutcome({ ...pending, lastOutcome: limited }, now),
+  ).toEqual({ role: "alert", text: SIGN_IN_BLOCKED_BY_NOTES_MESSAGE });
+});
+
+test("the outcome of a sign-in that succeeded is shown only while the device is signed in", () => {
+  const now = Date.parse("2026-11-06T10:00:00.000Z");
+  const outcome = { code: "signed_in" } as const;
+  const signedIn: AccountStatus = {
+    ...IDLE,
+    account: {
+      kind: "signed_in",
+      login: "octocat",
+      displayName: "The Octocat",
+      deviceId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3",
+      signInExpiresAt: "2026-12-02T10:00:00.000Z",
+    },
+    device: "signed_in",
+    lastOutcome: outcome,
+  };
+  expect(describeLastOutcome(signedIn, now)).toEqual({
+    role: "status",
+    text: SIGN_IN_OUTCOME_MESSAGES.signed_in,
+  });
+
+  // The device state can change after the sign-in, for example when the
+  // server asks for a new one; the outcome does not change with it.
+  expect(
+    DEVICE_STATES.filter(
+      (device) =>
+        describeLastOutcome({ ...signedIn, device }, now) !== undefined,
+    ),
+  ).toEqual(["signed_in"]);
+  // After a removal, the status holds no account either.
+  for (const device of ["removed", "revoked"] as const) {
+    expect(
+      describeLastOutcome(
+        { ...signedIn, account: { kind: "signed_out" }, device },
+        now,
+      ),
+      device,
+    ).toBeUndefined();
+  }
 });
 
 /** A clock whose time the test sets and whose timers fire when the test says so. */
@@ -623,6 +714,13 @@ test("the account's limit of active devices says to remove a device on another d
     text: "This account already has as many active devices as it allows, so this device cannot be added. On another of your devices, remove a device that you no longer use in the Devices section of the Account screen, then sign in here again.",
   });
   expect(message.text).not.toMatch(/Try again|wait/iu);
+});
+
+test("a sign-in that a held key file stopped names the reason and says to start it again", () => {
+  expect(describeOutcome({ code: "key_file_held" }, 0)).toEqual({
+    role: "alert",
+    text: "Another program, for example a backup or a virus scanner, holds a file of the application, so the sign-in was stopped. Start it again in a moment.",
+  });
 });
 
 /** When the answer of the limit tests arrived, and the end of its wait. */
@@ -1264,6 +1362,24 @@ test("the sign-in is offered without an account and in every state that needs on
       offersSignIn({ ...status(device), account: { kind: "hidden" } }),
     ).toBe(true);
   }
+  // Notes that cannot be read end with a sign-in; a record or a key that
+  // cannot be read does not, and neither do notes that a sign-in has ended
+  // already. A pending replacement refuses a sign-in, except when the next
+  // start first writes the record that the last sign-in could not save.
+  const unread = {
+    ...status("unavailable"),
+    deviceNotes: "unreadable",
+  } as const;
+  expect(offersSignIn(unread)).toBe(true);
+  expect(offersSignIn({ ...unread, account: { kind: "hidden" } })).toBe(true);
+  expect(offersSignIn({ ...unread, deviceNotes: "not_replaced" })).toBe(false);
+  const pending = { ...unread, replacementPending: true };
+  expect(offersSignIn(pending)).toBe(false);
+  expect(
+    SIGN_IN_OUTCOME_CODES.filter((code) =>
+      offersSignIn({ ...pending, lastOutcome: { code } }),
+    ),
+  ).toEqual(["record_not_saved"]);
 });
 
 test("a sign-in can start now only while it is offered and idle, with a ready key and a server address", () => {
@@ -1364,7 +1480,11 @@ test("every failure of a device action has its own message, and a success none",
   );
   for (const reason of DEVICE_ACTION_FAILURES) {
     const failed = { outcome: "failed", reason } as const;
-    expect(signOutMessage(failed)).toBe(DEVICE_ACTION_FAILURE_MESSAGES[reason]);
+    expect(signOutMessage(failed)).toBe(
+      reason === "failed"
+        ? DEVICE_ACTION_MESSAGES.signOutNotSaved
+        : DEVICE_ACTION_FAILURE_MESSAGES[reason],
+    );
     expect(removeDeviceMessage(failed)).toBe(
       DEVICE_ACTION_FAILURE_MESSAGES[reason],
     );
@@ -1379,8 +1499,37 @@ test("every failure of a device action has its own message, and a success none",
   }
   expect(signOutMessage({ outcome: "signed_out" })).toBeUndefined();
   expect(signOutMessage({ outcome: "pending" })).toBeUndefined();
+  // A sign-out that is not on the disk says what a restart may do.
+  expect(DEVICE_ACTION_MESSAGES.signOutNotSaved).toBe(
+    "The sign-out could not be saved on this computer. This device may be signed in again after a restart of the application.",
+  );
   for (const outcome of ["removed", "pending", "cancelled"] as const) {
     expect(removeDeviceMessage({ outcome })).toBeUndefined();
+  }
+});
+
+test("an action took effect unless it was refused, failed, was kept, or had nothing to cancel or to start", () => {
+  for (const result of [
+    true,
+    { outcome: "started" },
+    { outcome: "unlocked" },
+    { outcome: "forgotten", removedAtServer: false },
+    { outcome: "signed_out" },
+    { outcome: "pending" },
+    { outcome: "removed" },
+  ] as const) {
+    expect(tookEffect(result), JSON.stringify(result)).toBe(true);
+  }
+  for (const result of [
+    false,
+    undefined,
+    { outcome: "refused", reason: "busy" },
+    { outcome: "cancelled" },
+    { outcome: "failed" },
+    { outcome: "failed", code: "cancelled" },
+    { outcome: "failed", reason: "signed_out" },
+  ] as const) {
+    expect(tookEffect(result), JSON.stringify(result)).toBe(false);
   }
 });
 

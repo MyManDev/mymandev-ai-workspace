@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   decodeServerMessage,
+  MAX_ANSWER_LIST_ITEMS,
   ProjectListResponseSchema,
   WorkspaceListResponseSchema,
   WorkspaceViewResponseSchema,
@@ -15,15 +16,19 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  workspaceReadOvertaken,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import { MAX_BUFFERED_EVENTS } from "./resync.ts";
 import {
   createWorkspaceService,
+  ERASED_RELOAD_DELAY_MS,
+  MAX_ONLINE_MEMBERS,
   RATE_LIMITED_RETRY_MS,
   UNKNOWN_MEMBER_NAME,
   WORKSPACE_RETRY_BASE_MS,
@@ -105,6 +110,9 @@ const SIGNED_OUT = accountStatus({
   device: "signed_out",
 });
 
+/** The device record of the signed-in device cannot be read now. */
+const RECORD_UNREAD = accountStatus({ device: "unavailable" });
+
 function memberOf(
   workspaceId: string,
   id: string,
@@ -180,6 +188,9 @@ function failure(reason: WorkspaceReadFailure): WorkspaceReadResult<never> {
   return { ok: false, reason };
 }
 
+/** What the account service answers for a read that it never sent. */
+const HELD_BACK: WorkspaceReadResult<never> = workspaceReadHeldBack();
+
 /** A server frame, decoded as the connection client receives it. */
 function frame(input: Record<string, unknown>): ServerMessage {
   const decoded = decodeServerMessage({ protocolVersion: 0, ...input });
@@ -217,12 +228,24 @@ function event(
   return { kind: "event", event: decoded.event };
 }
 
-function subscribed(workspaceId: WorkspaceId = WS_A): ServerMessage {
+function subscribed(
+  workspaceId: WorkspaceId = WS_A,
+  onlineMemberIds: readonly MemberId[] = [OWNER],
+): ServerMessage {
   return frame({
     type: "workspace.subscribed",
     workspaceId,
-    onlineMemberIds: [OWNER],
+    onlineMemberIds,
   });
+}
+
+/** `presence.changed` of a person of `workspaceId`. */
+function presence(
+  memberId: MemberId,
+  status: "online" | "offline",
+  workspaceId: WorkspaceId = WS_A,
+): ServerMessage {
+  return frame({ type: "presence.changed", workspaceId, memberId, status });
 }
 
 interface Read {
@@ -241,6 +264,7 @@ class Harness {
   accountStatus: AccountStatus;
   connectionStatus: ConnectionStatus = { state: "offline", revision: 0 };
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   /** The connection client's set of requested workspaces. */
@@ -251,6 +275,10 @@ class Harness {
   readonly timers: Timer[] = [];
   readonly logs: string[] = [];
   readonly states: WorkspaceState[] = [];
+  /** How often the `onPresenceChange` listeners were called. */
+  presenceChanges = 0;
+  /** What the service's `random` answers. */
+  random = 0;
   readonly service: WorkspaceService;
 
   constructor(
@@ -264,6 +292,10 @@ class Harness {
       onStatusChange: (listener) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name, params) =>
         new Promise((resolve) => {
@@ -308,9 +340,13 @@ class Harness {
           timer.cancelled = true;
         };
       },
+      random: () => this.random,
       log: (message) => this.logs.push(message),
     });
     this.service.onChange((state) => this.states.push(state));
+    this.service.onPresenceChange(() => {
+      this.presenceChanges += 1;
+    });
   }
 
   setAccount(status: AccountStatus): void {
@@ -327,6 +363,13 @@ class Harness {
     } as ConnectionStatus;
     for (const listener of [...this.connectionListeners]) {
       listener(this.connectionStatus);
+    }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  resumeReads(): void {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
     }
   }
 
@@ -688,8 +731,9 @@ test("project and member events apply while live", async () => {
   expect(h.service.memberName(UNKNOWN_MEMBER)).toBe(UNKNOWN_MEMBER_NAME);
   expect(h.reads).toEqual([]);
 
-  // Events of another workspace, chat messages, runs, and presence change
-  // nothing here.
+  // Events of another workspace, chat messages, runs, and the presence of
+  // another workspace or a status that is held already change nothing
+  // here.
   const revision = h.state.revision;
   h.receive(
     event(
@@ -706,14 +750,8 @@ test("project and member events apply while live", async () => {
       state: "running",
     }),
   );
-  h.receive(
-    frame({
-      type: "presence.changed",
-      workspaceId: WS_A,
-      memberId: MEMBER,
-      status: "offline",
-    }),
-  );
+  h.receive(presence(MEMBER, "online", WS_B));
+  h.receive(presence(MEMBER, "offline"));
   expect(h.state.revision).toBe(revision);
   expect(h.reads).toEqual([]);
 });
@@ -1625,6 +1663,142 @@ test("a removal of the offer's target that waited during a reload keeps a newer 
   expect(h.service.people().find((p) => p.id === MEMBER)?.removedAt).toBe(AT);
 });
 
+/** An account with a person in `workspaceId` was erased (#545). */
+const erasedIn = (workspaceId: WorkspaceId = WS_A) =>
+  event("workspace.member.erased", {}, workspaceId);
+
+/** The view after the account of the former member Grace was erased. */
+const viewAfterErasure = () =>
+  WorkspaceViewResponseSchema.parse({
+    ...workspaceView(),
+    members: [
+      memberOf(WS_A, OWNER, "Ada Owner", "owner", USER_ID),
+      {
+        ...memberOf(WS_A, MEMBER, "Former user", "member"),
+        userId: ERASED_USER_ID,
+        identity: null,
+        removedAt: AT,
+      },
+    ],
+  });
+
+test("workspace.member.erased reads the selected workspace again, after a random wait and once for several events, and no old name or login stays; the open project, the subscription, and the status stay (#545)", async () => {
+  const h = await withLiveWorkspace();
+  h.receive(
+    event("workspace.member.removed", { memberId: MEMBER, removedAt: AT }),
+  );
+  expect(h.service.openProject(PROJECT_1)).toBe(true);
+  expect(h.service.memberName(MEMBER)).toBe("Grace Member");
+  const { frames } = h;
+  const sent = [...frames];
+  const before = h.states.length;
+
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  h.receive(erasedIn());
+  // Nothing is read yet, and the workspace is live meanwhile.
+  expect(h.reads).toEqual([]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  h.fire(ERASED_RELOAD_DELAY_MS / 2);
+  expect(h.reads.map((read) => [read.name, read.params])).toEqual([
+    ["getWorkspace", { workspaceId: WS_A }],
+    ["listProjects", { workspaceId: WS_A }],
+  ]);
+  await h.answerReload(ok(viewAfterErasure()));
+  await settle();
+
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  expect(h.service.people()).toEqual([
+    person(OWNER, "Ada Owner", { role: "owner" }),
+    person(MEMBER, "Former user", { identity: null, removedAt: AT }),
+  ]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  expect(h.state.openProjectId).toBe(PROJECT_1);
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+  // The connection sent nothing, and no state on the way was another one.
+  expect(frames).toEqual(sent);
+  for (const state of h.states.slice(before)) {
+    expect(state).toMatchObject({
+      status: "ready",
+      selectedWorkspaceId: WS_A,
+      openProjectId: PROJECT_1,
+    });
+  }
+});
+
+test("the wait before the reload of workspace.member.erased is between half and all of ERASED_RELOAD_DELAY_MS (#545)", async () => {
+  for (const [random, delayMs] of [
+    [0, ERASED_RELOAD_DELAY_MS / 2],
+    [0.5, ERASED_RELOAD_DELAY_MS * 0.75],
+    [0.999_999, ERASED_RELOAD_DELAY_MS],
+  ] as const) {
+    const h = await withLiveWorkspace();
+    h.random = random;
+    h.receive(erasedIn());
+    h.fire(delayMs);
+    expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+  }
+});
+
+test("a workspace.member.erased during a reload, whose answer may be older than the erasure, reads the workspace once more after it (#545)", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  h.receive(erasedIn());
+  expect(h.openTimers()).toEqual([]);
+  await h.answerReload();
+  expect(h.service.memberName(MEMBER)).toBe("Grace Member");
+  expect(h.reads).toEqual([]);
+
+  h.fire(ERASED_RELOAD_DELAY_MS / 2);
+  await h.answerReload(ok(viewAfterErasure()));
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("any other reload that begins during the wait of workspace.member.erased takes its place, and one that fails is retried (#545)", async () => {
+  const h = await withLiveWorkspace();
+  h.receive(erasedIn());
+  expect(h.openTimers()).toHaveLength(1);
+  // The wait holds back no reload that something else asks for.
+  expect(h.service.reload(WS_A)).toBe(true);
+  expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+  expect(h.openTimers()).toEqual([]);
+
+  await h.answerReload(failure("unavailable"), ok(projectList([PROJECT_1])));
+  h.fire(WORKSPACE_RETRY_BASE_MS);
+  await h.answerReload(ok(viewAfterErasure()));
+  expect(h.service.memberName(MEMBER)).toBe("Former user");
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("workspace.member.erased of another workspace reads nothing, and a switch, a lost connection, a sign-out, and close end the wait of one (#545)", async () => {
+  const other = await withLiveWorkspace();
+  other.receive(erasedIn(WS_B));
+  expect(other.reads).toEqual([]);
+  expect(other.openTimers()).toEqual([]);
+
+  const ends: readonly ((h: Harness) => void)[] = [
+    (h) => h.service.select(WS_B),
+    (h) => h.setConnection("offline"),
+    (h) => h.setAccount(SIGNED_OUT),
+    (h) => h.service.close(),
+  ];
+  for (const end of ends) {
+    const h = await withLiveWorkspace();
+    h.receive(erasedIn());
+    expect(h.openTimers()).toHaveLength(1);
+    end(h);
+    // The next `workspace.subscribed` loads the workspace that is open then.
+    expect(h.openTimers()).toEqual([]);
+    expect(h.readNames()).not.toContain("getWorkspace");
+  }
+});
+
 test("the people are dropped on a workspace switch, the end of the membership, a sign-out, and another device, and kept while offline", async () => {
   const peopleOf = (h: Harness) => h.service.people().map((entry) => entry.id);
 
@@ -1682,6 +1856,324 @@ test("the people are dropped on a workspace switch, the end of the membership, a
   const otherDevice = await withLiveWorkspace();
   otherDevice.setAccount(accountStatus({}, OTHER_DEVICE_ID));
   expect(peopleOf(otherDevice)).toEqual([]);
+});
+
+test("presence is unknown until workspace.subscribed, then follows its snapshot and the presence.changed frames, at once also during a reload (#29)", async () => {
+  const h = await withList();
+  expect(h.service.onlineMemberIds()).toBeNull();
+  // A frame before the snapshot changes nothing.
+  const before = h.state.revision;
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toBeNull();
+  expect(h.state.revision).toBe(before);
+  expect(h.presenceChanges).toBe(0);
+
+  h.receive(subscribed(WS_A, [OWNER, MEMBER]));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, MEMBER]);
+  expect(Object.isFrozen(h.service.onlineMemberIds())).toBe(true);
+  expect(h.presenceChanges).toBe(1);
+  // Presence is no event: during the reload it applies at once.
+  expect(h.service.gateLive(WS_A)).toBe(false);
+  h.receive(presence(MEMBER, "offline"));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+  expect(h.presenceChanges).toBe(2);
+  await h.answerReload();
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+
+  // Live: each change calls the presence listeners once, and leaves the
+  // state, its revision, and its listeners alone.
+  const revision = h.state.revision;
+  const seen = h.states.length;
+  const changes = h.presenceChanges;
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, MEMBER]);
+  expect(h.presenceChanges).toBe(changes + 1);
+  expect(h.state.revision).toBe(revision);
+  expect(h.states).toHaveLength(seen);
+  // A status that is held already changes nothing and calls no listener.
+  h.receive(presence(MEMBER, "online"));
+  h.receive(presence(NEW_MEMBER, "offline"));
+  expect(h.presenceChanges).toBe(changes + 1);
+  expect(h.state.revision).toBe(revision);
+  expect(h.states).toHaveLength(seen);
+  // Nothing else changes, and nothing is read.
+  expect(h.service.people().map((entry) => entry.id)).toEqual([OWNER, MEMBER]);
+  expect(h.reads).toEqual([]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+});
+
+test("a change of the presence alone raises no revision of the state and calls no onChange listener, only the onPresenceChange listeners, once per entry point (#29)", async () => {
+  const h = await withLiveWorkspace();
+  const revision = h.state.revision;
+  let stateNotices = 0;
+  h.service.onChange(() => {
+    stateNotices += 1;
+  });
+  const order: string[] = [];
+  h.service.onPresenceChange(() => {
+    throw new Error("listener");
+  });
+  const remove = h.service.onPresenceChange(() => {
+    order.push(h.service.onlineMemberIds()?.join(",") ?? "unknown");
+  });
+  const changes = h.presenceChanges;
+
+  h.receive(presence(MEMBER, "online"));
+  h.receive(presence(MEMBER, "offline"));
+  expect(stateNotices).toBe(0);
+  expect(h.state.revision).toBe(revision);
+  // A snapshot also starts a reload, a change of the state: each kind of
+  // listener hears of it once.
+  h.receive(subscribed(WS_A, [MEMBER]));
+  expect(stateNotices).toBe(1);
+  const reloading = h.state.revision;
+  // During the reload too, a frame raises no revision.
+  h.receive(presence(OWNER, "online"));
+  expect(stateNotices).toBe(1);
+  expect(h.state.revision).toBe(reloading);
+  expect(order).toEqual([
+    `${OWNER},${MEMBER}`,
+    OWNER,
+    MEMBER,
+    `${MEMBER},${OWNER}`,
+  ]);
+  expect(h.presenceChanges).toBe(changes + 4);
+  // A listener that throws is logged, and the others still hear of it.
+  expect(
+    h.logs.filter((log) => log === "A presence listener failed."),
+  ).toHaveLength(4);
+  await h.answerReload();
+
+  // Only the frames, nothing else: the state is the same object.
+  const g = await withLiveWorkspace();
+  const live = g.state;
+  g.receive(presence(MEMBER, "online"));
+  g.receive(presence(NEW_MEMBER, "online"));
+  g.receive(presence(MEMBER, "offline"));
+  expect(g.state).toBe(live);
+  expect(g.states.at(-1)).toBe(live);
+  expect(g.presenceChanges).toBe(4);
+
+  // An entry point that changes both, such as a lost connection, calls
+  // each listener once.
+  const seen = g.states.length;
+  g.setConnection("connecting");
+  expect(g.states).toHaveLength(seen + 1);
+  expect(g.presenceChanges).toBe(5);
+  // Without a known presence, a frame calls nobody.
+  g.receive(presence(MEMBER, "online"));
+  expect(g.presenceChanges).toBe(5);
+
+  // A removed listener is not called, and none after close.
+  remove();
+  const count = order.length;
+  h.receive(presence(OWNER, "offline"));
+  expect(order).toHaveLength(count);
+  expect(h.presenceChanges).toBe(changes + 5);
+  h.service.close();
+  h.receive(presence(MEMBER, "offline"));
+  expect(h.presenceChanges).toBe(changes + 5);
+});
+
+test("presence of another workspace, and of a person that the workspace does not hold, never throws and never reaches another workspace's presence (#29)", async () => {
+  const h = await withLiveWorkspace([WS_A, WS_B]);
+  const revision = h.state.revision;
+  const changes = h.presenceChanges;
+  h.receive(presence(MEMBER, "online", WS_B));
+  // A late snapshot of another workspace.
+  h.receive(subscribed(WS_B, [MEMBER]));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+  expect(h.state.revision).toBe(revision);
+  expect(h.presenceChanges).toBe(changes);
+
+  // An unknown person is held by member ID only: it names nobody and
+  // reloads nothing.
+  expect(() => h.receive(presence(UNKNOWN_MEMBER, "online"))).not.toThrow();
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, UNKNOWN_MEMBER]);
+  expect(h.service.people().map((entry) => entry.id)).toEqual([OWNER, MEMBER]);
+  expect(h.service.memberName(UNKNOWN_MEMBER)).toBe(UNKNOWN_MEMBER_NAME);
+  expect(h.reads).toEqual([]);
+
+  // After a switch, nothing of A's presence comes along: A's late frames
+  // and B's frames before its snapshot change nothing.
+  expect(h.service.select(WS_B)).toBe(true);
+  expect(h.service.onlineMemberIds()).toBeNull();
+  h.receive(presence(MEMBER, "online", WS_A));
+  h.receive(presence(OWNER, "online", WS_B));
+  expect(h.service.onlineMemberIds()).toBeNull();
+  h.receive(subscribed(WS_B, [MEMBER]));
+  expect(h.service.onlineMemberIds()).toEqual([MEMBER]);
+  h.receive(presence(OWNER, "online", WS_A));
+  h.receive(presence(MEMBER, "offline", WS_A));
+  expect(h.service.onlineMemberIds()).toEqual([MEMBER]);
+});
+
+test("a lost connection makes the presence unknown, frames before the next snapshot change nothing, and the next workspace.subscribed replaces the old snapshot (#29)", async () => {
+  const h = await withLiveWorkspace();
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, MEMBER]);
+
+  const seen = h.states.length;
+  const changes = h.presenceChanges;
+  h.setConnection("connecting");
+  expect(h.service.onlineMemberIds()).toBeNull();
+  // One notice, with the gate going down, and one of the presence.
+  expect(h.states.slice(seen)).toEqual([h.state]);
+  expect(h.presenceChanges).toBe(changes + 1);
+  // The people stay.
+  expect(h.service.people().map((entry) => entry.id)).toEqual([OWNER, MEMBER]);
+  h.receive(presence(NEW_MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toBeNull();
+
+  // Connected again, not yet subscribed: still unknown, and nothing of
+  // the earlier subscription returns.
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+  expect(h.service.onlineMemberIds()).toBeNull();
+  h.receive(presence(NEW_MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toBeNull();
+
+  // MEMBER went offline meanwhile: the new snapshot no longer holds them.
+  h.receive(subscribed(WS_A, [OWNER, NEW_MEMBER]));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, NEW_MEMBER]);
+  await h.answerReload();
+  expect(h.service.onlineMemberIds()).toEqual([OWNER, NEW_MEMBER]);
+  h.receive(presence(NEW_MEMBER, "offline"));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+
+  // A second loss, without anything in between, works the same.
+  h.setConnection("offline");
+  expect(h.service.onlineMemberIds()).toBeNull();
+});
+
+test("a switch, also back to the same workspace, and workspace.unsubscribed make the presence unknown until that subscription's own snapshot (#29)", async () => {
+  const unsubscribed = (workspaceId: WorkspaceId) =>
+    frame({ type: "workspace.unsubscribed", workspaceId, reason: "requested" });
+
+  const h = await withLiveWorkspace([WS_A, WS_B]);
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.select(WS_B)).toBe(true);
+  expect(h.service.onlineMemberIds()).toBeNull();
+  expect(h.service.select(WS_A)).toBe(true);
+  expect(h.service.onlineMemberIds()).toBeNull();
+  // The server answers in order: a frame sent before the unsubscribe, the
+  // end of the earlier subscription, B's subscription and its end, and
+  // only then A's new snapshot.
+  h.receive(presence(NEW_MEMBER, "online"));
+  h.receive(unsubscribed(WS_A));
+  h.receive(subscribed(WS_B, [NEW_MEMBER]));
+  h.receive(unsubscribed(WS_B));
+  expect(h.service.onlineMemberIds()).toBeNull();
+  h.receive(subscribed(WS_A, [OWNER]));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+
+  // The snapshot of a subscribe that a switch overtook holds only until
+  // the end of that subscription.
+  const g = await withList([WS_A, WS_B]);
+  expect(g.service.select(WS_B)).toBe(true);
+  expect(g.service.select(WS_A)).toBe(true);
+  g.receive(subscribed(WS_A, [MEMBER]));
+  expect(g.service.onlineMemberIds()).toEqual([MEMBER]);
+  g.receive(unsubscribed(WS_A));
+  expect(g.service.onlineMemberIds()).toBeNull();
+  g.receive(presence(MEMBER, "online"));
+  g.receive(subscribed(WS_B, [MEMBER]));
+  g.receive(unsubscribed(WS_B));
+  expect(g.service.onlineMemberIds()).toBeNull();
+  g.receive(subscribed(WS_A, [OWNER]));
+  expect(g.service.onlineMemberIds()).toEqual([OWNER]);
+});
+
+test("a removed person goes offline, live and after a reload, and the presence is dropped at the end of the membership, on a sign-out, for another device, and after close (#29)", async () => {
+  const removed = (memberId: MemberId) =>
+    event("workspace.member.removed", { memberId, removedAt: AT });
+
+  const h = await withLiveWorkspace();
+  h.receive(presence(MEMBER, "online"));
+  h.receive(removed(MEMBER));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+  // Also a person that the workspace does not hold, whose removal reloads.
+  h.receive(presence(UNKNOWN_MEMBER, "online"));
+  h.receive(removed(UNKNOWN_MEMBER));
+  expect(h.service.onlineMemberIds()).toEqual([OWNER]);
+  expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
+
+  // During a reload, the removal waits in the gate and applies after it.
+  const r = await withList();
+  r.receive(subscribed(WS_A, [OWNER, MEMBER]));
+  r.receive(removed(MEMBER));
+  expect(r.service.onlineMemberIds()).toEqual([OWNER, MEMBER]);
+  await r.answerReload();
+  expect(r.service.onlineMemberIds()).toEqual([OWNER]);
+  expect(
+    r.service.people().find((entry) => entry.id === MEMBER)?.removedAt,
+  ).toBe(AT);
+
+  for (const end of [
+    frame({
+      type: "account.removed_from_workspace",
+      workspaceId: WS_A,
+      removedAt: AT,
+    }),
+    frame({
+      type: "workspace.unsubscribed",
+      workspaceId: WS_A,
+      reason: "membership_ended",
+    }),
+    frame({
+      type: "workspace.subscribe_refused",
+      workspaceId: WS_A,
+      code: "not_found",
+    }),
+  ]) {
+    const g = await withLiveWorkspace([WS_A, WS_B]);
+    g.receive(presence(MEMBER, "online"));
+    g.receive(end);
+    expect(g.state.selectedWorkspaceId).toBe(WS_B);
+    expect(g.service.onlineMemberIds()).toBeNull();
+    g.receive(presence(OWNER, "online", WS_A));
+    expect(g.service.onlineMemberIds()).toBeNull();
+  }
+
+  const signedOut = await withLiveWorkspace();
+  signedOut.setAccount(SIGNED_OUT);
+  expect(signedOut.service.onlineMemberIds()).toBeNull();
+  signedOut.receive(presence(MEMBER, "online"));
+  expect(signedOut.service.onlineMemberIds()).toBeNull();
+
+  const otherDevice = await withLiveWorkspace();
+  otherDevice.setAccount(accountStatus({}, OTHER_DEVICE_ID));
+  expect(otherDevice.service.onlineMemberIds()).toBeNull();
+  otherDevice.receive(presence(MEMBER, "online"));
+  expect(otherDevice.service.onlineMemberIds()).toBeNull();
+
+  const closed = await withLiveWorkspace();
+  closed.service.close();
+  expect(closed.service.onlineMemberIds()).toBeNull();
+});
+
+test("the presence holds at most MAX_ONLINE_MEMBERS people: a full snapshot, and a frame beyond it is dropped (#29)", async () => {
+  expect(MAX_ONLINE_MEMBERS).toBe(MAX_ANSWER_LIST_ITEMS);
+  const ids = Array.from(
+    { length: MAX_ONLINE_MEMBERS },
+    (_, n) =>
+      `0192f0a0-7b3c-7d4e-8f50-${(0x100000 + n).toString(16).padStart(12, "0")}` as MemberId,
+  );
+  const h = await withList();
+  h.receive(subscribed(WS_A, ids));
+  expect(h.service.onlineMemberIds()).toEqual(ids);
+  const revision = h.state.revision;
+  const changes = h.presenceChanges;
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toHaveLength(MAX_ONLINE_MEMBERS);
+  expect(h.service.onlineMemberIds()).not.toContain(MEMBER);
+  expect(h.state.revision).toBe(revision);
+  expect(h.presenceChanges).toBe(changes);
+  // Once someone goes offline, there is room again.
+  h.receive(presence(ids[0] as MemberId, "offline"));
+  h.receive(presence(MEMBER, "online"));
+  expect(h.service.onlineMemberIds()).toHaveLength(MAX_ONLINE_MEMBERS);
+  expect(h.service.onlineMemberIds()).toContain(MEMBER);
 });
 
 test("a refused subscription leaves the client's set, the next workspace is selected, and the list reloads", async () => {
@@ -2308,6 +2800,189 @@ test("a failed reload of the workspace is retried with a backoff; events keep wa
   expect(h.readNames()).toEqual(["getWorkspace", "listProjects"]);
 });
 
+test("a list load that the account service held back is no failure: the list says that it loads, and loads as soon as reads go on", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toMatchObject({ status: "loading", workspaces: [] });
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.timers).toEqual([]);
+  expect(h.reads).toEqual([]);
+
+  // Held back again, for example by a second confirmation.
+  h.resumeReads();
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state.status).toBe("loading");
+  h.resumeReads();
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A)));
+  expect(h.state.workspaces.map(({ id }) => id)).toEqual([WS_A]);
+
+  // Nothing waits any more.
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("a list load or a reload of the workspace whose answer an account action overtook is no failure, and loads as soon as reads go on", async () => {
+  const h = await withLiveWorkspace();
+  const shown = h.state;
+  h.service.reloadList();
+  await h.answer("listWorkspaces", workspaceReadOvertaken());
+  h.receive(subscribed(WS_A));
+  await h.answer("getWorkspace", workspaceReadOvertaken());
+  await h.answer("listProjects", workspaceReadOvertaken());
+  expect(h.state.status).toBe(shown.status);
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.resumeReads();
+  expect(h.readNames()).toEqual([
+    "listWorkspaces",
+    "getWorkspace",
+    "listProjects",
+  ]);
+});
+
+test("a list load that was held back keeps what was loaded, and a failure from before it, until reads go on", async () => {
+  const h = await withLiveWorkspace();
+  const shown = h.state;
+  expect(shown.status).toBe("ready");
+  h.service.reloadList();
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toBe(shown);
+  h.resumeReads();
+  await h.answer("listWorkspaces", failure("unavailable"));
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "unavailable",
+  });
+
+  // The retry is held back: the failure before it is still the last answer.
+  h.fire(2_000);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "unavailable",
+  });
+  expect(h.openTimers()).toEqual([]);
+  h.resumeReads();
+  // The held-back load counts as no failure in the backoff.
+  await h.answer("listWorkspaces", failure("unavailable"));
+  h.fire(4_000);
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+  expect(h.state.status).toBe("ready");
+});
+
+test("a load that was held back is not left waiting when reads went on before its answer arrived", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.resumeReads();
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", HELD_BACK);
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A)));
+
+  h.receive(subscribed());
+  h.resumeReads();
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(h.reads).toEqual([]);
+  expect(h.timers).toEqual([]);
+});
+
+test("a reload of the workspace that was held back is no failure: the events keep waiting, and it reloads as soon as reads go on", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  expect(h.state).toMatchObject({ status: "loading", projects: [] });
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.service.gateLive(WS_A)).toBe(false);
+  expect(h.timers).toEqual([]);
+  h.receive(
+    event("workspace.project.created", { project: project(PROJECT_2) }),
+  );
+  // A reload that is asked for meanwhile waits with it.
+  expect(h.service.reload(WS_A)).toBe(true);
+  expect(h.reads).toEqual([]);
+
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+  expect(h.state.projects.map(({ id }) => id)).toEqual([PROJECT_1, PROJECT_2]);
+  expect(h.service.gateLive(WS_A)).toBe(true);
+
+  // A later reload keeps what was loaded.
+  h.service.reload(WS_A);
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  expect(h.state).toMatchObject({ status: "ready" });
+  expect(h.state.projects.map(({ id }) => id)).toEqual([PROJECT_1, PROJECT_2]);
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.service.gateLive(WS_A)).toBe(true);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("a reload with one read that failed and one that was held back keeps the backoff of the failure", async () => {
+  const h = await withList();
+  h.receive(subscribed());
+  await h.answerReload(failure("rate_limited"), HELD_BACK);
+  expect(h.state).toMatchObject({
+    status: "unavailable",
+    problem: "rate_limited",
+  });
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.fire(60_000);
+  await h.answerReload(HELD_BACK, failure("failed"));
+  expect(h.state.problem).toBe("failed");
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.fire(4_000);
+
+  // Held back with an answer beside it: no failure, so no timer.
+  await h.answerReload(ok(workspaceView()), HELD_BACK);
+  expect(h.openTimers()).toEqual([]);
+  h.resumeReads();
+  await h.answerReload();
+  expect(h.state.status).toBe("ready");
+});
+
+test("a lost connection, a switch, and a sign-out end the wait of a load that was held back", async () => {
+  const h = await withLiveWorkspace();
+  h.service.reloadList();
+  h.service.reload(WS_A);
+  await h.answer("listWorkspaces", HELD_BACK);
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  h.setConnection("connecting");
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  expect(h.readNames()).toEqual(["listWorkspaces"]);
+  // Offline, the next `connected` loads anyway.
+  h.setConnection("connecting");
+  await h.answer("listWorkspaces", HELD_BACK);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+
+  h.receive(subscribed());
+  await h.answerReload(HELD_BACK, HELD_BACK);
+  h.service.select(WS_B);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+
+  h.service.reloadList();
+  await h.answer("listWorkspaces", HELD_BACK);
+  h.setAccount(SIGNED_OUT);
+  h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.service.close();
+  expect(h.resumeListeners.size).toBe(0);
+});
+
 test("projects of another workspace are refused", async () => {
   const h = await withList();
   h.receive(subscribed());
@@ -2409,6 +3084,82 @@ test("another device resets the state and loads again once connected", async () 
   const revision = h.state.revision;
   h.setAccount(accountStatus({ revision: 7 }, OTHER_DEVICE_ID));
   expect(h.state.revision).toBe(revision);
+});
+
+test("while the device record cannot be read, the workspaces, the selection, and the open project stay and nothing is read, and the list loads again once the device is back", async () => {
+  const h = await withLiveWorkspace();
+  h.service.select(WS_B);
+  h.receive(subscribed(WS_B));
+  await h.answerReload(
+    ok(workspaceView(WS_B)),
+    ok(projectList([PROJECT_1], WS_B)),
+  );
+  h.service.openProject(PROJECT_1);
+  h.states.length = 0;
+
+  // The connection client closes the connection for the same status.
+  h.setAccount(RECORD_UNREAD);
+  h.setConnection("offline");
+  expect(h.state).toMatchObject({
+    status: "ready",
+    selectedWorkspaceId: WS_B,
+    openProjectId: PROJECT_1,
+  });
+  expect(h.state.workspaces.map((held) => held.id)).toEqual([WS_A, WS_B]);
+  expect([...h.requested]).toEqual([WS_B]);
+  expect(h.reads).toEqual([]);
+
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  await h.answer("listWorkspaces", ok(workspaceList(WS_A, WS_B)));
+  h.receive(subscribed(WS_B));
+  await h.answerReload(
+    ok(workspaceView(WS_B)),
+    ok(projectList([PROJECT_1], WS_B)),
+  );
+  expect(h.service.gateLive(WS_B)).toBe(true);
+  // No state on the way named another selection, or no device: the screens
+  // drop what the person typed then.
+  for (const state of [...h.states, h.state]) {
+    expect(state).toMatchObject({
+      status: "ready",
+      selectedWorkspaceId: WS_B,
+      openProjectId: PROJECT_1,
+    });
+  }
+});
+
+test("what stayed while the device record could not be read is dropped as soon as the status names a sign-out, no account, another device, or a device that ended", async () => {
+  for (const status of [
+    accountStatus({ ...RECORD_UNREAD, account: { kind: "hidden" } }),
+    accountStatus({ ...RECORD_UNREAD, account: { kind: "signed_out" } }),
+    accountStatus({ device: "unavailable" }, OTHER_DEVICE_ID),
+    accountStatus({}, OTHER_DEVICE_ID),
+    SIGNED_OUT,
+    accountStatus({ device: "sign_in_required" }),
+    accountStatus({ device: "removal_pending" }),
+    accountStatus({ device: "removed" }),
+    accountStatus({ device: "revoked" }),
+  ]) {
+    const h = await withLiveWorkspace();
+    h.setAccount(RECORD_UNREAD);
+    h.setConnection("offline");
+    expect(h.state.selectedWorkspaceId).toBe(WS_A);
+    h.setAccount(status);
+    expect(h.state).toMatchObject({
+      workspaces: [],
+      selectedWorkspaceId: null,
+      projects: [],
+    });
+    expect([...h.requested]).toEqual([]);
+  }
+});
+
+test("a device whose record cannot be read is not signed in for a service that holds no device", () => {
+  const h = new Harness(RECORD_UNREAD);
+  h.setConnection("connected");
+  expect(h.state.status).toBe("signed_out");
+  expect(h.reads).toEqual([]);
 });
 
 test("a renewal of the sign-in, also after an attempt refused for another GitHub account, keeps the workspaces, the selection, the subscription, and the open project (D4)", async () => {
@@ -2524,12 +3275,17 @@ test("a listener that selects another workspace never lets a later listener see 
     }
   });
   h.service.onChange((state) => order.push(state.revision));
+  const presences: (readonly MemberId[] | null)[] = [];
+  h.service.onPresenceChange(() => presences.push(h.service.onlineMemberIds()));
   h.receive(subscribed());
   expect(selectedOnce).toBe(true);
   expect(order.length).toBeGreaterThan(0);
   expect(order).toEqual([...order].sort((a, b) => a - b));
   expect(order.at(-1)).toBe(h.state.revision);
   expect(h.state.selectedWorkspaceId).toBe(WS_B);
+  // The snapshot of A and its end in the switch are one notice, from the
+  // switch's own publish, with the presence unknown.
+  expect(presences).toEqual([null]);
 });
 
 test("a list answer after close subscribes nothing", async () => {

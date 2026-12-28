@@ -1,10 +1,12 @@
-// Runs the system `git` for repository inspection (ADR 0016): through
-// `execFile`, never a shell, with a fixed executable path, a minimal
-// environment, a timeout, and an output limit. git-inspector.ts chooses the
+// Runs the system `git` for repository inspection (ADR 0016): never through a
+// shell, with a fixed executable path, a minimal environment, a timeout, and
+// an output limit. git-exec.ts starts it in the place of Node.js's `execFile`,
+// and ends it with everything that it started. git-inspector.ts chooses the
 // read-only commands of the inspection; the Git tools of an agent's run
 // (tools/git-tools.ts, #36) choose theirs, which include a commit and a push
 // and run with the same protections.
 import path, { type PlatformPath } from "node:path";
+import { isLocalDrivePath } from "./local-drive-path.ts";
 
 /**
  * Variables that Git may need from the application's environment: where Git
@@ -114,14 +116,18 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * programs that answer for a credential, and `remote.<remote>.pushurl` and
  * `url.<base>.pushInsteadOf` move the destination. A repository that was
  * cloned with such a configuration, or that a person set up that way, is
- * taken as it stands. An agent cannot write `.git/config` (`.git` is
- * refused for reading and for writing at every depth), so none of this is
- * reachable by an agent today; it is what the push trusts, and the read
- * commands trust none of it, because they allow no transport at all.
+ * taken as it stands. The read, write, and Git tools of an agent cannot
+ * write `.git/config` (`.git` is refused for reading and for writing at
+ * every depth, and the Git tools write no configuration value), but a
+ * terminal command can, under `terminal.execute`, as it can change any file
+ * that the person can, so a program named there can come from an agent's
+ * terminal command, as it can from a clone. It is what the push trusts, and
+ * the read commands trust none of it, because they allow no transport at
+ * all.
  *
- * PENDING DECISION (Project Manager, raised by the security review of the
- * Git tools): whether to refuse a push when the repository-local scope sets
- * `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
+ * PENDING DECISION (Project Manager, #450, raised by the security review of
+ * the Git tools): whether to refuse a push when the repository-local scope
+ * sets `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
  * `credential.helper`, `remote.<remote>.pushurl`, or any
  * `url.*.pushInsteadOf`. The cost is that a per-repository deploy key, a
  * common and legitimate setup, would be refused with them. Nothing of the
@@ -182,23 +188,53 @@ function unquote(entry: string, platform: NodeJS.Platform): string {
 }
 
 /**
- * The entries of a `PATH` value that are absolute folders. Empty and
- * relative entries name the current folder, which for Git is the repository.
+ * The folder that a `PATH` entry names, without the quotes that Windows
+ * allows around it, when Git may be looked up there and may be given it, or
+ * undefined. Empty and relative entries name the current folder, which for
+ * Git is the repository. On Windows, a folder that is not on a local drive
+ * (`isLocalDrivePath`; #428 for the search, #430 for the `PATH` given to Git)
+ * is refused as well: a network share (`\\server\share`, `//server/share`,
+ * `\\?\UNC\...`) and every other device path (`\\.\...`, `\\?\...`, also
+ * `\\?\C:\...`). The rule reads the folder inside the quotes, so a quoted
+ * share is refused like an unquoted one. macOS and Linux keep every absolute
+ * folder, also one that starts with `//`.
  */
-export function absolutePathEntries(
+function pathFolder(
+  entry: string,
+  platform: NodeJS.Platform,
+  pathApi: PlatformPath,
+): string | undefined {
+  const folder = unquote(entry, platform);
+  if (folder === "" || !pathApi.isAbsolute(folder)) {
+    return undefined;
+  }
+  if (platform === "win32" && !isLocalDrivePath(folder)) {
+    return undefined;
+  }
+  return folder;
+}
+
+/**
+ * The entries of a `PATH` value that Git is given: those that name a folder
+ * by `pathFolder`, in their order and as they are written, so a quoted entry
+ * on a local drive keeps its quotes, as before #430.
+ */
+export function gitPathEntries(
   value: string,
   platform: NodeJS.Platform,
 ): string[] {
   const pathApi = pathApiOf(platform);
-  return value.split(pathApi.delimiter).filter((entry) => {
-    const folder = unquote(entry, platform);
-    return folder !== "" && pathApi.isAbsolute(folder);
-  });
+  return value
+    .split(pathApi.delimiter)
+    .filter((entry) => pathFolder(entry, platform, pathApi) !== undefined);
 }
 
 /**
  * The environment of every Git command: the passed variables, with only the
- * absolute folders of `PATH`, and the fixed ones.
+ * folders of `PATH` that `gitPathEntries` keeps, and the fixed ones. On
+ * Windows, `PATH` is always set, empty when no folder is kept: Node.js puts
+ * the parent process's own `PATH` back into a child's environment that has
+ * none, which would bring back the folders that were left out (#430).
  */
 export function buildGitEnvironment(
   source: Readonly<Record<string, string | undefined>>,
@@ -208,11 +244,13 @@ export function buildGitEnvironment(
   for (const name of variableNames(platform)) {
     let value = readVariable(source, name, platform);
     if (name === "PATH" && value !== undefined) {
-      value = absolutePathEntries(value, platform).join(
+      value = gitPathEntries(value, platform).join(
         pathApiOf(platform).delimiter,
       );
     }
-    if (value !== undefined && value !== "") {
+    if (name === "PATH" && platform === "win32") {
+      environment[name] = value ?? "";
+    } else if (value !== undefined && value !== "") {
       environment[name] = value;
     }
   }
@@ -267,11 +305,30 @@ export function isSupportedGitVersion(
 
 /**
  * The absolute path of the Git executable: the first `git` (`git.exe` on
- * Windows) in an absolute folder of `PATH`. Empty and relative entries are
- * skipped, because they name the current folder. On Windows, a program name
- * without a folder is also looked up in the child's working folder first,
- * which here would be the repository, so Git is always started by its
- * absolute path. A `git.cmd` is never used: a batch file needs a shell.
+ * Windows) in a folder of `PATH` that `pathFolder` accepts. Empty and
+ * relative entries are skipped, because they name the current folder. On
+ * Windows, a program name without a folder is also looked up in the child's
+ * working folder first, which here would be the repository, so Git is always
+ * started by its absolute path. A `git.cmd` is never used: a batch file needs
+ * a shell.
+ *
+ * On Windows, an entry that is not a folder on a local drive
+ * (`isLocalDrivePath`, #428) is skipped as well, and the search goes on with
+ * the next entry: a network share (`\\server\share`, `//server/share`,
+ * `\\?\UNC\...`) or another device path (`\\.\...`, `\\?\...`, also
+ * `\\?\C:\...`), so that Git itself is never started from a share or a
+ * device path named in `PATH`. A person whose only Git is on a share gets no
+ * Git. The rule reads the text only: a drive letter mapped to a share, or a
+ * folder link on a local drive that points to one, still passes. The `PATH`
+ * that Git is given leaves out the same entries (`gitPathEntries`, Project
+ * Manager decision of 2026-12-23 on #430), so a program that Git looks up
+ * there and does not ship itself (a custom credential helper, an
+ * `sshCommand` program, or a `git-*` command) is not found on a share named
+ * in `PATH` either; a person whose helper is only there loses it at push
+ * time. Not covered: a program that the configuration names by its full
+ * path, and the folders that Git for Windows puts ahead of that `PATH` itself
+ * (its own, and `bin` of the home folder). macOS and Linux keep every
+ * absolute entry.
  */
 export async function findGitExecutable(
   source: Readonly<Record<string, string | undefined>>,
@@ -282,8 +339,8 @@ export async function findGitExecutable(
   const searchPath = readVariable(source, "PATH", platform) ?? "";
   const name = platform === "win32" ? "git.exe" : "git";
   for (const entry of searchPath.split(pathApi.delimiter)) {
-    const folder = unquote(entry, platform);
-    if (folder === "" || !pathApi.isAbsolute(folder)) {
+    const folder = pathFolder(entry, platform, pathApi);
+    if (folder === undefined) {
       continue;
     }
     const candidate = pathApi.join(folder, name);
@@ -336,7 +393,10 @@ export interface GitLimits {
 export type GitFailure =
   /** No Git executable was found. */
   | "git-missing"
-  /** Git is older than `MIN_GIT_VERSION`, or its version is unknown. */
+  /**
+   * Git is older than `MIN_GIT_VERSION`, or its version is unknown, also
+   * because `git version` failed.
+   */
   | "git-unsupported"
   /** The process ran longer than the timeout and was killed. */
   | "timeout"
@@ -346,7 +406,11 @@ export type GitFailure =
   | "aborted"
   /** Git exited with a code other than 0. */
   | "exit"
-  /** The process could not be started. */
+  /**
+   * The process could not be started, for example in a folder that is gone,
+   * its output could not be read to the end, or a signal that the runner did
+   * not send ended it.
+   */
   | "spawn";
 
 export type GitOutcome =
@@ -381,6 +445,10 @@ export interface GitRunner {
 }
 
 export interface GitRunnerOptions {
+  /**
+   * Starts Git. In the application it is `createGitExecFile`, whose stops end
+   * the commands that Git started too; Node.js's own ends Git alone.
+   */
   readonly execFile: ExecFileFunction;
   /** The environment from `buildGitEnvironment`. */
   readonly environment: Readonly<Record<string, string>>;
@@ -411,6 +479,7 @@ function classify(error: ExecFileError): GitFailure {
     return "timeout";
   }
   if (error.code === "ENOENT") {
+    // Or the folder is the reason: `exec` of the runner tells them apart.
     return "git-missing";
   }
   return typeof error.code === "number" ? "exit" : "spawn";
@@ -432,23 +501,45 @@ type LocatedGit =
  * without a shell and without a console window, and is killed after its
  * timeout or when its output exceeds the limit. Output is decoded as UTF-8.
  * Before the first command, `git version` must report `MIN_GIT_VERSION` or
- * later; `git version` reads no repository.
+ * later; `git version` reads no repository. Commands that start meanwhile
+ * share its answer, so it runs apart from all of them, in Git's own folder
+ * and without a signal: an abort ends the wait of its own command only, and
+ * a folder that is gone fails its own command only.
  */
 export function createGitRunner(options: GitRunnerOptions): GitRunner {
   const globalArgs = options.globalArgs ?? GIT_GLOBAL_ARGS;
   let located: Promise<LocatedGit> | undefined;
 
-  const locate = (cwd: string, signal?: AbortSignal): Promise<LocatedGit> => {
-    // A missing or too old Git is checked again on the next command, so
-    // installing or updating Git needs no restart.
+  const locate = (): Promise<LocatedGit> => {
+    // A missing or unusable Git is looked for again on the next command, in
+    // the `PATH` that the application was started with. So a Git that was
+    // updated or repaired in its folder is used without a restart, but on
+    // Windows one that an installer has just added to the `PATH` is not.
     located ??= (async (): Promise<LocatedGit> => {
       const git = await options.locateGit();
       if (git === undefined) {
         return { ok: false, outcome: failed("git-missing") };
       }
-      const version = await exec(git, cwd, ["version"], VERSION_LIMITS, signal);
+      const version = await exec(
+        git,
+        path.dirname(git),
+        ["version"],
+        VERSION_LIMITS,
+        undefined,
+      );
       if (!version.ok) {
-        return { ok: false, outcome: version };
+        // The caller's own command never ran, so the way `git version` failed
+        // must not be read as its answer: an exit code would say something
+        // about the folder.
+        const { failure } = version;
+        return {
+          ok: false,
+          outcome: failed(
+            failure === "timeout" || failure === "git-missing"
+              ? failure
+              : "git-unsupported",
+          ),
+        };
       }
       return isSupportedGitVersion(parseGitVersion(version.stdout))
         ? { ok: true, path: git }
@@ -466,14 +557,35 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
     if (signal?.aborted === true) {
       return failed("aborted");
     }
-    const git = await locate(cwd, signal);
+    const git = await untilAborted(locate(), signal);
     if (!git.ok) {
       return git.outcome;
     }
     return exec(git.path, cwd, args, limits, signal);
   };
 
-  const exec = (
+  /**
+   * Runs one command. The system gives the same error for a program that is
+   * not there and for a folder that no process can start in: one that is
+   * gone, or whose path is too long for Windows. So Git is only missing when
+   * it is not found in its place any more.
+   */
+  const exec = async (
+    git: string,
+    cwd: string,
+    args: readonly string[],
+    limits: GitLimits,
+    signal: AbortSignal | undefined,
+  ): Promise<GitOutcome> => {
+    const outcome = await start(git, cwd, args, limits, signal);
+    return !outcome.ok &&
+      outcome.failure === "git-missing" &&
+      (await options.locateGit()) === git
+      ? { ...outcome, failure: "spawn" }
+      : outcome;
+  };
+
+  const start = (
     git: string,
     cwd: string,
     args: readonly string[],
@@ -525,6 +637,23 @@ export function createGitRunner(options: GitRunnerOptions): GitRunner {
   };
 
   return Object.freeze({ run });
+}
+
+/** What `git` answers, or `aborted` as soon as `signal` aborts. */
+function untilAborted(
+  git: Promise<LocatedGit>,
+  signal: AbortSignal | undefined,
+): Promise<LocatedGit> {
+  if (signal === undefined) {
+    return git;
+  }
+  return new Promise<LocatedGit>((resolve, reject) => {
+    const abort = () => resolve({ ok: false, outcome: failed("aborted") });
+    signal.addEventListener("abort", abort, { once: true });
+    void git
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 function failed(failure: GitFailure): GitFailureOutcome {

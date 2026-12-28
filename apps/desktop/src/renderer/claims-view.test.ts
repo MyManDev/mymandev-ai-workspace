@@ -69,6 +69,7 @@ function person(
     login: "octocat",
     verifiedAt: "2026-11-06T22:30:00.000Z",
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -327,6 +328,7 @@ test("D9: Remove is the people list's own removal, offered as the roles table al
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   });
   // Without the people actions, no Remove.
@@ -451,6 +453,7 @@ test("PM decision of 2026-11-13: the screen reports the unseen rows in view only
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   } as const;
   const code = { name: "Ada", code: "code", expiresAt: "2026-11-20T00:00:00Z" };
@@ -534,7 +537,11 @@ test("PM decision of 2026-11-13: the screen reports the unseen rows in view only
 });
 
 test("a modal dialog of the shell is the question before a switch or the dialog of a create", () => {
-  const question = { kind: "workspace", count: 1 } as const;
+  const question = {
+    kind: "workspace",
+    count: 1,
+    mayBeStoredCount: 0,
+  } as const;
   expect(isShellDialogOpen(undefined, undefined)).toBe(false);
   expect(isShellDialogOpen(undefined, IDLE_CREATION)).toBe(false);
   expect(isShellDialogOpen(question, undefined)).toBe(true);
@@ -560,6 +567,7 @@ test("a modal dialog of the shell or the people screen covers the claims", () =>
     workspaceId: WORKSPACE,
     memberId: MEMBER,
     name: "Linus",
+    login: "octocat",
     claimed: true,
   } as const;
   const cases: Parameters<typeof claimsCovered>[0][] = [

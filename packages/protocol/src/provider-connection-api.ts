@@ -162,7 +162,12 @@ export type RegisterProviderConnectionResponse = z.infer<
   typeof RegisterProviderConnectionResponseSchema
 >;
 
-/** The answer of `GET /provider-connections`: each connection once. */
+/**
+ * The answer of `GET /provider-connections`: every connection of the device
+ * that is not removed, each once. It is never a part of them: the desktop
+ * deletes the key file of a connection that is missing here, so an answer in
+ * pages needs a new version of this contract.
+ */
 export const ProviderConnectionListResponseSchema = z
   .object({
     providerConnections: z

@@ -5,7 +5,10 @@ import {
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import type {
   PersonState,
@@ -135,13 +138,28 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (name: string, params: unknown) =>
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as ClaimServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
@@ -311,6 +329,11 @@ function removed(
     { memberId, removedAt: T3 },
     workspaceId,
   );
+}
+
+/** An account with a person in `workspaceId` was erased (#545). */
+function erasedIn(workspaceId: WorkspaceId = WORKSPACE): ServerMessage {
+  return workspaceEvent("workspace.member.erased", {}, workspaceId);
 }
 
 function roleChanged(memberId: MemberId, role: "admin" | "member") {
@@ -676,6 +699,30 @@ test("a load waits until the workspace service's gate is live, so that a reconne
   expect(first.account.reads).toHaveLength(1);
 });
 
+test("a reconnect that also shows the role for the first time, or a promotion made while offline, loads the claims once", async () => {
+  for (const people of [[], [person(OTHER, "owner"), person(OWN, "member")]]) {
+    const live = setup();
+    live.workspaces.set({ people });
+    await settle();
+    expect(live.account.reads).toEqual([]);
+
+    live.connection.setState("offline");
+    live.connection.setState("connected");
+    live.workspaces.set({ gateLive: false });
+    live.connection.receive(subscribed());
+    live.workspaces.set({
+      people: [person(OTHER, "owner"), person(OWN, "admin")],
+      gateLive: true,
+    });
+    expect(live.account.reads).toHaveLength(1);
+    live.account.reads[0]?.resolve(list(claim(FIRST, T1)));
+    await settle();
+
+    expect(live.account.reads).toHaveLength(1);
+    expect(live.ids()).toEqual([FIRST]);
+  }
+});
+
 test("workspace.subscribed and a claim of the selected workspace load again; the same of another workspace, a removal, and a role change of another person do not", async () => {
   const live = await loadedWith(claim(FIRST, T1));
   live.connection.receive(subscribed(OTHER_WORKSPACE));
@@ -697,6 +744,27 @@ test("workspace.subscribed and a claim of the selected workspace load again; the
     await settle();
   }
   expect(live.ids()).toEqual([THIRD, FIRST]);
+});
+
+test("workspace.member.erased of the selected workspace loads the claims again, so that no claim keeps the login of an erased account; a member's device and another workspace read nothing (#545)", async () => {
+  const live = await loadedWith(claim(THIRD, T3), claim(FIRST, T1));
+  expect(JSON.stringify(live.service.state())).toContain("linus");
+  live.connection.receive(erasedIn(OTHER_WORKSPACE));
+  expect(live.account.reads).toHaveLength(1);
+
+  live.connection.receive(erasedIn());
+  expect(live.account.reads).toHaveLength(2);
+  // The list goes on showing what it held until the answer.
+  expect(live.ids()).toEqual([THIRD, FIRST]);
+  live.account.reads[1]?.resolve(list(claim(FIRST, T1, { claimer: null })));
+  await settle();
+  expect(live.ids()).toEqual([FIRST]);
+  expect(JSON.stringify(live.service.state())).not.toContain("linus");
+
+  live.workspaces.set({ people: [person(OWN, "member")] });
+  live.connection.receive(erasedIn());
+  await settle();
+  expect(live.account.reads).toHaveLength(2);
 });
 
 test("the screen's request loads at once, is refused without a device, a workspace, or the role, and within the cooldown is too_soon", async () => {
@@ -779,6 +847,49 @@ test("a failed load keeps what was loaded, shows the problem, and is retried wit
   await settle();
   expect(live.account.reads).toHaveLength(5);
   expect(live.timers.retries()).toEqual([60_000]);
+});
+
+test("a load that the account service held back is no failure: what was shown stays, and one load goes once reads go on", async () => {
+  const live = setup();
+  await settle();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  expect(live.service.state()).toMatchObject({ status: "loading" });
+  expect(live.service.state()).not.toHaveProperty("problem");
+  expect(live.timers.retries()).toEqual([]);
+  live.connection.receive(claimedEvent());
+  expect(live.account.reads).toHaveLength(1);
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(2);
+  live.account.reads[1]?.resolve(list(claim(FIRST, T1)));
+  await settle();
+  expect(live.ids()).toEqual([FIRST]);
+
+  live.connection.receive(claimedEvent());
+  live.account.reads[2]?.resolve(workspaceReadHeldBack());
+  await settle();
+  expect(live.service.state().status).toBe("ready");
+  await live.account.resumeReads();
+  // The first failure in a row: the held-back load does not count.
+  live.account.reads[3]?.resolve({ ok: false, reason: "unavailable" });
+  await settle();
+  expect(live.service.state().status).toBe("unavailable");
+  expect(live.timers.retries()).toEqual([2_000]);
+});
+
+test("a load that was held back goes only for the workspace that is still selected; the one that was left still owes its claims", async () => {
+  const live = setup();
+  await settle();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.workspaces.set({ selected: OTHER_WORKSPACE });
+  expect(live.service.leftUnloaded()).toBe(WORKSPACE);
+  live.account.reads[1]?.resolve(workspaceReadHeldBack());
+  await settle();
+  await live.account.resumeReads();
+  expect(live.account.reads.slice(2).map((read) => read.params)).toEqual([
+    { workspaceId: OTHER_WORKSPACE },
+  ]);
 });
 
 test("a read that rejects is unavailable; offline, a failure schedules no retry and the next workspace.subscribed loads", async () => {

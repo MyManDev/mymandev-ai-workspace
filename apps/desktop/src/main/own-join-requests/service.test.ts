@@ -11,9 +11,10 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import {
@@ -190,6 +191,7 @@ class Harness {
   /** The system clock, in milliseconds since the epoch. */
   wall = WALL;
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   /** The reads that wait for an answer, the oldest first. */
@@ -221,6 +223,10 @@ class Harness {
       onStatusChange: (listener: (status: AccountStatus) => void) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener: () => void) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name: string, params: unknown) =>
         new Promise((resolve, reject) => {
@@ -265,6 +271,14 @@ class Harness {
     for (const listener of [...this.accountListeners]) {
       listener(status);
     }
+  }
+
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
   }
 
   setConnection(state: ConnectionStatus["state"]): void {
@@ -562,6 +576,26 @@ test("triggers while a load is on its way merge into one more load, and the olde
   expect(h.sent).toBe(2);
 });
 
+test("while the device record cannot be read, the requests stay, and a sign-out then drops them", async () => {
+  const h = new Harness();
+  await h.loaded();
+  const before = h.service.state();
+  expect(before.requests).not.toEqual([]);
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setConnection("offline");
+  expect(h.service.state()).toBe(before);
+  h.setAccount(accountStatus());
+  expect(h.service.state()).toBe(before);
+
+  h.setAccount(accountStatus({ device: "unavailable" }));
+  h.setAccount(SIGNED_OUT);
+  expect(h.service.state()).toMatchObject({
+    status: "signed_out",
+    requests: [],
+  });
+});
+
 test("a sign-out, another account, or another device drops the requests and the answers on their way", async () => {
   for (const next of [
     SIGNED_OUT,
@@ -604,6 +638,39 @@ test("while a sign-in runs, a load waits for its end, also when the status alrea
   expect(h.sent).toBe(1);
   await h.answer(ok(list([item(FIRST)])));
   expect(h.service.state().status).toBe("ready");
+});
+
+test("a load that the account service held back is no failure: what was shown stays, and one load goes once reads go on", async () => {
+  const h = new Harness();
+  h.service.load();
+  await h.answer(workspaceReadHeldBack());
+  expect(h.service.state().status).toBe("loading");
+  expect(h.service.state()).not.toHaveProperty("problem");
+  expect(h.retries()).toEqual([]);
+  // The triggers that come meanwhile merge into the load that waits.
+  h.receive(decided());
+  expect(h.service.reload()).toBe(true);
+  expect(h.sent).toBe(1);
+  await h.resumeReads();
+  expect(h.sent).toBe(2);
+  await h.answer(ok(list([item(FIRST)])));
+
+  h.service.reload();
+  await h.answer(workspaceReadHeldBack());
+  expect(h.service.state().status).toBe("ready");
+  await h.resumeReads();
+  // The first failure in a row: the held-back load does not count.
+  await h.answer(failure("unavailable"));
+  expect(h.service.state().status).toBe("unavailable");
+  expect(h.retries()).toEqual([WORKSPACE_RETRY_BASE_MS]);
+
+  // A sign-out ends the wait.
+  h.fire(WORKSPACE_RETRY_BASE_MS);
+  await h.answer(workspaceReadHeldBack());
+  const { sent } = h;
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.sent).toBe(sent);
 });
 
 test("a failed load keeps what was loaded, shows its problem, and is retried with the backoff while connected; offline, the next connection loads", async () => {

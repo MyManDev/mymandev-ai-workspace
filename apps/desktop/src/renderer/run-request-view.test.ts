@@ -16,9 +16,11 @@ import {
   canRunWith,
   closeRunForm,
   chooseRunAgent,
+  chooseRunConnection,
   chooseRunRepository,
   confirmedRunRequest,
   continueRunForm,
+  createRunFormFocus,
   createRunRequestController,
   describeRunForm,
   describeRunResult,
@@ -57,6 +59,8 @@ const RUN = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819401";
 const WEB = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819501";
 const API = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819502";
 const DOCS = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819503";
+/** The mount of a linked folder that is in this device's list. */
+const MOUNT = "5f0c7b1e-7d0a-4b5e-9a34-0f2d6c1b8a11";
 const AT = "2026-11-25T08:00:00.000Z";
 
 function agent(overrides: Partial<AgentView>): AgentView {
@@ -83,9 +87,19 @@ function activity(
     agents: [
       agent({}),
       agent({ id: SECOND, name: "Reviewer" }),
-      agent({ id: ELSEWHERE, grantableHere: false, hostedElsewhere: true }),
+      agent({
+        id: ELSEWHERE,
+        name: "Tester",
+        grantableHere: false,
+        hostedElsewhere: true,
+      }),
       agent({ id: THEIRS, ownedByMe: false, grantableHere: false }),
-      agent({ id: DISABLED, disabledAt: AT, grantableHere: false }),
+      agent({
+        id: DISABLED,
+        name: "Writer",
+        disabledAt: AT,
+        grantableHere: false,
+      }),
     ],
     unfinishedRuns: [],
     moreUnfinishedRuns: 0,
@@ -120,6 +134,18 @@ function connections(
   } as ProviderConnectionListView;
 }
 
+/** Three connections with the same label, the last two of one provider. */
+function sameConnections(third: string): ProviderConnectionListView {
+  const [claude, codex] = connections().connections;
+  return connections({
+    connections: [
+      { ...claude!, label: "Work" },
+      { ...codex!, label: "Work" },
+      { ...codex!, id: third, label: "Work" },
+    ],
+  });
+}
+
 function repository(
   overrides: Partial<ProjectRepositoryView>,
 ): ProjectRepositoryView {
@@ -127,7 +153,7 @@ function repository(
     repositoryId: WEB,
     name: "web",
     linked: true,
-    mountId: null,
+    mountId: overrides.linked === false ? null : MOUNT,
     removable: false,
     ...overrides,
   };
@@ -253,6 +279,43 @@ test("the connections offered are this device's, each with its provider's name",
   ).toHaveLength(2);
 });
 
+test("the person's own agents with the same name get a number, also when only one of them is offered; another member's agent does not count", () => {
+  const LAST = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192f6";
+  expect(
+    runnableAgents(
+      activity({
+        agents: [
+          agent({ id: THEIRS, ownedByMe: false, grantableHere: false }),
+          // Neither is offered, but both are the person's own.
+          agent({ id: DISABLED, disabledAt: AT, grantableHere: false }),
+          agent({}),
+          agent({ id: SECOND, name: "Reviewer" }),
+          agent({
+            id: ELSEWHERE,
+            grantableHere: false,
+            hostedElsewhere: true,
+          }),
+          agent({ id: LAST }),
+        ],
+      }),
+      PROJECT,
+    ),
+  ).toEqual([
+    { id: RUNNABLE, label: "Builder (2)" },
+    { id: SECOND, label: "Reviewer" },
+    { id: LAST, label: "Builder (4)" },
+  ]);
+});
+
+test("connections get a number only when their label and their provider both repeat", () => {
+  const THIRD = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
+  expect(runConnections(sameConnections(THIRD))).toEqual([
+    { id: CONNECTION, label: "Work (Claude)" },
+    { id: OTHER_CONNECTION, label: "Work (Codex) (1)" },
+    { id: THIRD, label: "Work (Codex) (2)" },
+  ]);
+});
+
 test("a form opens on an own message only, with the first agent and connection chosen until the person chooses others", () => {
   expect(form(IDLE_RUN_REQUEST)).toBeNull();
   expect(form(openRunForm(IDLE_RUN_REQUEST, THEIR_MESSAGE))).toBeNull();
@@ -274,7 +337,7 @@ test("a form opens on an own message only, with the first agent and connection c
       { id: CONNECTION, label: "Work laptop (Claude)" },
       { id: OTHER_CONNECTION, label: "Home (Codex)" },
     ],
-    repositories: [{ id: WEB, label: "web" }],
+    repositories: [{ id: WEB, label: "web", mounted: true }],
     agentId: RUNNABLE,
     connectionId: CONNECTION,
     repositoryId: WEB,
@@ -284,6 +347,7 @@ test("a form opens on an own message only, with the first agent and connection c
     connectionLabel: "Work laptop (Claude)",
     repositoryLabel: "web",
     repositoryHint: RUN_REQUEST_MESSAGES.repositoryHint,
+    repositoryNotMounted: undefined,
     repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
   });
   const chosen = chooseRunAgent(opened, SECOND);
@@ -323,6 +387,18 @@ test("each reason why nothing can be requested shows in the form, and Continue d
     [
       { connections: connections({ connections: [] }) },
       RUN_REQUEST_MESSAGES.noConnections,
+    ],
+    // A list that could not be read is not a device without a connection.
+    [
+      {
+        connections: {
+          revision: 2,
+          status: "unavailable",
+          problem: "rate_limited",
+          connections: [],
+        },
+      },
+      RUN_REQUEST_MESSAGES.connectionsUnavailable,
     ],
     // The repositories or this device's links are not known yet (#362).
     [{ repositories: undefined }, RUN_REQUEST_MESSAGES.repositoriesPending],
@@ -403,6 +479,182 @@ test("Run with agent on an open form closes it from either step, and keeps the l
   expect(closeRunForm(sending)).toBe(sending);
 });
 
+test("opening the form, Continue, and Cancel of the confirmation ask for the focus in the form; a choice in it does not", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  expect(opened.focus).toBe("form");
+  for (const chosen of [
+    chooseRunAgent(opened, SECOND),
+    chooseRunConnection(opened, CONNECTION),
+    chooseRunRepository(opened, NO_REPOSITORY),
+  ]) {
+    expect(chosen.focus).toBeNull();
+  }
+  const confirming = continueRunForm(opened, form(opened));
+  expect(confirming.focus).toBe("form");
+  expect(cancelRunForm(confirming, form(confirming)).focus).toBe("form");
+});
+
+/**
+ * A page with a message field and the run form's box, whose controls the
+ * test replaces as the form changes. `shows` renders the form with a first
+ * control, or without the form, and says where the focus is then.
+ */
+function pageWithRunForm() {
+  const focus = createRunFormFocus();
+  const body = { name: "page" };
+  const field = { name: "message field" };
+  let active: object | null = field;
+  let controls: object[] = [];
+  /** How the sentence of an answer was scrolled into view, without focus. */
+  const scrolled: ScrollIntoViewOptions[] = [];
+  const box = {
+    contains: (node: unknown) => controls.includes(node as object),
+  };
+  const nameOf = (element: object | null) =>
+    (element as { name?: string } | null)?.name;
+  return {
+    focus,
+    /** The person moves the focus to the field, the page, or the form. */
+    goesTo: (place: "field" | "page" | "form") => {
+      if (place === "form") {
+        focus.noted(box as unknown as Element);
+        active = controls.at(-1) ?? null;
+      } else {
+        // Only a form that is on the page reports that the focus left it.
+        if (active !== null && controls.includes(active)) {
+          focus.noted(undefined);
+        }
+        active = place === "field" ? field : body;
+      }
+    },
+    shows: (first: string | null) => {
+      const control = {
+        name: first ?? "",
+        focus: () => {
+          focus.noted(box as unknown as Element);
+          active = control;
+        },
+      };
+      // The focus falls to the page with a control that leaves.
+      if (active !== null && controls.includes(active)) {
+        active = body;
+      }
+      controls = first === null ? [] : [control, { name: "last control" }];
+      focus.first(null);
+      if (first !== null) {
+        focus.first(control as unknown as HTMLElement);
+      }
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    /** Renders the same controls, as a new state of the chat does. */
+    showsAgain: () => {
+      focus.changed(active as Element, body as unknown as Element);
+      return nameOf(active);
+    },
+    active: () => nameOf(active),
+    scrolled,
+    /** The answer closes the form, and its sentence shows. */
+    answers: () => {
+      if (active !== null && controls.includes(active)) {
+        active = body;
+      }
+      controls = [];
+      focus.first(null);
+      const sentence = {
+        name: "sentence",
+        focus: () => {
+          active = sentence;
+        },
+        scrollIntoView: (options: ScrollIntoViewOptions) => {
+          scrolled.push(options);
+        },
+      };
+      focus.answered(
+        sentence as unknown as HTMLElement,
+        active as Element,
+        body as unknown as Element,
+      );
+      return nameOf(active);
+    },
+  };
+}
+
+test("the person's own step moves the focus to the first control of the form", () => {
+  const page = pageWithRunForm();
+  // A form that shows does not take the focus by itself.
+  expect(page.shows("agents")).toBe("message field");
+  page.focus.move();
+  expect(page.active()).toBe("agents");
+  // Without a form, nothing moves.
+  page.goesTo("field");
+  page.shows(null);
+  page.focus.move();
+  expect(page.active()).toBe("message field");
+});
+
+test("a form that changes on its own keeps the focus in it, and never takes it from another place", () => {
+  for (const place of ["field", "page"] as const) {
+    const page = pageWithRunForm();
+    page.shows("cancel");
+    page.focus.move();
+    expect(page.active()).toBe("cancel");
+    // The person goes on with a message, or clicks beside the form.
+    page.goesTo(place);
+    const outside = page.active();
+    // The lists appear, a confirmation falls back to the choice, and the
+    // form's message leaves the shown messages and comes back.
+    expect(page.shows("agents")).toBe(outside);
+    expect(page.shows(null)).toBe(outside);
+    expect(page.shows("agents")).toBe(outside);
+    // Inside the form again, its next change keeps the focus in it.
+    page.goesTo("form");
+    expect(page.shows("cancel")).toBe("cancel");
+    expect(page.shows("agents")).toBe("agents");
+  }
+});
+
+test("a form that renders again with the same first control leaves the focus on the control that has it", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  page.goesTo("form");
+  expect(page.active()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+  expect(page.showsAgain()).toBe("last control");
+});
+
+test("a form that leaves with the focus and comes back takes it again, unless the person went elsewhere meanwhile", () => {
+  const page = pageWithRunForm();
+  page.shows("agents");
+  page.focus.move();
+  expect(page.shows(null)).toBe("page");
+  expect(page.shows("agents")).toBe("agents");
+
+  expect(page.shows(null)).toBe("page");
+  page.goesTo("field");
+  expect(page.shows(null)).toBe("message field");
+  page.goesTo("page");
+  expect(page.shows("agents")).toBe("page");
+});
+
+test("the sentence of an answer takes the focus from the form that closed, and only scrolls into view for a person who writes", () => {
+  for (const [place, expected] of [
+    ["form", "sentence"],
+    ["page", "sentence"],
+    ["field", "message field"],
+  ] as const) {
+    const page = pageWithRunForm();
+    page.shows("cancel");
+    page.focus.move();
+    page.goesTo(place);
+    expect(page.answers(), place).toBe(expected);
+    expect(page.scrolled, place).toEqual(
+      place === "field" ? [{ block: "nearest" }] : [],
+    );
+  }
+});
+
 test("the controller's close ends the form from the confirmation, where its Cancel steps back", () => {
   const c = controlled();
   c.controller.open(MINE);
@@ -458,8 +710,8 @@ test("only a shown confirmation yields the request, with the four IDs and the co
 
 test("the repositories offered are the project's that the account linked on this device, by name, in the list's order", () => {
   expect(runRepositories(twoLinked(), PROJECT)).toEqual([
-    { id: WEB, label: "web" },
-    { id: DOCS, label: "docs" },
+    { id: WEB, label: "web", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
   ]);
   // Not known: no view, another project's, none open, loading, or the
   // links not read yet.
@@ -496,7 +748,7 @@ test("the repositories offered are the project's that the account linked on this
       } as ProjectRepositoriesView,
       PROJECT,
     ),
-  ).toEqual([{ id: WEB, label: "web" }]);
+  ).toEqual([{ id: WEB, label: "web", mounted: true }]);
   // A failed first load, or a refused subscription: none, and no wait.
   const failed = {
     ...repositories({ repositories: [] }),
@@ -520,24 +772,24 @@ test("the repositories offered are the project's that the account linked on this
   ).toBeNull();
 });
 
-test("names that repeat among the repositories offered get a number in the list's order; other names stay as they are, and no path or mount ID shows", () => {
+test("names that repeat among the registered repositories get a number in the list's order, also when only one of them is offered; other names stay as they are, and no path or mount ID shows", () => {
   const WEB_2 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819504";
   const WEB_3 = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819505";
   const view = repositories({
     repositories: [
       repository({ mountId: "mount-1" }),
-      repository({ repositoryId: API, name: "api" }),
-      // Not offered, so it does not count.
+      // Not offered, but registered, so it counts.
       repository({ repositoryId: DOCS, name: "api", linked: false }),
+      repository({ repositoryId: API, name: "api" }),
       repository({ repositoryId: WEB_2, name: "web" }),
       repository({ repositoryId: WEB_3, name: "Web" }),
     ],
   });
   expect(runRepositories(view, PROJECT)).toEqual([
-    { id: WEB, label: "web (1)" },
-    { id: API, label: "api" },
-    { id: WEB_2, label: "web (2)" },
-    { id: WEB_3, label: "Web" },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API, label: "api (2)", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
+    { id: WEB_3, label: "Web", mounted: true },
   ]);
   // The confirmation shows the same label.
   const opened = chooseRunRepository(
@@ -571,11 +823,11 @@ test("each repeated name is numbered on its own", () => {
       PROJECT,
     ),
   ).toEqual([
-    { id: API, label: "api (1)" },
-    { id: WEB, label: "web (1)" },
-    { id: API_2, label: "api (2)" },
-    { id: DOCS, label: "docs" },
-    { id: WEB_2, label: "web (2)" },
+    { id: API, label: "api (1)", mounted: true },
+    { id: WEB, label: "web (1)", mounted: true },
+    { id: API_2, label: "api (2)", mounted: true },
+    { id: DOCS, label: "docs", mounted: true },
+    { id: WEB_2, label: "web (2)", mounted: true },
   ]);
 });
 
@@ -599,10 +851,21 @@ test("a confirmation whose repository's label changed since Continue goes back t
   );
   expect(confirming.confirmedRepositoryLabel).toBe("web (2)");
   expect(form(confirming, { repositories: three })?.step).toBe("confirm");
-  // The oldest is unlinked: the same repository is now "web (1)".
-  const twoLeft = repositories({
+  // The oldest is unlinked, but still registered: the label stays.
+  const unlinked = repositories({
     repositories: [
       repository({ linked: false }),
+      repository({ repositoryId: WEB_2, name: "web" }),
+      repository({ repositoryId: WEB_3, name: "web" }),
+    ],
+  });
+  expect(form(confirming, { repositories: unlinked })).toMatchObject({
+    step: "confirm",
+    repositoryLabel: "web (2)",
+  });
+  // The oldest is removed: the same repository is now "web (1)".
+  const twoLeft = repositories({
+    repositories: [
       repository({ repositoryId: WEB_2, name: "web" }),
       repository({ repositoryId: WEB_3, name: "web" }),
     ],
@@ -618,6 +881,78 @@ test("a confirmation whose repository's label changed since Continue goes back t
   expect(model?.step).toBe("confirm");
   expect(model?.repositoryLabel).toBe("web (1)");
   expect(confirmedRunRequest(again, model, PROJECT)?.repositoryId).toBe(WEB_2);
+});
+
+test("a confirmation whose agent's or connection's label changed since Continue goes back to the choice, which shows the new label; the request holds IDs only", () => {
+  const THIRD = "0192f2a0-7c3e-7a1b-8c4d-5e6f70819303";
+  const before = {
+    activity: activity({
+      agents: [agent({}), agent({ id: SECOND })],
+    }),
+    connections: sameConnections(THIRD),
+  };
+  const opened = chooseRunConnection(
+    chooseRunAgent(openRunForm(IDLE_RUN_REQUEST, MINE), SECOND),
+    THIRD,
+  );
+  const confirming = continueRunForm(opened, form(opened, before));
+  const asked = form(confirming, before);
+  expect(asked).toMatchObject({
+    step: "confirm",
+    agentLabel: "Builder (2)",
+    connectionLabel: "Work (Codex) (2)",
+  });
+  expect(confirmedRunRequest(confirming, asked, PROJECT)).toEqual({
+    projectId: PROJECT,
+    agentId: SECOND,
+    providerConnectionId: THIRD,
+    inputMessageId: MINE,
+    repositoryId: WEB,
+  });
+  const cases = [
+    [
+      // The older agent goes: the chosen one has no number now.
+      { ...before, activity: activity({ agents: [agent({ id: SECOND })] }) },
+      { agentLabel: "Builder", connectionLabel: "Work (Codex) (2)" },
+    ],
+    [
+      // The older connection of the same provider was removed.
+      {
+        ...before,
+        connections: connections({
+          connections: before.connections.connections.filter(
+            (connection) => connection.id !== OTHER_CONNECTION,
+          ),
+        }),
+      },
+      { agentLabel: "Builder (2)", connectionLabel: "Work (Codex)" },
+    ],
+  ] as const;
+  for (const [after, labels] of cases) {
+    const changed = form(confirming, after);
+    expect(changed).toMatchObject({
+      step: "choose",
+      agentId: SECOND,
+      connectionId: THIRD,
+      ...labels,
+    });
+    expect(confirmedRunRequest(confirming, changed, PROJECT)).toBeNull();
+    // Continue again confirms the labels shown now.
+    const again = continueRunForm(confirming, changed);
+    expect(form(again, after)).toMatchObject({ step: "confirm", ...labels });
+  }
+  // Disabling the older agent moves no number, so the confirmation stays.
+  expect(
+    form(confirming, {
+      ...before,
+      activity: activity({
+        agents: [
+          agent({ disabledAt: AT, grantableHere: false }),
+          agent({ id: SECOND }),
+        ],
+      }),
+    }),
+  ).toMatchObject({ step: "confirm", agentLabel: "Builder (2)" });
 });
 
 test("exactly one linked repository is preselected; with none or several, no repository is, and the form can still continue", () => {
@@ -889,6 +1224,90 @@ test("while a repository is chosen, the form and the confirmation say that the n
   ).toBeUndefined();
 });
 
+test("the one linked repository is not preselected while its folder is not in this device's list, as after every start, and the form says how to use it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [repository({ mountId: null })],
+  });
+  const model = form(opened, { repositories: source });
+  // It stays in the form, and the person can go on without it.
+  expect(model?.repositories.map((choice) => choice.label)).toEqual(["web"]);
+  expect(model?.repositoryId).toBeNull();
+  expect(model?.repositoryLabel).toBe(RUN_REQUEST_MESSAGES.noRepository);
+  expect(model?.canContinue).toBe(true);
+  expect(model?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  );
+  for (const text of [
+    RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  ]) {
+    // The words of the Repositories panel for the same state.
+    expect(text).toContain("not in the list of this device's repositories");
+    expect(text).toContain('"Add a repository"');
+  }
+  // Once the folder is added, the repository is preselected as before.
+  const added = form(opened);
+  expect(added?.repositoryId).toBe(WEB);
+  expect(added?.repositoryNotMounted).toBeUndefined();
+  // A person who chose "No repository" is told nothing about it.
+  expect(
+    form(chooseRunRepository(opened, NO_REPOSITORY), { repositories: source })
+      ?.repositoryNotMounted,
+  ).toBeUndefined();
+});
+
+test("a chosen repository whose folder is not in this device's list can be requested, and the form and the confirmation say that the run goes without it", () => {
+  const opened = openRunForm(IDLE_RUN_REQUEST, MINE);
+  const source = repositories({
+    repositories: [
+      repository({}),
+      repository({ repositoryId: DOCS, name: "docs", mountId: null }),
+    ],
+  });
+  // Before a choice, the form says that such a repository is offered.
+  expect(form(opened, { repositories: source })).toMatchObject({
+    repositoryId: null,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoriesNotMounted,
+  });
+  const web = chooseRunRepository(opened, WEB);
+  expect(form(web, { repositories: source })).toMatchObject({
+    repositoryId: WEB,
+    repositoryNotMounted: undefined,
+  });
+  const docs = chooseRunRepository(opened, DOCS);
+  const model = form(docs, { repositories: source });
+  expect(model).toMatchObject({
+    repositoryId: DOCS,
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+    // The folder may be added before the run starts.
+    repositoryFiles: RUN_REQUEST_MESSAGES.repositoryFiles,
+    canContinue: true,
+  });
+  const confirming = continueRunForm(docs, model);
+  const confirmation = form(confirming, { repositories: source });
+  expect(confirmation?.step).toBe("confirm");
+  expect(confirmation?.repositoryNotMounted).toBe(
+    RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  );
+  expect(
+    confirmedRunRequest(confirming, confirmation, PROJECT)?.repositoryId,
+  ).toBe(DOCS);
+  // A folder that leaves the list after Continue shows there too.
+  const confirmingWeb = continueRunForm(web, form(web));
+  expect(form(confirmingWeb)?.repositoryNotMounted).toBeUndefined();
+  expect(
+    form(confirmingWeb, {
+      repositories: repositories({
+        repositories: [repository({ mountId: null })],
+      }),
+    }),
+  ).toMatchObject({
+    step: "confirm",
+    repositoryNotMounted: RUN_REQUEST_MESSAGES.repositoryNotMounted,
+  });
+});
+
 test("every answer has one sentence; the waits say how long, and an uncertain answer says that the run may have been created", () => {
   expect(describeRunResult({ outcome: "ok", runId: RUN })).toBe(
     RUN_REQUEST_MESSAGES.requested,
@@ -906,13 +1325,18 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
     expect(text).not.toMatch(/\bwill (run|start|execute)\b/i);
   }
   expect(RUN_REQUEST_MESSAGES.note).toContain("does not start it");
+  // The supervisor takes up only the runs of the open project.
+  expect(RUN_REQUEST_MESSAGES.note).toContain(
+    "only while this project is open here",
+  );
   // The note names no AI provider and calls none unsupported: a run of a
-  // Claude connection does run on this device (#30), while one of a Codex
-  // connection fails with its own reason until #31.
+  // Claude connection (#30) and one of a Codex connection (#31) run on this
+  // device, and a run of a kind without an executor fails with its own
+  // reason.
   expect(RUN_REQUEST_MESSAGES.note).not.toMatch(/\b(Claude|Codex)\b/u);
   expect(RUN_REQUEST_MESSAGES.note).not.toContain("does not support");
   expect(RUN_REQUEST_MESSAGES.note).toContain(
-    "cannot carry out fails with a reason in the agent activity",
+    'cannot carry out fails with a reason on the "Agents" tab',
   );
   expect(Object.keys(RUN_REFUSAL_MESSAGES).sort()).toEqual(
     [...RUN_REQUEST_REFUSALS].sort(),
@@ -962,6 +1386,19 @@ test("every answer has one sentence; the waits say how long, and an uncertain an
   expect(describeRunResult({ outcome: "ok" })).toBe(
     RUN_REQUEST_MESSAGES.requested,
   );
+});
+
+test("the sentence after a request stays true when the run has gone on, because it can show until the next request and on a later visit", () => {
+  for (const result of [
+    { outcome: "ok", runId: RUN },
+    // The outcome that the main process kept, possibly for hours.
+    { outcome: "ok" },
+  ] as const) {
+    // It names no state of the run, which only the agent activity follows.
+    expect(describeRunResult(result)).toBe(
+      'The run was requested. Its state shows on the "Agents" tab.',
+    );
+  }
 });
 
 /** A bridge whose answers the test gives. */
@@ -1063,6 +1500,47 @@ test("the confirmation sends the request once; while it waits, nothing else chan
   expect(c.form()).toBeNull();
   expect(c.state().focus).toBe("notice");
   expect(c.fake.calls).toHaveLength(1);
+});
+
+test("a confirmed request that waits keeps its confirmation when a label in it changes; nothing more is sent, and the answer closes the form", async () => {
+  const c = controlled();
+  c.controller.open(MINE);
+  c.controller.continue(c.form());
+  c.controller.confirm(c.form());
+  const [claude, codex] = connections().connections;
+  // Meanwhile each of the three gets a second one with the same name.
+  const waiting = form(c.state(), {
+    activity: activity({ agents: [agent({}), agent({ id: SECOND })] }),
+    connections: connections({
+      connections: [
+        claude!,
+        { ...codex!, kind: "claude", label: claude!.label },
+      ],
+    }),
+    repositories: repositories({
+      repositories: [
+        repository({}),
+        repository({ repositoryId: DOCS, linked: false }),
+      ],
+    }),
+  });
+  expect(waiting).toMatchObject({
+    step: "confirm",
+    sending: true,
+    agentId: RUNNABLE,
+    agentLabel: "Builder (1)",
+    connectionId: CONNECTION,
+    connectionLabel: "Work laptop (Claude) (1)",
+    repositoryId: WEB,
+    repositoryLabel: "web (1)",
+  });
+  c.controller.confirm(waiting);
+  expect(c.fake.calls).toHaveLength(1);
+
+  c.fake.answers[0]?.resolve({ outcome: "ok", runId: RUN });
+  await settle();
+  expect(c.form()).toBeNull();
+  expect(c.state().notice).toBe(RUN_REQUEST_MESSAGES.requested);
 });
 
 test("an uncertain answer and a rejected call say that the run may have been created, and nothing is sent again", async () => {

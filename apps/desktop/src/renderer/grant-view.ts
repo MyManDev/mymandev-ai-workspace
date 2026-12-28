@@ -2,7 +2,11 @@ import {
   CAPABILITY_SCOPE,
   type CapabilityRisk,
 } from "@mymandev/permissions/capabilities";
-import type { GrantBridge } from "../shared/desktop-bridge.ts";
+import type {
+  ConnectionBridge,
+  GrantBridge,
+  ProviderConnectionsBridge,
+} from "../shared/desktop-bridge.ts";
 import type {
   AgentGrantsReadProblem,
   AgentGrantsResult,
@@ -12,9 +16,9 @@ import type {
   GrantRequestView,
   GrantsView,
   GrantView,
+  ProviderConnectionListView,
   ProviderConnectionReadProblem,
   ProviderConnectionsResult,
-  ProviderConnectionView,
   RevokeGrantRefusal,
   RevokeGrantResult,
 } from "../shared/ipc-contract.ts";
@@ -32,7 +36,12 @@ import {
   type Statement,
 } from "./permission-view.ts";
 import type { ProjectRepositoriesPanelView } from "./project-repositories-view.ts";
-import { describeWait } from "./wait-text.ts";
+import {
+  connectionLabels,
+  ownAgentLabels,
+  repositoryLabels,
+} from "./repeated-names.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 // The grant form and the grant list of the permission screen (#342): which
 // agents this device may grant for, one capability on one scope with an
@@ -50,7 +59,11 @@ import { describeWait } from "./wait-text.ts";
 //   only the confirmation sends the request, with `confirmedHighestRisk`.
 //   Cancelling, or changing the agent, the capability, the scope, or the
 //   expiry, ends the confirmation, and nothing is sent. A confirmation that
-//   the section stops showing ends too (`endHiddenConfirmation`).
+//   the section stops showing ends too (`endHiddenConfirmation`), also when
+//   the agent or the scope is called something else since.
+// - Agents, repositories, and connections with the same name are told apart
+//   by a number wherever they are named (`repeated-names.ts`). A connection
+//   is named with its provider.
 // - The shell is proposed an expiry of `SHELL_PROPOSED_LIFETIME_SECONDS`,
 //   which the person can change but not remove; the other capabilities
 //   keep an optional expiry and are proposed none.
@@ -125,6 +138,25 @@ export type AgentGrantsChange = (
 ) => AgentGrantsPanelView;
 
 /**
+ * How long an agent's grants wait after the server asked to wait, before
+ * they are read again. The reads do not say how long the server's wait is,
+ * so it is fixed, as for the main process's own reads
+ * (`RATE_LIMITED_RETRY_MS`).
+ */
+export const AGENT_GRANTS_WAIT_MS = 60_000;
+
+/**
+ * The problems that a read of an agent's grants may not have again once the
+ * connection is back. `rate_limited` has its own wait, and the others say
+ * why the grants are not shown here, which another read does not change.
+ */
+const READ_AGAIN_ON_RETURN: ReadonlySet<AgentGrantsReadProblem> = new Set([
+  "not_signed_in",
+  "unavailable",
+  "failed",
+]);
+
+/**
  * Reads the grants of `agentId`, an agent that another device hosts, and
  * reports the view through `onView` as changes of the current one (#345).
  * For null, nothing is read and the view is reset. Only a read again of the
@@ -132,20 +164,34 @@ export type AgentGrantsChange = (
  * it shows until its answer comes; a new agent, or the same agent selected
  * again, waits for its own answer, so a list is never shown again with its
  * Revoke buttons before it is read again. A rejected read, or a bridge that
- * throws, is `failed`. Returns the function that drops the answer, for a
- * later agent or `refresh` and when the section is gone.
+ * throws, is `failed`.
+ *
+ * A failed read is made again on its own (#559), and its sentence stays
+ * until the answer: once `connection` is back, one read for each return, or
+ * once the server's wait (`AGENT_GRANTS_WAIT_MS`) is over, one read for each
+ * wait. A return during that wait reads nothing. A read that worked is not
+ * repeated.
+ *
+ * Returns the function that drops the answer and ends the wait, for a later
+ * agent or `refresh` and when the section is gone.
  */
 export function followAgentGrants(
   bridge: Pick<GrantBridge, "listAgentGrants">,
   agentId: string | null,
   refresh: number,
   onView: (change: AgentGrantsChange) => void,
+  connection?: Pick<ConnectionBridge, "subscribeStatus">,
 ): () => void {
   if (agentId === null) {
     onView(() => NO_AGENT_GRANTS);
     return () => {};
   }
   let live = true;
+  let connected: boolean | undefined;
+  /** How often the connection came back since the first read. */
+  let returns = 0;
+  let waitsForReturn = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   onView((current) =>
     current.kind === "known" &&
     current.agentId === agentId &&
@@ -153,20 +199,52 @@ export function followAgentGrants(
       ? current
       : { kind: "pending", agentId },
   );
-  const report = (result: AgentGrantsResult) => {
-    if (live) {
+  const read = () => {
+    const returnsBefore = returns;
+    const report = (result: AgentGrantsResult) => {
+      if (!live) {
+        return;
+      }
       onView(() => ({ kind: "known", agentId, refresh, result }));
+      if (result.outcome === "ok") {
+        return;
+      }
+      if (result.reason === "rate_limited") {
+        timer = setTimeout(read, AGENT_GRANTS_WAIT_MS);
+      } else if (READ_AGAIN_ON_RETURN.has(result.reason)) {
+        if (returns === returnsBefore) {
+          waitsForReturn = true;
+        } else {
+          // The connection came back while the read was on its way.
+          read();
+        }
+      }
+    };
+    let answer: Promise<AgentGrantsResult>;
+    try {
+      answer = bridge.listAgentGrants(agentId);
+    } catch (error) {
+      answer = Promise.reject(error);
     }
+    answer.then(report, () => report({ outcome: "refused", reason: "failed" }));
   };
-  let answer: Promise<AgentGrantsResult>;
-  try {
-    answer = bridge.listAgentGrants(agentId);
-  } catch (error) {
-    answer = Promise.reject(error);
-  }
-  answer.then(report, () => report({ outcome: "refused", reason: "failed" }));
+  // Before the read, so that no return after it is missed.
+  const endStatus = connection?.subscribeStatus((status) => {
+    const back = connected === false && status.state === "connected";
+    connected = status.state === "connected";
+    if (back) {
+      returns += 1;
+      if (waitsForReturn) {
+        waitsForReturn = false;
+        read();
+      }
+    }
+  });
+  read();
   return () => {
     live = false;
+    clearTimeout(timer);
+    endStatus?.();
   };
 }
 
@@ -174,6 +252,57 @@ export function followAgentGrants(
 export type ConnectionsPanelView =
   | { readonly kind: "pending" }
   | { readonly kind: "known"; readonly result: ProviderConnectionsResult };
+
+/** The provider connections were not read, and it is not known why. */
+const CONNECTIONS_FAILED: ConnectionsPanelView = Object.freeze({
+  kind: "known",
+  result: Object.freeze({ outcome: "refused", reason: "failed" }),
+});
+
+export function initialConnectionsView(
+  bridgeAvailable: boolean,
+): ConnectionsPanelView {
+  return bridgeAvailable ? { kind: "pending" } : CONNECTIONS_FAILED;
+}
+
+/**
+ * The connections of the main process's list: pending while it was not read
+ * for this device, and the problem of a failed read only while nothing was
+ * read before, as in the run form (`runConnections`).
+ */
+export function grantConnectionsView(
+  list: ProviderConnectionListView,
+): ConnectionsPanelView {
+  if (list.status === "loading" || list.status === "signed_out") {
+    return { kind: "pending" };
+  }
+  if (list.status === "unavailable" && list.connections.length === 0) {
+    return {
+      kind: "known",
+      result: { outcome: "refused", reason: list.problem },
+    };
+  }
+  return {
+    kind: "known",
+    result: { outcome: "ok", connections: list.connections },
+  };
+}
+
+/**
+ * Follows this device's provider connections, which the main process reads
+ * again on its own after a failed read (#559); the section starts no read.
+ * A refused subscription is a read that failed. Returns the function that
+ * ends the subscription.
+ */
+export function followGrantConnections(
+  bridge: Pick<ProviderConnectionsBridge, "subscribeState">,
+  onView: (view: ConnectionsPanelView) => void,
+): () => void {
+  return bridge.subscribeState(
+    (list) => onView(grantConnectionsView(list)),
+    () => onView(CONNECTIONS_FAILED),
+  );
+}
 
 /**
  * The capabilities that the form offers: every capability of the contract,
@@ -284,6 +413,13 @@ export function proposedExpiryId(capability: PermissionCapability): string {
 /** A grant that waits for the person's confirmation, as the form showed it. */
 export interface PendingGrant {
   readonly agentId: string;
+  /**
+   * What the form called the agent and the scope. The number of a repeated
+   * name can move to another one while the confirmation waits, and the
+   * person confirms exactly the text that they see.
+   */
+  readonly agentLabel: string;
+  readonly scopeLabel: string;
   readonly request: GrantRequestView;
 }
 
@@ -354,9 +490,9 @@ export function endConfirmation(state: GrantFormState): GrantFormState {
  * The form without a confirmation that the section no longer shows, or
  * `state` itself. The confirmation hides while the form stops showing the
  * grant that the person asked to confirm: the agents are read again, the
- * agent is no longer grantable here, or the scope is gone. Once hidden, it
- * ends, so that it never comes back on its own, and takes the focus, when
- * the form shows that grant again.
+ * agent is no longer grantable here, the scope is gone, or one of the two
+ * has another label. Once hidden, it ends, so that it never comes back on
+ * its own, and takes the focus, when the form shows that grant again.
  */
 export function endHiddenConfirmation(
   state: GrantFormState,
@@ -369,6 +505,8 @@ export function endHiddenConfirmation(
 function samePending(a: PendingGrant, b: PendingGrant): boolean {
   return (
     a.agentId === b.agentId &&
+    a.agentLabel === b.agentLabel &&
+    a.scopeLabel === b.scopeLabel &&
     a.request.capability === b.request.capability &&
     a.request.scopeId === b.request.scopeId &&
     a.request.lifetimeSeconds === b.request.lifetimeSeconds
@@ -416,6 +554,10 @@ export const GRANT_MESSAGES = Object.freeze({
   neverExpires: "Does not expire",
   unknownRepository: "A repository that is no longer listed",
   unknownConnection: "An AI provider connection that is no longer listed",
+  // For a list that was not read, which cannot say that.
+  unreadRepository: "A repository whose name is not known yet",
+  pendingConnection: "An AI provider connection whose name is not known yet",
+  refusedConnection: "An AI provider connection whose name could not be read",
   hostConnection:
     "An AI provider connection of the device that hosts the agent",
   running: "Waiting for the server.",
@@ -456,7 +598,7 @@ export const AGENT_GRANTS_PROBLEM_MESSAGES: Readonly<
   rate_limited:
     "The permissions of this agent cannot be read now: the server asked to wait.",
   unavailable:
-    "The permissions of this agent cannot be read now: the server could not be reached.",
+    "The permissions of this agent cannot be read now: the server could not be reached, or this device is busy with the account.",
   failed: "The permissions of this agent could not be read.",
 });
 
@@ -592,7 +734,7 @@ export interface AgentChoice extends Choice {
 export interface GrantItemView {
   readonly grantId: string;
   readonly capability: PermissionCapability;
-  /** The repository's name or the connection's label. */
+  /** What the form's choices call the repository or the connection. */
   readonly scope: string;
   /** When it expires or expired, or that it does not. */
   readonly expiry: string;
@@ -629,6 +771,8 @@ export interface GrantConfirmationView {
 export interface GrantFormView {
   /** The selected agent, which this device may grant for. */
   readonly agentId: string;
+  /** What the confirmation calls the agent. */
+  readonly agentLabel: string;
   readonly capabilities: readonly CapabilityChoice[];
   readonly capability: PermissionCapability;
   /** The chosen capability's label from `CAPABILITY_RISK`, and its text. */
@@ -702,21 +846,9 @@ export interface GrantSectionInput {
   readonly timeFormat: Intl.DateTimeFormat;
 }
 
-function connectionLabel(connection: ProviderConnectionView): string {
-  return connection.label;
-}
-
-/**
- * Whether the section needs this device's provider connections: only while
- * an agent of the open project is grantable here. Without one, no form is
- * shown, so the connections are not read.
- */
-export function needsProviderConnections(agents: AgentPanelView): boolean {
-  return (
-    agents.kind === "known" &&
-    agents.state.projectId !== null &&
-    agents.state.agents.some((agent) => agent.grantableHere)
-  );
+/** The choices with these labels by ID, in the map's order. */
+function choicesOf(labels: ReadonlyMap<string, string>): readonly Choice[] {
+  return Array.from(labels, ([id, label]) => ({ id, label }));
 }
 
 /**
@@ -725,11 +857,14 @@ export function needsProviderConnections(agents: AgentPanelView): boolean {
  * another device is known to host (`hostedElsewhere`), whose grants can
  * only be revoked here (#345). A disabled agent is not offered: disabling
  * it revoked its grants. Nor is an agent whose host is not known: it may be
- * this device's own, and the main process sets neither flag for it.
+ * this device's own, and the main process sets neither flag for it. Names
+ * that repeat are numbered by `ownAgentLabels`.
  */
 function offeredAgents(
   agents: readonly AgentView[],
 ): readonly (AgentChoice & { readonly name: string })[] {
+  const names = ownAgentLabels(agents);
+  const nameOf = (agent: AgentView) => names.get(agent.id) ?? agent.name;
   const grantable = agents.filter((agent) => agent.grantableHere);
   const elsewhere = agents.filter(
     (agent) => agent.hostedElsewhere && !agent.grantableHere,
@@ -737,14 +872,14 @@ function offeredAgents(
   return [
     ...grantable.map((agent) => ({
       id: agent.id,
-      name: agent.name,
-      label: agent.name,
+      name: nameOf(agent),
+      label: nameOf(agent),
       grantable: true,
     })),
     ...elsewhere.map((agent) => ({
       id: agent.id,
-      name: agent.name,
-      label: `${agent.name} (${GRANT_MESSAGES.otherDevice})`,
+      name: nameOf(agent),
+      label: `${nameOf(agent)} (${GRANT_MESSAGES.otherDevice})`,
       grantable: false,
     })),
   ];
@@ -863,6 +998,8 @@ export function describeGrantSection(
       ? null
       : {
           agentId: agent.id,
+          agentLabel: agent.name,
+          scopeLabel: scope.label,
           request: {
             capability,
             scopeId: scope.id,
@@ -892,6 +1029,7 @@ export function describeGrantSection(
         };
   const form: GrantFormView = {
     agentId: agent.id,
+    agentLabel: agent.name,
     capabilities: OFFERED_CAPABILITIES.map((item) => ({
       capability: item,
       riskLabel: describeCapability(item).riskLabel,
@@ -1038,6 +1176,28 @@ function shellStatements(
   return statement === undefined ? [] : [statement];
 }
 
+/** Whether the project's repositories were read, so that the list is complete. */
+function repositoriesRead(repositories: ProjectRepositoriesPanelView): boolean {
+  return repositories.kind === "known" && repositories.state.status === "ready";
+}
+
+/** The scope of a grant on a repository that the list does not name. */
+function unnamedRepository(repositories: ProjectRepositoriesPanelView): string {
+  return repositoriesRead(repositories)
+    ? GRANT_MESSAGES.unknownRepository
+    : GRANT_MESSAGES.unreadRepository;
+}
+
+/** The scope of a grant on a connection of this device that the list does not name. */
+function unnamedConnection(connections: ConnectionsPanelView): string {
+  if (connections.kind === "pending") {
+    return GRANT_MESSAGES.pendingConnection;
+  }
+  return connections.result.outcome === "refused"
+    ? GRANT_MESSAGES.refusedConnection
+    : GRANT_MESSAGES.unknownConnection;
+}
+
 /** The scope choices of a kind, and the names of every known scope. */
 function scopeChoices(
   input: GrantSectionInput,
@@ -1049,29 +1209,21 @@ function scopeChoices(
 } {
   const names = new Map<string, string>();
   const { repositories, connections } = input;
-  const repositoryChoices: Choice[] =
+  const repositoryChoices =
     repositories.kind === "known"
-      ? repositories.state.repositories.map((repository) => ({
-          id: repository.repositoryId,
-          label: repository.name,
-        }))
+      ? choicesOf(repositoryLabels(repositories.state.repositories))
       : [];
-  const connectionChoices: Choice[] =
+  const connectionChoices =
     connections.kind === "known" && connections.result.outcome === "ok"
-      ? connections.result.connections.map((connection) => ({
-          id: connection.id,
-          label: connectionLabel(connection),
-        }))
+      ? choicesOf(connectionLabels(connections.result.connections))
       : [];
   for (const choice of [...repositoryChoices, ...connectionChoices]) {
     names.set(choice.id, choice.label);
   }
   if (scopeKind === "repository") {
-    const known =
-      repositories.kind === "known" && repositories.state.status === "ready";
     return {
       scopes: repositoryChoices,
-      scopeNote: !known
+      scopeNote: !repositoriesRead(repositories)
         ? GRANT_MESSAGES.repositoriesUnknown
         : repositoryChoices.length === 0
           ? GRANT_MESSAGES.noRepositories
@@ -1111,8 +1263,8 @@ function grantList(
     return (
       names.get(scopeId) ??
       (grant.repositoryId === null
-        ? GRANT_MESSAGES.unknownConnection
-        : GRANT_MESSAGES.unknownRepository)
+        ? unnamedConnection(input.connections)
+        : unnamedRepository(input.repositories))
     );
   });
 }
@@ -1145,18 +1297,13 @@ function elsewhereGrantList(
     return { grants: [], grantsNote: GRANT_MESSAGES.agentGrantsPending };
   }
   const { repositories } = input;
-  const names = new Map<string, string>(
-    repositories.kind === "known"
-      ? repositories.state.repositories.map((repository) => [
-          repository.repositoryId,
-          repository.name,
-        ])
-      : [],
+  const names = repositoryLabels(
+    repositories.kind === "known" ? repositories.state.repositories : [],
   );
   return grantItems(input, read.result.grants, agentId, (grant) =>
     grant.repositoryId === null
       ? GRANT_MESSAGES.hostConnection
-      : (names.get(grant.repositoryId) ?? GRANT_MESSAGES.unknownRepository),
+      : (names.get(grant.repositoryId) ?? unnamedRepository(repositories)),
   );
 }
 
@@ -1232,6 +1379,23 @@ export function grantRequestOf(form: GrantFormView): GrantRequestView | null {
   };
 }
 
+/**
+ * The grant that the form shows, as a confirmation of it waits, or null
+ * while the form is not ready.
+ */
+function pendingGrantOf(form: GrantFormView): PendingGrant | null {
+  const request = grantRequestOf(form);
+  const scope = form.scopes.find((item) => item.id === form.scopeId);
+  return request === null || scope === undefined
+    ? null
+    : {
+        agentId: form.agentId,
+        agentLabel: form.agentLabel,
+        scopeLabel: scope.label,
+        request,
+      };
+}
+
 /** What "Grant" does with the form. */
 export type GrantSubmission =
   /** A capability without its own confirmation: the request goes. */
@@ -1251,14 +1415,14 @@ export type GrantSubmission =
  * confirmation. Nothing is sent for it here.
  */
 export function submitGrant(form: GrantFormView): GrantSubmission {
-  const request = grantRequestOf(form);
-  if (request === null || form.confirmation !== undefined) {
+  const pending = pendingGrantOf(form);
+  if (pending === null || form.confirmation !== undefined) {
     return { kind: "none" };
   }
   return form.needsConfirmation ||
     describeCapability(form.capability).confirmation !== undefined
-    ? { kind: "confirm", pending: { agentId: form.agentId, request } }
-    : { kind: "send", agentId: form.agentId, request };
+    ? { kind: "confirm", pending }
+    : { kind: "send", agentId: pending.agentId, request: pending.request };
 }
 
 /**
@@ -1266,21 +1430,22 @@ export function submitGrant(form: GrantFormView): GrantSubmission {
  * `confirmedHighestRisk`, or null. It is sent only while the form state
  * still waits for this confirmation and the form still shows the grant
  * that the person was asked to confirm: a change of the agent, the
- * capability, the scope, or the expiry since ended it.
+ * capability, the scope, or the expiry since ended it, and so did a new
+ * label of the agent or the scope.
  */
 export function confirmedGrantOf(
   state: GrantFormState,
   form: GrantFormView,
 ): { readonly agentId: string; readonly request: GrantRequestView } | null {
   const shown = form.confirmation;
-  const request = grantRequestOf(form);
+  const pending = pendingGrantOf(form);
   if (
     shown === undefined ||
-    request === null ||
+    pending === null ||
     state.confirming === null ||
     describeCapability(form.capability).confirmation === undefined ||
     !samePending(state.confirming, shown.pending) ||
-    !samePending(shown.pending, { agentId: form.agentId, request })
+    !samePending(shown.pending, pending)
   ) {
     return null;
   }
@@ -1307,10 +1472,10 @@ export type GrantFocusTarget = "submit" | "result";
  * After "Cancel", or a confirmation that sent nothing, it goes back to the
  * form's "Grant after confirming", where the person was. After a
  * confirmation that sent the request, it goes to the sentence after the
- * action: while the request waits, "Grant" and every list of the form are
- * disabled and cannot take the focus, and the sentence is where the
- * outcome appears. The sentence is also the place whenever "Grant" cannot
- * be used: an action waits, or the form is not ready or has no agent.
+ * action: while the request waits, "Grant" does nothing and every list of
+ * the form is disabled, and the sentence is where the outcome appears. The
+ * sentence is also the place whenever "Grant" cannot be used: an action
+ * waits, or the form is not ready or has no agent.
  */
 export function focusAfterConfirmation(
   end: ConfirmationEnd,
@@ -1331,13 +1496,50 @@ export function focusAfterConfirmation(
 /** What the actions show: whether one waits, and the last sentence. */
 export interface GrantActionsView {
   readonly running: boolean;
+  /** The agent of the action that waits or was answered, or null. */
+  readonly agentId: string | null;
   readonly message: string | undefined;
+  /**
+   * The last sentence as it reads at `now`, while it names a wait, which
+   * counts from the answer; undefined otherwise.
+   */
+  readonly messageAt?: ((now: number) => string) | undefined;
 }
 
 export const IDLE_GRANT_ACTIONS: GrantActionsView = Object.freeze({
   running: false,
+  agentId: null,
   message: undefined,
 });
+
+/**
+ * The form with the agent of the action selected while the person has
+ * chosen none, as on the return to a screen that was left before the
+ * answer, so that the answer stands above that agent's list.
+ */
+export function selectActionAgent(
+  state: GrantFormState,
+  actions: GrantActionsView,
+): GrantFormState {
+  return state.agentId !== null || actions.agentId === null
+    ? state
+    : { ...state, agentId: actions.agentId };
+}
+
+/**
+ * The sentence of the last answer while its agent is the selected one: "the
+ * agent" and "the list" in it are that agent's, so it shows under no other.
+ * While no agent is offered, it can be read as no other agent's and shows.
+ */
+export function shownAnswer(
+  view: GrantSectionView,
+  actions: GrantActionsView,
+): string | undefined {
+  return view.kind === "form" &&
+    (view.agentId === null || view.agentId === actions.agentId)
+    ? actions.message
+    : undefined;
+}
 
 export interface GrantActions {
   /** Grants with the form's request; nothing while another action waits. */
@@ -1360,7 +1562,8 @@ export function createGrantActions(
   onRevoked: (agentId: string) => void = () => {},
 ): GrantActions {
   let running = false;
-  async function run<T>(
+  async function run<T extends { readonly outcome: string }>(
+    agentId: string,
     call: () => Promise<T>,
     describe: (result: T) => string,
     notDone: string,
@@ -1369,20 +1572,27 @@ export function createGrantActions(
       return;
     }
     running = true;
-    onView({ running, message: undefined });
+    onView({ running, agentId, message: undefined });
     let message: string;
+    let messageAt: GrantActionsView["messageAt"];
     try {
       // A bridge that throws at once counts as a call that failed too.
-      message = describe(await call());
+      const result = await call();
+      message = describe(result);
+      if ("retryAfterMs" in result && result.retryAfterMs !== null) {
+        const at = Date.now();
+        messageAt = (now) => describe(afterWait(result, now - at));
+      }
     } catch {
       message = `${notDone} ${GRANT_RESULT_MESSAGES.notSent}`;
     }
     running = false;
-    onView({ running, message });
+    onView({ running, agentId, message, messageAt });
   }
   return Object.freeze({
     grant: (agentId: string, request: GrantRequestView) =>
       run(
+        agentId,
         () => bridge.grant(agentId, request),
         describeGrantResult,
         GRANT_RESULT_MESSAGES.notGranted,
@@ -1392,6 +1602,7 @@ export function createGrantActions(
         return;
       }
       await run(
+        agentId,
         () => bridge.revoke(agentId, grantId),
         describeRevokeResult,
         GRANT_RESULT_MESSAGES.notRevoked,

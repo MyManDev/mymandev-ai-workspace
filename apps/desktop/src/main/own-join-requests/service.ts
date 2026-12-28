@@ -18,10 +18,11 @@
 //   requests load again when a device becomes signed in, when the
 //   connection reaches `connected`, because account frames sent while it
 //   was offline are lost, on each `account.join_request_decided`, and after
-//   a create or a withdrawal (`reload`). The frame is not applied to the
-//   held requests: the reload reads the decision, as the workspace service
-//   reads the view again after an ownership frame, so that an older answer
-//   can never undo it. The screen's request is refused within
+//   a create, a withdrawal, or the answer that the account is a member
+//   already (`reload`). The frame is not applied to the held requests: the
+//   reload reads the decision, as the workspace service reads the view
+//   again after an ownership frame, so that an older answer can never undo
+//   it. The screen's request is refused within
 //   `OWN_JOIN_REQUEST_LOAD_COOLDOWN_MS` of the last one that loaded, so
 //   that a renderer that misbehaves cannot read the API in a loop.
 // - The account's own `workspace.member.claimed` is no trigger: a device
@@ -53,6 +54,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { workspaceRetryDelayMs } from "../workspace/service.ts";
 
@@ -129,7 +132,7 @@ export type OwnJoinRequestLoadOutcome =
 /** The part of the account service that the service uses. */
 export type OwnJoinRequestAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the service uses: no way to send. */
@@ -174,10 +177,11 @@ export interface OwnJoinRequestService {
    */
   readonly load: () => OwnJoinRequestLoadOutcome;
   /**
-   * Loads the own join requests again after a create or a withdrawal,
-   * merged with the other triggers. True when they are read again, or a
-   * load or a wait on its way reads them; false, with nothing read, without
-   * a signed-in device or before the screen asked.
+   * Loads the own join requests again after a create, a withdrawal, or a
+   * preview or an accept of an invitation that answers that the account is
+   * a member already, merged with the other triggers. True when they are
+   * read again, or a load or a wait on its way reads them; false, with
+   * nothing read, without a signed-in device or before the screen asked.
    */
   readonly reload: () => boolean;
   /** Stops listening and cancels the timers, for the quit. */
@@ -196,23 +200,6 @@ const TOO_SOON: OwnJoinRequestLoadOutcome = Object.freeze({
   reason: "too_soon",
 });
 const NO_REQUESTS: readonly OwnJoinRequestState[] = Object.freeze([]);
-
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * and device list services. The device ID is only compared; it never
- * reaches a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
 
 function scheduleWithSetTimeout(
   callback: () => void,
@@ -271,7 +258,7 @@ export function createOwnJoinRequestService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -490,8 +477,9 @@ export function createOwnJoinRequestService(
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readWorkspaceData("listOwnJoinRequests", {})
+    void answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listOwnJoinRequests", {}),
+    )
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -508,8 +496,9 @@ export function createOwnJoinRequestService(
       return;
     }
     inFlight = false;
-    if (again) {
+    if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
+      // Or it was held back or overtaken, and reads go on now.
       // The server's wait after `rate_limited` still holds for this account
       // and device, so the newer load goes at its end.
       again = false;
@@ -585,7 +574,7 @@ export function createOwnJoinRequestService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== device) {
       if (device !== null) {
         reset();

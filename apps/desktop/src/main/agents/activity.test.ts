@@ -32,6 +32,7 @@ const OTHER_AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000a2";
 const UNLISTED_AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000a3";
 const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000d1";
 const OTHER_REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000d2";
+const MESSAGE_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000d3";
 const START = Date.parse("2026-11-05T10:00:00.000Z");
 
 function runId(n: number): string {
@@ -136,6 +137,8 @@ interface EventOptions {
   readonly repositoryId?: string;
   readonly reason?: string;
   readonly occurredAt?: string;
+  /** The payload's `run`, which the server sends with a creation. */
+  readonly run?: ReturnType<typeof run> & { readonly inputMessageId?: string };
 }
 
 /**
@@ -167,6 +170,7 @@ function runEvent(
       previousState,
       state,
       ...(options.reason === undefined ? {} : { reason: options.reason }),
+      ...(options.run === undefined ? {} : { run: options.run }),
     },
   });
   if (
@@ -563,6 +567,33 @@ test("a created run without a repository has a null repository", () => {
   );
 
   expect(next.unfinishedRuns[0]?.repositoryId).toBeNull();
+});
+
+test("a created run names the input message that its event names", () => {
+  const named = applied(
+    applyRunEvent(
+      snapshot([]),
+      runEvent(1, null, "queued", {
+        run: { ...run(1, "queued"), inputMessageId: MESSAGE_ID },
+      }),
+    ),
+  );
+  expect(named.unfinishedRuns[0]?.inputMessageId).toBe(MESSAGE_ID);
+
+  // It stays through the run's transitions.
+  const running = applied(
+    applyRunEvent(named, runEvent(1, "queued", "running")),
+  );
+  expect(running.unfinishedRuns[0]?.inputMessageId).toBe(MESSAGE_ID);
+
+  // A run without an input message, such as one of the development seed.
+  const unnamed = applied(
+    applyRunEvent(
+      snapshot([]),
+      runEvent(1, null, "queued", { run: run(1, "queued") }),
+    ),
+  );
+  expect(unnamed.unfinishedRuns[0]).not.toHaveProperty("inputMessageId");
 });
 
 test("a created run carries the event's reason", () => {

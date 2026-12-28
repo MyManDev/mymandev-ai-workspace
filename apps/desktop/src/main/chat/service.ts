@@ -19,7 +19,10 @@
 //   `conflict`, and the person can retry it (the Project Manager's decisions
 //   of 2026-11-05 on #27). A message that shows as not sent, or that is
 //   being sent, does not hold the line, so the server can store a later
-//   message first; see the README.
+//   message first; see `apps/desktop/docs/projects-and-chat.md#chat-service`.
+// - A message that was sent, and whose answer was lost, may be stored while
+//   it waits (`mayBeStored`). The person is told so, because discarding it
+//   does not take it back.
 // - The messages that wait belong to the account, the device, the workspace,
 //   and the project. They are dropped without asking on a sign-out, on a
 //   change of the account or the device, when the membership ends, and
@@ -57,6 +60,8 @@ import type {
   ConnectionIdentity,
   ServerMessage,
 } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "../workspace/resync.ts";
 import {
@@ -121,23 +126,45 @@ export type ChatServiceStatus =
 export type ChatNotSentReason = EventRefusalCode | "not_sendable";
 
 /**
- * One of the person's messages that the server has not stored yet.
- * `waiting`: it waits for the connection, or for its next try after
- * `rate_limited`. `sending`: it was sent and waits for the server.
- * `not_sent`: it is sent again only through `retry`.
+ * One of the person's messages that is not known to be stored. `waiting`:
+ * it waits for the connection, or for its next try after `rate_limited`.
+ * `sending`: it was sent and waits for the server. `not_sent`: it is sent
+ * again only through `retry`.
+ *
+ * `mayBeStored`: the server may have stored it, and others may have read
+ * it, because no answer shows what became of one of its sends. Always true
+ * while it is `sending`, and false for a message that never left.
  */
 export type ChatPendingCopy =
   | {
       readonly eventId: EventId;
       readonly body: string;
       readonly status: "waiting" | "sending";
+      readonly mayBeStored: boolean;
     }
   | {
       readonly eventId: EventId;
       readonly body: string;
       readonly status: "not_sent";
       readonly reason: ChatNotSentReason;
+      readonly mayBeStored: boolean;
     };
+
+/** How many messages wait, and how many of them may be stored already. */
+export interface WaitingChatMessages {
+  readonly count: number;
+  readonly mayBeStoredCount: number;
+}
+
+/** Counts the pending copies of a chat for a question before they are dropped. */
+export function countWaitingMessages(
+  pending: readonly ChatPendingCopy[],
+): WaitingChatMessages {
+  return {
+    count: pending.length,
+    mayBeStoredCount: pending.filter((copy) => copy.mayBeStored).length,
+  };
+}
 
 /** The service's state. Every value is frozen. */
 export interface ChatState {
@@ -157,7 +184,7 @@ export interface ChatState {
   readonly loadingOlder: boolean;
   /** Why the last older page did not load, until the next one is asked for. */
   readonly olderProblem?: WorkspaceReadFailure;
-  /** The person's messages that the server has not stored, in order. */
+  /** The person's messages that are not known to be stored, in order. */
   readonly pending: readonly ChatPendingCopy[];
 }
 
@@ -176,25 +203,26 @@ export type ChatLoadOlderResult = "started" | "busy" | "none";
 
 /**
  * `switched`: the workspace service took the switch, or nothing had to
- * change. `waiting`: `count` messages have not been stored yet, and nothing
- * changed; the caller asks the person and calls again with
- * `discardWaiting`. `refused`: the workspace service does not hold the
- * project or the workspace, or no device is signed in.
+ * change. `waiting`: `count` messages are not known to be stored, of which
+ * the server may have stored `mayBeStoredCount`, and nothing changed; the
+ * caller asks the person and calls again with `discardWaiting`. `refused`:
+ * the workspace service does not hold the project or the workspace, or no
+ * device is signed in.
  */
 export type ChatSwitchResult =
   | { readonly kind: "switched" }
-  | { readonly kind: "waiting"; readonly count: number }
+  | ({ readonly kind: "waiting" } & WaitingChatMessages)
   | { readonly kind: "refused" };
 
 export interface ChatSwitchOptions {
-  /** Drop the messages that have not been stored, without asking. */
+  /** Drop the messages that are not known to be stored, without asking. */
   readonly discardWaiting: boolean;
 }
 
 /** The part of the account service that the chat service uses. */
 export type ChatAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "readWorkspaceData" | "onReadsResumed"
 >;
 
 /** The part of the connection client that the chat service uses. */
@@ -247,7 +275,7 @@ export interface ChatService {
    * with `prepareMessageBody`. An accepted message is sent at once when it
    * can be, and otherwise waits. Refused, and nothing is kept, without an
    * open project, for a body that the protocol refuses, and while
-   * `MAX_PENDING_CHAT_MESSAGES` (50) messages have not been stored.
+   * `MAX_PENDING_CHAT_MESSAGES` (50) messages are not known to be stored.
    */
   readonly send: (text: string) => ChatSendResult;
   /**
@@ -257,7 +285,8 @@ export interface ChatService {
   readonly retry: (eventId: EventId) => boolean;
   /**
    * Drops a message that waits or shows as not sent. False for a message
-   * that is being sent, and for an unknown one.
+   * that is being sent, and for an unknown one. It does not take back a
+   * message that the server stored (`mayBeStored`).
    */
   readonly discard: (eventId: EventId) => boolean;
   /** Loads the page of messages older than the held ones. */
@@ -304,6 +333,11 @@ interface CopyEntry {
   /** The connection client refused to send it. */
   notSendable: boolean;
   /**
+   * How many of its sends have no answer, or lost it with a connection or
+   * in an overflow. While there is one, the server may have stored it.
+   */
+  unanswered: number;
+  /**
    * It was sent, and its `chat.message.created` may be among the events
    * that an overflow of the gate dropped.
    */
@@ -316,23 +350,6 @@ interface OlderRequest {
   readonly generation: number;
   readonly projectId: ProjectId;
   readonly query: OlderChatPageQuery;
-}
-
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. Compared only; it never reaches the state or
- * a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
 }
 
 function scheduleWithSetTimeout(
@@ -390,7 +407,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /**
    * The account and device of the connection's last `auth.ok` for that
@@ -423,26 +440,31 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   const listeners = new Set<(state: ChatState) => void>();
 
   function pendingCopy(copy: PendingChatMessage): ChatPendingCopy {
+    const entry = copies.get(copy.eventId);
+    const mayBeStored = entry !== undefined && entry.unanswered > 0;
     if (copy.state === "refused") {
       return Object.freeze({
         eventId: copy.eventId,
         body: copy.body,
         status: "not_sent",
         reason: copy.code,
+        mayBeStored,
       });
     }
-    if (copies.get(copy.eventId)?.notSendable === true) {
+    if (entry?.notSendable === true) {
       return Object.freeze({
         eventId: copy.eventId,
         body: copy.body,
         status: "not_sent",
         reason: "not_sendable",
+        mayBeStored,
       });
     }
     return Object.freeze({
       eventId: copy.eventId,
       body: copy.body,
       status: copy.state,
+      mayBeStored,
     });
   }
 
@@ -628,7 +650,9 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     stopReloadRetry();
     const at = epoch;
     const { projectId } = timeline.key;
-    account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY).then(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData("listMessages", { projectId }, PAGE_QUERY),
+    ).then(
       (result) => run(() => reloadAnswered(at, projectId, generation, result)),
       () =>
         run(() =>
@@ -652,6 +676,15 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       timeline === null ||
       timeline.key.projectId !== projectId
     ) {
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken: no failure. The events keep waiting, and
+      // reads go on now. It is still the same reload, so an older page asked
+      // for since stays.
+      if (gate.generation() === generation) {
+        startReload(generation);
+      }
       return;
     }
     const outcome = result.ok
@@ -707,7 +740,8 @@ export function createChatService(options: ChatServiceOptions): ChatService {
         if (
           timeline !== null &&
           timeline.key.projectId === projectId &&
-          (state === "failed" || state === "overflowed")
+          // `inactive`: the page failed without a subscription.
+          (state === "failed" || state === "overflowed" || state === "inactive")
         ) {
           startReload(gate.begin("all").generation);
         }
@@ -737,19 +771,17 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     older = request;
     olderProblem = null;
     touch();
-    account
-      .readWorkspaceData(
+    answerOnceReadsGoOn(account, () =>
+      account.readWorkspaceData(
         "listMessages",
         { projectId: request.projectId },
         { beforeSeq: query.beforeSeq, limit: query.limit },
-      )
-      .then(
-        (result) => run(() => olderAnswered(request, result)),
-        () =>
-          run(() =>
-            olderAnswered(request, { ok: false, reason: "unavailable" }),
-          ),
-      );
+      ),
+    ).then(
+      (result) => run(() => olderAnswered(request, result)),
+      () =>
+        run(() => olderAnswered(request, { ok: false, reason: "unavailable" })),
+    );
     return "started";
   }
 
@@ -769,6 +801,11 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       gate.generation() !== request.generation
     ) {
       // A reload began, or the project changed, after it was asked for.
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken, and reads go on now.
+      loadOlder();
       return;
     }
     if (!result.ok) {
@@ -845,6 +882,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     switch (outcome) {
       case "sent":
         entry.retryAt = null;
+        entry.unanswered += 1;
         // After an overflow, events are dropped until the next reload
         // begins, its answer included.
         entry.ackAtRisk = gate.state() === "overflowed";
@@ -936,6 +974,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       rateLimited: 0,
       retryAt: null,
       notSendable: false,
+      unanswered: 0,
       ackAtRisk: false,
     });
     setTimeline(added.timeline);
@@ -992,6 +1031,23 @@ export function createChatService(options: ChatServiceOptions): ChatService {
 
   // The frames and events.
 
+  /**
+   * Counts a refusal as an answer. The server checks its send limit before
+   * it reads anything, so `rate_limited` answers one send and says nothing
+   * about an earlier one. It answers `not_found` and `conflict` only after
+   * it looked for a stored message with the event ID and found none
+   * (`postChatMessage` in `packages/database/src/chat.ts`), so they show
+   * that no send was stored.
+   */
+  function refusalAnswers(entry: CopyEntry, code: EventRefusalCode): void {
+    const unanswered =
+      code === "rate_limited" ? Math.max(0, entry.unanswered - 1) : 0;
+    if (unanswered !== entry.unanswered) {
+      entry.unanswered = unanswered;
+      touch();
+    }
+  }
+
   function refused(frame: EventRefusedFrame): void {
     const entry = copies.get(frame.eventId);
     if (
@@ -1002,6 +1058,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       // Another service's event, or a copy that is gone.
       return;
     }
+    refusalAnswers(entry, frame.code);
     const copy = timeline.pending.find(
       (held) => held.eventId === frame.eventId,
     );
@@ -1112,7 +1169,7 @@ export function createChatService(options: ChatServiceOptions): ChatService {
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -1136,7 +1193,16 @@ export function createChatService(options: ChatServiceOptions): ChatService {
       // A lost connection ends the subscription, and a message that was
       // sent waits again: its answer may never come.
       gate.end();
-      stopReloadRetry();
+      if (timeline === null || (timeline.loaded && problem === null)) {
+        stopReloadRetry();
+      } else if (cancelReloadRetry === null) {
+        // The gate dropped the answer of a newest page on its way that the
+        // chat still needs. It is asked for again, as for a project opened
+        // while offline: a connection that the server ended for good brings
+        // no `workspace.subscribed` that would load it. A retry that waits
+        // stays for the same reason.
+        startReload(gate.begin("all").generation);
+      }
       stopPump();
       if (timeline !== null) {
         let next = timeline;
@@ -1168,9 +1234,11 @@ export function createChatService(options: ChatServiceOptions): ChatService {
     if (!known) {
       return SWITCH_REFUSED;
     }
-    const count = timeline?.pending.length ?? 0;
-    if (count > 0 && !discardWaiting) {
-      return Object.freeze({ kind: "waiting", count });
+    const waiting = countWaitingMessages(
+      timeline?.pending.map(pendingCopy) ?? [],
+    );
+    if (waiting.count > 0 && !discardWaiting) {
+      return Object.freeze({ kind: "waiting", ...waiting });
     }
     dropPending();
     return apply() ? SWITCHED : SWITCH_REFUSED;

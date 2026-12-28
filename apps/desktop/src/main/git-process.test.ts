@@ -1,7 +1,6 @@
 import path from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
-  absolutePathEntries,
   BLOCKED_PROTOCOLS,
   buildGitEnvironment,
   buildGitPushEnvironment,
@@ -10,6 +9,7 @@ import {
   FIXED_GIT_VARIABLES,
   GIT_GLOBAL_ARGS,
   GIT_PUSH_GLOBAL_ARGS,
+  gitPathEntries,
   isSupportedGitVersion,
   parseGitVersion,
   readVariable,
@@ -110,6 +110,67 @@ test("on Windows, Git is git.exe in an absolute PATH folder, also a quoted one",
   expect(checked).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
 });
 
+test.each([
+  ["a network share", "\\\\server\\share\\bin"],
+  ["a network share with forward slashes", "//server/share/bin"],
+  ["a network share in device form", "\\\\?\\UNC\\server\\share\\bin"],
+  ["a device path", "\\\\.\\pipe\\x"],
+  // A local drive in long-path form, refused on purpose as for the key
+  // folder (#398): only the separator tells a device path from a drive path.
+  ["a local drive in long-path form", "\\\\?\\C:\\Git\\cmd"],
+  ["a quoted network share", '"\\\\server\\share\\Git\\cmd"'],
+])(
+  "on Windows, a PATH folder off any local drive is skipped: %s",
+  async (_name, entry) => {
+    const checked: string[] = [];
+    const found = await findGitExecutable(
+      { Path: `${entry};C:\\Program Files\\Git\\cmd` },
+      "win32",
+      path.win32,
+      async (file) => {
+        checked.push(file);
+        return true;
+      },
+    );
+
+    expect(found).toBe("C:\\Program Files\\Git\\cmd\\git.exe");
+    expect(checked).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
+  },
+);
+
+test("on Windows, a Git only on a network share is not found", async () => {
+  const checked: string[] = [];
+  const found = await findGitExecutable(
+    { Path: "\\\\server\\share\\Git\\cmd;//server/share/bin" },
+    "win32",
+    path.win32,
+    async (file) => {
+      checked.push(file);
+      return true;
+    },
+  );
+
+  expect(found).toBeUndefined();
+  expect(checked).toEqual([]);
+});
+
+test("off Windows, a path that starts with two slashes is an absolute folder", async () => {
+  const checked: string[] = [];
+  const found = await findGitExecutable(
+    { PATH: "//server/share:/usr/bin" },
+    "linux",
+    path.posix,
+    async (file) => {
+      checked.push(file);
+      return true;
+    },
+  );
+
+  // `path.posix.join` folds the leading slashes into one.
+  expect(found).toBe("/server/share/git");
+  expect(checked).toEqual(["/server/share/git"]);
+});
+
 test("without Git on the PATH, nothing is found", async () => {
   expect(
     await findGitExecutable(
@@ -125,13 +186,77 @@ test("without Git on the PATH, nothing is found", async () => {
 });
 
 test("only absolute PATH folders are passed on", () => {
-  expect(absolutePathEntries("/a::b:./c:/d", "linux")).toEqual(["/a", "/d"]);
-  expect(absolutePathEntries("", "darwin")).toEqual([]);
-  expect(
-    absolutePathEntries("C:\\a;.;\\\\server\\share;d;C:e", "win32"),
-  ).toEqual(["C:\\a", "\\\\server\\share"]);
+  expect(gitPathEntries("/a::b:./c:/d", "linux")).toEqual(["/a", "/d"]);
+  expect(gitPathEntries("", "darwin")).toEqual([]);
+  expect(gitPathEntries("C:\\a;.;\\\\server\\share;d;C:e", "win32")).toEqual([
+    "C:\\a",
+  ]);
   const environment = buildGitEnvironment({ PATH: ".:bin" }, "linux");
   expect(environment["PATH"]).toBeUndefined();
+});
+
+const REFUSED_WINDOWS_FOLDERS = [
+  ["a network share", "\\\\server\\share\\bin"],
+  ["a network share with forward slashes", "//server/share/bin"],
+  ["a network share in device form", "\\\\?\\UNC\\server\\share\\bin"],
+  ["a device path", "\\\\.\\pipe\\x"],
+  // A local drive in long-path form, refused on purpose as for the search
+  // of Git (#428): only the separator tells a device path from a drive path.
+  ["a local drive in long-path form", "\\\\?\\C:\\Tools\\bin"],
+  ["a quoted network share", '"\\\\server\\share\\helpers"'],
+] as const;
+
+test.each(REFUSED_WINDOWS_FOLDERS)(
+  "on Windows, the PATH given to Git leaves out a folder off any local drive: %s",
+  (_name, entry) => {
+    const source = {
+      Path: `C:\\Program Files\\Git\\cmd;${entry};"C:\\Quoted Tools";D:\\tools`,
+    };
+    const expected = 'C:\\Program Files\\Git\\cmd;"C:\\Quoted Tools";D:\\tools';
+
+    expect(buildGitEnvironment(source, "win32")["PATH"]).toBe(expected);
+    expect(buildGitPushEnvironment(source, "win32")["PATH"]).toBe(expected);
+  },
+);
+
+test("on Windows, the PATH given to Git keeps its local folders in their order and drops every other one", () => {
+  const value = [
+    "\\\\server\\share\\first",
+    "D:\\second",
+    ...REFUSED_WINDOWS_FOLDERS.map(([, entry]) => entry),
+    '"C:\\Program Files\\third"',
+    ".",
+    "C:\\fourth",
+    "//server/share/last",
+  ].join(";");
+
+  expect(gitPathEntries(value, "win32")).toEqual([
+    "D:\\second",
+    '"C:\\Program Files\\third"',
+    "C:\\fourth",
+  ]);
+  // A PATH with no folder on a local drive is given as an empty PATH, never
+  // left out: Node.js would put the parent's own PATH, shares included, back
+  // into a child's environment that has none.
+  for (const source of [
+    { Path: "\\\\server\\share\\bin;//server/share/bin" },
+    {},
+  ]) {
+    expect(buildGitEnvironment(source, "win32")["PATH"]).toBe("");
+    expect(buildGitPushEnvironment(source, "win32")["PATH"]).toBe("");
+  }
+});
+
+test("off Windows, the PATH given to Git keeps a folder that starts with two slashes", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    const source = { PATH: "/usr/bin://server/share/bin:/bin" };
+    expect(buildGitEnvironment(source, platform)["PATH"]).toBe(
+      "/usr/bin://server/share/bin:/bin",
+    );
+    expect(buildGitPushEnvironment(source, platform)["PATH"]).toBe(
+      "/usr/bin://server/share/bin:/bin",
+    );
+  }
 });
 
 test("the version of Git is read from git version, also from vendor builds", () => {
@@ -295,8 +420,9 @@ test("the runner runs Git by its absolute path, without a shell, with the fixed 
   const [versionCall, call] = fake.calls;
   expect(versionCall?.file).toBe("/usr/bin/git");
   expect(versionCall?.args).toEqual([...GIT_GLOBAL_ARGS, "version"]);
+  // In Git's own folder: the answer is for every command.
   expect(versionCall?.options).toMatchObject({
-    cwd: "/home/user/project",
+    cwd: "/usr/bin",
     shell: false,
     env: ENVIRONMENT,
   });
@@ -401,6 +527,52 @@ test("a Git older than 2.15, or of unknown version, runs no command, and is chec
   expect(fake.versionChecks()).toBe(3);
 });
 
+test("a git version that fails is never the answer of the command that waited for it", async () => {
+  // The first two are what the Git of macOS answers without its command line
+  // tools, and before their license was accepted.
+  const cases: [ExecFileError, string][] = [
+    [execError({ code: 1 }), "git-unsupported"],
+    [execError({ code: 69 }), "git-unsupported"],
+    [execError({ code: "EACCES" }), "git-unsupported"],
+    [execError({ code: "ENOENT" }), "git-unsupported"],
+    [execError({ code: null, killed: true }), "timeout"],
+  ];
+  for (const [error, failure] of cases) {
+    let broken = true;
+    const commands: string[] = [];
+    const runner = createGitRunner({
+      execFile: (_file, args, _options, callback) => {
+        if (args.at(-1) !== "version") {
+          commands.push(String(args.at(-1)));
+          callback(null, "out", "");
+        } else if (broken) {
+          callback(error, "", "a note about Git\n");
+        } else {
+          callback(null, "git version 2.55.0\n", "");
+        }
+      },
+      environment: ENVIRONMENT,
+      locateGit: async () => "/usr/bin/git",
+    });
+
+    expect(await runner.run("/repo", ["status"], LIMITS)).toEqual({
+      ok: false,
+      failure,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+    });
+    expect(commands).toEqual([]);
+
+    // A Git that works again is used from the next command on.
+    broken = false;
+    expect(await runner.run("/repo", ["status"], LIMITS)).toEqual({
+      ok: true,
+      stdout: "out",
+    });
+  }
+});
+
 test("the runner classifies exit codes, timeouts, the output limit, aborts, and spawn errors", async () => {
   const cases: [ExecFileError, string, number | null][] = [
     [execError({ code: 128 }), "exit", 128],
@@ -423,7 +595,7 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       "aborted",
       null,
     ],
-    [execError({ code: "ENOENT" }), "git-missing", null],
+    [execError({ code: "ENOENT" }), "spawn", null],
     [execError({ code: "EACCES" }), "spawn", null],
   ];
   for (const [error, failure, exitCode] of cases) {
@@ -446,6 +618,27 @@ test("the runner classifies exit codes, timeouts, the output limit, aborts, and 
       stderr: "fatal: not a git repository",
     });
   }
+});
+
+test("a start that finds no file is a missing Git only when Git is gone, because a folder that Git cannot start in gives the same error", async () => {
+  let git: string | undefined = "/usr/bin/git";
+  const fake = fakeExecFile(() => [execError({ code: "ENOENT" }), "", ""]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => git,
+  });
+
+  expect(await runner.run("/gone", ["status"], LIMITS)).toMatchObject({
+    ok: false,
+    failure: "spawn",
+  });
+  git = undefined;
+  expect(await runner.run("/repo", ["status"], LIMITS)).toMatchObject({
+    ok: false,
+    failure: "git-missing",
+  });
+  expect(fake.commands()).toHaveLength(2);
 });
 
 test("a command that exits non-zero keeps what it wrote on standard output", async () => {
@@ -476,6 +669,58 @@ test("a command that exits non-zero keeps what it wrote on standard output", asy
   });
 });
 
+test("an abort while Git is looked for ends that call alone: another one gets the same answer of git version and runs", async () => {
+  const started: {
+    readonly args: readonly string[];
+    readonly cwd: string;
+    readonly signal: unknown;
+  }[] = [];
+  let answerVersion: (() => void) | undefined;
+  const runner = createGitRunner({
+    environment: {},
+    locateGit: async () => "/usr/bin/git",
+    execFile: (_file, args, options, callback) => {
+      started.push({
+        args: args.slice(GIT_GLOBAL_ARGS.length),
+        cwd: options.cwd,
+        signal: options.signal,
+      });
+      if (args.at(-1) !== "version") {
+        callback(null, Buffer.from("out"), Buffer.from(""));
+        return;
+      }
+      answerVersion = () =>
+        callback(null, Buffer.from("git version 2.45.1\n"), Buffer.from(""));
+      // As the real `execFile` does with the signal that it is given.
+      options.signal?.addEventListener("abort", () =>
+        callback(
+          Object.assign(new Error("aborted"), { name: "AbortError" }),
+          Buffer.from(""),
+          Buffer.from(""),
+        ),
+      );
+    },
+  });
+  const limits = { timeoutMs: 1_000, maxBytes: 1_000 };
+  const first = new AbortController();
+  const second = new AbortController();
+  const aborted = runner.run("/a", ["status"], limits, first.signal);
+  const other = runner.run("/b", ["ls-files"], limits, second.signal);
+  await vi.waitFor(() => expect(answerVersion).toBeDefined());
+
+  // The aborted call answers at once, while `git version` still runs.
+  first.abort();
+  expect(await aborted).toMatchObject({ ok: false, failure: "aborted" });
+  answerVersion?.();
+  expect(await other).toEqual({ ok: true, stdout: "out" });
+  // One `git version` for both, with the folder and the signal of neither,
+  // and no command of the aborted call.
+  expect(started).toEqual([
+    { args: ["version"], cwd: "/usr/bin", signal: undefined },
+    { args: ["ls-files"], cwd: "/b", signal: second.signal },
+  ]);
+});
+
 test("an aborted signal starts no process, and a throwing execFile is a spawn failure", async () => {
   const fake = fakeExecFile(() => [null, "", ""]);
   const runner = createGitRunner({
@@ -492,7 +737,11 @@ test("an aborted signal starts no process, and a throwing execFile is a spawn fa
   expect(fake.calls).toEqual([]);
 
   const throwing = createGitRunner({
-    execFile: () => {
+    execFile: (_file, args, _options, callback) => {
+      if (args.at(-1) === "version") {
+        callback(null, "git version 2.55.0\n", "");
+        return;
+      }
       throw new TypeError("invalid");
     },
     environment: ENVIRONMENT,

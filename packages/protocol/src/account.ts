@@ -172,12 +172,14 @@ export const DeviceListItemSchema = z.object({
 export type DeviceListItem = z.infer<typeof DeviceListItemSchema>;
 
 /**
- * The body of every HTTP error answer (P-66). `error` and `message` are the
- * status text; `message` never contains an input value. Show the person the
- * text for `code`, never `message`. A code that the API raises itself comes
- * with its status from `API_ERROR_STATUS`; the generic codes `bad_request`
- * and `internal_error` also come with another 4xx or 5xx status, for example
- * `413` with `bad_request` (`genericApiErrorCode`).
+ * The body of every HTTP error answer (P-66). `error` is the status text,
+ * and so is `message`, except that a client error of the framework, such as
+ * a failed validation, may keep its own message; `message` never contains an
+ * input value. Show the person the text for `code`, never `message`. A code
+ * that the API raises itself comes with its status from `API_ERROR_STATUS`;
+ * the generic codes `bad_request` and `internal_error` also come with another
+ * 4xx or 5xx status, for example `413` with `bad_request`
+ * (`genericApiErrorCode`).
  */
 export const ApiErrorBodySchema = z
   .object({

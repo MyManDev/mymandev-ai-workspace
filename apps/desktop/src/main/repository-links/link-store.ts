@@ -80,8 +80,9 @@ const MAX_REPOSITORY_LINK_BYTES = 8 * 1024 * 1024;
  * The folder of the link file: the local data folder of the device key,
  * `%LOCALAPPDATA%\MyManDev` on Windows and the data folder (`userData`) on
  * macOS and Linux, which does not roam. On Windows it throws when
- * `LOCALAPPDATA` is not set to an absolute folder with a drive: it never
- * falls back to the roaming `%APPDATA%` or to `userData`, which is in it.
+ * `LOCALAPPDATA` is not set to the full path of a folder on a local drive,
+ * a network share included: it never falls back to the roaming `%APPDATA%`
+ * or to `userData`, which is in it.
  */
 export function repositoryLinkFolder(options: DeviceKeyFolderOptions): string {
   return deviceKeyFolder(options);

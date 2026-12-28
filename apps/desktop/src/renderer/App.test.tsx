@@ -15,11 +15,13 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
   RepositoryBridge,
   RuntimeBridge,
+  ShellBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import {
@@ -28,6 +30,7 @@ import {
   DEVICE_STATES,
   type AccountStatus,
   type ClaimsView,
+  type DecisionsView,
   type RemoveDeviceResult,
   type WorkspaceView,
 } from "../shared/ipc-contract.ts";
@@ -57,10 +60,13 @@ import {
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
+  SIGN_IN_WAIT_DETAIL,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
 } from "./connection-status.ts";
+import { HOME_MESSAGES } from "./home-view.ts";
+import { projectTint } from "./name-mark.ts";
 import { WorkspaceNav } from "./Navigation.tsx";
 import { AgentPanel } from "./AgentPanel.tsx";
 import { ProjectPanelContent } from "./ProjectPanel.tsx";
@@ -152,7 +158,8 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   {
     view: { screen: "home" },
     title: '<h2 id="home-title" tabindex="-1">Home</h2>',
-    placeholder: "Open a project to see its chat",
+    placeholder:
+      '<h3 class="people-heading" id="home-projects-title">Projects</h3>',
     current: ["Home (page)", "Workspace B (true)"],
   },
   {
@@ -175,31 +182,31 @@ const SCREEN_CASES: readonly ScreenCase[] = [
   },
   {
     view: { screen: "about" },
-    title: '<h2 id="about-title">About</h2>',
+    title: '<h2 id="about-title" tabindex="-1">About</h2>',
     placeholder: "Electron 44.9.0",
     current: ["About (page)", "Workspace B (true)"],
   },
   {
     view: { screen: "chat", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="chat-title">Chat</h2>',
+    title: '<h2 id="chat-title" tabindex="-1">Chat</h2>',
     placeholder: "The chat is not available.",
     current: ["Workspace B (true)", "Project B (true)", "Chat (page)"],
   },
   {
     view: { screen: "tasks", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="tasks-title">Tasks</h2>',
+    title: '<h2 id="tasks-title" tabindex="-1">Tasks</h2>',
     placeholder: "No tasks yet.",
     current: ["Workspace B (true)", "Project A (true)", "Tasks (page)"],
   },
   {
     view: { screen: "decisions", projectId: "project-a", panel: "agents" },
-    title: '<h2 id="decisions-title">Decisions</h2>',
-    placeholder: "No decisions yet.",
+    title: '<h2 id="decisions-title" tabindex="-1">Decisions</h2>',
+    placeholder: "The decisions are not available.",
     current: ["Workspace B (true)", "Project A (true)", "Decisions (page)"],
   },
   {
     view: { screen: "permissions", projectId: "project-b", panel: "agents" },
-    title: '<h2 id="permissions-title">Permissions</h2>',
+    title: '<h2 id="permissions-title" tabindex="-1">Permissions</h2>',
     placeholder: "Granting permissions is not available here.",
     current: ["Workspace B (true)", "Project B (true)", "Permissions (page)"],
   },
@@ -211,6 +218,10 @@ test.each(SCREEN_CASES)(
     const html = render({ initialView: view, electronVersion: "44.9.0" });
 
     expect(html).toContain(title);
+    // The title is the first `h2` of the main area, where the focus goes
+    // once the last stopped command has left with its button.
+    const main = html.slice(html.indexOf("<main"));
+    expect(main.slice(main.indexOf("<h2"))).toMatch(new RegExp(`^${title}`));
     expect(html).toContain(placeholder);
     expect(currentItems(html)).toEqual(current);
 
@@ -263,11 +274,11 @@ test("the sidebar lists the workspace screens, every workspace with the selected
     '<h2 class="nav-heading" id="projects-heading" tabindex="-1">',
   );
   expect(html).toContain(
-    '<ul class="nav-list" aria-labelledby="projects-heading">',
+    '<ul class="nav-list nav-projects" aria-labelledby="projects-heading">',
   );
   for (const project of PROJECTS) {
     expect(html).toContain(
-      `<button type="button" class="nav-item" dir="auto">${project.name}</button>`,
+      `<li data-tint="${String(projectTint(project.id))}"><button type="button" class="nav-item" dir="auto">${project.name}</button>`,
     );
   }
 });
@@ -287,16 +298,50 @@ test("the project navigation names the open project and reaches tasks and decisi
   }
 });
 
+test("the project navigation says how many questions wait for an answer from this device, on every screen of the open project only", () => {
+  const initialDecisionsState: DecisionsView = {
+    revision: 1,
+    status: "ready",
+    workspaceId: "workspace-b",
+    projectId: "project-a",
+    openDecisions: [],
+    moreOpenDecisions: 2,
+    closedDecisions: [],
+    moreClosedDecisions: 0,
+    waitingForMe: 2,
+  };
+  const counted =
+    '<button type="button" class="nav-item" aria-label="Decisions, 2 questions wait for an answer from this device">Decisions<span class="nav-count" aria-hidden="true">2</span></button>';
+  for (const screen of ["chat", "tasks", "permissions"] as const) {
+    expect(
+      render({
+        initialDecisionsState,
+        initialView: { screen, projectId: "project-a", panel: "agents" },
+      }),
+    ).toContain(counted);
+  }
+  const other = render({
+    initialDecisionsState,
+    initialView: { screen: "chat", projectId: "project-b", panel: "agents" },
+  });
+  expect(other).not.toContain("nav-count");
+  expect(other).toContain(
+    '<button type="button" class="nav-item">Decisions</button>',
+  );
+});
+
 test("without the bridge, the chat is not available and its composer is disabled", () => {
   const html = render({
     initialView: { screen: "chat", projectId: "project-a", panel: "agents" },
   });
 
   expect(html).toContain(
-    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
+    '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2><p class="chat-status" role="status">The chat is not available.</p>',
   );
   expect(html).not.toContain("<ol");
-  expect(html).toContain('<form class="composer" aria-label="New message">');
+  expect(html).toContain(
+    '<form class="composer" id="composer" tabindex="-1" aria-label="New message">',
+  );
   expect(html).toContain(
     '<label class="composer-label" for="composer-text">Message</label>',
   );
@@ -361,7 +406,7 @@ test("the side panel shows the agents or the repositories, chosen with tabs of w
     '<p class="repository-status" role="status">The project&#x27;s repositories are not available.</p></section>',
   );
   expect(repositories).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><p>Repositories are not available.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><p>Repositories are not available.</p>',
   );
 });
 
@@ -371,6 +416,7 @@ test("with the bridge, the agent panel waits for the first agent activity", () =
     subscribeState: () => () => undefined,
     requestRun: () => Promise.reject(new Error("not called")),
     takeRunRequestOutcome: () => Promise.resolve(null),
+    stopRun: () => Promise.reject(new Error("not called")),
     createAgent: () => Promise.reject(new Error("not called")),
   };
   const html = render({
@@ -378,9 +424,10 @@ test("with the bridge, the agent panel waits for the first agent activity", () =
     initialView: { screen: "chat", projectId: "project-a", panel: "agents" },
   });
 
-  // The agent panel is the content of the agents tab.
+  // The agent panel is the content of the agents tab, with the closed dialog
+  // that creates an agent.
   expect(html).toContain(
-    '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-agents" tabindex="0"><h2 id="panel-title">Agents</h2><p class="agent-status" role="status">Checking the agents.</p></div>',
+    '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-agents" tabindex="0"><h2 id="panel-title">Agents</h2><p class="agent-status" role="status">Checking the agents.</p><dialog class="people-dialog"></dialog></div>',
   );
   expect(html).not.toContain("Agents are not available.");
 });
@@ -788,6 +835,25 @@ test("the sidebar's People item carries the marker while the selected workspace'
   }
 });
 
+test("the notices of ownership transfers have their place in the sidebar, also with a project open", () => {
+  const ownershipNotices: OwnershipNoticesBridge = {
+    getState: () => Promise.reject(new Error("not called")),
+    subscribeState: () => () => undefined,
+    dismiss: () => Promise.reject(new Error("not called")),
+  };
+  const region = 'role="log" aria-label="Ownership transfers"';
+  for (const initialWorkspaceState of [
+    workspaceState(PROJECTS),
+    workspaceState(PROJECTS, { openProjectId: PROJECTS[0]?.id ?? null }),
+  ]) {
+    const html = render({ initialWorkspaceState, ownershipNotices });
+    const sidebar = html.slice(0, html.indexOf('<footer class="shell-status"'));
+    expect(sidebar).toContain(region);
+    expect(html.split(region)).toHaveLength(2);
+  }
+  expect(render()).not.toContain(region);
+});
+
 test("the sidebar's workspace list marks each other workspace that the main process names, with the people item's dot and an accessible name, and the selected one by its own claims once they loaded", () => {
   const calls: string[] = [];
   const claimMarks: ClaimMarksBridge = {
@@ -917,7 +983,7 @@ test("with the bridge, the repository panel waits for the first list and offers 
     '<div class="panel-content" role="tabpanel" id="panel-content" aria-labelledby="panel-tab-repositories" tabindex="0"><h2 id="panel-title">Repositories</h2>',
   );
   expect(html).toContain(
-    '<h3 class="repository-section-title" id="device-repositories-title">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
+    '<h3 class="repository-section-title" id="device-repositories-title" tabindex="-1">On this device</h3><button type="button" class="panel-action" disabled="">Add a repository</button><p>Reading the repositories.</p>',
   );
   expect(html).not.toContain("Repositories are not available.");
 });
@@ -954,6 +1020,7 @@ test("the project panel's content gives the repository panel the repository brid
     subscribeState: () => () => undefined,
     requestRun: () => Promise.reject(new Error("not called")),
     takeRunRequestOutcome: () => Promise.resolve(null),
+    stopRun: () => Promise.reject(new Error("not called")),
     createAgent: () => Promise.reject(new Error("not called")),
   };
   const mounts: RepositoryPanelView = {
@@ -972,6 +1039,7 @@ test("the project panel's content gives the repository panel the repository brid
   const props = {
     projectId: "project-b",
     dispatch: () => undefined,
+    focusAfterShow: () => undefined,
     agents,
     repositories,
     mounts,
@@ -990,10 +1058,11 @@ test("the project panel's content gives the repository panel the repository brid
   // The agents tab shows the agents, and the repository panel leaves; the
   // project's repositories stay with the project panel, which passes the
   // same controls again on a switch back.
-  const dispatched: ShellAction[] = [];
+  const dispatched: (ShellAction | string)[] = [];
   const agentsTab = ProjectPanelContent({
     ...props,
     dispatch: (action: ShellAction) => dispatched.push(action),
+    focusAfterShow: (id: string) => dispatched.push(id),
     panel: "agents",
   });
   expect(propsOf(agentsTab, RepositoryPanel)).toEqual([]);
@@ -1004,10 +1073,14 @@ test("the project panel's content gives the repository panel the repository brid
     { agents, projectId: "project-b", onOpenPermissions: expect.any(Function) },
   ]);
   // "Open Permissions" after a created agent only shows the Permissions
-  // screen of the open project; it grants nothing.
+  // screen of the open project, with the focus on its title, also when that
+  // screen is shown already; it grants nothing.
   expect(dispatched).toEqual([]);
   agentPanels[0]?.onOpenPermissions?.();
-  expect(dispatched).toEqual([{ type: "show-screen", screen: "permissions" }]);
+  expect(dispatched).toEqual([
+    "permissions-title",
+    { type: "show-screen", screen: "permissions" },
+  ]);
   const [back] = propsOf(
     ProjectPanelContent({ ...props, panel: "repositories" }),
     RepositoryPanel,
@@ -1035,7 +1108,7 @@ test("the project panel follows the mount list and the project's repositories fo
   expect(content).toBeGreaterThan(start);
   const panel = code.slice(start, content);
   expect(panel).toContain(
-    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} agents={agents} repositories={repositories} mounts={mounts} project={project} />); }",
+    "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} focusAfterShow={focusAfterShow} agents={agents} agentForms={agentForms} repositories={repositories} mounts={mounts} project={project} />); }",
   );
   // The content, which switches the tabs, calls no hook, so a switch keeps
   // what the project panel holds.
@@ -1061,7 +1134,7 @@ test("the shell renders the project panel once, in one place, and without a key,
     .replace(/,? \)/g, ")");
   const elements = code.match(/<ProjectPanel\b[^>]*\/>/g) ?? [];
   expect(elements).toEqual([
-    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} agents={agents} repositories={repositories} projectRepositories={projectRepositories} />",
+    "<ProjectPanel panel={open.view.panel} projectId={open.project.id} dispatch={dispatch} focusAfterShow={focusAfterShow} agents={agents} agentForms={agentForms} repositories={repositories} projectRepositories={projectRepositories} />",
   ]);
   // A key, also one passed in a spread, would mount a new panel, with a
   // new, idle controller, whenever it changes.
@@ -1069,6 +1142,90 @@ test("the shell renders the project panel once, in one place, and without a key,
   expect(code).toContain(
     "{open === undefined ? null : (<ProjectPanel panel={open.view.panel}",
   );
+});
+
+test("the connection status says that a new sign-in cannot start yet instead of asking for one, while the shell says that it must wait", () => {
+  const end = "2026-11-03T10:09:30.000Z";
+  const status = (signInWaits: boolean) =>
+    renderToString(
+      <ConnectionStatusIndicator
+        view={{
+          kind: "known",
+          status: { state: "stopped", reason: "auth_failed", revision: 1 },
+        }}
+        account={knownAccount({
+          ...SIGNED_IN_STATUS,
+          device: "auth_failed",
+          replacementPending: true,
+          lostKeyWaitEnd: end,
+        })}
+        signInWaits={signInWaits}
+      />,
+    );
+  expect(status(true)).toContain(SIGN_IN_WAIT_DETAIL);
+  expect(status(true)).not.toContain("Sign in with GitHub");
+  expect(status(false)).toContain("Sign in with GitHub again.");
+  expect(status(false)).not.toContain(SIGN_IN_WAIT_DETAIL);
+});
+
+test("the shell keeps the text of each project's chat above the chat screen, which leaves the page with every other screen and project", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+  const app = code.slice(
+    code.indexOf("export function App("),
+    code.indexOf("function ScreenContent("),
+  );
+  expect(app).toContain("const [chatDrafts] = useState(createChatDrafts);");
+  expect(app).toContain("chatDrafts={chatDrafts}");
+  // So are the answers to the questions of agents, which the end of the
+  // session forgets as well.
+  expect(app).toContain(
+    'const heldDecisions = useHeldDecisions( decisions, state.view.screen === "decisions" ? state.view.projectId : null, initialDecisionsState, );',
+  );
+  expect(app).toContain("endDecisions?.();");
+  expect(app).toContain("heldDecisions={heldDecisions}");
+  // The prop is optional, so the type check does not miss it here.
+  expect(ENTRY_SOURCES["./main.tsx"]).toContain(
+    "decisions={window.desktop?.decisions}",
+  );
+  expect(code).toContain("drafts={chatDrafts}");
+});
+
+test('a request for the focus runs the hook\'s effect also when the view stays the same, so that "Open Permissions" shows a screen that is chosen already', () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  const start = code.indexOf("function useFocusAfterShow(");
+  expect(start).toBeGreaterThan(-1);
+  const hook = code.slice(start, code.indexOf("function useFocusAfterKeep("));
+  expect(hook).toContain("}, [view, requests]);");
+  expect(hook).toContain(
+    "pending.current = request; setRequests((count) => count + 1);",
+  );
+});
+
+test("the home screen and the connection status follow the same wait for a new sign-in", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "const signInWaits = useSignInWait(accountView);",
+    "homeSignIn(workspaceSidebar.view, accountView, signInWaits)",
+    "signInWaits={signInWaits}",
+  ]) {
+    expect(code.split(part)).toHaveLength(2);
+  }
+});
+
+test("another screen and another project's screen show from their start, and the chat goes to its newest message itself (#575)", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  expect(code).toContain("useScreenStart(view); switch (view.screen) {");
+  expect(code).toContain(
+    'useLayoutEffect(() => { if (screen === "chat") { return undefined; } const start = screenStart(document); if (screenScroller(document).scrollTop > start) { scrollScreen(document, start); } const stops = [holdScreenStart(document), keepScreenPlace(document)]; return () => stops.forEach((stop) => stop()); }, [screen, projectId]);',
+  );
+});
+
+test("the keys that scroll a page scroll the shown screen while the shell is mounted", () => {
+  const code = (APP_SOURCES["./App.tsx"] ?? "").replace(/\s+/g, " ");
+  expect(code).toContain("useEffect(() => followScreenKeys(document), []);");
 });
 
 // The entry point's source, to check what it passes from `window.desktop`.
@@ -1449,7 +1606,7 @@ test("the about screen shows the Electron version from the preload script", () =
   );
 });
 
-test("the header shows the runtime status indicator until the first status arrives", () => {
+test("the sidebar shows the runtime status indicator until the first status arrives", () => {
   expect(render({ runtime })).toContain(
     '<p class="runtime-status" role="status" data-state="unknown"><span class="runtime-status-dot" aria-hidden="true"></span>Local runtime: Checking</p>',
   );
@@ -1479,7 +1636,7 @@ test("the indicator shows the state of the runtime", () => {
 const CONNECTION_STATUS_TEXT =
   '<p class="connection-status-text" id="connection-status-text" role="status" tabindex="-1">';
 
-test("the header shows the connection status until the first status arrives", () => {
+test("the sidebar shows the connection status until the first status arrives", () => {
   const connection: ConnectionBridge = {
     getStatus: () => new Promise(() => undefined),
     subscribeStatus: () => () => undefined,
@@ -1692,7 +1849,7 @@ async function settle(): Promise<void> {
  * waits until the test answers it. Each call passes the account status on,
  * as the shell's effect does, and renders the indicator. The indicator gets
  * the removal's `reconnecting`, as in the shell, so a reconnect from the
- * header ends the removal's message only when the indicator calls it.
+ * sidebar ends the removal's message only when the indicator calls it.
  */
 function removalSequence() {
   const answers: ((result: RemoveDeviceResult) => void)[] = [];
@@ -1945,7 +2102,7 @@ interface TestProps {
   readonly onBlur?: (event: TestBlurEvent) => void;
 }
 
-/** What a header button's blur handler reads of its event. */
+/** What a status button's blur handler reads of its event. */
 interface TestBlurEvent {
   readonly currentTarget: {
     readonly isConnected: boolean;
@@ -1954,7 +2111,7 @@ interface TestBlurEvent {
 }
 
 /**
- * A blur of a header button that is still in the page or not, while the
+ * A blur of a status button that is still in the page or not, while the
  * window has the focus or not.
  */
 function blurEvent(isConnected: boolean, windowFocused = true): TestBlurEvent {
@@ -1977,7 +2134,7 @@ function elementsOf(node: ReactNode): ReactElement<TestProps>[] {
   return [node, ...elementsOf(node.props.children)];
 }
 
-test("each header button reports when it takes the focus, and when it loses it while it is still in the page and the window has the focus", () => {
+test("each status button reports when it takes the focus, and when it loses it while it is still in the page and the window has the focus", () => {
   const reports: (string | undefined)[] = [];
   const indicator = (view: ConnectionView) =>
     ConnectionStatusIndicator({
@@ -2180,7 +2337,7 @@ test("the account screen holds the account panel under This device and the accou
       initialView: accountView,
     }),
   ).toContain(
-    '<section aria-labelledby="account-screen-title"><h2 id="account-screen-title" tabindex="-1">Account</h2><p>Sign in this device with GitHub, manage the device and its sign-in, and see every device of the account and the AI provider connections of this device.</p><section class="account-panel" aria-labelledby="account-title"><h3 id="account-title">This device</h3><p>Checking the sign-in.</p></section><section class="account-panel" aria-labelledby="devices-title"><h3 id="devices-title" tabindex="-1">Devices</h3><p class="account-message" role="status">Checking the devices.</p><p class="account-message" id="device-action-message" role="status"></p></section><section class="account-panel" aria-labelledby="provider-connections-title"><h3 id="provider-connections-title" tabindex="-1">AI providers</h3>',
+    '<section aria-labelledby="account-screen-title"><h2 id="account-screen-title" tabindex="-1">Account</h2><p>Sign in this device with GitHub, manage the device and its sign-in, and see every device of the account and the AI provider connections of this device.</p><section class="account-panel" aria-labelledby="account-title"><h3 id="account-title" tabindex="-1">This device</h3><p>Checking the sign-in.</p></section><section class="account-panel" aria-labelledby="devices-title"><h3 id="devices-title" tabindex="-1">Devices</h3><p class="account-message" role="status">Checking the devices.</p><p class="account-message" id="device-action-message" role="status"></p></section><section class="account-panel" aria-labelledby="provider-connections-title"><h3 id="provider-connections-title" tabindex="-1">AI providers</h3>',
   );
   const without = render({ initialView: accountView });
   // This device's AI provider connections (#32) follow the devices.
@@ -2204,8 +2361,14 @@ test("the account screen holds the account panel under This device and the accou
   }
 });
 
-const HOME_HINT =
-  '<section aria-labelledby="home-title"><h2 id="home-title" tabindex="-1">Home</h2><p>Open a project to see its chat, tasks, decisions, and permissions, and its agents and repositories.</p>';
+const HOME_START =
+  '<section class="home" aria-labelledby="home-title"><h2 id="home-title" tabindex="-1">Home</h2>';
+
+/** The start of the home screen while no device is signed in and ready. */
+const HOME_SIGNED_OUT = `${HOME_START}<p>${HOME_MESSAGES.product}</p>`;
+
+/** The whole home screen while a device is signed in and nothing is loaded. */
+const HOME_UNKNOWN = `${HOME_START}<p>${HOME_MESSAGES.openProject}</p></section>`;
 
 /** The end of the home screen with this sentence, its buttons, and a message. */
 function homeEnd(
@@ -2221,7 +2384,7 @@ function goToAccount(sentence: string): string {
 }
 
 const HOME_SIGN_IN_BUTTON =
-  '<button type="button" class="panel-action">Sign in with GitHub</button>';
+  '<button type="button" class="panel-action button-primary">Sign in with GitHub</button>';
 
 function renderHome(
   signIn: HomeSignIn,
@@ -2229,6 +2392,12 @@ function renderHome(
 ): string {
   return renderToString(
     <HomeScreen
+      home={
+        signIn === "none"
+          ? { kind: "unknown", workspaceName: undefined }
+          : { kind: "signed_out" }
+      }
+      unseenClaims={false}
       signIn={signIn}
       start={start}
       onStartSignIn={() => undefined}
@@ -2240,25 +2409,31 @@ function renderHome(
 
 test("the home screen says the sentence of its case, with Go to Account whenever it says one and Sign in with GitHub while a sign-in can start", () => {
   expect(renderHome("sign_in")).toBe(
-    HOME_HINT +
+    HOME_SIGNED_OUT +
       homeEnd(
         "Sign in with GitHub to see your workspaces. The sign-in continues on the Account screen.",
         { signIn: HOME_SIGN_IN_BUTTON },
       ),
   );
+  expect(renderHome("must_wait")).toBe(
+    HOME_SIGNED_OUT +
+      goToAccount(
+        "A new sign-in cannot start yet. The Account screen says when it can.",
+      ),
+  );
   expect(renderHome("not_ready")).toBe(
-    HOME_HINT +
+    HOME_SIGNED_OUT +
       goToAccount("Workspaces appear once this device is signed in and ready."),
   );
-  expect(renderHome("none")).toBe(`${HOME_HINT}</section>`);
+  expect(renderHome("none")).toBe(HOME_UNKNOWN);
 });
 
 test("the home screen's Sign in with GitHub stays focusable and inert while its start runs, and the message of a refused or failed start shows as an alert", () => {
   expect(renderHome("sign_in", { running: true, message: undefined })).toBe(
-    HOME_HINT +
+    HOME_SIGNED_OUT +
       homeEnd(HOME_SIGN_IN_MESSAGES.sign_in, {
         signIn:
-          '<button type="button" class="panel-action" aria-disabled="true">Sign in with GitHub</button>',
+          '<button type="button" class="panel-action button-primary" aria-disabled="true">Sign in with GitHub</button>',
       }),
   );
   const alert = `<p class="panel-message" role="alert">${escaped(START_REFUSAL_MESSAGES.too_soon)}</p>`;
@@ -2268,7 +2443,7 @@ test("the home screen's Sign in with GitHub stays focusable and inert while its 
       message: START_REFUSAL_MESSAGES.too_soon,
     }),
   ).toBe(
-    HOME_HINT +
+    HOME_SIGNED_OUT +
       homeEnd(HOME_SIGN_IN_MESSAGES.sign_in, {
         signIn: HOME_SIGN_IN_BUTTON,
         message: alert,
@@ -2283,13 +2458,13 @@ test("the home screen's Sign in with GitHub stays focusable and inert while its 
       message: START_REFUSAL_MESSAGES.key_not_ready,
     }),
   ).toBe(
-    HOME_HINT +
+    HOME_SIGNED_OUT +
       homeEnd(HOME_SIGN_IN_MESSAGES.not_ready, { message: keyNotReady }),
   );
   // Nothing while a device is signed in and ready.
   expect(
     renderHome("none", { running: true, message: ACTION_MESSAGES.startFailed }),
-  ).toBe(`${HOME_HINT}</section>`);
+  ).toBe(HOME_UNKNOWN);
 });
 
 /** The panel's and the home screen's "Sign in with GitHub" buttons, and whether each is enabled. */
@@ -2398,7 +2573,7 @@ test.each(SIGN_IN_RULE_CASES)(
       );
       const panelOffers = panel.includes(true);
       const home = signInButtons(
-        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view)),
+        renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
       );
       // The home screen's button is never disabled while it is idle.
       expect(home, name).toEqual(panelOffers ? [true] : []);
@@ -2412,9 +2587,9 @@ test.each(SIGN_IN_RULE_CASES)(
 test.each([{ kind: "pending" }, { kind: "unavailable" }] as const)(
   "the home screen offers no Sign in with GitHub while the account status is $kind",
   (view) => {
-    expect(renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view))).not.toContain(
-      "Sign in with GitHub</button>",
-    );
+    expect(
+      renderHome(homeSignIn(SIGNED_OUT_WORKSPACES, view, false)),
+    ).not.toContain("Sign in with GitHub</button>");
   },
 );
 
@@ -2429,7 +2604,7 @@ test("the home screen offers Go to Account only while no device is signed in, wi
   for (const account of [undefined, pendingAccount]) {
     const html = render({ account, initialWorkspaceState: signedOut });
     expect(html).toContain(
-      HOME_HINT + goToAccount(HOME_SIGN_IN_MESSAGES.not_ready),
+      HOME_SIGNED_OUT + goToAccount(HOME_SIGN_IN_MESSAGES.not_ready),
     );
     expect(html).not.toContain(HOME_SIGN_IN_MESSAGES.sign_in);
   }
@@ -2448,7 +2623,7 @@ test("the home screen offers Go to Account only while no device is signed in, wi
     expect(
       render({ account: pendingAccount, initialWorkspaceState: state }),
       state.status,
-    ).toContain(`${HOME_HINT}</section>`);
+    ).not.toContain("Go to Account");
   }
   // Before the first workspace state and without the bridge, it says nothing.
   expect(
@@ -2457,4 +2632,236 @@ test("the home screen offers Go to Account only while no device is signed in, wi
   expect(render({ initialWorkspaceState: undefined })).not.toContain(
     "Go to Account",
   );
+});
+
+/** The main area of the shell with the home screen. */
+function homePart(props: Partial<AppProps> = {}): string {
+  const html = render(props);
+  return html.slice(html.indexOf("<main"), html.indexOf("</main>"));
+}
+
+const OPEN_A_PROJECT = "Open a project to see its chat";
+
+test("the home screen names the selected workspace and lists its projects, each as a button with its square, in the sidebar's order", () => {
+  const html = homePart({
+    initialWorkspaceState: workspaceState([
+      ...PROJECTS,
+      { id: "project-c", name: '<img src="x">' },
+    ]),
+  });
+
+  expect(html).toContain(
+    '<p class="people-workspace">Workspace: <span dir="auto">Workspace B</span></p>',
+  );
+  const list = html.slice(html.indexOf("<ul"), html.indexOf("</ul>"));
+  expect(list).toBe(
+    `<ul class="home-projects" aria-labelledby="home-projects-title">${[
+      ["project-a", "Project A"],
+      ["project-b", "Project B"],
+      ["project-c", "&lt;img src=&quot;x&quot;&gt;"],
+    ]
+      .map(
+        ([id = "", name = ""]) =>
+          `<li data-tint="${String(projectTint(id))}"><button type="button" class="home-project" dir="auto">${name}</button></li>`,
+      )
+      .join("")}`,
+  );
+  expect(html).toContain(
+    '<h3 class="people-heading" id="home-projects-title">Projects</h3>',
+  );
+  expect(html).not.toContain(OPEN_A_PROJECT);
+  // No ID is shown.
+  expect(html).not.toContain("project-a");
+  expect(html).not.toContain("workspace-b");
+});
+
+test("the home screen of a workspace without projects says so and what a project is for, with the way to create the first one", () => {
+  const html = homePart({
+    workspaces: pendingBridge,
+    initialWorkspaceState: workspaceState([]),
+  });
+
+  expect(html).toContain('<span dir="auto">Workspace B</span>');
+  expect(html).toMatch(/<p>No projects yet\. A project is [^.]+\.<\/p>/);
+  // The main action of the screen until there is a project.
+  expect(html).toContain(
+    '<button type="button" class="panel-action button-primary">New project</button>',
+  );
+  expect(html).not.toContain("<ul");
+  expect(html).not.toContain(OPEN_A_PROJECT);
+});
+
+test("the home screen offers New project with the projects of a workspace, and only with the bridge", () => {
+  expect(homePart({ workspaces: pendingBridge })).toContain(
+    '</ul><div class="account-actions"><button type="button" class="panel-action">New project</button></div><p class="account-message" id="create-status-home-projects" role="status"></p>',
+  );
+  expect(homePart()).not.toContain("New project");
+});
+
+test("the home screen keeps its sentence, and lists and claims nothing, while the projects are not known, and offers New project whenever a workspace is selected", () => {
+  const none = { workspaces: [], selectedWorkspaceId: null };
+  const unavailable = {
+    status: "unavailable",
+    problem: "unavailable",
+  } as const;
+  const cases: [string, Partial<AppProps>][] = [
+    ["no bridge", { initialWorkspaceState: undefined, workspaces: undefined }],
+    ["before the first state", { initialWorkspaceState: undefined }],
+    [
+      "the list loads",
+      {
+        initialWorkspaceState: workspaceState([], {
+          status: "loading",
+          ...none,
+        }),
+      },
+    ],
+    [
+      "the list could not be read",
+      {
+        initialWorkspaceState: workspaceState([], { ...unavailable, ...none }),
+      },
+    ],
+  ];
+  const selected: typeof cases = [
+    [
+      "the projects load",
+      { initialWorkspaceState: workspaceState([], { status: "loading" }) },
+    ],
+    [
+      "the projects could not be read",
+      { initialWorkspaceState: workspaceState([], unavailable) },
+    ],
+  ];
+  for (const [name, props] of [...cases, ...selected]) {
+    const html = homePart({ workspaces: pendingBridge, ...props });
+    expect(html, name).toContain(OPEN_A_PROJECT);
+    expect(html, name).not.toContain("No projects yet.");
+    expect(html, name).not.toContain("<ul");
+    expect(html, name).not.toContain("<form");
+  }
+  for (const [name, props] of cases) {
+    const html = homePart({ workspaces: pendingBridge, ...props });
+    expect(html, name).not.toContain("New project");
+  }
+  for (const [name, props] of selected) {
+    // Not as the main action, because there may be projects to open.
+    const html = homePart({ workspaces: pendingBridge, ...props });
+    expect(html, name).toContain(
+      '<button type="button" class="panel-action">New project</button></div><p class="account-message" id="create-status-home-projects" role="status"></p>',
+    );
+  }
+  // What was loaded before the connection was lost stays.
+  const kept = homePart({
+    initialWorkspaceState: workspaceState(PROJECTS, unavailable),
+  });
+  expect(kept).toContain(">Project A</button>");
+  expect(kept).not.toContain(OPEN_A_PROJECT);
+});
+
+test("the home screen asks to select a workspace while none is selected, as the sidebar does", () => {
+  const html = homePart({
+    initialWorkspaceState: workspaceState([], { selectedWorkspaceId: null }),
+  });
+
+  expect(html).toContain(`<p>${WORKSPACE_MESSAGES.noneSelected}</p>`);
+  expect(html).not.toContain(OPEN_A_PROJECT);
+  expect(html).not.toContain("Workspace: ");
+});
+
+test("the home screen of an account without a workspace offers the form and the way to the Join screen, and asks to open no project", () => {
+  const html = homePart({
+    workspaces: pendingBridge,
+    initialWorkspaceState: workspaceState([], {
+      workspaces: [],
+      selectedWorkspaceId: null,
+    }),
+  });
+
+  expect(html).toContain(
+    '<p>You are not in a workspace yet. Create one here, or join one on the Join screen.</p><button type="button" class="panel-action">Go to Join</button>',
+  );
+  expect(html).toContain('<form id="home-create"');
+  expect(html).not.toContain(OPEN_A_PROJECT);
+  // Once there is a workspace, both ways are gone.
+  expect(homePart({ workspaces: pendingBridge })).not.toContain("Go to Join");
+});
+
+test("the signed-out home screen says first what the application is, and asks to open no project", () => {
+  const html = homePart({
+    initialWorkspaceState: workspaceState([], {
+      status: "signed_out",
+      workspaces: [],
+      selectedWorkspaceId: null,
+    }),
+  });
+
+  expect(html).toMatch(
+    /Home<\/h2><p>MyManDev AI Workspace is [^.]+\.<\/p><p>Workspaces appear once/,
+  );
+  expect(html).not.toContain(OPEN_A_PROJECT);
+});
+
+test("the home screen leads to the People screen while the sidebar marks it for new claims, and only then", () => {
+  const claims: ClaimsView = {
+    revision: 3,
+    status: "ready",
+    workspaceId: "workspace-b",
+    claims: [
+      {
+        memberId: "member-a",
+        login: "kjohnson",
+        verifiedAt: "2026-11-12T09:00:00.000Z",
+        accountCreatedAt: "2026-10-01T00:00:00.000Z",
+        via: "invitation",
+        claimedAt: "2026-11-12T09:30:00.000Z",
+        unseen: true,
+      },
+    ],
+  };
+  expect(homePart({ initialClaimsState: claims })).toContain(
+    '<p><span class="nav-marker" aria-hidden="true"></span>There are new claims on the People screen.</p><button type="button" class="panel-action">Go to People</button>',
+  );
+  for (const initialClaimsState of [
+    undefined,
+    { ...claims, claims: [] },
+    // The claims of a workspace that is no longer selected.
+    { ...claims, workspaceId: "workspace-a" },
+  ]) {
+    const html = homePart({ initialClaimsState });
+    expect(html).not.toContain("new claims");
+    expect(html).not.toContain("Go to People");
+  }
+});
+
+// The indicator of the running commands (#36) is the shell's own, at the top
+// of its main area, so that it is there on every screen: with no project
+// open, on a project's screens, and whichever tab the side panel shows. The
+// elements of the indicator are tested in `AgentPanel.test.tsx`; here, where
+// no effect runs, its live region stands for it.
+
+test("the indicator of the running commands is in the main area on every screen, and not in the side panel", () => {
+  const shell: ShellBridge = {
+    getState: () => Promise.reject(new Error("not called")),
+    subscribeState: () => () => undefined,
+    stopCommand: () => Promise.resolve(false),
+  };
+  const region =
+    '<main class="shell-main"><p class="agent-commands-announcement" role="status"><span></span></p>';
+  for (const initialView of [
+    { screen: "home" },
+    { screen: "account" },
+    { screen: "people" },
+    { screen: "chat", projectId: "project-b", panel: "agents" },
+    { screen: "tasks", projectId: "project-a", panel: "repositories" },
+  ] as const) {
+    const html = render({ shell, initialView });
+    expect(html, initialView.screen).toContain(region);
+    expect(
+      html.match(/agent-commands-announcement/g),
+      initialView.screen,
+    ).toHaveLength(1);
+  }
+  // Without the bridge there is nothing to follow, and nothing is rendered.
+  expect(render()).not.toContain("agent-commands-announcement");
 });

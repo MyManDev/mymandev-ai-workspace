@@ -5,16 +5,19 @@ import type {
   ClaimMarksBridge,
   ClaimsBridge,
   ConnectionBridge,
+  DecisionBridge,
   DesktopBridge,
   DeviceListBridge,
   GrantBridge,
   ProviderConnectionsBridge,
+  ShellBridge,
   InvitationActionsBridge,
   InvitationsBridge,
   JoinRequestActionsBridge,
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
@@ -33,10 +36,12 @@ import type {
   AccountStatus,
   AgentActivityView,
   AgentGrantsResult,
+  AnswerDecisionResult,
   ApproveJoinRequestResult,
   ChatLoadOlderResultView,
   ChatSendResultView,
   ChatView,
+  CheckProviderConnectionResult,
   ClaimLoadResult,
   ClaimMarkSeenResult,
   ClaimMarksView,
@@ -48,6 +53,7 @@ import type {
   CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DecisionsView,
   DefinePersonResult,
   DeviceListLoadResult,
   DeviceListView,
@@ -66,6 +72,7 @@ import type {
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
+  OwnershipNoticesView,
   PeopleView,
   PersonActionResult,
   PreviewInvitationResult,
@@ -88,6 +95,8 @@ import type {
   RunRequestOutcome,
   RunRequestResult,
   RunRequestView,
+  ShellActivityView,
+  RunStopResult,
   RuntimeStatus,
   SignOutResult,
   StartSignInOptions,
@@ -215,37 +224,15 @@ function subscribeRevisions<T extends { readonly revision: number }>(
 
 /**
  * The object the preload script exposes as `window.desktop`. Every function
- * calls one fixed channel of the IPC contract and passes no argument from
- * the renderer on to it, except the mount ID of `repositories.unmount`, the
- * project IDs, repository IDs, mount IDs, and names of the
- * `projectRepositories`, each a string, the passphrase of
- * `account.unlockDeviceKey`, the IDs of `workspaces.select`
- * and `workspaces.openProject`, the name of `workspaces.create`, the ID and
- * the name of `workspaces.createProject`, the ID of `workspaces.copyId`,
- * the text of `chat.send`, and the event IDs
- * of `chat.retry` and `chat.discard`, which must be strings (or null to
- * close a project) and which the main process validates, the device IDs
- * of `devices.dismissNewDevices`, an array of strings that it copies, the
- * device ID of `devices.revokeDevice`, a string, with one of its own two
- * reasons, the workspace IDs, member IDs, and display names of the
- * `peopleActions`, each a string, and the IDs and pasted codes of the
- * `invitationActions`, each a string, with the lifetime of `create`, a
- * whole number or null, the IDs of the `joinRequestActions`, each a
- * string, with the display name of `approve`, a string or null, and the
- * workspace ID and request ID of the `ownJoinRequestActions`, each a
- * string, with the display name of `create`, a string or null, and the
- * workspace ID of `claims.markSeen`, a string, with its member IDs, an array
- * of strings that it copies, and the kind and the label of
- * `providerConnections.register`, two strings in a new object of its own,
- * the ID of `providerConnections.remove`, a string, the ID and the API key
- * of `providerConnections.saveKey`, two strings in a new object of its own,
- * the ID of `providerConnections.removeKey`, a string, the four IDs of
- * `agents.requestRun`, each a string, and its repository ID, a string or
- * null, in a new object of its own, the project ID of `agents.takeRunRequestOutcome`, a string, and the project ID and the name of `agents.createAgent`, two strings.
- * `account.startSignIn` passes on a fixed option of its own when the
- * renderer asks for another browser, and `workspaces.select` and
- * `workspaces.openProject` when it asks to discard the chat messages that
- * wait. Event objects, which hold `ipcRenderer`, never reach the renderer.
+ * calls one fixed channel of the IPC contract and passes on only the
+ * arguments of that channel, which the main process validates: a string, a
+ * number, or null as it is, and an array or an object as a new one with only
+ * the values checked here. A value of another type is refused without a
+ * call. `account.startSignIn` passes on a fixed option of its own when the
+ * renderer asks for another browser, `workspaces.select` and
+ * `workspaces.openProject` one when it asks to discard the chat messages
+ * that wait, and `devices.revokeDevice` one of its own two reasons. Event
+ * objects, which hold `ipcRenderer`, never reach the renderer.
  * The object and its parts are frozen. An error that a renderer callback
  * throws goes to `reportError` and stops nothing else.
  */
@@ -856,9 +843,40 @@ export function createDesktopBridge(
       ),
   });
 
+  const ownershipNotices: OwnershipNoticesBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(
+        INVOKE_CHANNELS.getOwnershipNotices,
+      ) as Promise<OwnershipNoticesView>,
+    subscribeState: (
+      listener: (state: OwnershipNoticesView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeOwnershipNotices,
+        EVENT_CHANNELS.ownershipNoticesChanged,
+        "An ownership notice callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    // Only a new array of the numbers goes on; the main process checks each
+    // of them. Another value is refused here without naming it.
+    dismiss: (ids: readonly number[]) =>
+      Array.isArray(ids) && ids.every((id) => typeof id === "number")
+        ? (ipc.invoke(INVOKE_CHANNELS.dismissOwnershipNotices, [
+            ...ids,
+          ]) as Promise<boolean>)
+        : Promise.reject(
+            new TypeError("dismiss needs an array of notice ID numbers."),
+          ),
+  });
+
   // Only a new object with the four IDs of a run request goes on, each a
-  // string, a project ID string for a kept outcome, and a project ID and a
-  // name string for a new agent; the main process checks each value.
+  // string, a project ID string for a kept outcome, a run ID string for a
+  // stop, and a project ID and a name string for a new agent; the main
+  // process checks each value.
   // Another value is refused here without naming it.
   const agents: AgentBridge = Object.freeze({
     getState: () =>
@@ -898,6 +916,10 @@ export function createDesktopBridge(
         : Promise.reject(
             new TypeError("takeRunRequestOutcome needs a project ID string."),
           ),
+    stopRun: (runId: string) =>
+      typeof runId === "string"
+        ? (ipc.invoke(INVOKE_CHANNELS.stopRun, runId) as Promise<RunStopResult>)
+        : Promise.reject(new TypeError("stopRun needs a run ID string.")),
     createAgent: (projectId: string, name: string) =>
       typeof projectId === "string" && typeof name === "string"
         ? (ipc.invoke(
@@ -907,6 +929,35 @@ export function createDesktopBridge(
           ) as Promise<CreateAgentResult>)
         : Promise.reject(
             new TypeError("createAgent needs a project ID and a name string."),
+          ),
+  });
+
+  // Only the handle of a running command goes on, a string that the main
+  // process looks up among the commands that run now; a handle it does not
+  // find stops nothing. The error names no value.
+  const shell: ShellBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(
+        INVOKE_CHANNELS.getShellActivity,
+      ) as Promise<ShellActivityView>,
+    subscribeState: (
+      listener: (state: ShellActivityView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeShellActivity,
+        EVENT_CHANNELS.shellActivityChanged,
+        "A running command callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    stopCommand: (id: string) =>
+      typeof id === "string"
+        ? (ipc.invoke(INVOKE_CHANNELS.stopShellCommand, id) as Promise<boolean>)
+        : Promise.reject(
+            new TypeError("stopCommand needs a command handle string."),
           ),
   });
 
@@ -1011,6 +1062,41 @@ export function createDesktopBridge(
       ipc.invoke(
         INVOKE_CHANNELS.loadOlderChatMessages,
       ) as Promise<ChatLoadOlderResultView>,
+  });
+
+  // The two IDs and the text go to the main process only; the error names no
+  // value.
+  const decisions: DecisionBridge = Object.freeze({
+    getState: () =>
+      ipc.invoke(INVOKE_CHANNELS.getDecisionState) as Promise<DecisionsView>,
+    subscribeState: (
+      listener: (state: DecisionsView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeDecisionState,
+        EVENT_CHANNELS.decisionStateChanged,
+        "A decision state callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    answer: (projectId: string, decisionId: string, text: string) =>
+      typeof projectId === "string" &&
+      typeof decisionId === "string" &&
+      typeof text === "string"
+        ? (ipc.invoke(
+            INVOKE_CHANNELS.answerDecision,
+            projectId,
+            decisionId,
+            text,
+          ) as Promise<AnswerDecisionResult>)
+        : Promise.reject(
+            new TypeError(
+              "answer needs a project ID, a decision ID, and a text string.",
+            ),
+          ),
   });
 
   const devices: DeviceListBridge = Object.freeze({
@@ -1146,6 +1232,15 @@ export function createDesktopBridge(
         : Promise.reject(
             new TypeError("removeKey needs a provider connection ID string."),
           ),
+    check: (providerConnectionId: string) =>
+      typeof providerConnectionId === "string"
+        ? (ipc.invoke(
+            INVOKE_CHANNELS.checkProviderConnection,
+            providerConnectionId,
+          ) as Promise<CheckProviderConnectionResult>)
+        : Promise.reject(
+            new TypeError("check needs a provider connection ID string."),
+          ),
   });
 
   return Object.freeze({
@@ -1166,9 +1261,12 @@ export function createDesktopBridge(
     ownJoinRequestActions,
     claims,
     claimMarks,
+    ownershipNotices,
     agents,
+    shell,
     grants,
     chat,
+    decisions,
     devices,
     providerConnections,
   });

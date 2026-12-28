@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import {
   createShellRunner,
   createSystemKillProcessTree,
+  endOfRunningKills,
   SHELL_COMMAND_ENDS,
   SHELL_EXIT_DRAIN_MS,
   SHELL_KILL_GRACE_MS,
@@ -94,6 +95,7 @@ function childDouble(pid: number | null = 4242) {
 function setup(
   children: readonly ReturnType<typeof childDouble>[],
   platform: NodeJS.Platform = "linux",
+  fileExists: (file: string) => boolean = () => true,
 ) {
   const calls: SpawnCall[] = [];
   const killed: number[] = [];
@@ -112,6 +114,7 @@ function setup(
     killTree: (pid) => killed.push(pid),
     environment: ENVIRONMENT,
     platform,
+    fileExists,
     scheduleTimer: (callback, delayMs) => {
       const timer: Timer = { callback, delayMs, cancelled: false };
       timers.push(timer);
@@ -242,6 +245,37 @@ test("a command on Windows is started with the arguments verbatim and in its own
   expect(call.options.detached).toBe(false);
   child.close(1);
   await expect(running).resolves.toMatchObject({ ok: true, exitCode: 1 });
+});
+
+test("on Windows, a command whose folder is not on a drive starts nothing and answers a failure of its own, because cmd.exe would run it in the Windows folder", async () => {
+  for (const folder of [
+    // A network share, as `realpath` answers it, also for a folder that is
+    // reached through a drive letter mapped to the share.
+    "\\\\server\\share\\repo",
+    "//server/share/repo",
+    "\\\\?\\UNC\\server\\share\\repo",
+    // The device forms of a folder on a local drive.
+    "\\\\?\\C:\\repo",
+    "\\\\.\\C:\\repo",
+  ]) {
+    const harness = setup([childDouble()], "win32");
+    const answer = harness.runner.run(folder, "cd", LIMITS);
+    expect(harness.calls).toEqual([]);
+    await expect(answer).resolves.toEqual({
+      ok: false,
+      failure: "folder_not_on_drive",
+    });
+  }
+  // A folder on a drive starts.
+  const drive = setup([childDouble()], "win32");
+  void drive.runner.run("D:\\work\\repo", "cd", LIMITS);
+  expect(drive.calls.map((call) => call.options.cwd)).toEqual([
+    "D:\\work\\repo",
+  ]);
+  // Elsewhere such a path names an ordinary folder.
+  const harness = setup([childDouble()]);
+  void harness.runner.run("//server/share/repo", "pwd", LIMITS);
+  expect(harness.calls).toHaveLength(1);
 });
 
 test("a command that ends by itself answers its exit code, both its streams, and nothing of a bound", async () => {
@@ -464,6 +498,104 @@ test("an abort kills the tree and answers aborted, and a signal that already abo
   expect(harness.calls).toHaveLength(1);
 });
 
+test("a stop after the process exited, before the answer, kills nothing and answers the command as it ended", async () => {
+  // The person's stop reaches the runner as an abort of the command's own
+  // signal (`tools/shell-tools.ts`).
+  const child = childDouble();
+  const harness = setup([child]);
+  const stopping = new AbortController();
+  const running = harness.runner.run(
+    "/repo",
+    "npm test",
+    LIMITS,
+    stopping.signal,
+  );
+  child.writeOut("passed");
+  // The process ran to its end by itself; its output is still being read.
+  child.exit(0);
+  stopping.abort();
+  // Its process ID may already belong to another process: nothing is killed.
+  expect(harness.killed).toEqual([]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 0,
+    stdout: "passed",
+    stderr: "",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("output that passes the bound after the process exited is cut, kills nothing, and answers the command as it ended", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const running = harness.runner.run("/repo", "build", LIMITS);
+  child.writeOut("0123456789");
+  child.exit(0);
+  // 16 bytes is the bound: the chunk that passes it arrives in the drain.
+  child.writeErr("abcdefghij");
+  // Its process ID may already belong to another process: nothing is killed.
+  expect(harness.killed).toEqual([]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 0,
+    stdout: "0123456789",
+    stderr: "abcdef",
+    truncated: true,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("a run's abort after the process exited, before the answer, kills nothing and answers the command as it ended", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const run = new AbortController();
+  const running = harness.runner.run("/repo", "make", LIMITS, run.signal);
+  child.writeErr("warning");
+  child.exit(2);
+  run.abort();
+  // `stopAll`, which a revoked device and the quit call, is the same stop.
+  harness.runner.stopAll();
+  expect(harness.killed).toEqual([]);
+  child.close(2);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: 2,
+    stdout: "",
+    stderr: "warning",
+    truncated: false,
+    end: "exited",
+  });
+  expect(harness.killed).toEqual([]);
+});
+
+test("a stop in the grace after a bound kill, once the process exited, kills nothing more and answers the bound", async () => {
+  const child = childDouble();
+  const harness = setup([child]);
+  const stopping = new AbortController();
+  const running = harness.runner.run("/repo", "noisy", LIMITS, stopping.signal);
+  child.writeOut("0123456789abcdefghij");
+  expect(harness.killed).toEqual([4242]);
+  // The kill took the process; the grace and the drain are both running.
+  child.exit(null);
+  stopping.abort();
+  expect(harness.killed).toEqual([4242]);
+  harness.fire(SHELL_EXIT_DRAIN_MS);
+  await expect(running).resolves.toEqual({
+    ok: true,
+    exitCode: null,
+    stdout: "0123456789abcdef",
+    stderr: "",
+    truncated: true,
+    end: "output_limit",
+  });
+  expect(harness.killed).toEqual([4242]);
+});
+
 test("stopAll kills the tree of every command that runs and answers each of them aborted", async () => {
   const first = childDouble(11);
   const second = childDouble(22);
@@ -490,7 +622,7 @@ test("stopAll kills the tree of every command that runs and answers each of them
 
 test("a missing interpreter answers shell_unavailable, and another failed start answers spawn", async () => {
   const missing = childDouble(null);
-  const first = setup([missing]);
+  const first = setup([missing], "linux", (file) => file !== "/bin/sh");
   const unavailable = first.runner.run("/repo", "x", LIMITS);
   missing.fail("ENOENT");
   await expect(unavailable).resolves.toEqual({
@@ -499,6 +631,13 @@ test("a missing interpreter answers shell_unavailable, and another failed start 
   });
   // Nothing is killed: there is no process.
   expect(first.killed).toEqual([]);
+
+  // The same error for an interpreter that is there: the folder is gone, or
+  // its path is too long for Windows.
+  const nowhere = childDouble(null);
+  const away = setup([nowhere]).runner.run("/gone", "x", LIMITS);
+  nowhere.fail("ENOENT");
+  await expect(away).resolves.toEqual({ ok: false, failure: "spawn" });
 
   const refused = childDouble();
   const second = setup([refused]);
@@ -548,3 +687,19 @@ test("the system's kill of a process tree never throws for a process that is gon
   // A process ID that no system hands out.
   expect(() => kill(2_147_483_600)).not.toThrow();
 });
+
+test("a kill of a process tree counts as running until the system has carried it out, and then no more", async () => {
+  const kill = createSystemKillProcessTree();
+  // The kill of the test before this one.
+  await endOfRunningKills();
+  expect(endOfRunningKills()).toBeUndefined();
+  // A process ID that no system hands out, so the kill fails.
+  const ended = kill(2_147_483_600);
+  const running = endOfRunningKills();
+  // On Windows `taskkill` is a process of its own; elsewhere the kill is over
+  // with the call.
+  expect(running !== undefined).toBe(process.platform === "win32");
+  await ended;
+  await running;
+  expect(endOfRunningKills()).toBeUndefined();
+}, 60_000);

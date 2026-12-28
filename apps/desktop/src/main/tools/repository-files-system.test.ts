@@ -207,7 +207,7 @@ test("with repo.read, the context lists the repository's files, relative, with h
     "utf8",
   );
   expect(line).toBe(
-    '{"version":1,"kind":"context_walk","result":"ok","files":5,' +
+    '{"version":2,"kind":"context_walk","result":"ok","files":5,' +
       '"folders":4,"truncated":false,' +
       `"runId":"${RUN.runId}","agentId":"${AGENT_ID}",` +
       `"repositoryId":"${REPOSITORY_ID}","providerConnectionId":null,` +

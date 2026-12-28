@@ -113,10 +113,10 @@ import {
 // caller's own account and reveals nothing of the agent, and `conflict` is
 // the state of the agent and its scope.
 //
-// Provisional (#75): the count limits of an agent and a host device, the
-// order of the other refusals, and the
-// order of the records (by grant ID) are settled here with the conservative
-// option and await the Project Manager's confirmation.
+// Provisional (#450): the count limits of an agent and a host device, the
+// order of the other refusals, and the order of the records (by grant ID)
+// are settled here with the conservative option and await the Project
+// Manager's confirmation.
 
 /** Why a grant or a revocation was refused. Nothing was written. */
 export type GrantRefusal = "not_found" | "forbidden" | "conflict";

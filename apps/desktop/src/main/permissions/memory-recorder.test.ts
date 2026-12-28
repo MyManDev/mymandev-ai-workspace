@@ -38,6 +38,7 @@ test("the recorder takes every record and keeps them frozen, oldest first", () =
   const recorder = createMemoryEnforcementRecorder();
   const start: EnforcementRecord = Object.freeze({
     kind: "shell_start_allowed",
+    callId: "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
     runId: runId(2),
     agentId: AGENT,
     repositoryId: REPOSITORY,

@@ -10,6 +10,11 @@
 //   connection reaches `connected`, because account frames sent while it was
 //   offline are lost. One load at a time; a trigger during a load makes its
 //   answer stale and loads again. A failed load is retried with a backoff.
+//   A load that the account service held back without sending it, because an
+//   account action or a sign-in is open (`heldBack`), or whose answer such
+//   an action overtook (`overtaken`), is no failed load: it changes nothing
+//   that is shown, and goes as soon as reads go on (`onReadsResumed`). The
+//   reload of the selected workspace follows the same rule.
 // - The selection is kept in memory only. It defaults to the first workspace
 //   of the list, the most recently claimed (decided on #27 on 2026-11-05).
 //   Only the selected workspace is subscribed.
@@ -26,24 +31,43 @@
 //   pause or its end, so the account frames of an offer, and the people and
 //   join request actions after an offer, its withdrawal, a pause, or a
 //   resume, reload the view.
+// - `workspace.member.erased` tells that an account was erased that has a
+//   person in the selected workspace, active or former, or a blocked join
+//   request, and carries nothing else (#545): the view and the projects
+//   reload, so that no name or login from before the erasure stays here. The
+//   reload waits a random time of at most `ERASED_RELOAD_DELAY_MS`, and any
+//   other reload that begins first takes its place. The subscription stays,
+//   and so does everything that a reload keeps: the selection, the open
+//   project, and the status `ready`.
 // - When the membership ends or the subscription is refused, the
 //   subscription is dropped from the connection client, which would
 //   otherwise send it again after every `auth.ok`, the list is reloaded, and
 //   the first remaining workspace is selected.
+// - The selected workspace's presence (#29) is the set of its people who are
+//   online, by member ID: the snapshot of each `workspace.subscribed`, then
+//   the `presence.changed` frames, which apply at once, also during a
+//   reload. It is unknown before that frame and again from the end of the
+//   subscription (a lost connection, a switch, the end of the membership, a
+//   sign-out, another device) until the next one, so that no one shows
+//   online from an earlier subscription. A removal's event takes the person
+//   out of it. A change of it raises no revision of the state: only the
+//   `onPresenceChange` listeners hear of it, so that presence does not
+//   republish the views that follow the state.
 //
-// Presence frames are ignored: no issue owns showing presence yet. Nothing
-// secret, no user ID, and no name reaches the state or a log; the logs are
-// fixed text with a failure code at most.
-import type {
-  MemberId,
-  MemberRole,
-  ProjectId,
-  ProjectListResponse,
-  ReceivedServerEvent,
-  WorkspaceId,
-  WorkspaceListResponse,
-  WorkspaceMember,
-  WorkspaceViewResponse,
+// Nothing secret, no user ID, and no name reaches the state or a log; the
+// logs are fixed text with a failure code at most.
+import {
+  MAX_ANSWER_LIST_ITEMS,
+  type MemberId,
+  type MemberRole,
+  type PresenceStatus,
+  type ProjectId,
+  type ProjectListResponse,
+  type ReceivedServerEvent,
+  type WorkspaceId,
+  type WorkspaceListResponse,
+  type WorkspaceMember,
+  type WorkspaceViewResponse,
 } from "@mymandev/protocol";
 import type { AccountStatus } from "../../shared/ipc-contract.ts";
 import type { AccountService } from "../account.ts";
@@ -52,6 +76,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import { createResyncGate } from "./resync.ts";
 
@@ -65,8 +91,31 @@ export const WORKSPACE_RETRY_MAX_MS = 60_000;
  */
 export const RATE_LIMITED_RETRY_MS = 60_000;
 
+/**
+ * How long the reload that `workspace.member.erased` asks for waits: a
+ * random time between half of it and all of it, as the connection client
+ * waits before it connects again. Every open desktop of the workspace gets
+ * the event at the same moment, and an operator can erase several accounts
+ * in a row, so the wait spreads the reads and merges the events into one
+ * reload (#545).
+ */
+export const ERASED_RELOAD_DELAY_MS = 5_000;
+
 /** The name shown for a person that the selected workspace does not hold. */
 export const UNKNOWN_MEMBER_NAME = "Unknown person";
+
+/**
+ * The most people that the selected workspace's presence holds as online:
+ * the most that the snapshot of `workspace.subscribed` lists (the
+ * protocol's `MAX_ANSWER_LIST_ITEMS`), so that frames cannot grow it
+ * without end. A `presence.changed` that would add one more is dropped.
+ * The server sends a person's `presence.changed` only when their status
+ * changes, so a person left out, by a dropped `online` frame or by a
+ * snapshot cut at the limit, shows as offline until they go offline and
+ * come back while there is room, or until the next subscription's snapshot
+ * lists them.
+ */
+export const MAX_ONLINE_MEMBERS = MAX_ANSWER_LIST_ITEMS;
 
 /**
  * The delay before the retry after `attempt` failures in a row (from 0):
@@ -152,7 +201,8 @@ export interface OwnershipOfferState {
 export interface WorkspaceState {
   /**
    * Grows by one with every change, also when only `gateLive`,
-   * `memberName`, or `people` would answer differently.
+   * `memberName`, or `people` would answer differently. A change of
+   * `onlineMemberIds` alone does not raise it; see `onPresenceChange`.
    */
   readonly revision: number;
   readonly status: WorkspaceServiceStatus;
@@ -169,7 +219,7 @@ export interface WorkspaceState {
 /** The part of the account service that the workspace service uses. */
 export type WorkspaceAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "readWorkspaceData"
+  "status" | "onStatusChange" | "onReadsResumed" | "readWorkspaceData"
 >;
 
 /** The part of the connection client that the workspace service uses. */
@@ -187,6 +237,8 @@ export interface WorkspaceServiceOptions {
   readonly connection: WorkspaceConnection;
   /** Defaults to `setTimeout`. */
   readonly scheduleTimer?: ScheduleTimer;
+  /** A number from 0 to below 1; defaults to `Math.random`. */
+  readonly random?: () => number;
   /**
    * Receives fixed messages with a failure code at most, never a name or an
    * ID. An error that it throws is ignored.
@@ -223,6 +275,26 @@ export interface WorkspaceService {
    * selected workspace's view has loaded. The people screen reads it.
    */
   readonly people: () => readonly PersonState[];
+  /**
+   * The people of the selected workspace who are online (#29), by member ID,
+   * as a frozen list: the snapshot of its last `workspace.subscribed`, cut
+   * to `MAX_ONLINE_MEMBERS`, with the `presence.changed` frames since. Null
+   * while the presence is unknown: until that frame, and from the end of
+   * the subscription (a lost connection, a switch, the end of the
+   * membership, a sign-out, another device, `close`) until the next one. It
+   * may name a person that `people` does not hold yet, such as one whose
+   * claim waits for a reload; the removal of a person takes it out. The
+   * people screen reads it.
+   */
+  readonly onlineMemberIds: () => readonly MemberId[] | null;
+  /**
+   * Calls `listener` once after each entry point that changed what
+   * `onlineMemberIds` answers, also when nothing else changed. Such a
+   * change raises no revision of the state and calls no `onChange`
+   * listener, so that presence does not republish the views that follow
+   * the state. The result removes the listener.
+   */
+  readonly onPresenceChange: (listener: () => void) => () => void;
   /**
    * The selected workspace's live ownership offer from its last reload, or
    * null: none, or not loaded yet. A transfer to its target and the
@@ -330,6 +402,7 @@ const WORKSPACE_EVENT_TYPES = Object.freeze([
   "workspace.member.removed",
   "workspace.member.role_changed",
   "workspace.ownership.transferred",
+  "workspace.member.erased",
   "workspace.project.created",
   "workspace.project.renamed",
 ] as const);
@@ -387,23 +460,6 @@ function samePerson(held: PersonState, next: PersonState): boolean {
   );
 }
 
-/**
- * The signed-in device, or null: the same condition under which the
- * connection client connects. The device ID is kept only to notice a change
- * of the device; it never reaches the state or a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -421,6 +477,7 @@ export function createWorkspaceService(
 ): WorkspaceService {
   const { account, connection } = options;
   const schedule = options.scheduleTimer ?? scheduleWithSetTimeout;
+  const random = options.random ?? (() => Math.random());
 
   function log(message: string): void {
     try {
@@ -431,11 +488,16 @@ export function createWorkspaceService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
   let connected = false;
+  /**
+   * How often reads went on after one was held back (`onReadsResumed`), so
+   * that a load whose held-back answer comes after that does not wait.
+   */
+  let resumes = 0;
 
   let workspaces = NO_WORKSPACES;
   /** The account's own person in each listed workspace. */
@@ -451,6 +513,8 @@ export function createWorkspaceService(
   let listAgain = false;
   let listAttempt = 0;
   let cancelListRetry: (() => void) | null = null;
+  /** The last load was held back and waits for `onReadsResumed`. */
+  let listHeldBack = false;
   /**
    * Workspaces that refused the subscription. They are never selected by
    * default, so that a list that still holds one does not subscribe to it
@@ -467,6 +531,13 @@ export function createWorkspaceService(
   let viewProblem: WorkspaceReadFailure | null = null;
   let viewAttempt = 0;
   let cancelViewRetry: (() => void) | null = null;
+  /** The last reload was held back and waits for `onReadsResumed`. */
+  let viewHeldBack = false;
+  /**
+   * The wait before the reload that `workspace.member.erased` asked for.
+   * Unlike `cancelViewRetry` it holds back no other reload.
+   */
+  let cancelErasedWait: (() => void) | null = null;
   /**
    * `reload` was asked while a reload was open, whose answer may be older
    * than the change: one more reload follows that answer.
@@ -480,6 +551,13 @@ export function createWorkspaceService(
   let members = new Map<MemberId, PersonState>();
   /** The frozen list of `members` for `people`, or null after a change. */
   let peopleList: readonly PersonState[] | null = NO_PEOPLE;
+  /**
+   * The selected workspace's people who are online, or null while the
+   * presence is unknown; see `onlineMemberIds`. Only member IDs.
+   */
+  let online: Set<MemberId> | null = null;
+  /** The frozen list of `online` for `onlineMemberIds`, or null after a change. */
+  let onlineList: readonly MemberId[] | null = null;
   let ownershipOffer: OwnershipOfferState | null = null;
   let unclaimedMemberLimit: number | null = null;
   let joinRequestsPausedAt: string | null = null;
@@ -488,8 +566,11 @@ export function createWorkspaceService(
 
   let revision = 0;
   let dirty = false;
+  /** Whether `onlineMemberIds` changed since the last `flush`. */
+  let presenceDirty = false;
   let current = buildState();
   const listeners = new Set<(state: WorkspaceState) => void>();
+  const presenceListeners = new Set<() => void>();
 
   function buildState(): WorkspaceState {
     const base = {
@@ -514,24 +595,43 @@ export function createWorkspaceService(
     dirty = true;
   }
 
+  /** The presence changed: for the `onPresenceChange` listeners only. */
+  function touchPresence(): void {
+    presenceDirty = true;
+  }
+
   function flush(): void {
-    if (!dirty || closed) {
+    if (closed) {
       return;
     }
-    dirty = false;
-    revision += 1;
-    const state = buildState();
-    current = state;
-    for (const listener of [...listeners]) {
-      // A listener that changed the state again has notified everyone of
-      // the newer state already.
-      if (current !== state) {
-        return;
+    if (dirty) {
+      dirty = false;
+      revision += 1;
+      const state = buildState();
+      current = state;
+      for (const listener of [...listeners]) {
+        // A listener that changed the state again has notified everyone of
+        // the newer state already.
+        if (current !== state) {
+          break;
+        }
+        try {
+          listener(state);
+        } catch {
+          log("A workspace state listener failed.");
+        }
       }
-      try {
-        listener(state);
-      } catch {
-        log("A workspace state listener failed.");
+    }
+    // Also when nothing else changed. A nested flush, of an entry point
+    // that a state listener called, may have taken the flag already.
+    if (presenceDirty && !closed) {
+      presenceDirty = false;
+      for (const listener of [...presenceListeners]) {
+        try {
+          listener();
+        } catch {
+          log("A presence listener failed.");
+        }
       }
     }
   }
@@ -548,17 +648,68 @@ export function createWorkspaceService(
   function stopListRetry(): void {
     cancelListRetry?.();
     cancelListRetry = null;
+    listHeldBack = false;
   }
 
+  /**
+   * Ends every wait for a reload of the selected workspace: one begins now
+   * or is scheduled anew, or the subscription ended.
+   */
   function stopViewRetry(): void {
     cancelViewRetry?.();
     cancelViewRetry = null;
+    viewHeldBack = false;
+    cancelErasedWait?.();
+    cancelErasedWait = null;
   }
 
   function endSubscription(): void {
     gate.end();
     stopViewRetry();
+    forgetPresence();
     touch();
+  }
+
+  // The presence.
+
+  /**
+   * The presence is unknown until the next `workspace.subscribed`, so that
+   * no one shows online from an ended subscription.
+   */
+  function forgetPresence(): void {
+    if (online !== null) {
+      online = null;
+      onlineList = null;
+      touchPresence();
+    }
+  }
+
+  /** The snapshot of `workspace.subscribed` replaces what was held. */
+  function presenceSubscribed(onlineMemberIds: readonly MemberId[]): void {
+    online = new Set(onlineMemberIds.slice(0, MAX_ONLINE_MEMBERS));
+    onlineList = null;
+    touchPresence();
+  }
+
+  /**
+   * Applies a person's new status, only while the presence is known: before
+   * the subscription's `workspace.subscribed`, its snapshot tells. A status
+   * that the set holds already changes nothing.
+   */
+  function presenceChanged(memberId: MemberId, status: PresenceStatus): void {
+    if (online === null) {
+      return;
+    }
+    if (status === "online") {
+      if (online.has(memberId) || online.size >= MAX_ONLINE_MEMBERS) {
+        return;
+      }
+      online.add(memberId);
+    } else if (!online.delete(memberId)) {
+      return;
+    }
+    onlineList = null;
+    touchPresence();
   }
 
   /** Forgets everything: a sign-out, or another device. */
@@ -592,6 +743,7 @@ export function createWorkspaceService(
     viewAttempt = 0;
     members = new Map();
     peopleList = NO_PEOPLE;
+    forgetPresence();
     ownershipOffer = null;
     unclaimedMemberLimit = null;
     joinRequestsPausedAt = null;
@@ -641,14 +793,19 @@ export function createWorkspaceService(
     }
     listInFlight = true;
     const at = epoch;
+    const resumesBefore = resumes;
     account.readWorkspaceData("listWorkspaces", {}).then(
-      (result) => run(() => listAnswered(at, result)),
-      () => run(() => listAnswered(at, { ok: false, reason: "unavailable" })),
+      (result) => run(() => listAnswered(at, resumesBefore, result)),
+      () =>
+        run(() =>
+          listAnswered(at, resumesBefore, { ok: false, reason: "unavailable" }),
+        ),
     );
   }
 
   function listAnswered(
     at: number,
+    resumesBefore: number,
     result: WorkspaceReadResult<WorkspaceListResponse>,
   ): void {
     if (closed || at !== epoch) {
@@ -658,6 +815,15 @@ export function createWorkspaceService(
     if (listAgain) {
       listAgain = false;
       loadList();
+      return;
+    }
+    if (isHeldBack(result)) {
+      // Held back or overtaken: not a failed load. Offline, the next
+      // `connected` loads anyway.
+      listHeldBack = connected;
+      if (resumes !== resumesBefore) {
+        loadHeldBack();
+      }
       return;
     }
     if (!result.ok) {
@@ -725,18 +891,29 @@ export function createWorkspaceService(
     reloadAgain = false;
     touch();
     const at = epoch;
+    const resumesBefore = resumes;
     Promise.all([
       account.readWorkspaceData("getWorkspace", { workspaceId }),
       account.readWorkspaceData("listProjects", { workspaceId }),
     ]).then(
       ([view, list]) =>
-        run(() => reloadAnswered(at, workspaceId, generation, view, list)),
+        run(() =>
+          reloadAnswered(
+            at,
+            workspaceId,
+            generation,
+            resumesBefore,
+            view,
+            list,
+          ),
+        ),
       () =>
         run(() =>
           reloadAnswered(
             at,
             workspaceId,
             generation,
+            resumesBefore,
             { ok: false, reason: "unavailable" },
             { ok: false, reason: "unavailable" },
           ),
@@ -748,10 +925,23 @@ export function createWorkspaceService(
     at: number,
     workspaceId: WorkspaceId,
     generation: number,
+    resumesBefore: number,
     view: WorkspaceReadResult<WorkspaceViewResponse>,
     list: WorkspaceReadResult<ProjectListResponse>,
   ): void {
     if (closed || at !== epoch || workspaceId !== selected) {
+      return;
+    }
+    const failed = [view, list].filter((result) => !result.ok);
+    if (failed.length > 0 && failed.every(isHeldBack)) {
+      // Held back or overtaken, as for the list. The events keep waiting in
+      // the gate.
+      if (gate.reloadFailed(generation)) {
+        viewHeldBack = true;
+        if (resumes !== resumesBefore) {
+          loadHeldBack();
+        }
+      }
       return;
     }
     if (
@@ -760,7 +950,14 @@ export function createWorkspaceService(
       view.value.workspace.id !== workspaceId ||
       list.value.projects.some((project) => project.workspaceId !== workspaceId)
     ) {
-      const reason = !view.ok ? view.reason : !list.ok ? list.reason : "failed";
+      // A read that was held back or overtaken beside one that failed gives
+      // no reason.
+      const reason =
+        !view.ok && !isHeldBack(view)
+          ? view.reason
+          : !list.ok
+            ? list.reason
+            : "failed";
       if (!gate.reloadFailed(generation)) {
         return;
       }
@@ -828,6 +1025,27 @@ export function createWorkspaceService(
     }, delayMs);
   }
 
+  /**
+   * Reloads the selected workspace after a random wait (`random`), once for
+   * all the calls until then; see `ERASED_RELOAD_DELAY_MS`.
+   */
+  function scheduleErasedReload(): void {
+    const workspaceId = selected;
+    if (workspaceId === null || cancelErasedWait !== null) {
+      return;
+    }
+    const half = ERASED_RELOAD_DELAY_MS / 2;
+    cancelErasedWait = schedule(
+      () => {
+        run(() => {
+          cancelErasedWait = null;
+          reloadSelected(workspaceId);
+        });
+      },
+      Math.round(half + random() * half),
+    );
+  }
+
   function closeVanishedProject(): void {
     if (
       openProjectId !== null &&
@@ -878,7 +1096,9 @@ export function createWorkspaceService(
    * Applies one event. Every event sets the state that it reports, so
    * applying one again changes nothing. False, with nothing changed, when it
    * names a person or a project that the workspace does not hold. A removed
-   * person stays as a former member with their name and role.
+   * person stays as a former member with their name and role. An erasure
+   * reports no state: it asks for a reload, also when it waited during one,
+   * whose answer may be older than the erasure.
    *
    * The removal of an offer's target and the transfer to it end the held
    * offer, because an offer names an active person who is not the owner. A
@@ -913,6 +1133,9 @@ export function createWorkspaceService(
           displayName: event.payload.displayName,
         });
       case "workspace.member.removed":
+        // A removed person is offline: the API ended their subscriptions.
+        // That holds also for a person that the workspace does not hold.
+        presenceChanged(event.payload.memberId, "offline");
         if (!members.has(event.payload.memberId)) {
           return false;
         }
@@ -938,6 +1161,9 @@ export function createWorkspaceService(
         endOfferTo(ownerMemberId);
         return true;
       }
+      case "workspace.member.erased":
+        scheduleErasedReload();
+        return true;
       case "workspace.project.created": {
         const project = projectSummary(event.payload.project);
         const held = projects.find((entry) => entry.id === project.id);
@@ -1011,9 +1237,10 @@ export function createWorkspaceService(
       reloadAgain = true;
       return true;
     }
-    if (cancelViewRetry !== null) {
+    if (cancelViewRetry !== null || viewHeldBack) {
       // A failed reload or an overflow waits out its backoff, also the
-      // wait after `rate_limited`; the retry reads everything.
+      // wait after `rate_limited`, and one that was held back waits until
+      // reads go on; it then reads everything.
       return true;
     }
     startReload(gate.begin("all").generation);
@@ -1053,9 +1280,17 @@ export function createWorkspaceService(
     const frame = message.frame;
     switch (frame.type) {
       case "workspace.subscribed":
-        // `onlineMemberIds` is presence, which this service ignores.
         if (frame.workspaceId === selected) {
+          presenceSubscribed(frame.onlineMemberIds);
           startReload(gate.subscribed());
+        }
+        return;
+      case "presence.changed":
+        // Presence is not an event: it applies at once, also during a
+        // reload, and never waits in the gate. A frame of another
+        // workspace, a late one for an earlier selection, changes nothing.
+        if (frame.workspaceId === selected) {
+          presenceChanged(frame.memberId, frame.status);
         }
         return;
       case "workspace.subscribe_refused":
@@ -1095,16 +1330,31 @@ export function createWorkspaceService(
         reloadSelected(frame.workspaceId);
         return;
       default:
-        // Presence (no issue owns it yet), event refusals (the chat and
-        // agent services), and the other account frames.
+        // Event refusals (the chat and agent services), and the other
+        // account frames.
         return;
     }
   }
 
   // The account and the connection.
 
+  /** Loads what was held back, now that reads go on. */
+  function loadHeldBack(): void {
+    if (listHeldBack) {
+      loadList();
+    }
+    if (viewHeldBack) {
+      startReload(gate.begin("all").generation);
+    }
+  }
+
+  function readsResumed(): void {
+    resumes += 1;
+    loadHeldBack();
+  }
+
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next === device) {
       return;
     }
@@ -1137,6 +1387,7 @@ export function createWorkspaceService(
 
   const removers = [
     account.onStatusChange((status) => run(() => accountChanged(status))),
+    account.onReadsResumed(() => run(readsResumed)),
     connection.onStatusChange((status) =>
       run(() => connectionChanged(status.state)),
     ),
@@ -1147,6 +1398,7 @@ export function createWorkspaceService(
   // The first state is revision 0.
   current = buildState();
   dirty = false;
+  presenceDirty = false;
 
   return Object.freeze({
     state: () => current,
@@ -1155,6 +1407,13 @@ export function createWorkspaceService(
       listeners.add(entry);
       return () => {
         listeners.delete(entry);
+      };
+    },
+    onPresenceChange: (listener: () => void) => {
+      const entry = () => listener();
+      presenceListeners.add(entry);
+      return () => {
+        presenceListeners.delete(entry);
       };
     },
     select: (workspaceId: WorkspaceId) =>
@@ -1224,6 +1483,13 @@ export function createWorkspaceService(
       peopleList ??= Object.freeze([...members.values()]);
       return peopleList;
     },
+    onlineMemberIds: () => {
+      if (closed || online === null) {
+        return null;
+      }
+      onlineList ??= Object.freeze([...online]);
+      return onlineList;
+    },
     gateLive: (workspaceId: WorkspaceId) =>
       !closed && workspaceId === selected && gate.state() === "live",
     selectedWorkspaceId: () => selected,
@@ -1242,6 +1508,7 @@ export function createWorkspaceService(
         remove();
       }
       listeners.clear();
+      presenceListeners.clear();
       stopListRetry();
       stopViewRetry();
       gate.end();

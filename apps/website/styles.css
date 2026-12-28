@@ -1,0 +1,770 @@
+/*
+ * The visual design of the website: the look of the desktop application
+ * (#122), dark and minimal with a light theme, for pages that are read. The
+ * color tokens have the names and the values of the desktop's stylesheet,
+ * apps/desktop/src/renderer/styles.css: change a color there first.
+ *
+ * The theme follows the system (prefers-color-scheme). The pages' Content
+ * Security Policy allows no inline styles, so all styling lives in this file.
+ */
+:root {
+  color-scheme: light dark;
+
+  --color-background: #ffffff;
+  --color-sidebar: #eef0f4;
+  --color-panel: #f7f8fa;
+  --color-raised: #f7f8fa;
+  --color-hover: #e6e9ef;
+  --color-selected: #e3e6f3;
+  --color-divider: #e1e4ea;
+  --color-border: #cfd4de;
+  --color-border-field: #858c9e;
+  --color-text: #1b1f2a;
+  --color-text-secondary: #3d4352;
+  --color-text-muted: #5d6475;
+  --color-accent: #4f5bd5;
+  --color-accent-hover: #3b46b8;
+  --color-on-accent: #ffffff;
+  --color-focus: #4f5bd5;
+  --color-avatar: #d5d9e3;
+  --color-status-neutral: #7b8294;
+  --color-status-ok: #0f7a54;
+  --color-tint-1: #4f5bd5;
+  --color-tint-2: #0b8a5f;
+  --color-tint-3: #b06600;
+
+  --font-family: system-ui, sans-serif;
+  --font-family-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --font-size-label: 0.6875rem;
+  --font-size-small: 0.75rem;
+  --font-size-control: 0.8125rem;
+  --font-size-note: 0.875rem;
+  --font-size-base: 1rem;
+  --font-size-lead: 1.125rem;
+  --font-size-heading: clamp(1.5rem, 1.2rem + 1.4vw, 2rem);
+  --font-size-hero: clamp(2rem, 1.2rem + 3.2vw, 3.25rem);
+  --font-weight-strong: 600;
+  --font-weight-heading: 700;
+  --letter-spacing-label: 0.06em;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+  --space-18: 4.5rem;
+
+  --radius-mark: 0.125rem;
+  --radius: 0.375rem;
+  --radius-large: 0.5rem;
+  --radius-box: 0.75rem;
+  --radius-round: 50%;
+  --border-width: 1px;
+  --focus-width: 2px;
+  --size-page: 75rem;
+  --size-text: 38rem;
+  --size-dot: 0.5rem;
+  --size-mark: 1.75rem;
+
+  font-family: var(--font-family);
+  font-size: 100%;
+  line-height: 1.6;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-background: #0d0f14;
+    --color-sidebar: #111319;
+    --color-panel: #0f1218;
+    --color-raised: #121622;
+    --color-hover: #171b26;
+    --color-selected: #1b1f2b;
+    --color-divider: #1f2330;
+    --color-border: #2a3042;
+    --color-border-field: #626a82;
+    --color-text: #e4e7ee;
+    --color-text-secondary: #b7bdcc;
+    --color-text-muted: #8b92a5;
+    --color-accent: #8b9cfb;
+    --color-accent-hover: #a5b4fc;
+    --color-on-accent: #0d0f14;
+    --color-focus: #a5b4fc;
+    --color-avatar: #3b4256;
+    --color-status-neutral: #6b7389;
+    --color-status-ok: #34d399;
+    --color-tint-1: #8b9cfb;
+    --color-tint-2: #34d399;
+    --color-tint-3: #f59e0b;
+  }
+}
+
+/* Base */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--color-background);
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  overflow-wrap: anywhere;
+}
+
+:focus-visible {
+  outline: var(--focus-width) solid var(--color-focus);
+  outline-offset: var(--focus-width);
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+h1,
+h2 {
+  font-weight: var(--font-weight-heading);
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: var(--font-size-hero);
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+h2 {
+  max-width: 22em;
+  font-size: var(--font-size-heading);
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+h3 {
+  font-size: var(--font-size-lead);
+  font-weight: var(--font-weight-strong);
+  line-height: 1.4;
+}
+
+a {
+  color: var(--color-accent);
+}
+
+a:hover {
+  color: var(--color-accent-hover);
+}
+
+code {
+  font-family: var(--font-family-mono);
+}
+
+/* A value that a release fills in. The brackets are part of the text. */
+.placeholder {
+  padding: 0 var(--space-1);
+  border: var(--border-width) dashed var(--color-border-field);
+  border-radius: var(--radius);
+  color: var(--color-text-secondary);
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-control);
+}
+
+.wide {
+  width: 100%;
+  max-width: var(--size-page);
+  margin-inline: auto;
+  padding-inline: var(--space-6);
+}
+
+.skip-link {
+  position: absolute;
+  top: var(--space-2);
+  left: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-large);
+  background: var(--color-raised);
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+}
+
+/*
+ * Links that look like the desktop's buttons: a secondary one is its text on
+ * a thin border, the main one has the accent color, and one without a target
+ * looks like a button that cannot be used now.
+ */
+.button {
+  display: inline-block;
+  padding: var(--space-2) var(--space-4);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-large);
+  color: var(--color-text);
+  font-size: var(--font-size-note);
+  font-weight: var(--font-weight-strong);
+  text-align: center;
+  text-decoration: none;
+}
+
+.button:hover {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.button-primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.button-primary:hover {
+  border-color: var(--color-accent-hover);
+  background: var(--color-accent-hover);
+  color: var(--color-on-accent);
+}
+
+.button-large {
+  padding: var(--space-3) var(--space-6);
+  font-size: var(--font-size-base);
+}
+
+.button-off,
+.button-off:hover {
+  border-style: dashed;
+  background: var(--color-raised);
+  color: var(--color-text-muted);
+  cursor: not-allowed;
+}
+
+.button-off span {
+  display: block;
+  font-size: var(--font-size-control);
+  font-weight: normal;
+}
+
+/* The header and the footer of a page */
+
+.site-header {
+  border-bottom: var(--border-width) solid var(--color-divider);
+}
+
+.site-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-6);
+  padding-block: var(--space-4);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--color-text);
+  font-weight: var(--font-weight-heading);
+  text-decoration: none;
+}
+
+.brand:hover {
+  color: var(--color-text);
+  text-decoration: underline;
+}
+
+.brand-mark {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-mark);
+  height: var(--size-mark);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: var(--font-size-note);
+}
+
+.site-nav ul,
+.site-footer ul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-6);
+  font-size: var(--font-size-note);
+}
+
+.site-nav a:not(.button),
+.site-footer a {
+  display: inline-block;
+  padding-block: var(--space-1);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+}
+
+.site-nav a:not(.button):hover,
+.site-footer a:hover {
+  color: var(--color-text);
+  text-decoration: underline;
+}
+
+.site-nav [aria-current] {
+  text-decoration: underline;
+  text-underline-offset: var(--space-1);
+}
+
+.site-footer {
+  border-top: var(--border-width) solid var(--color-divider);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-note);
+}
+
+.site-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-8);
+  padding-block: var(--space-6);
+}
+
+/* The parts of a page, between thin dividers */
+
+.band {
+  border-top: var(--border-width) solid var(--color-divider);
+}
+
+.band-panel {
+  background: var(--color-panel);
+}
+
+.band > .wide {
+  display: grid;
+  gap: var(--space-8);
+  padding-block: clamp(3rem, 2rem + 3vw, 4.5rem);
+}
+
+.band-intro {
+  max-width: var(--size-text);
+  color: var(--color-text-secondary);
+}
+
+.hero {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
+  gap: var(--space-12);
+  align-items: center;
+  padding-block: clamp(3rem, 2rem + 4vw, 5.5rem) var(--space-18);
+}
+
+.hero-text {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.eyebrow {
+  color: var(--color-accent);
+  font-size: var(--font-size-control);
+  font-weight: var(--font-weight-strong);
+  letter-spacing: var(--letter-spacing-label);
+  text-transform: uppercase;
+}
+
+.lead {
+  max-width: 34em;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-lead);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.note,
+.app-view figcaption {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-note);
+}
+
+/* Features: cells that share their borders */
+
+.cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--border-width);
+  overflow: hidden;
+  border: var(--border-width) solid var(--color-divider);
+  border-radius: var(--radius-box);
+  background: var(--color-divider);
+}
+
+.cell {
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+  padding: var(--space-6);
+  background: var(--color-panel);
+}
+
+.cell p,
+.steps li > p:last-child,
+.split-text p,
+.points {
+  color: var(--color-text-secondary);
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-8) var(--space-6);
+}
+
+.steps li {
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+  padding-top: var(--space-4);
+  border-top: var(--focus-width) solid var(--color-border);
+}
+
+.steps li:first-child {
+  border-top-color: var(--color-accent);
+}
+
+.step-number {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+  font-weight: var(--font-weight-strong);
+}
+
+.steps li:first-child .step-number {
+  color: var(--color-accent);
+}
+
+.band > .split {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: var(--space-8) var(--space-12);
+}
+
+.split-text,
+.split-lists {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+}
+
+.points + h3 {
+  margin-top: var(--space-4);
+}
+
+.points {
+  display: grid;
+  gap: var(--space-3);
+  max-width: var(--size-text);
+}
+
+.points li {
+  position: relative;
+  padding-left: var(--space-6);
+}
+
+.points li::before {
+  position: absolute;
+  top: 0.55em;
+  left: 0;
+  width: var(--size-dot);
+  height: var(--size-dot);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-round);
+  background: var(--color-status-ok);
+  content: "";
+}
+
+.points-plain li::before {
+  background: var(--color-status-neutral);
+}
+
+/* Downloads */
+
+.page-intro {
+  display: grid;
+  gap: var(--space-6);
+  padding-block: clamp(3rem, 2rem + 3vw, 4.5rem);
+}
+
+.notice {
+  max-width: var(--size-text);
+  padding: var(--space-4) var(--space-6);
+  border: var(--border-width) solid var(--color-accent);
+  border-radius: var(--radius-box);
+  background: var(--color-raised);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-4);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-box);
+  background: var(--color-background);
+}
+
+.card > p {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-note);
+}
+
+.card > .button {
+  margin-top: auto;
+}
+
+.card:target {
+  border-color: var(--color-accent);
+}
+
+.card dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--font-size-note);
+}
+
+.card dt {
+  color: var(--color-text-muted);
+}
+
+.card dd {
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The small view of the application on the landing page. It is a picture,
+ * hidden from a screen reader, and its caption says what it shows.
+ */
+
+.app-view {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.app-window {
+  overflow: hidden;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-box);
+  background: var(--color-background);
+  font-size: var(--font-size-control);
+  line-height: 1.5;
+}
+
+.app-title {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-bottom: var(--border-width) solid var(--color-divider);
+  background: var(--color-sidebar);
+}
+
+.app-title span {
+  width: 0.625rem;
+  height: 0.625rem;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-round);
+  background: var(--color-border);
+}
+
+.app-body {
+  display: flex;
+}
+
+.app-side {
+  flex: none;
+  width: 9rem;
+  padding: var(--space-4) var(--space-2);
+  border-right: var(--border-width) solid var(--color-divider);
+  background: var(--color-sidebar);
+}
+
+.app-heading {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-strong);
+  letter-spacing: var(--letter-spacing-label);
+  text-transform: uppercase;
+}
+
+.app-side .app-heading {
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.app-project {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius);
+  color: var(--color-text-secondary);
+}
+
+.app-project-open {
+  background: var(--color-selected);
+  color: var(--color-text);
+}
+
+.app-square,
+.app-dot {
+  flex: none;
+  width: var(--size-dot);
+  height: var(--size-dot);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-mark);
+}
+
+.app-square-1 {
+  background: var(--color-tint-1);
+}
+
+.app-square-2 {
+  background: var(--color-tint-2);
+}
+
+.app-square-3 {
+  background: var(--color-tint-3);
+}
+
+.app-dot {
+  border-radius: var(--radius-round);
+  background: var(--color-status-neutral);
+}
+
+.app-screen {
+  display: grid;
+  flex: 1;
+  gap: var(--space-4);
+  align-content: start;
+  min-width: 0;
+  padding: var(--space-4);
+}
+
+.app-message {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.app-author {
+  font-weight: var(--font-weight-strong);
+}
+
+.app-author span,
+.app-quiet {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+  font-weight: normal;
+}
+
+.app-avatar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-round);
+  background: var(--color-avatar);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-strong);
+}
+
+.app-avatar-agent {
+  border-radius: var(--radius-large);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.app-run {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.app-box {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-large);
+  background: var(--color-raised);
+}
+
+.app-grant {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+}
+
+.app-revoke {
+  padding: 0 var(--space-2);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius);
+  font-size: var(--font-size-small);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button {
+    transition: background-color 120ms;
+  }
+}
+
+/* A narrow window: the picture shows the project without its sidebar. */
+@media (max-width: 34rem) {
+  .wide {
+    padding-inline: var(--space-4);
+  }
+
+  .app-side {
+    display: none;
+  }
+}
+
+/*
+ * Forced colors replace the ground between the cells, which is their only
+ * divider, so each cell gets an outline, which fills that gap.
+ */
+@media (forced-colors: active) {
+  .cell {
+    outline: var(--border-width) solid;
+  }
+}

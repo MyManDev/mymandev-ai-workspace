@@ -7,10 +7,12 @@
 // - Adoption. Only the unfinished runs of the open project whose agent this
 //   signed-in device hosts (`hostDeviceId`, which only the owner's account
 //   reads, #342) and that is not disabled, while the agent activity is live
-//   (`gateLive`) and the connection is open. A run of a closed project waits
-//   until the project is opened. The agents in `reservedAgentIds` are left
-//   alone: the development agent switch of an unpackaged build moves their
-//   runs, and the supervisor never sends for them.
+//   (`gateLive`), the connection is open, and the membership of the
+//   project's workspace has not ended (see "The end of a membership"). A run
+//   of a closed project waits until the project is opened. The agents in
+//   `reservedAgentIds` are left alone: the development agent switch of an
+//   unpackaged build moves their runs, and the supervisor never sends for
+//   them.
 // - Order. One run of an agent at a time, the oldest `createdAt` first. An
 //   agent is busy while the supervisor holds one of its runs, while an
 //   executor of one of its runs has not settled (also after an abort), while
@@ -18,14 +20,14 @@
 //   its queued runs waits after `beforeStart` (see below), and while the
 //   activity shows one of its runs in `running` or `awaiting_input`.
 // - A queued run is decided only once a reload of the runs listed it
-//   (`reloadedRuns`): a run that an event created carries neither its
-//   provider connection nor its input message, so its agent waits for the
-//   reload that the creation asks for. The run's provider connection and
-//   input message are taken from that reload only.
+//   (`reloadedRuns`): a run that an event created carries no provider
+//   connection, so its agent waits for the reload that the creation asks
+//   for. The run's provider connection and input message are taken from
+//   that reload only.
 // - A queued run that the reload lists without a provider connection is
 //   skipped and stays queued: only the development seed creates such runs
-//   (default 5 of 2026-11-24, as narrowed on the review of #348; default
-//   until the Project Manager decides). For every other queued run, the
+//   (default 5 of 2026-11-24, as narrowed on the review of #348; accepted
+//   by the Project Manager on 2026-11-25). For every other queued run, the
 //   supervisor reads this device's provider connections
 //   (`GET /provider-connections`), also with an empty executor registry. A
 //   run whose provider connection is not in the list fails at once
@@ -94,8 +96,45 @@
 //   change of the account and cancelled at close. At the end, every run
 //   that executes is aborted and reported `cancelled` with `signed_out`, a
 //   start that is acknowledged afterwards is reported the same way instead
-//   of starting, and no queued run is adopted until a new sign-in moves the
-//   end. An end that cannot be read counts as passed.
+//   of starting, and no queued run is adopted until a new sign-in, or a
+//   connection that brings a later end (`auth.ok`), moves the end. An end
+//   that cannot be read counts as passed.
+// - The end of a membership. When the account's person is removed from a
+//   workspace or leaves it, the server disables the person's agents there
+//   and cancels their runs, ends this device's subscription first, and sends
+//   the cancelled runs only to the workspace's remaining subscribers; an
+//   event of that workspace from this device would then close the whole
+//   connection (`not_a_member`). The connection client records the end
+//   (`membershipEnded`: `workspace.unsubscribed` with `membership_ended`, or
+//   `account.removed_from_workspace`) before any listener hears the frame.
+//   The supervisor then lets go of every run of that workspace, whatever its
+//   stage, and reports nothing: an execution is aborted, a transition on its
+//   way is abandoned (not sent again, and a late acknowledgement starts
+//   nothing), and a due or owed one is dropped. It does so when its own
+//   listener hears the frame, before it checks its held actions again, and
+//   before every send: the workspace service, which hears the frame first,
+//   selects another workspace, and the agent activity and the grant store
+//   follow in the same call, before the supervisor's own listener hears it.
+//   So, in every order, nothing is sent, and no denial is recorded or
+//   logged. The activity of such a workspace is not live, so none of its
+//   runs is adopted or stopped until its next `workspace.subscribed`. The
+//   runs of other workspaces go on.
+// - The server's end of a run. Once the supervisor hears that the server
+//   finished a run, for example cancelled it when its agent was disabled, it
+//   reports nothing of its own for the run: an execution is aborted without
+//   a report, also while it waits for an answer, and a transition that is
+//   due or owed is dropped. A transition of a wait that is on its way is
+//   abandoned with its execution; any other transition on its way is left to
+//   its answer. The supervisor hears the end from the run's
+//   `agent.run.state_changed`, which the device gets for every project of
+//   the selected workspace, so also when the run's project is not open, and
+//   from the activity of the open project. The device gets no event of the
+//   server or of another device from a workspace that is not selected, so
+//   the end of a run there is heard only once its project is open again;
+//   until then, a run there that waits for an answer goes on waiting, at
+//   most until the end of its wait. The device's own report of a run's end
+//   comes back as the same event while it is on its way, so it changes
+//   nothing.
 // - Interrupted runs (default 6 of 2026-11-24). A lost connection aborts
 //   every run, which is reported `failed` with `host_interrupted`. After
 //   each reload of the runs, a run of an adopted agent in `running` or
@@ -129,6 +168,99 @@
 //   dropped. Another device drops every owed transition. The owed
 //   transitions of a project that is never opened again stay in memory
 //   until the app quits, at most one for each of its unfinished runs.
+// - Stops on this device (#35, third part). `stop(runId)` stops one run of
+//   this device that is `queued` or `running`, also while it waits for an
+//   answer here (see "Questions"), at its owner's request on the agent's
+//   host device (the renderer's `agents:stop-run`). A running run's
+//   executor is aborted at once, which ends its provider request and kills
+//   its shell commands through the run's signal, and the run is reported
+//   `running -> cancelled`, or `awaiting_input -> cancelled` while it
+//   waits; a queued run is reported `queued -> cancelled`, and its agent is
+//   busy while the stop is held, so it does not start meanwhile. Each
+//   carries `stopped_on_host`. Every stop needs a signed-in device and an
+//   open connection. A run that the
+//   supervisor already holds is stopped without a look at the open
+//   project, at whether its agent is still enabled, or at the activity: it
+//   is always a run that this device took on, so a run of one project
+//   stops while another is open. Any other run is stopped only when the
+//   supervisor would adopt it: a queued run of the open project whose agent
+//   this signed-in device hosts, that is not disabled or reserved, while
+//   the activity is live. A run that is not this device's, not queued or
+//   running here, not known, or whose end is already due, on its way, or
+//   owed, is refused with a fixed code and nothing changes. A second stop
+//   of the same run answers as the first and changes nothing. The races,
+//   each with one terminal transition: the first that the supervisor sees
+//   wins between a stop and the executor's own end (an outcome that comes
+//   after the stop is ignored, as after every abort; a stop after the
+//   outcome is refused as `ending`);
+//   the server wins against a stop, because it records one transition and
+//   refuses the other (a run that it finished is dropped, a stop that it
+//   refuses waits for the next reload); and a stop wins against a start
+//   that is on its way: once `queued -> running` is acknowledged the
+//   executor never starts, and `running -> cancelled` is sent instead. A
+//   stop of a queued run, or one whose start was on its way, that cannot be
+//   sent because the connection closed is owed, and after the next reload it
+//   is sent from the run's state then, `queued` or `running`. A stop that
+//   waits (for the pace, behind a transition in flight, through a
+//   `rate_limited` backoff, or owed) stays in memory only, like every owed
+//   transition, until the server applies it; it does not survive the app's
+//   quit or a crash (the Project Manager's decision of 2026-12-22). After
+//   the restart, a queued run is still `queued` and starts, and a running
+//   run is reported `failed` with `host_interrupted` after the next reload,
+//   not `cancelled` with `stopped_on_host`. Another device drops a waiting
+//   stop, as it drops every owed transition.
+// - Questions (#42, part B; the Project Manager's decision of 2026-12-24 on
+//   #42, its scope draft). An executor asks the agent's owner a question with
+//   `RunExecution.ask`. It checks the text against the protocol's limits
+//   before, and the supervisor passes it on. `ask` answers `ended` once the
+//   run's signal aborted, `refused` with `unavailable` without `questions`
+//   (`index.ts` passes the decision service's `runQuestions`), and with
+//   `conflict` while another question of the run is stored or waits.
+//   Otherwise the question is stored with `questions.ask`, whose answer is
+//   read defensively: a rejection, or an answer that is not the contract's
+//   (no `DecisionId`, or an unknown reason), is a refusal with `unavailable`.
+//   A refusal changes no state, and the run goes on without a wait. With
+//   `unavailable`, the question may have been stored all the same (the
+//   server's replies to it were lost), but nothing waits for its answer. Only
+//   a stored question, once its HTTP answer came, sends
+//   `running -> awaiting_input` with `waiting_for_answer`, through the sends
+//   below (the pace, the backoff of `rate_limited`, and a `conflict` or
+//   `not_found` that drops the run, as for every transition; a dropped run's
+//   execution is aborted without a report). The supervisor waits for
+//   `questions.answerOf` with a signal that it aborts when the wait ends for
+//   any reason. The answer may come before `running -> awaiting_input` is
+//   acknowledged; once it is, `awaiting_input -> running` is sent, and once
+//   that is acknowledged, `ask` answers with the answer and the same
+//   execution goes on. An answer that is not the contract's, or a rejection
+//   of `answerOf`, is ignored: `answerOf` answers once, so the run then waits
+//   until the end of its wait or another end. The decision service cannot
+//   give such an answer today: it builds each answer from a decision that the
+//   protocol's schema read, and gives `null` only once the wait ended. The
+//   wait is measured from the HTTP answer that stored the question, with the
+//   supervisor's timer (in steps of at most `SIGN_IN_TIMER_STEP_MS`, cleared
+//   when the wait ends): once `DECISION_LIFETIME_MS` and
+//   `RUN_SUPERVISOR_ANSWER_MARGIN_MS` passed without an answer, the run is
+//   aborted and reported `failed` with `no_answer`. The device never compares
+//   the question's `expiresAt` with its own clock, which may be ahead of the
+//   server's: `expiresAt` decides nothing here (how the wait is measured: the
+//   review of 2026-12-24). Every other end of a waiting run is that of a
+//   running run, from `awaiting_input`: the owner's stop is `cancelled` with
+//   `stopped_on_host`; a sign-out, `offline`, and the end of the sign-in are
+//   `cancelled` with `signed_out`; a lost connection is `failed` with
+//   `host_interrupted`; and the server's end of the run, another device, and
+//   the end of a membership abort it and report nothing. Each answers the
+//   `ask` with `ended`. An end while a transition of the wait is due goes
+//   instead of it, from the state that it starts from, and after the same
+//   backoff when a `rate_limited` holds it, as the stop of a due start does;
+//   an end while one is on its way goes once that transition's answer gives
+//   the run's state; and an end that is owed goes from the run's state after
+//   the next reload, `running` or `awaiting_input`. An executor that settles
+//   while its question waits ends the wait, and its `completed` counts as
+//   `failed` with `executor_failed`. The waiting run stays held: its agent is
+//   busy, a reload never reports it as interrupted, and a change of the
+//   grants checks its held actions as always (an executor holds none while it
+//   waits), so the wait goes on. No wait survives a restart, after which the
+//   run is reported interrupted.
 // - Sends. One transition in flight at a time, at most one send every
 //   `RUN_SUPERVISOR_SEND_INTERVAL_MS`, resends included. The host run model
 //   checks every transition against `RUN_TRANSITIONS` and every reason
@@ -138,12 +270,16 @@
 // (`HOST_RUN_REASONS`), not a protocol list. The logs are fixed text with a
 // code at most, never an ID.
 import {
+  DECISION_LIFETIME_MS,
+  DecisionAnswerSchema,
+  DecisionIdSchema,
   isTerminalRunState,
   newId,
   RUN_CANCEL_REASONS,
   type AgentId,
   type AgentListItem,
   type AgentRunListItem,
+  type DecisionId,
   type DeviceId,
   type EventId,
   type ProjectId,
@@ -152,7 +288,11 @@ import {
   type RunState,
   type WorkspaceId,
 } from "@mymandev/protocol";
-import type { AccountStatus } from "../../shared/ipc-contract.ts";
+import type {
+  AccountStatus,
+  RunStopRefusal,
+  RunStopResult,
+} from "../../shared/ipc-contract.ts";
 import type { AccountService } from "../account.ts";
 import type { ConnectionClient } from "../connection/client.ts";
 import {
@@ -174,17 +314,27 @@ import {
   RUN_EXECUTOR_REASON_PATTERN,
   type RunActionCheck,
   type RunActionOffer,
+  type RunAskedQuestion,
   type RunExecution,
   type RunExecutionOutcome,
   type RunExecutor,
   type RunExecutorRegistry,
+  type RunQuestionOutcome,
 } from "./run-executor.ts";
+import type {
+  RunAnswer,
+  RunQuestion,
+  RunQuestionRefusal,
+  RunQuestions,
+} from "./run-questions.ts";
 import type { AgentActivityService, AgentActivityState } from "./service.ts";
 
 /**
- * The reasons that this device gives with a run's `failed` or `cancelled`:
- * codes of the desktop, sent as plain `reason` text. None of them is a code
- * of `RUN_CANCEL_REASONS`, which only the server gives.
+ * The reasons that this device gives with a run's `failed` or `cancelled`,
+ * and with `running -> awaiting_input`: codes of the desktop, sent as plain
+ * `reason` text. None of them is a code of `RUN_CANCEL_REASONS`, which only
+ * the server gives, and an executor's `failed` never gives one
+ * (`executorReasonAllowed`).
  */
 export const HOST_RUN_REASONS = Object.freeze({
   /** No executor for the provider kind of the run's connection. */
@@ -209,6 +359,27 @@ export const HOST_RUN_REASONS = Object.freeze({
    * #35 and #55).
    */
   providerUseDenied: "provider_use_denied",
+  /**
+   * The agent's owner stopped the run on this device, its host device (#35,
+   * third part): `queued -> cancelled`, `running -> cancelled` once the
+   * executor's signal aborted, or `awaiting_input -> cancelled` while the run
+   * waits for its owner's answer (#42).
+   */
+  stoppedOnHost: "stopped_on_host",
+  /**
+   * The run waits for its owner's answer to its question (#42; the Project
+   * Manager's decision of 2026-12-24 on #42, its scope draft): the reason of
+   * `running -> awaiting_input`, which tells this wait from another reason
+   * to wait (ADR 0007).
+   */
+  waitingForAnswer: "waiting_for_answer",
+  /**
+   * No answer to the run's question came in time (#42): within
+   * `DECISION_LIFETIME_MS` and `RUN_SUPERVISOR_ANSWER_MARGIN_MS` from the
+   * HTTP answer that stored it, by the supervisor's timer:
+   * `awaiting_input -> failed`.
+   */
+  noAnswer: "no_answer",
   /** The executor failed without a reason code that may be shown. */
   executorFailed: "executor_failed",
 } as const);
@@ -259,11 +430,25 @@ export type RunStartDecision =
   | { readonly start: "wait"; readonly denial?: EnforcementDenialReason };
 
 /**
- * The longest wait of the timer for the end of the sign-in; a longer wait
- * is made of steps, each of which reads the account again. It stays far
- * below the 2^31 - 1 ms that a timer can wait.
+ * The longest wait of the timers for the end of the sign-in and for the end
+ * of a run's wait for an answer (see "Questions"); a longer wait is made of
+ * steps, each of which reads the account, or the monotonic clock, again. It
+ * stays far below the 2^31 - 1 ms that a timer can wait.
  */
 export const SIGN_IN_TIMER_STEP_MS = 24 * 60 * 60_000;
+
+/**
+ * The margin of a run's wait for its owner's answer (#42; see
+ * "Questions"). The run is reported `failed` with `no_answer` only once
+ * `DECISION_LIFETIME_MS` and this margin passed since the HTTP answer that
+ * stored its question, by the supervisor's monotonic timer, so that the
+ * server's `expiresAt` passed before. The device never compares
+ * `expiresAt` with its own clock: one a few seconds ahead would end the
+ * run before the server's `expiresAt`, so that its decision would show
+ * `ended` instead of `expired` for good, and one a day ahead would fail
+ * the run at once (the review of 2026-12-24).
+ */
+export const RUN_SUPERVISOR_ANSWER_MARGIN_MS = 60_000;
 
 /**
  * How long an aborted executor may take to settle before the supervisor logs
@@ -300,7 +485,7 @@ export type RunSupervisorAccount = Pick<
 /** The part of the connection client that the supervisor uses. */
 export type RunSupervisorConnection = Pick<
   ConnectionClient,
-  "sendAs" | "onMessage" | "status" | "onStatusChange"
+  "sendAs" | "onMessage" | "status" | "onStatusChange" | "membershipEnded"
 >;
 /** The part of the agent activity service that the supervisor uses. */
 export type RunSupervisorAgents = Pick<
@@ -332,6 +517,13 @@ export interface RunSupervisorOptions {
     PermissionEnforcement,
     "check" | "recheck" | "offer"
   >;
+  /**
+   * Where a run's question to its agent's owner is stored and where its
+   * answer comes from (`RunExecution.ask`, #42; see "Questions"). Without
+   * one, every question is refused with `unavailable`. `index.ts` passes
+   * the decision service's `runQuestions` (`decisions/service.ts`).
+   */
+  readonly questions?: RunQuestions;
   /**
    * Asked immediately before each send of `queued -> running`, for a run
    * that has an executor and a provider connection of this device. In
@@ -369,6 +561,15 @@ export interface RunSupervisorOptions {
 
 export interface RunSupervisor {
   /**
+   * Stops one run of this device that is `queued` or `running`, also while
+   * it waits for an answer here, by its ID (#35, third part); see "Stops on
+   * this device" and "Questions". `ok` when the stop is taken, also for a
+   * second stop of the same run, which changes nothing; otherwise a fixed
+   * refusal, and nothing changes. The run shows as `cancelled` once the
+   * server acknowledged it. Never throws.
+   */
+  readonly stop: (runId: string) => RunStopResult;
+  /**
    * Stops listening, cancels the timers, and aborts every execution without
    * a report: after the next start, the runs are reported as interrupted.
    */
@@ -379,6 +580,13 @@ interface Transition {
   readonly from: RunState;
   readonly to: RunState;
   readonly reason?: string;
+  /**
+   * The other state that the run may be in instead of `from`: on an end
+   * that came while a transition of the run's wait for an answer was on its
+   * way, so that the run's state is not known (see "Questions"). It goes
+   * from the run's state then.
+   */
+  readonly alsoFrom?: RunState;
 }
 
 /** What a start needs once `queued -> running` is acknowledged. */
@@ -419,14 +627,58 @@ interface Execution {
   aborted: boolean;
   /** Cancels the watchdog of an abort; see `RUN_SUPERVISOR_ABORT_WATCHDOG_MS`. */
   cancelWatchdog: (() => void) | null;
+  /** Its question, from `ask` until the `ask` answers; see "Questions". */
+  wait: Wait | null;
+  /**
+   * The run's end that came with the abort while a transition of its wait
+   * was on its way: it goes from the state that the transition's answer
+   * gives.
+   */
+  end: Transition | null;
+}
+
+/** A question of an execution, from `RunExecution.ask` until it answers. */
+interface Wait {
+  /** Answers the `ask`. */
+  readonly settle: (outcome: RunQuestionOutcome) => void;
+  /** The signal of `answerOf`, aborted when the wait ends for any reason. */
+  readonly controller: AbortController;
+  /**
+   * `storing` while `RunQuestions.ask` stores the question, `entering` while
+   * `running -> awaiting_input` is due or on its way, `waiting` once it was
+   * acknowledged, and `resuming` while `awaiting_input -> running` is due or
+   * on its way.
+   */
+  phase: "storing" | "entering" | "waiting" | "resuming";
+  /**
+   * The monotonic time at which the wait ends without an answer, once the
+   * question is stored: `DECISION_LIFETIME_MS` and
+   * `RUN_SUPERVISOR_ANSWER_MARGIN_MS` after the HTTP answer that stored it.
+   */
+  endsAt: number | null;
+  /** The answer, once `answerOf` gave one. */
+  answer: RunAnswer | null;
+  /** Cancels the timer of `endsAt`. */
+  cancelTimer: (() => void) | null;
 }
 
 /**
  * Why a transition is due: `start` and `refuse` for a queued run, `orphan`
- * for an interrupted one, `owed` for a transition held over a reload, and
- * `finish` for the end of an execution or of an abort.
+ * for an interrupted one, `owed` for a transition held over a reload,
+ * `finish` for the end of an execution or of an abort, `stop` for a stop on
+ * this device of a run that does not execute here, and `wait` and `resume`
+ * for `running -> awaiting_input` and `awaiting_input -> running` of a run
+ * that waits for an answer, whose execution goes on.
  */
-type Purpose = "start" | "refuse" | "orphan" | "owed" | "finish";
+type Purpose =
+  | "start"
+  | "refuse"
+  | "orphan"
+  | "owed"
+  | "finish"
+  | "stop"
+  | "wait"
+  | "resume";
 
 type Stage =
   | {
@@ -436,6 +688,8 @@ type Stage =
       readonly start: StartPlan | null;
       /** The monotonic time before which it is not sent, after `rate_limited`. */
       readonly notBefore?: number;
+      /** For `wait` and `resume`: the execution that waits. */
+      readonly execution?: Execution;
     }
   | {
       readonly kind: "sending";
@@ -443,6 +697,8 @@ type Stage =
       readonly purpose: Purpose;
       readonly model: HostRun;
       readonly start: StartPlan | null;
+      /** For `wait` and `resume`: the execution that waits. */
+      readonly execution?: Execution;
     }
   | { readonly kind: "executing"; readonly execution: Execution }
   | { readonly kind: "owed"; readonly transition: Transition };
@@ -454,6 +710,11 @@ interface Entry {
   readonly projectId: ProjectId;
   /** The device that adopted the run; only it sends for the run. */
   readonly deviceId: DeviceId;
+  /**
+   * Whether the run was stopped on this device (`stop`): its next
+   * transition is its stop, and a second stop changes nothing.
+   */
+  stopRequested: boolean;
   stage: Stage;
 }
 
@@ -631,6 +892,17 @@ function stopOfDenial(reason: EnforcementDenialReason): Transition {
   return { from: "running", to: end.state, reason: end.reason };
 }
 
+/** The stop on this device of a run in `from`; see "Stops on this device". */
+function stopTransition(from: "queued" | "running"): Transition {
+  return { from, to: "cancelled", reason: HOST_RUN_REASONS.stoppedOnHost };
+}
+
+const STOP_TAKEN: RunStopResult = Object.freeze({ outcome: "ok" });
+
+function stopRefused(reason: RunStopRefusal): RunStopResult {
+  return Object.freeze({ outcome: "refused", reason });
+}
+
 /** The transition that reports a run that an interruption stopped. */
 function interruptedTransition(
   cause: Exclude<Interruption, "device_changed">,
@@ -644,12 +916,209 @@ function interruptedTransition(
       };
 }
 
+/** `transition` from `from`, without another state to go from. */
+function rebased(transition: Transition, from: RunState): Transition {
+  return transition.reason === undefined
+    ? { from, to: transition.to }
+    : { from, to: transition.to, reason: transition.reason };
+}
+
+/**
+ * The run's end `end` while `sent`, a transition of its wait for an answer,
+ * was on its way: from the state that `sent` starts from, or from the one
+ * that it goes to.
+ */
+function eitherState(end: Transition, sent: Transition): Transition {
+  return { ...rebased(end, sent.from), alsoFrom: sent.to };
+}
+
+/** The state that `transition` goes from when the run is in `state`, if any. */
+function fromOf(transition: Transition, state: RunState): RunState | null {
+  return state === transition.from || state === transition.alsoFrom
+    ? state
+    : null;
+}
+
+/**
+ * The execution of `entry` that was not aborted: one that executes, also
+ * while it waits for an answer and a transition of its wait is due or on
+ * its way.
+ */
+function liveExecutionOf(entry: Entry): Execution | null {
+  const stage = entry.stage;
+  const execution = stage.kind === "owed" ? undefined : stage.execution;
+  return execution === undefined || execution.aborted ? null : execution;
+}
+
+/** The run's state, as the supervisor knows it, while `execution` executes. */
+function executingState(execution: Execution): RunState {
+  return execution.wait?.phase === "waiting" ? "awaiting_input" : "running";
+}
+
+/** `running -> awaiting_input` of `execution`, whose question was stored. */
+function waitStage(execution: Execution): Stage {
+  return {
+    kind: "due",
+    transition: {
+      from: "running",
+      to: "awaiting_input",
+      reason: HOST_RUN_REASONS.waitingForAnswer,
+    },
+    purpose: "wait",
+    start: null,
+    execution,
+  };
+}
+
+/** `awaiting_input -> running` of `execution`, whose answer came. */
+function resumeStage(execution: Execution): Stage {
+  return {
+    kind: "due",
+    transition: { from: "awaiting_input", to: "running" },
+    purpose: "resume",
+    start: null,
+    execution,
+  };
+}
+
+const QUESTION_ENDED: RunQuestionOutcome = Object.freeze({ outcome: "ended" });
+
+function questionRefused(reason: RunQuestionRefusal): RunQuestionOutcome {
+  return Object.freeze({ outcome: "refused", reason });
+}
+
+const QUESTION_UNAVAILABLE = questionRefused("unavailable");
+
+function questionAnswered(answer: RunAnswer): RunQuestionOutcome {
+  return Object.freeze({
+    outcome: "answered",
+    body: answer.body,
+    answeredAt: answer.answeredAt,
+  });
+}
+
+/**
+ * Ends the wait of `execution` for an answer, if it has one: cancels its
+ * timer, aborts the signal of its `answerOf`, and answers its `ask` with
+ * `outcome`.
+ */
+function endWait(execution: Execution, outcome: RunQuestionOutcome): void {
+  const wait = execution.wait;
+  if (wait === null) {
+    return;
+  }
+  execution.wait = null;
+  wait.cancelTimer?.();
+  wait.cancelTimer = null;
+  try {
+    wait.controller.abort();
+  } catch {
+    // A listener of the signal that throws changes nothing.
+  }
+  wait.settle(outcome);
+}
+
+/** Every `RunQuestionRefusal`, to read an answer of `RunQuestions.ask`. */
+const QUESTION_REFUSALS: Readonly<Record<RunQuestionRefusal, true>> =
+  Object.freeze({
+    decision_limit: true,
+    conflict: true,
+    forbidden: true,
+    not_found: true,
+    unavailable: true,
+  });
+
+/** What the supervisor read from an answer of `RunQuestions.ask`. */
+type QuestionStore =
+  | { readonly outcome: "stored"; readonly decisionId: DecisionId }
+  | { readonly outcome: "refused"; readonly reason: RunQuestionRefusal };
+
+const STORE_UNAVAILABLE: QuestionStore = Object.freeze({
+  outcome: "refused",
+  reason: "unavailable",
+});
+
+/**
+ * Reads an answer of `RunQuestions.ask` defensively: a stored decision with
+ * a `DecisionId`, or a refusal with a reason of `RunQuestionRefusal`.
+ * Anything else, a rejection (`null`) included, is a refusal with
+ * `unavailable`. The `expiresAt` of a stored decision is not read: it
+ * decides nothing here, so one that is not a time refuses nothing (see
+ * "Questions").
+ */
+function storedOf(value: unknown): QuestionStore {
+  try {
+    if (typeof value !== "object" || value === null) {
+      return STORE_UNAVAILABLE;
+    }
+    const answer = value as {
+      outcome?: unknown;
+      decisionId?: unknown;
+      reason?: unknown;
+    };
+    if (answer.outcome === "stored") {
+      const decisionId = DecisionIdSchema.safeParse(answer.decisionId);
+      return decisionId.success
+        ? Object.freeze({ outcome: "stored", decisionId: decisionId.data })
+        : STORE_UNAVAILABLE;
+    }
+    const reason = answer.reason;
+    if (
+      answer.outcome === "refused" &&
+      typeof reason === "string" &&
+      Object.hasOwn(QUESTION_REFUSALS, reason)
+    ) {
+      return Object.freeze({
+        outcome: "refused",
+        reason: reason as RunQuestionRefusal,
+      });
+    }
+  } catch {
+    // A value that throws when it is read is no answer.
+  }
+  return STORE_UNAVAILABLE;
+}
+
+/** The contract's `RunAnswer`, as the protocol has the answer of a decision. */
+const RunAnswerSchema = DecisionAnswerSchema.pick({
+  body: true,
+  answeredAt: true,
+});
+
+/**
+ * Reads an answer of `RunQuestions.answerOf` defensively: the contract's
+ * `RunAnswer`, whose body and time have the protocol's form, or null.
+ */
+function answerFrom(value: unknown): RunAnswer | null {
+  try {
+    const parsed = RunAnswerSchema.safeParse(value);
+    return parsed.success
+      ? Object.freeze({
+          body: parsed.data.body,
+          answeredAt: parsed.data.answeredAt,
+        })
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A promise of what `call` gives, whose throw is a rejection. */
+function attempt<T>(call: () => T | PromiseLike<T>): Promise<T> {
+  try {
+    return Promise.resolve(call());
+  } catch (error: unknown) {
+    return Promise.reject(error);
+  }
+}
+
 export function createRunSupervisor(
   options: RunSupervisorOptions,
 ): RunSupervisor {
   const { account, connection, agents, grants, executors } = options;
   const enforcement = options.enforcement ?? null;
   const beforeStart = options.beforeStart ?? (() => ALLOW_RUN_START);
+  const questions = options.questions ?? null;
   const reserved: ReadonlySet<AgentId> = new Set(
     options.reservedAgentIds ?? [],
   );
@@ -718,7 +1187,8 @@ export function createRunSupervisor(
       state.status !== "ready" ||
       state.workspaceId === null ||
       state.projectId === null ||
-      !agents.gateLive()
+      !agents.gateLive() ||
+      connection.membershipEnded(state.workspaceId)
     ) {
       return null;
     }
@@ -811,21 +1281,84 @@ export function createRunSupervisor(
   }
 
   /**
-   * Aborts the execution of `entry`, and then reports `next` (`due` now,
-   * or `owed` after the next reload), or nothing when `next` is null.
+   * Aborts the execution of `entry`, and then reports `next` (`due` now, or
+   * `owed` after the next reload), or nothing when `next` is null. `next`
+   * goes from the run's state as the supervisor knows it, whatever its own
+   * `from`: `running`, `awaiting_input` while the run waits for an answer, or
+   * the state that a due transition of the wait starts from. A `due` end in
+   * place of such a transition keeps its backoff after a `rate_limited`, as
+   * the stop of a due start does. While a transition of the wait is on its
+   * way, that state is not known: a `due` end then waits for the transition's
+   * answer, and an `owed` one goes from either state after the next reload.
+   * See "Questions".
    */
   function abortExecution(
     entry: Entry,
     next: Transition | null,
     mode: "due" | "owed",
   ): void {
-    if (entry.stage.kind !== "executing") {
+    const execution = liveExecutionOf(entry);
+    if (execution === null) {
       return;
     }
-    const { execution } = entry.stage;
+    const stage = entry.stage;
+    if (next === null) {
+      if (stage.kind === "sending") {
+        // A transition of its wait: abandoned, so that its answer changes
+        // nothing.
+        stage.model.close();
+        if (inFlight === entry) {
+          inFlight = null;
+        }
+      }
+      entries.delete(entry.runId);
+    } else if (stage.kind === "sending" && mode === "due") {
+      execution.end = next;
+    } else if (stage.kind === "sending") {
+      stage.model.close();
+      if (inFlight === entry) {
+        inFlight = null;
+      }
+      entry.stage = {
+        kind: "owed",
+        transition: eitherState(next, stage.transition),
+      };
+    } else {
+      const end = rebased(
+        next,
+        stage.kind === "due"
+          ? stage.transition.from
+          : executingState(execution),
+      );
+      entry.stage =
+        mode === "owed"
+          ? { kind: "owed", transition: end }
+          : {
+              kind: "due",
+              transition: end,
+              purpose: "finish",
+              start: null,
+              ...(stage.kind === "due" && stage.notBefore !== undefined
+                ? { notBefore: stage.notBefore }
+                : {}),
+            };
+    }
+    haltExecution(execution);
+  }
+
+  /**
+   * Stops `execution` for good, once its entry holds what is reported: lets
+   * go of its held actions, ends its wait for an answer (`ended`), watches
+   * an executor that has not settled, and aborts the run's signal.
+   */
+  function haltExecution(execution: Execution): void {
     execution.aborted = true;
     releaseLeases(execution);
-    if (!closed && execution.cancelWatchdog === null) {
+    if (
+      !closed &&
+      execution.cancelWatchdog === null &&
+      executions.has(execution)
+    ) {
       execution.cancelWatchdog = schedule(() => {
         execution.cancelWatchdog = null;
         if (executions.has(execution)) {
@@ -835,14 +1368,7 @@ export function createRunSupervisor(
         }
       }, RUN_SUPERVISOR_ABORT_WATCHDOG_MS);
     }
-    if (next === null) {
-      entries.delete(entry.runId);
-    } else {
-      entry.stage =
-        mode === "owed"
-          ? { kind: "owed", transition: next }
-          : { kind: "due", transition: next, purpose: "finish", start: null };
-    }
+    endWait(execution, QUESTION_ENDED);
     try {
       execution.controller.abort();
     } catch {
@@ -871,14 +1397,24 @@ export function createRunSupervisor(
     }
   }
 
-  function checkAction(execution: Execution, request: unknown): RunActionCheck {
+  /**
+   * One check of an executor (`RunExecution.check`). The call's ID goes to
+   * the enforcement point as it came, beside the request, for the record of
+   * an allowed shell start; the held action is the checked request alone,
+   * so a re-check never needs the ID.
+   */
+  function checkAction(
+    execution: Execution,
+    request: unknown,
+    callId: string | undefined,
+  ): RunActionCheck {
     if (closed || execution.aborted || enforcement === null) {
       return CHECK_FAILED;
     }
     let decision;
     let key: string;
     try {
-      decision = enforcement.check(execution.held, request);
+      decision = enforcement.check(execution.held, request, callId);
       if (!decision.allowed) {
         return Object.freeze({ allowed: false, reason: decision.reason });
       }
@@ -919,6 +1455,8 @@ export function createRunSupervisor(
       leases: new Map(),
       aborted: false,
       cancelWatchdog: null,
+      wait: null,
+      end: null,
     };
     executions.add(execution);
     entry.stage = { kind: "executing", execution };
@@ -929,8 +1467,11 @@ export function createRunSupervisor(
       inputMessageId: plan.inputMessageId ?? null,
       providerKind: plan.providerKind,
       signal: execution.controller.signal,
-      check: (request: unknown) => checkAction(execution, request),
+      check: (request: unknown, callId: string | undefined) =>
+        checkAction(execution, request, callId),
       offer: (request: unknown) => offerAction(execution, request),
+      ask: (question: RunAskedQuestion) =>
+        askQuestion(entry, execution, question),
     });
     log("The host run supervisor started a run.");
     let outcome: Promise<RunExecutionOutcome>;
@@ -956,25 +1497,66 @@ export function createRunSupervisor(
     if (
       !execution.aborted &&
       entries.get(entry.runId) === entry &&
-      entry.stage.kind === "executing" &&
-      entry.stage.execution === execution
+      liveExecutionOf(entry) === execution
     ) {
-      execution.aborted = true;
-      const transition = finishOf(outcome);
-      entry.stage = {
-        kind: "due",
-        transition,
-        purpose: "finish",
-        start: null,
-      };
-      log(
-        `A run ended on this device (${transition.reason ?? transition.to}).`,
-      );
+      const finish = finishOf(outcome);
+      if (execution.wait === null) {
+        execution.aborted = true;
+        entry.stage = {
+          kind: "due",
+          transition: finish,
+          purpose: "finish",
+          start: null,
+        };
+        log(`A run ended on this device (${finish.reason ?? finish.to}).`);
+      } else {
+        // It settled while its question waits: the wait ends, and the end
+        // goes from the run's state. The question was not answered, so the
+        // run did not complete.
+        const end: Transition =
+          finish.to === "completed"
+            ? {
+                from: "running",
+                to: "failed",
+                reason: HOST_RUN_REASONS.executorFailed,
+              }
+            : finish;
+        log(`A run ended on this device (${end.reason ?? end.to}).`);
+        abortExecution(entry, end, "due");
+      }
     }
     evaluate();
   }
 
   // The interruptions.
+
+  /**
+   * What is owed for a send that an interruption ended: the transition
+   * itself, or for a start, the report of the interruption, unless the run
+   * was stopped on this device meanwhile, whose stop is owed instead; after
+   * the next reload it goes from the run's state then (`afterReload`). For
+   * a transition of a wait for an answer, the run's end is owed, the one
+   * that came with its abort or the report of the interruption, from the
+   * state that the transition starts from or the one that it goes to.
+   */
+  function owedAfterSending(
+    entry: Entry,
+    stage: Extract<Stage, { kind: "sending" }>,
+    cause: Exclude<Interruption, "device_changed">,
+  ): Transition {
+    if (stage.execution !== undefined) {
+      return eitherState(
+        stage.execution.end ?? interruptedTransition(cause),
+        stage.transition,
+      );
+    }
+    if (stage.start === null) {
+      return stage.transition;
+    }
+    return entry.stopRequested
+      ? stopTransition("queued")
+      : interruptedTransition(cause);
+  }
 
   /** Reports every run that an interruption stopped, or drops them all. */
   function interruptAll(cause: Interruption): void {
@@ -986,11 +1568,13 @@ export function createRunSupervisor(
     for (const entry of [...entries.values()]) {
       const stage = entry.stage;
       if (cause === "device_changed") {
+        if (liveExecutionOf(entry) !== null) {
+          // Also closes a transition of its wait that is on its way.
+          abortExecution(entry, null, "owed");
+          continue;
+        }
         if (stage.kind === "sending") {
           stage.model.close();
-        }
-        if (stage.kind === "executing") {
-          abortExecution(entry, null, "owed");
         }
         entries.delete(entry.runId);
         continue;
@@ -1000,17 +1584,27 @@ export function createRunSupervisor(
           stage.model.close();
           entry.stage = {
             kind: "owed",
-            transition:
-              stage.start === null
-                ? stage.transition
-                : interruptedTransition(cause),
+            transition: owedAfterSending(entry, stage, cause),
           };
+          if (stage.execution !== undefined && !stage.execution.aborted) {
+            // A transition of its wait was on its way: the wait cannot go
+            // on.
+            haltExecution(stage.execution);
+          }
           break;
         case "executing":
           abortExecution(entry, interruptedTransition(cause), "owed");
           break;
         case "due":
-          if (stage.purpose === "finish" || stage.purpose === "owed") {
+          if (stage.execution !== undefined) {
+            // A transition of its wait that was not sent: the end goes from
+            // the state that it starts from.
+            abortExecution(entry, interruptedTransition(cause), "owed");
+          } else if (
+            stage.purpose === "finish" ||
+            stage.purpose === "owed" ||
+            stage.purpose === "stop"
+          ) {
             entry.stage = { kind: "owed", transition: stage.transition };
           } else {
             // Computed from the activity: the next reload computes it again.
@@ -1064,7 +1658,7 @@ export function createRunSupervisor(
   /** The sign-in ended: every execution stops and is reported cancelled. */
   function signInEnded(): void {
     for (const entry of [...entries.values()]) {
-      if (entry.stage.kind === "executing") {
+      if (liveExecutionOf(entry) !== null) {
         log(
           `A run was stopped on this device (${HOST_RUN_REASONS.signedOut}).`,
         );
@@ -1079,6 +1673,44 @@ export function createRunSupervisor(
       to: "cancelled",
       reason: HOST_RUN_REASONS.signedOut,
     };
+  }
+
+  // The end of a membership.
+
+  /**
+   * Lets go of every run of a workspace whose membership the connection
+   * recorded as ended, whatever its stage, and reports nothing; see "The end
+   * of a membership". Returns whether there was one.
+   */
+  function letGoOfEndedMemberships(): boolean {
+    let found = false;
+    for (const entry of [...entries.values()]) {
+      if (!connection.membershipEnded(entry.workspaceId)) {
+        continue;
+      }
+      found = true;
+      if (liveExecutionOf(entry) !== null) {
+        // Also abandons a transition of its wait that is on its way.
+        abortExecution(entry, null, "due");
+        continue;
+      }
+      const stage = entry.stage;
+      if (stage.kind === "sending") {
+        // A late acknowledgement must not start the executor or move the
+        // run on, and a resend would close the connection.
+        stage.model.close();
+        if (inFlight === entry) {
+          inFlight = null;
+        }
+      }
+      entries.delete(entry.runId);
+    }
+    if (found) {
+      log(
+        "A workspace membership ended; its runs on this device stop without a report.",
+      );
+    }
+    return found;
   }
 
   function accountChanged(status: AccountStatus): void {
@@ -1117,17 +1749,23 @@ export function createRunSupervisor(
   /**
    * Checks every held action again; the first denial stops its run. A
    * queued run that waits after `beforeStart` is decided again by the
-   * evaluation that follows.
+   * evaluation that follows. The runs of a workspace whose membership ended
+   * are let go of first, unchecked.
    */
   function grantsChanged(): void {
     accountChanged(account.status());
     connectionChanged(connection.status().state);
+    // The change may come from the end of a membership before the
+    // supervisor's own listener heard its frame: a re-check would record and
+    // log a denial for a run that reports nothing.
+    letGoOfEndedMemberships();
     startWaits.clear();
     for (const entry of [...entries.values()]) {
-      if (entry.stage.kind !== "executing") {
+      // Also while it waits for an answer.
+      const execution = liveExecutionOf(entry);
+      if (execution === null) {
         continue;
       }
-      const { execution } = entry.stage;
       for (const lease of [...execution.leases.values()]) {
         let reason: EnforcementDenialReason | null;
         if (enforcement === null) {
@@ -1187,8 +1825,13 @@ export function createRunSupervisor(
     cancelReloadRequest = null;
   }
 
-  /** Drops `entry` until the next reload, and asks for one. */
-  function dropUntilReload(entry: Pick<Entry, "runId" | "agentId">): void {
+  /**
+   * Drops `entry` until the next reload, and asks for one. A run whose
+   * transition of its wait for an answer was dropped stops its execution
+   * without a report.
+   */
+  function dropUntilReload(entry: Entry): void {
+    abortExecution(entry, null, "due");
     entries.delete(entry.runId);
     dropped.set(entry.runId, entry.agentId);
     wantReload();
@@ -1226,12 +1869,34 @@ export function createRunSupervisor(
       const run = live.state.unfinishedRuns.find(
         (item) => item.id === entry.runId,
       );
-      if (run === undefined || run.state !== transition.from) {
+      if (
+        entry.stopRequested &&
+        run !== undefined &&
+        (run.state === "queued" || run.state === "running")
+      ) {
+        // A stop goes from the run's state now: its start may or may not
+        // have been applied.
+        entry.stage = {
+          kind: "due",
+          transition: stopTransition(run.state),
+          purpose: "stop",
+          start: null,
+        };
+        continue;
+      }
+      const from = run === undefined ? null : fromOf(transition, run.state);
+      if (from === null) {
         // The run moved on without it, or ended.
         entries.delete(entry.runId);
         continue;
       }
-      entry.stage = { kind: "due", transition, purpose: "owed", start: null };
+      // An end whose state was not known goes from the run's state now.
+      entry.stage = {
+        kind: "due",
+        transition: rebased(transition, from),
+        purpose: "owed",
+        start: null,
+      };
     }
     // An aborted execution that has not settled yet holds no run: its run
     // is reported, while its agent stays busy until it settles.
@@ -1250,6 +1915,7 @@ export function createRunSupervisor(
         workspaceId: live.workspaceId,
         projectId: live.projectId,
         deviceId: live.device,
+        stopRequested: false,
         stage: {
           kind: "due",
           transition: {
@@ -1264,24 +1930,53 @@ export function createRunSupervisor(
     }
   }
 
-  /** Drops what the server already finished in the open project. */
+  /**
+   * Drops what the server already finished in the open project. A
+   * transition on its way is left to its answer, unless it is one of a
+   * wait for an answer, which is abandoned with its execution.
+   */
   function followFinished(live: Live): void {
     for (const entry of [...entries.values()]) {
       if (
         entry.workspaceId !== live.workspaceId ||
         entry.projectId !== live.projectId ||
-        entry.stage.kind === "sending" ||
         !live.state.finishedRuns.some((run) => run.id === entry.runId)
       ) {
         continue;
       }
-      if (entry.stage.kind === "executing") {
+      if (liveExecutionOf(entry) !== null) {
         log("The server finished a run that ran on this device.");
         abortExecution(entry, null, "due");
-      } else {
+      } else if (entry.stage.kind !== "sending") {
         entries.delete(entry.runId);
       }
     }
+  }
+
+  /**
+   * Follows the server's end of a run from the run's own
+   * `agent.run.state_changed`, as `followFinished` does from the activity of
+   * the open project: the device gets these events for every project of the
+   * selected workspace, so a run whose project is not open is followed too.
+   * The device's own report of a run's end comes back as the same event
+   * while it is on its way, so it changes nothing. Answers whether anything
+   * was dropped.
+   */
+  function followServerEnd(workspaceId: WorkspaceId, runId: RunId): boolean {
+    const entry = entries.get(runId);
+    if (entry === undefined || entry.workspaceId !== workspaceId) {
+      return false;
+    }
+    if (liveExecutionOf(entry) !== null) {
+      log("The server finished a run that ran on this device.");
+      abortExecution(entry, null, "due");
+      return true;
+    }
+    if (entry.stage.kind === "sending") {
+      return false;
+    }
+    entries.delete(entry.runId);
+    return true;
   }
 
   function readProviderConnections(): void {
@@ -1331,6 +2026,7 @@ export function createRunSupervisor(
           workspaceId: live.workspaceId,
           projectId: live.projectId,
           deviceId: live.device,
+          stopRequested: false,
           stage: { kind: "due", transition, purpose, start },
         });
       };
@@ -1477,20 +2173,36 @@ export function createRunSupervisor(
         wakeUpAt(stage.notBefore);
         continue;
       }
-      if (stage.purpose === "finish") {
+      if (stage.purpose === "finish" || stage.execution !== undefined) {
+        // The end of an execution, or a transition of its wait for an
+        // answer.
         const open =
           live !== null &&
           live.workspaceId === entry.workspaceId &&
           live.projectId === entry.projectId;
         if (stage.notBefore !== undefined && open) {
           // Sent again after a `rate_limited`, while its project is open:
-          // only when the activity still shows the state that it starts from.
+          // only when the activity still shows the state that it starts from,
+          // or the other state of an end whose state was not known.
           const run = live.state.unfinishedRuns.find(
             (item) => item.id === entry.runId,
           );
-          if (run === undefined || run.state !== stage.transition.from) {
-            entries.delete(entry.runId);
+          const from =
+            run === undefined ? null : fromOf(stage.transition, run.state);
+          if (from === null) {
+            if (stage.execution === undefined) {
+              entries.delete(entry.runId);
+            } else {
+              // A run that waits for an answer stops until the next reload.
+              dropUntilReload(entry);
+            }
             continue;
+          }
+          if (from !== stage.transition.from) {
+            entry.stage = {
+              ...stage,
+              transition: rebased(stage.transition, from),
+            };
           }
         }
         // Otherwise from the run's known state: it needs no activity, and the
@@ -1508,9 +2220,10 @@ export function createRunSupervisor(
         live.projectId !== entry.projectId
       ) {
         if (live !== null || agents.state().projectId !== entry.projectId) {
-          // Another project is open, or none: an owed transition waits for
-          // its project's next reload, the others are computed again then.
-          if (stage.purpose === "owed") {
+          // Another project is open, or none: an owed transition or a stop
+          // waits for its project's next reload, the others are computed
+          // again then.
+          if (stage.purpose === "owed" || stage.purpose === "stop") {
             entry.stage = { kind: "owed", transition: stage.transition };
           } else {
             entries.delete(entry.runId);
@@ -1521,6 +2234,17 @@ export function createRunSupervisor(
       const run = live.state.unfinishedRuns.find(
         (item) => item.id === entry.runId,
       );
+      if (
+        stage.purpose === "stop" &&
+        run !== undefined &&
+        run.state !== stage.transition.from &&
+        (run.state === "queued" || run.state === "running")
+      ) {
+        // A start that was sent once more after `rate_limited` may have
+        // been applied: the stop goes from the run's state.
+        entry.stage = { ...stage, transition: stopTransition(run.state) };
+        return entry;
+      }
       if (run === undefined || run.state !== stage.transition.from) {
         // The run moved on meanwhile.
         entries.delete(entry.runId);
@@ -1535,6 +2259,10 @@ export function createRunSupervisor(
     if (closed || device === null || !connected) {
       return;
     }
+    // Nothing goes for a workspace whose membership ended, also when the
+    // change that led here came before the supervisor's own listener heard
+    // the frame that ended it.
+    letGoOfEndedMemberships();
     if (inFlight !== null) {
       const stage = inFlight.stage;
       if (
@@ -1552,9 +2280,9 @@ export function createRunSupervisor(
       if (entry === null || entry.stage.kind !== "due" || !paceAllows()) {
         return;
       }
-      const { transition, purpose, start } = entry.stage;
+      const { transition, purpose, start, execution } = entry.stage;
       if (purpose !== "start" || start === null) {
-        send(entry, transition, purpose, start);
+        send(entry, transition, purpose, start, execution);
         return;
       }
       // Asked immediately before each start (ADR 0015), also after a wait
@@ -1581,6 +2309,7 @@ export function createRunSupervisor(
     transition: Transition,
     purpose: Purpose,
     start: StartPlan | null,
+    execution?: Execution,
   ): void {
     const model: HostRun = createHostRun({
       workspaceId: entry.workspaceId,
@@ -1595,7 +2324,14 @@ export function createRunSupervisor(
       newEventId,
       onChange: (state) => modelChanged(entry, model, state),
     });
-    entry.stage = { kind: "sending", transition, purpose, model, start };
+    entry.stage = {
+      kind: "sending",
+      transition,
+      purpose,
+      model,
+      start,
+      execution,
+    };
     inFlight = entry;
     lastSend = now();
     const result = model.transition(transition.to, transition.reason);
@@ -1603,7 +2339,8 @@ export function createRunSupervisor(
       // A stop has been handled by `modelChanged`.
       return;
     }
-    // The model refused the transition before a send: never retried.
+    // The model refused the transition before a send: never retried. A run
+    // that waits for an answer stops (`dropUntilReload`).
     log(`A run transition was not sent (${result}); the run waits.`);
     model.close();
     inFlight = null;
@@ -1649,7 +2386,25 @@ export function createRunSupervisor(
     inFlight = null;
     retryAttempt = 0;
     reloadAttempt = 0;
-    if (stage.start !== null && runState === "running" && signInOver()) {
+    if (stage.execution !== undefined) {
+      waitAcknowledged(entry, stage.execution, stage.purpose, runState);
+    } else if (
+      stage.start !== null &&
+      runState === "running" &&
+      entry.stopRequested
+    ) {
+      // Stopped on this device while the start was on its way: the
+      // executor never starts.
+      log(
+        `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+      );
+      entry.stage = {
+        kind: "due",
+        transition: stopTransition("running"),
+        purpose: "finish",
+        start: null,
+      };
+    } else if (stage.start !== null && runState === "running" && signInOver()) {
       // The sign-in ended while the start was on its way.
       log(`A run was stopped on this device (${HOST_RUN_REASONS.signedOut}).`);
       entry.stage = {
@@ -1705,13 +2460,35 @@ export function createRunSupervisor(
       log(
         "The server limited a run transition (rate_limited); it is sent again later.",
       );
-      entry.stage = {
-        kind: "due",
-        transition: stage.transition,
-        purpose: stage.purpose,
-        start: stage.start,
-        notBefore: now() + delay,
-      };
+      const end = stage.execution?.end ?? null;
+      entry.stage =
+        end !== null
+          ? {
+              // A transition of a wait that the run's end waits for: the end
+              // goes instead, from either state.
+              kind: "due",
+              transition: eitherState(end, stage.transition),
+              purpose: "finish",
+              start: null,
+              notBefore: now() + delay,
+            }
+          : stage.start !== null && entry.stopRequested
+            ? {
+                // A start that a stop waits for: the stop goes instead.
+                kind: "due",
+                transition: stopTransition("queued"),
+                purpose: "stop",
+                start: null,
+                notBefore: now() + delay,
+              }
+            : {
+                kind: "due",
+                transition: stage.transition,
+                purpose: stage.purpose,
+                start: stage.start,
+                notBefore: now() + delay,
+                execution: stage.execution,
+              };
       wantReload();
     } else if (stop === null || stop.cause === "refused") {
       log(
@@ -1724,17 +2501,349 @@ export function createRunSupervisor(
       log(`A run transition is held until the next reload (${stop.cause}).`);
       entry.stage = {
         kind: "owed",
-        transition:
-          stage.start === null
-            ? stage.transition
-            : interruptedTransition(cause),
+        transition: owedAfterSending(entry, stage, cause),
       };
+      if (stage.execution !== undefined && !stage.execution.aborted) {
+        // A transition of its wait: the wait cannot go on.
+        haltExecution(stage.execution);
+      }
       if (stop.cause === "no_acknowledgement" || stop.cause === "not_sent") {
         // The connection may stay open: nothing else reloads.
         wantReload();
       }
     }
     evaluate();
+  }
+
+  // The stops on this device.
+
+  /** Stops `runId` on this device; see "Stops on this device". */
+  function stop(runId: string): RunStopResult {
+    if (closed || device === null || !connected) {
+      return stopRefused("unavailable");
+    }
+    const entry = entries.get(runId as RunId);
+    if (entry !== undefined) {
+      // Held: always a run that this device took on, so neither the open
+      // project, nor its agent's state, nor the activity is looked at.
+      if (entry.deviceId !== device) {
+        return stopRefused("not_hosted_here");
+      }
+      if (entry.stopRequested) {
+        // A second stop of the same run: one stop.
+        return STOP_TAKEN;
+      }
+      const stage = entry.stage;
+      if (liveExecutionOf(entry) !== null) {
+        // It executes, also while it waits for an answer: the stop goes from
+        // the run's state (`abortExecution`).
+        entry.stopRequested = true;
+        log(
+          `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+        );
+        abortExecution(entry, stopTransition("running"), "due");
+        evaluate();
+        return STOP_TAKEN;
+      }
+      if (stage.kind === "due" && stage.purpose === "start") {
+        // Not sent yet: the stop goes instead, after the same wait.
+        entry.stopRequested = true;
+        entry.stage = {
+          kind: "due",
+          transition: stopTransition("queued"),
+          purpose: "stop",
+          start: null,
+          ...(stage.notBefore === undefined
+            ? {}
+            : { notBefore: stage.notBefore }),
+        };
+        evaluate();
+        return STOP_TAKEN;
+      }
+      if (stage.kind === "sending" && stage.start !== null) {
+        // The start is on its way: its acknowledgement sends the stop
+        // instead of starting the executor (`acknowledged`).
+        entry.stopRequested = true;
+        return STOP_TAKEN;
+      }
+      // Its end is due, on its way, or owed.
+      return stopRefused("ending");
+    }
+    const live = liveActivity();
+    if (live === null) {
+      return stopRefused("unavailable");
+    }
+    const run = live.state.unfinishedRuns.find((item) => item.id === runId);
+    if (run === undefined) {
+      return stopRefused("not_found");
+    }
+    if (!adoptable(agentOf(live, run.agentId), live)) {
+      return stopRefused("not_hosted_here");
+    }
+    if (run.state !== "queued") {
+      // Awaiting input or running without an execution here (a run that
+      // waits for an answer here is held): an interrupted run, which the
+      // next reload reports, or one whose aborted executor has not settled
+      // yet.
+      return stopRefused("not_active");
+    }
+    log(
+      `A run was stopped on this device (${HOST_RUN_REASONS.stoppedOnHost}).`,
+    );
+    // Its agent is busy while the entry is held, so the run does not start
+    // meanwhile.
+    startWaits.delete(run.id);
+    dropped.delete(run.id);
+    entries.set(run.id, {
+      runId: run.id,
+      agentId: run.agentId,
+      workspaceId: live.workspaceId,
+      projectId: live.projectId,
+      deviceId: live.device,
+      stopRequested: true,
+      stage: {
+        kind: "due",
+        transition: stopTransition("queued"),
+        purpose: "stop",
+        start: null,
+      },
+    });
+    evaluate();
+    return STOP_TAKEN;
+  }
+
+  // The questions.
+
+  /** One question of an executor (`RunExecution.ask`); never rejects. */
+  function askQuestion(
+    entry: Entry,
+    execution: Execution,
+    asked: RunAskedQuestion,
+  ): Promise<RunQuestionOutcome> {
+    if (
+      closed ||
+      entries.get(entry.runId) !== entry ||
+      liveExecutionOf(entry) !== execution
+    ) {
+      return Promise.resolve(QUESTION_ENDED);
+    }
+    if (questions === null) {
+      return Promise.resolve(QUESTION_UNAVAILABLE);
+    }
+    if (execution.wait !== null) {
+      return Promise.resolve(questionRefused("conflict"));
+    }
+    let question: RunQuestion;
+    try {
+      // The executor checked the text against the protocol's limits: it
+      // goes on as it came.
+      question = Object.freeze({
+        projectId: entry.projectId,
+        runId: entry.runId,
+        question: asked.question,
+        choices: Object.freeze([...asked.choices]),
+      });
+    } catch {
+      return Promise.resolve(QUESTION_UNAVAILABLE);
+    }
+    const service = questions;
+    return new Promise((resolve) => {
+      const wait: Wait = {
+        settle: resolve,
+        controller: new AbortController(),
+        phase: "storing",
+        endsAt: null,
+        answer: null,
+        cancelTimer: null,
+      };
+      execution.wait = wait;
+      attempt(() => service.ask(question)).then(
+        (value) => questionStored(entry, execution, wait, service, value),
+        () => questionStored(entry, execution, wait, service, null),
+      );
+    });
+  }
+
+  /**
+   * The answer of `RunQuestions.ask` for `wait`, or `null` for its
+   * rejection. A refusal answers the `ask`, changes no state, and leaves
+   * nothing waiting, also with `unavailable`, whose question may have been
+   * stored; a stored question sends `running -> awaiting_input`, waits for
+   * the answer, and starts the timer of the wait, which is measured from
+   * now, the HTTP answer that stored it.
+   */
+  function questionStored(
+    entry: Entry,
+    execution: Execution,
+    wait: Wait,
+    service: RunQuestions,
+    value: unknown,
+  ): void {
+    if (execution.wait !== wait) {
+      // The run ended meanwhile, and the `ask` answered `ended`.
+      return;
+    }
+    const stored = storedOf(value);
+    if (stored.outcome === "refused") {
+      log(
+        `A run's question is not waited for (${stored.reason}); the run goes on.`,
+      );
+      endWait(execution, questionRefused(stored.reason));
+      return;
+    }
+    wait.phase = "entering";
+    // Never by the question's `expiresAt`: this device's clock may be ahead
+    // of the server's.
+    wait.endsAt =
+      now() + DECISION_LIFETIME_MS + RUN_SUPERVISOR_ANSWER_MARGIN_MS;
+    entry.stage = waitStage(execution);
+    log("A run asked its owner a question; it waits for the answer.");
+    attempt(() =>
+      service.answerOf(stored.decisionId, wait.controller.signal),
+    ).then(
+      (answer) => answerCame(entry, execution, wait, answer),
+      () => answerCame(entry, execution, wait, null),
+    );
+    followAnswerWait(entry, execution, wait);
+    evaluate();
+  }
+
+  /**
+   * What `RunQuestions.answerOf` gave for `wait`, or `null` for its
+   * rejection. The answer wins over the end of the wait, whose timer stops.
+   * An answer that is not the contract's, or a rejection, is ignored:
+   * `answerOf` answers once, so the run then waits until the end of its wait
+   * or another end. The decision service cannot give such an answer today
+   * (see "Questions").
+   */
+  function answerCame(
+    entry: Entry,
+    execution: Execution,
+    wait: Wait,
+    value: unknown,
+  ): void {
+    if (execution.wait !== wait) {
+      // The wait ended, which aborted the signal of `answerOf`.
+      return;
+    }
+    const answer = answerFrom(value);
+    if (answer === null) {
+      log(
+        "A run's question got an answer that could not be read; the run waits on.",
+      );
+      return;
+    }
+    wait.answer = answer;
+    wait.cancelTimer?.();
+    wait.cancelTimer = null;
+    log("A run's question was answered.");
+    if (wait.phase !== "waiting") {
+      // `running -> awaiting_input` is due or on its way: its
+      // acknowledgement sends `awaiting_input -> running`.
+      return;
+    }
+    wait.phase = "resuming";
+    entry.stage = resumeStage(execution);
+    evaluate();
+  }
+
+  /**
+   * Follows the end of `wait`, `endsAt`, by the monotonic clock, with a
+   * timer in steps of at most `SIGN_IN_TIMER_STEP_MS`; never by the
+   * question's `expiresAt`. Once it passed without an answer, the run is
+   * aborted and reported `failed` with `no_answer`.
+   */
+  function followAnswerWait(
+    entry: Entry,
+    execution: Execution,
+    wait: Wait,
+  ): void {
+    wait.cancelTimer?.();
+    wait.cancelTimer = null;
+    if (
+      execution.wait !== wait ||
+      wait.answer !== null ||
+      wait.endsAt === null
+    ) {
+      return;
+    }
+    const left = wait.endsAt - now();
+    if (left <= 0) {
+      log(
+        `A run got no answer to its question in time (${HOST_RUN_REASONS.noAnswer}).`,
+      );
+      abortExecution(
+        entry,
+        { from: "running", to: "failed", reason: HOST_RUN_REASONS.noAnswer },
+        "due",
+      );
+      return;
+    }
+    wait.cancelTimer = schedule(
+      () => {
+        wait.cancelTimer = null;
+        followAnswerWait(entry, execution, wait);
+        evaluate();
+      },
+      Math.min(left, SIGN_IN_TIMER_STEP_MS),
+    );
+  }
+
+  /**
+   * The server acknowledged a transition of the wait of `execution`. After
+   * `running -> awaiting_input` (`wait`), the run waits for its answer, or
+   * sends `awaiting_input -> running` when the answer came first. After
+   * `awaiting_input -> running` (`resume`), the `ask` answers with the
+   * answer, and the same execution goes on. An end that came while the
+   * transition was on its way goes from the acknowledged state.
+   */
+  function waitAcknowledged(
+    entry: Entry,
+    execution: Execution,
+    purpose: Purpose,
+    runState: RunState,
+  ): void {
+    if (execution.aborted) {
+      const { end } = execution;
+      if (end === null || isTerminalRunState(runState)) {
+        entries.delete(entry.runId);
+      } else {
+        entry.stage = {
+          kind: "due",
+          transition: rebased(end, runState),
+          purpose: "finish",
+          start: null,
+        };
+      }
+      return;
+    }
+    const wait = execution.wait;
+    const answer = wait?.answer ?? null;
+    const expected: RunState =
+      purpose === "resume" ? "running" : "awaiting_input";
+    if (
+      wait === null ||
+      runState !== expected ||
+      (purpose === "resume" && answer === null)
+    ) {
+      // Another state than the one sent: the next reload tells.
+      dropUntilReload(entry);
+      return;
+    }
+    if (answer === null) {
+      wait.phase = "waiting";
+      entry.stage = { kind: "executing", execution };
+      return;
+    }
+    if (purpose === "wait") {
+      // The answer came first.
+      wait.phase = "resuming";
+      entry.stage = resumeStage(execution);
+      return;
+    }
+    entry.stage = { kind: "executing", execution };
+    log("A run goes on with its owner's answer.");
+    endWait(execution, questionAnswered(answer));
   }
 
   // The evaluation.
@@ -1792,12 +2901,36 @@ export function createRunSupervisor(
       grantsChanged();
       evaluate();
     }),
+    connection.onMessage((message) => {
+      // The connection recorded the end of a membership before any listener
+      // heard its frame: the executions of that workspace stop at once.
+      if (message.kind === "frame" && letGoOfEndedMemberships()) {
+        evaluate();
+      }
+      // A run that the server finished, also one whose project is not open.
+      if (
+        message.kind === "event" &&
+        message.event.type === "agent.run.state_changed" &&
+        isTerminalRunState(message.event.payload.state) &&
+        followServerEnd(message.event.workspaceId, message.event.payload.runId)
+      ) {
+        evaluate();
+      }
+    }),
   ];
 
   followSignIn(account.status());
   evaluate();
 
   return Object.freeze({
+    stop: (runId: string): RunStopResult => {
+      try {
+        return stop(runId);
+      } catch {
+        log("A stop of a run on this device failed.");
+        return stopRefused("unavailable");
+      }
+    },
     close: () => {
       if (closed) {
         return;
@@ -1820,7 +2953,7 @@ export function createRunSupervisor(
       }
       inFlight = null;
       for (const entry of [...entries.values()]) {
-        if (entry.stage.kind === "executing") {
+        if (liveExecutionOf(entry) !== null) {
           abortExecution(entry, null, "due");
         }
       }

@@ -8,8 +8,8 @@
 //   first step, with the `RunExecution` that the host run supervisor gave
 //   it, before any provider call; a failed build fails the run with its
 //   reason, which is a code of `RUN_EXECUTOR_REASON_PATTERN`. The Claude
-//   executor (#30) calls it; `index.ts` creates the one builder, with the
-//   enforcement point's recorder.
+//   executor (#30) and the Codex executor (#31) call it; `index.ts` creates
+//   the one builder, with the enforcement point's recorder.
 // - The message. `GET /projects/:projectId/messages/:messageId` of the read
 //   allowlist (`getMessage`), with the device session of the signed-in
 //   account. An answer that names another message or project is refused.
@@ -27,11 +27,12 @@
 //   out of the context (fail closed), and the context says so with a closed
 //   reason; a failed list is never given in part.
 // - The deadline. The resolution and the list together end after
-//   `REPOSITORY_FILE_LIST_LIMITS.deadlineMs`: the builder aborts the walk
+//   `REPOSITORY_FILE_LIST_LIMITS.deadlineMs`: the builder aborts the lister
 //   through its signal (the run's combined with the deadline's) and ends the
 //   held action. A walk that listed the repository's folder answers the
-//   files found so far, marked `truncated`; before that the repository is
-//   left out (`unavailable`). The run's own abort still fails the build.
+//   files found so far, marked `truncated`; before that, and before Git
+//   answered with the files that it tracks, the repository is left out
+//   (`unavailable`). The run's own abort still fails the build.
 // - The record (#366, Project Manager decision of 2026-11-26: one record per
 //   walk). Once `repo.read` was allowed, the walk is recorded exactly once,
 //   after it settled and before its list is placed in the context: one
@@ -39,15 +40,15 @@
 //   `permissions/context-walk-record.ts` with the format of the records) to
 //   the enforcement point's own recorder, which writes it to the series of
 //   the tool calls. It holds the run, the agent, the repository, the run's
-//   provider connection, the result code, the number of files and of
-//   folders listed, whether the list was cut, and the time: never a file's
+//   provider connection, the result code, the counts of files and of
+//   folders, whether the list was cut, and the time: never a file's
 //   or a folder's name, a path, or a file's content. The run's abort that
 //   lands before the record is recorded as `aborted`; one that lands right
 //   after it still fails the build, although the record says `ok` (the list
 //   was ready for the context). A walk that is not recorded never reaches
-//   the context (fail closed, default until the Project Manager decides):
-//   the repository is left out (`unavailable`). A denial is recorded by the
-//   enforcement point, and a run without a repository has no walk.
+//   the context (fail closed, default until the Project Manager decides,
+//   #450): the repository is left out (`unavailable`). A denial is recorded
+//   by the enforcement point, and a run without a repository has no walk.
 // - After the build. Once the list settled, a change of the grants no longer
 //   reaches it: the executor calls `recheckRepositoryRead` right before
 //   every provider request that carries the list, also on later turns, and
@@ -110,8 +111,8 @@ export type RunContextFailure = (typeof RUN_CONTEXT_FAILURES)[number];
  *   the check failed.
  * - `unavailable`: the repository's folder did not resolve on this device
  *   or its resolution could not be read, its file list failed or broke a
- *   rule above, the deadline came before the repository's folder was
- *   listed, or the walk's record was not taken.
+ *   rule above, the deadline came before Git answered or the walk listed
+ *   the repository's folder, or the walk's record was not taken.
  */
 export const RUN_CONTEXT_REPOSITORY_OMISSIONS = Object.freeze([
   "no_repository",
@@ -173,7 +174,11 @@ export interface RunContextBuilderOptions {
   readonly resolveFolder: (
     repositoryId: RepositoryId,
   ) => Promise<RepositoryFolderResolution>;
-  /** The file list: `createRepositoryWalkLister` until the Git slice. */
+  /**
+   * The file list: `createTrackedFilesLister`, the files that Git tracks,
+   * with `createRepositoryWalkLister` where there is no Git repository or
+   * Git cannot be started in its folder.
+   */
   readonly listFiles: RepositoryFileLister;
   /**
    * The enforcement point's recorder, which takes the `ContextWalkRecord` of
@@ -317,11 +322,15 @@ function checkRepositoryRead(
   }
   let decision: RunActionCheck;
   try {
-    decision = check({
-      agentId: run.agentId,
-      capability: "repo.read",
-      repositoryId: run.repositoryId,
-    });
+    // No tool call makes this check, so it passes no call ID.
+    decision = check(
+      {
+        agentId: run.agentId,
+        capability: "repo.read",
+        repositoryId: run.repositoryId,
+      },
+      undefined,
+    );
   } catch {
     return null;
   }
@@ -495,7 +504,7 @@ export function createRunContextBuilder(
       !Array.isArray(files) ||
       typeof truncated !== "boolean" ||
       !Number.isSafeInteger(folders) ||
-      // A list read at least the repository's folder.
+      // A list counts at least the repository's folder.
       folders < 1 ||
       folders > REPOSITORY_FILE_LIST_LIMITS.maxFolders
     ) {

@@ -64,9 +64,12 @@ const RISK_LABEL_VALUES = new Set(["CAPABILITY_RISK", "CAPABILITY_RISKS"]);
  * names stay out of the renderer bundle.
  */
 const SHARED_VALUE_MODULES = new Set([
+  `${SHARED_DIRECTORY}numbered-names.ts`,
   `${SHARED_DIRECTORY}product.ts`,
   `${SHARED_DIRECTORY}run-request-refusals.ts`,
   `${SHARED_DIRECTORY}sign-in-timing.ts`,
+  `${SHARED_DIRECTORY}run-answer-note.ts`,
+  `${SHARED_DIRECTORY}waiting-messages.ts`,
 ]);
 
 /**
@@ -570,6 +573,7 @@ test("the checks read every renderer source and no test", () => {
     "./repository-view.ts",
     "./runtime-status.ts",
     "./screens.ts",
+    "./shell-activity-view.ts",
     "./SwitchQuestion.tsx",
     "./workspace-view.ts",
   ]) {

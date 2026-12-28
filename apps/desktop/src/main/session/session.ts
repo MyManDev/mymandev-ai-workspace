@@ -45,6 +45,8 @@ import { type ApiAnswer, type ApiFetch, callApi } from "./api-call.ts";
 import {
   NO_SESSION_NOTES,
   type SessionNotes,
+  sessionNotesEmpty,
+  type SessionNotesRead,
   type SessionNotesStore,
 } from "./session-notes.ts";
 import type { SignOutMarker, SignOutMarkerStore } from "./sign-out-marker.ts";
@@ -67,6 +69,20 @@ export const ACCESS_TOKEN_RENEW_MARGIN_MS = 60_000;
  * authenticates.
  */
 export const REPLACEMENT_GRACE_MS = 10 * 60_000;
+
+/**
+ * While a key replacement is pending and a token of the previous key is
+ * cached, `authenticate` asks the API about both keys at most this often: the
+ * connection calls it at every attempt. An ask costs a challenge and a token
+ * request for each key, so the asks take at most 15 of the 30 access tokens
+ * that the API gives a device in 15 minutes, and at most 20 of the 60
+ * challenges and of the 60 token requests that it takes from an address in 10
+ * minutes. The mint that cached the token comes on top: one token and two of
+ * each request. An ask in which the API refuses both keys costs one more of
+ * each request (`mint`); if every ask did, they would take 30 of the 60.
+ * Default until the Project Manager decides (#450).
+ */
+export const REPLACEMENT_ASK_INTERVAL_MS = 60_000;
 
 /**
  * When the API first refuses both keys of a pending replacement, they count
@@ -95,6 +111,18 @@ export const KEYS_REFUSED_MAX_AGE_MS = 24 * 60 * 60_000;
 export const DEVICE_LIST_MAX_ANSWER_BYTES = 1024 * 1024;
 
 /**
+ * The wait before a device record that could not be read, for example because
+ * another program held the file for a moment, is read again. It doubles with
+ * each failed read in a row up to `RECORD_RETRY_MAX_MS` and then goes on with
+ * that wait, because one read of a small file costs little and the device
+ * stays offline until one succeeds. The session notes, which lie next to the
+ * record, are read again and written again with the same waits. Defaults
+ * until the Project Manager decides (#450).
+ */
+export const RECORD_RETRY_BASE_MS = 1_000;
+export const RECORD_RETRY_MAX_MS = 60_000;
+
+/**
  * Why a call of the session failed:
  *
  * - `api_origin_unset`, `api_origin_invalid`: see `resolveApiOrigin`.
@@ -108,8 +136,8 @@ export const DEVICE_LIST_MAX_ANSWER_BYTES = 1024 * 1024;
  *   device, which the API revokes as `replaced`.
  * - `key_not_loaded`: a record and a key file, but the key is not loaded
  *   (for example its passphrase was not entered yet).
- * - `record_unreadable`: the record cannot be read, or it is corrupt while a
- *   key file exists.
+ * - `record_unreadable`: the record or the session notes next to it cannot
+ *   be read, or the record is corrupt while a key file exists.
  * - `key_store_failed`: the key store failed; with `keyError` when it raised
  *   a `DeviceKeyError`.
  * - `signed_out`: the person signed out; the key is not used until the next
@@ -189,9 +217,24 @@ export interface SessionAccount {
   readonly userId: UserId;
   readonly login: string;
   readonly displayName: string;
-  /** As the last sign-in that this installation saw answered it. */
+  /**
+   * As the last sign-in that this installation saw answered it, or a later
+   * one that a connection brought (`deviceAccepted`).
+   */
   readonly signInExpiresAt: string;
 }
+
+/**
+ * Why a device waits for its session notes:
+ *
+ * - `unreadable`: they cannot be read. A GitHub sign-in ends every note.
+ * - `not_replaced`: a sign-in that started then has succeeded, but the file
+ *   still holds the earlier notes. A removal of version 1 in them names no
+ *   key and would remove the device at the next start, so the device is not
+ *   used before the file is replaced, and the person learns why (Project
+ *   Manager decision of 2026-12-24).
+ */
+export type SessionNotesProblem = "unreadable" | "not_replaced";
 
 /**
  * The state of the device, for the account service and the screens:
@@ -202,7 +245,11 @@ export interface SessionAccount {
  * - `key_lost`: the record's device has no usable key on this installation
  *   (see the failure `key_lost`). The record and its account are kept; the
  *   next GitHub sign-in registers a new device that names this one.
- * - `unavailable`: the record cannot be read or the key store failed.
+ * - `unavailable`: the record or the session notes cannot be read, or the
+ *   key store failed. Without the notes, a removal that waits for the API is
+ *   not known. A file that could not be read is read again after a wait
+ *   (`RECORD_RETRY_BASE_MS`); a corrupt one is not. `notes` is set when the
+ *   notes are the reason (`SessionNotesProblem`).
  * - `key_not_loaded`: the key needs its passphrase.
  * - `signed_in`: a record and a loaded key; the API is asked as needed.
  * - `signed_out`: the person signed out (P-65); `reportPending` while the
@@ -236,6 +283,7 @@ export type DeviceSessionState =
   | {
       readonly kind: "unavailable";
       readonly reason: "record_unreadable" | "key_store_failed";
+      readonly notes?: SessionNotesProblem;
       readonly signedOut?: true;
     }
   | {
@@ -317,6 +365,22 @@ export interface DeviceSessionDependencies {
   readonly onError?: (message: string) => void;
 }
 
+/** The answer to a refusal that arrived another way; see `deviceRefused`. */
+export interface DeviceRefusalResult {
+  /** The state after it. */
+  readonly state: DeviceSessionState;
+  /**
+   * - `key_replaced`: ignored, because a sign-in replaced the key that it
+   *   was about.
+   * - `ended`: applied, but something ended it before this answer, for
+   *   example the end of a sign-in or a token.
+   * - `stands`: nothing shows that it is over. It applies, or it is ignored
+   *   although the device may be refused: for another device, and when the
+   *   device record could not be read.
+   */
+  readonly refusal: "key_replaced" | "ended" | "stands";
+}
+
 export interface DeviceSession {
   /** The current state. */
   readonly state: () => DeviceSessionState;
@@ -328,6 +392,13 @@ export interface DeviceSession {
     listener: (state: DeviceSessionState) => void,
   ) => () => void;
   /**
+   * Calls `listener` whenever the deletion of the key and the record of a
+   * device that is `revoked` or `removed` has ended, also when it failed;
+   * `onChange` tells the state before it begins. Returns a function that
+   * ends the subscription. An error that the listener throws is ignored.
+   */
+  readonly onDeletionEnded: (listener: () => void) => () => void;
+  /**
    * Reads the record, the keys, and the sign-out marker again, and forgets
    * the tokens and the API's last refusal (`sign_in_required`,
    * `auth_failed`) and `account_mismatch`. Call it at startup after the key
@@ -338,6 +409,21 @@ export interface DeviceSession {
    */
   readonly refresh: () => Promise<DeviceSessionState>;
   /**
+   * Reads the record, the keys, and the sign-out marker again now, instead
+   * of after the wait, when the last read of the record or of the session
+   * notes failed. Unlike `refresh` it forgets nothing and sends no request. It
+   * does nothing while the record and the notes are known, when the record is
+   * corrupt or gone, and after `revoked` and `removed`.
+   * It runs after the use of the key that runs, and concurrent callers share
+   * it. `signInStarted` calls it too. Never rejects.
+   */
+  readonly readRecordAgain: () => Promise<void>;
+  /**
+   * Ends the waits for another read of the record or the session notes, for
+   * the quit. Notes that could not be saved are written once more at once.
+   */
+  readonly close: () => void;
+  /**
    * Call before `start` of the sign-in flow. Until `signInFinished`, a
    * pending key replacement is not resolved, because the sign-in may still
    * register the new key. It also notes whether the device is signed in
@@ -346,7 +432,9 @@ export interface DeviceSession {
   readonly signInStarted: () => void;
   /**
    * Call with every outcome of the sign-in flow, also one that did not
-   * start. `signed_in` ends a sign-out; `refused` with
+   * start. `signed_in` ends a sign-out and every note; after a sign-in that
+   * started while the notes could not be read, the device waits as
+   * `unavailable` until the earlier notes are replaced; `refused` with
    * `device_account_mismatch` moves to `account_mismatch`, unless the
    * device was signed in when the sign-in started (a renewal in a browser
    * that holds another GitHub account, D4 on #95), which stays signed in;
@@ -354,15 +442,19 @@ export interface DeviceSession {
    * example `failed` with `uncertain_refusal`, `no_answer`, or
    * `record_not_saved`, whether the sign-in committed is unknown: a pending
    * replacement then starts its grace period (`REPLACEMENT_GRACE_MS`), and a
-   * sign-out ends only when the new key authenticates.
+   * sign-out or a removal that waits ends only when the new key
+   * authenticates.
    */
   readonly signInFinished: (
     outcome: FinishedSignIn,
   ) => Promise<DeviceSessionState>;
   /**
    * Makes sure that a valid access token is held, minting one if needed,
-   * which resolves a pending key replacement. Resolves with the account.
-   * Refused while a removal is pending.
+   * which resolves a pending key replacement. A cached token of the previous
+   * key says nothing about the new key, so while the replacement is pending
+   * it mints a new token instead of using that one, at most once in
+   * `REPLACEMENT_ASK_INTERVAL_MS`; requests use the cached token all the
+   * time. Resolves with the account. Refused while a removal is pending.
    */
   readonly authenticate: () => Promise<SessionResult<SessionAccount>>;
   /**
@@ -408,11 +500,21 @@ export interface DeviceSession {
   /**
    * Signs out (P-65): the device and its key stay, the tokens are dropped,
    * and the key is not used until the next GitHub sign-in. The sign-out
-   * holds on the device at once and across restarts; the API learns it now
-   * (`reported`) or by `reportSignOut` later (`pending`).
+   * holds on the device at once and across restarts: the marker is written
+   * and the state is published before anything waits for the network, also
+   * while a token request has no answer. The API learns it after that
+   * request (`reported`) or by `reportSignOut` later (`pending`). When the
+   * marker cannot be written, it resolves with `not_saved` at once: the
+   * sign-out holds only until the application quits, and its report, which
+   * `reportSignOut` then shares, still runs.
    */
-  readonly signOut: () => Promise<SessionResult<"reported" | "pending">>;
-  /** Reports a sign-out that the API has not confirmed yet. */
+  readonly signOut: () => Promise<
+    SessionResult<"reported" | "pending" | "not_saved">
+  >;
+  /**
+   * Reports a sign-out that the API has not confirmed yet, or shares the
+   * report that `signOut` started and that still runs.
+   */
   readonly reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
   /**
    * Remove this device: notes the removal, so that it holds across a
@@ -473,12 +575,33 @@ export interface DeviceSession {
    * Applies a refusal that arrived another way, for example the close
    * reason of the WebSocket (#26), for the device that the connection
    * authenticated as. A refusal for another device, for example a late close
-   * of a connection of the device that this one replaced, is ignored.
+   * of a connection of the device that this one replaced, is ignored. So is
+   * an `auth_failed` or a `sign_in_required` when the installation no longer
+   * holds the key that signed the last `auth.response`: a sign-in replaced
+   * it, and the next connection asks the API about the new key. The answer
+   * says whether the refusal is over, because the state alone does not: it
+   * may still be `signed_in` when the refusal could not be applied.
    */
   readonly deviceRefused: (
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ) => Promise<DeviceSessionState>;
+  ) => Promise<DeviceRefusalResult>;
+  /**
+   * Takes the end of the sign-in that the `auth.ok` of the WebSocket
+   * carries, for the device that the connection authenticated as, when it is
+   * later than the record's: the answer to a renewal can be lost after the
+   * API took it. Answers whether the record holds the new end. An end that
+   * is not later or not a time, one for another device, and one of a
+   * connection that signed with a key other than the current one change
+   * nothing. The same holds while a sign-in runs, which writes the record
+   * itself, and in every state but `signed_in`. When the record cannot be
+   * read or written, the earlier end stays until the next connection. It
+   * waits for the disk only, never for the network. Never rejects.
+   */
+  readonly deviceAccepted: (
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ) => Promise<boolean>;
 }
 
 /** The marker as it applies to the keys now; `publicKeys` is null for a corrupt marker, which names every key. */
@@ -495,6 +618,13 @@ type Facts =
       readonly keyError?: DeviceKeyErrorCode;
       /** Whether a sign-out marker exists (`signOutMarked`). */
       readonly signedOut?: boolean;
+      /**
+       * The read of the record, or of the session notes that belong to it,
+       * failed, so a later one may find a device.
+       */
+      readonly recordUnread?: true;
+      /** With `record_unreadable`: the notes are the reason, not the record. */
+      readonly notes?: SessionNotesProblem;
     }
   | {
       readonly kind: "key_not_loaded";
@@ -511,6 +641,8 @@ type Facts =
       readonly record: DeviceRecord;
       readonly keys: DeviceKeys;
       readonly marker: AppliedMarker | null;
+      /** The `signOuts` when the read began (`signedOutSince`). */
+      readonly signOuts: number;
     };
 type ReadyFacts = Extract<Facts, { kind: "ready" }>;
 
@@ -618,6 +750,11 @@ function uncertain(answer: ApiAnswer): SessionFailure {
   }
 }
 
+/** The wait before a file is tried again after `failures` earlier failures in a row. */
+function retryWait(failures: number): number {
+  return Math.min(RECORD_RETRY_MAX_MS, RECORD_RETRY_BASE_MS * 2 ** failures);
+}
+
 /** Whether the marker names the key; a corrupt marker names every key. */
 function markerNames(marker: AppliedMarker, key: DeviceKey): boolean {
   return (
@@ -661,9 +798,16 @@ export function createDeviceSession(
 
   let current: DeviceSessionState = Object.freeze({ kind: "starting" });
   const listeners = new Set<(state: DeviceSessionState) => void>();
+  const deletionListeners = new Set<() => void>();
   let lastFacts: Facts | null = null;
   let settleSequence = 0;
   let publishedSequence = 0;
+  /** The failed reads of the record or the notes in a row that `settle` published. */
+  let failedRecordReads = 0;
+  let cancelRecordRetry: (() => void) | null = null;
+  /** The read of `readRecordAgain` that concurrent callers share. */
+  let readingRecordAgain: Promise<void> | null = null;
+  let closed = false;
 
   /** The cached token; never leaves this closure. */
   let cached:
@@ -672,22 +816,46 @@ export function createDeviceSession(
         readonly validUntilWall: number;
       })
     | null = null;
-  /** The mint that concurrent callers share. */
-  let minting: Promise<TokenResult> | null = null;
+  /** The mint that concurrent callers share, with the `epoch` of its start. */
+  let minting: {
+    readonly epoch: number;
+    readonly result: Promise<TokenResult>;
+  } | null = null;
   /** Grows when tokens must be forgotten, so a mint that ends later is not cached. */
   let epoch = 0;
   /** Every use of the key runs after the one before it has settled. */
   let keyQueue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * The public key that signed the last `auth.response`. The connection
+   * client has one connection at a time and reports the refusal and the
+   * `auth.ok` of that one only, so `deviceRefused` and `deviceAccepted` are
+   * about this key.
+   */
+  let connectionKey: string | null = null;
 
   /** The API's last refusal of the key; cleared by a token, a sign-in, or `refresh`. */
   let refusal: "sign_in_required" | "auth_failed" | null = null;
   let accountMismatch = false;
   /**
    * The session notes, read once: this process holds the single-instance
-   * lock, so only it writes them. Null until read.
+   * lock, so only it writes them. Null until a read succeeds or a change
+   * replaces every note. The facts are `ready` only when they are known.
    */
   let notes: SessionNotes | null = null;
   let notesWrite: Promise<void> = Promise.resolve();
+  /** Whether the file may hold other notes than `notes`. */
+  let notesUnsaved = false;
+  /** The failed writes of the notes in a row. */
+  let failedNotesWrites = 0;
+  let cancelNotesRetry: (() => void) | null = null;
+  /**
+   * Whether the notes were not known when the running sign-in started
+   * (`signInStarted`), or an earlier sign-in still waits for their end.
+   */
+  let notesUnknownAtSignIn = false;
+  /** Whether the device waits as `not_replaced` (`SessionNotesProblem`). */
+  let earlierNotesStay = false;
   /**
    * For each note time, the monotonic clock and the note's wall-clock age
    * when this process first saw it.
@@ -703,11 +871,56 @@ export function createDeviceSession(
   let signedInAtSignIn = false;
   /** A marker that could not be written; it holds until the process ends. */
   let unsavedMarker: SignOutMarker | null = null;
+  /**
+   * Counts the sign-outs. One can come while a token request waits for its
+   * answer, so what was read before it no longer says that the device is
+   * signed in (`signedOutSince`).
+   */
+  let signOuts = 0;
+  /**
+   * The changes of the marker, one after the other. They wait for the disk
+   * only, never for the network, unlike the key queue, and reads of the
+   * marker wait for them.
+   */
+  let markerChanges: Promise<void> = Promise.resolve();
+  /**
+   * The write of a confirmed key (`keyHeld`) or of a later end of the
+   * sign-in (`deviceAccepted`) into the record and the deletion of the
+   * record of a device that is gone, one after the other, so that such a
+   * write never brings a deleted record back. They too wait for the disk
+   * only.
+   */
+  let recordChanges: Promise<unknown> = Promise.resolve();
+  /** The report of a sign-out that runs or waits in the key queue. */
+  let reporting: Promise<SessionResult<"reported" | "pending">> | null = null;
+  /** When `askAboutReplacement` last asked, by the monotonic clock. */
+  let replacementAskedAt: number | null = null;
 
   function exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const result = keyQueue.then(operation);
     keyQueue = result.catch(() => undefined);
     return result;
+  }
+
+  /** Runs after the marker's earlier changes; `change` never rejects. */
+  function changeMarker(change: () => Promise<void>): Promise<void> {
+    markerChanges = markerChanges.then(change);
+    return markerChanges;
+  }
+
+  /** Runs after the record's earlier changes (`recordChanges`). */
+  function changeRecord<T>(change: () => Promise<T>): Promise<T> {
+    const result = recordChanges.then(change);
+    recordChanges = result.catch(() => undefined);
+    return result;
+  }
+
+  /**
+   * Whether the person signed out after `facts` were read. That sign-out
+   * names every key that the device holds.
+   */
+  function signedOutSince(facts: ReadyFacts): boolean {
+    return signOuts !== facts.signOuts;
   }
 
   function forgetTokens(): void {
@@ -731,43 +944,91 @@ export function createDeviceSession(
 
   // ---- Notes ---------------------------------------------------------------
 
+  /**
+   * The notes. Rejects when the file cannot be read: that is not "no notes",
+   * because a removal may wait there. The next call reads the file again.
+   */
   async function loadNotes(): Promise<SessionNotes> {
     if (notes !== null) {
       return notes;
     }
-    let loaded: SessionNotes = NO_SESSION_NOTES;
+    let read: SessionNotesRead;
     try {
-      const read = await deps.sessionNotes.read();
-      if (read.kind === "notes") {
-        loaded = read.notes;
-      } else if (read.kind === "corrupt") {
-        report("The session notes are corrupt and are not used.");
-      }
-    } catch {
+      read = await deps.sessionNotes.read();
+    } catch (error) {
       report("The session notes could not be read.");
+      throw error;
     }
-    notes ??= loaded;
+    if (notes === null && read.kind === "corrupt") {
+      report("The session notes are corrupt and are not used.");
+      notesUnsaved = true;
+    }
+    notes ??= read.kind === "notes" ? read.notes : NO_SESSION_NOTES;
     return notes;
   }
 
   /** Changes the notes in memory at once and writes them in order. */
   function setNotes(next: SessionNotes): Promise<void> {
     notes = next;
+    notesUnsaved = true;
     const write = notesWrite.then(async () => {
       if (notes !== next) {
         // A later change writes the newer notes.
         return;
       }
+      stopNotesRetry();
       try {
         await deps.sessionNotes.write(next);
       } catch {
         report(
-          "The session notes could not be saved; they hold until the application quits.",
+          "The session notes could not be saved; they are written again later.",
         );
+        scheduleNotesRetry();
+        return;
+      }
+      failedNotesWrites = 0;
+      if (notes === next) {
+        notesUnsaved = false;
+      }
+      if (earlierNotesStay) {
+        earlierNotesStay = false;
+        void exclusive(async () => {
+          if (!closed) {
+            await settle();
+          }
+        });
       }
     });
     notesWrite = write;
     return write;
+  }
+
+  function stopNotesRetry(): void {
+    cancelNotesRetry?.();
+    cancelNotesRetry = null;
+  }
+
+  /**
+   * Writes the notes again after a wait, because the file still holds the
+   * earlier ones: a removal of version 1 that a sign-in ended names no key,
+   * so it would come back at the next start and remove the device.
+   */
+  function scheduleNotesRetry(): void {
+    if (closed) {
+      return;
+    }
+    const wait = retryWait(failedNotesWrites);
+    failedNotesWrites += 1;
+    cancelNotesRetry = scheduleTimer(() => {
+      cancelNotesRetry = null;
+      saveNotesAgain();
+    }, wait);
+  }
+
+  function saveNotesAgain(): void {
+    if (notes !== null && notesUnsaved) {
+      void setNotes(notes);
+    }
   }
 
   async function changeNotes(
@@ -780,8 +1041,15 @@ export function createDeviceSession(
     }
   }
 
+  /** Ends every note, also in a file that was not read or is corrupt. */
+  async function endNotes(): Promise<void> {
+    if (notes === null || notesUnsaved || !sessionNotesEmpty(notes)) {
+      await setNotes(NO_SESSION_NOTES);
+    }
+  }
+
   function removalNoted(record: DeviceRecord): boolean {
-    return notes?.removal?.deviceId === record.deviceId;
+    return notes !== null && removalOf(notes, record) !== null;
   }
 
   /**
@@ -850,15 +1118,20 @@ export function createDeviceSession(
   /**
    * Keeps only the notes about the device and the keys that the
    * installation holds, and notes the grace period of a pending replacement
-   * that has none, for example after a stop before `signInFinished`.
+   * that has none, for example after a stop before `signInFinished`. Rejects
+   * when a note may apply and the notes cannot be read.
    */
   async function tidyNotes(facts: Facts): Promise<void> {
+    if (facts.kind === "missing" || facts.kind === "key_lost") {
+      if (facts.kind === "key_lost" || facts.reason === "no_device") {
+        // The next sign-in registers a new device, which no earlier note names.
+        earlierNotesStay = false;
+        await endNotes();
+      }
+      return;
+    }
     await changeNotes((held) => {
       switch (facts.kind) {
-        case "missing":
-          return facts.reason === "no_device" ? NO_SESSION_NOTES : held;
-        case "key_lost":
-          return NO_SESSION_NOTES;
         case "key_not_loaded":
           return {
             ...held,
@@ -895,11 +1168,26 @@ export function createDeviceSession(
     });
   }
 
+  /**
+   * The noted removal, unless it has ended: it is about another device, or
+   * it does not name the key that the record names. The record names a new
+   * key only after the API proved that it holds it. A key replacement that
+   * was pending when the person removed the device ends with one of the keys
+   * that the removal names, so it holds; any other key was made by a sign-in
+   * after it. While the outcome of such a sign-in is unknown, the record
+   * names the earlier key, and the removal holds.
+   */
   function removalOf(
     held: SessionNotes,
     record: DeviceRecord,
   ): SessionNotes["removal"] {
-    return held.removal?.deviceId === record.deviceId ? held.removal : null;
+    const { removal } = held;
+    return removal !== null &&
+      removal.deviceId === record.deviceId &&
+      (removal.publicKeys === null ||
+        removal.publicKeys.includes(record.publicKey))
+      ? removal
+      : null;
   }
 
   function originOrFailure(): string | SessionFailure {
@@ -924,6 +1212,7 @@ export function createDeviceSession(
           : {
               kind: "unavailable",
               reason: facts.reason,
+              ...(facts.notes === undefined ? {} : { notes: facts.notes }),
               ...signedOutFlag(facts.signedOut),
             };
       case "key_not_loaded":
@@ -999,13 +1288,79 @@ export function createDeviceSession(
       return current;
     }
     publishedSequence = sequence;
+    const wasUnread = recordUnread();
     lastFacts = facts;
-    return publish();
+    scheduleRecordRetry();
+    const state = publish();
+    if (wasUnread && signInsRunning > 0 && state.kind === "signed_in") {
+      // The device was signed in when this sign-in started, and
+      // `signInStarted` could not know it.
+      signedInAtSignIn = true;
+    }
+    return state;
+  }
+
+  /**
+   * Whether the last read of the record or the notes failed, so that the
+   * device may be as it was. A device that is gone needs neither.
+   */
+  function recordUnread(): boolean {
+    return (
+      gone === null &&
+      lastFacts?.kind === "missing" &&
+      lastFacts.recordUnread === true
+    );
+  }
+
+  function stopRecordRetry(): void {
+    cancelRecordRetry?.();
+    cancelRecordRetry = null;
+  }
+
+  /** Reads the files again after a wait while their last read failed. */
+  function scheduleRecordRetry(): void {
+    stopRecordRetry();
+    if (!recordUnread()) {
+      failedRecordReads = 0;
+      return;
+    }
+    if (closed) {
+      return;
+    }
+    const wait = retryWait(failedRecordReads);
+    failedRecordReads += 1;
+    cancelRecordRetry = scheduleTimer(() => {
+      cancelRecordRetry = null;
+      void readRecordAgain();
+    }, wait);
+  }
+
+  function readRecordAgain(): Promise<void> {
+    // In the key queue, so that it reads what a mint, a sign-out, or a
+    // removal that runs leaves behind, which may be the record already.
+    readingRecordAgain ??= exclusive(async () => {
+      if (!closed && recordUnread()) {
+        await settle();
+      }
+    }).finally(() => {
+      readingRecordAgain = null;
+    });
+    return readingRecordAgain;
   }
 
   // ---- Files and keys ----------------------------------------------------
 
-  async function readMarker(keys: DeviceKeys): Promise<AppliedMarker | null> {
+  /**
+   * The marker, when it names the key that the device uses. While the record
+   * names the previous key of a replacement, that key counts too: whether the
+   * API holds the new one is not known. Once the record names the current
+   * key, the previous one only waits for its deletion, which can fail.
+   */
+  async function readMarker(
+    keys: DeviceKeys,
+    record: DeviceRecord,
+    since: number,
+  ): Promise<AppliedMarker | null> {
     let marker: SignOutMarker | null;
     try {
       const read = await deps.signOutMarkers.read();
@@ -1014,7 +1369,8 @@ export function createDeviceSession(
         // key until a sign-in ends it (fail closed).
         return { publicKeys: null, reported: false };
       }
-      marker = read.kind === "marker" ? read.marker : unsavedMarker;
+      // An unsaved one is newer than the file.
+      marker = unsavedMarker ?? (read.kind === "marker" ? read.marker : null);
     } catch {
       return { publicKeys: null, reported: false };
     }
@@ -1024,38 +1380,82 @@ export function createDeviceSession(
     const named = marker.publicKeys;
     if (
       named.includes(keys.current.publicKey) ||
-      (keys.previous !== null && named.includes(keys.previous.publicKey))
+      (record.publicKey === keys.previous?.publicKey &&
+        named.includes(record.publicKey))
     ) {
       return marker;
     }
     // Every GitHub sign-in stores a new key: a sign-in after the sign-out
-    // made these keys, so the sign-out has ended.
-    await dropMarker();
+    // made the key that the record names, so the sign-out has ended.
+    await dropMarker(since);
     return null;
   }
 
-  async function dropMarker(): Promise<void> {
-    unsavedMarker = null;
-    try {
-      await deps.signOutMarkers.delete();
-    } catch {
-      report("The sign-out marker could not be deleted.");
-    }
+  /**
+   * Deletes the marker, unless the person signed out after `since`, the
+   * `signOuts` of what shows that it has ended.
+   */
+  function dropMarker(since = signOuts): Promise<void> {
+    return changeMarker(async () => {
+      if (signOuts !== since) {
+        return;
+      }
+      unsavedMarker = null;
+      try {
+        await deps.signOutMarkers.delete();
+      } catch {
+        report("The sign-out marker could not be deleted.");
+      }
+    });
   }
 
   /** Reads the record, the keys, the marker, and the notes. */
   async function readFacts(): Promise<Facts> {
     const facts = await readFactsOnly();
-    await tidyNotes(facts);
+    try {
+      await tidyNotes(facts);
+    } catch {
+      if (facts.kind === "ready") {
+        // The device may wait for its removal, or its pending keys for the
+        // end of a wait: nothing uses the key before that is known.
+        return {
+          kind: "missing",
+          reason: "record_unreadable",
+          signedOut: facts.marker !== null,
+          recordUnread: true,
+          notes: "unreadable",
+        };
+      }
+      // A key that is not loaded is not used either way, and the notes are
+      // read again with the next facts.
+    }
+    if (facts.kind === "ready" && earlierNotesStay) {
+      // The next write of the notes that succeeds reads the facts again.
+      return {
+        kind: "missing",
+        reason: "record_unreadable",
+        signedOut: facts.marker !== null,
+        notes: "not_replaced",
+      };
+    }
     return facts;
   }
 
   async function readFactsOnly(): Promise<Facts> {
+    const since = signOuts;
+    // A sign-out that is being written counts.
+    await markerChanges;
     let read;
     try {
       read = await deps.deviceRecords.read();
     } catch {
-      return { kind: "missing", reason: "record_unreadable" };
+      return {
+        kind: "missing",
+        reason: "record_unreadable",
+        recordUnread: true,
+        // The device of a person who signed out is not only paused.
+        signedOut: await signOutMarked(),
+      };
     }
     if (read.kind !== "record") {
       if (read.kind === "corrupt") {
@@ -1072,7 +1472,7 @@ export function createDeviceSession(
       }
       if (unsavedMarker !== null || (await markerFileExists())) {
         // A marker without a record belongs to no device.
-        await dropMarker();
+        await dropMarker(since);
       }
       return { kind: "missing", reason: "no_device" };
     }
@@ -1123,8 +1523,8 @@ export function createDeviceSession(
       // sign-in registers a new device that names the record's device.
       return { kind: "key_lost", record, signedOut: await signOutMarked() };
     }
-    const marker = await readMarker(keys);
-    return { kind: "ready", record, keys, marker };
+    const marker = await readMarker(keys, record, since);
+    return { kind: "ready", record, keys, marker, signOuts: since };
   }
 
   function keyFailureFacts(error: unknown): {
@@ -1150,6 +1550,7 @@ export function createDeviceSession(
    * that cannot be read counts, like a corrupt one.
    */
   async function signOutMarked(): Promise<boolean> {
+    await markerChanges;
     if (unsavedMarker !== null) {
       return true;
     }
@@ -1193,6 +1594,27 @@ export function createDeviceSession(
   }
 
   /**
+   * The record, while the installation still holds the device and the keys
+   * of `facts`; otherwise why it does not.
+   */
+  async function recordStillHeld(
+    facts: ReadyFacts,
+  ): Promise<DeviceRecord | SessionFailure> {
+    let read: DeviceRecordRead;
+    try {
+      read = await deps.deviceRecords.read();
+    } catch {
+      return failure("record_unreadable");
+    }
+    return gone === null &&
+      read.kind === "record" &&
+      read.record.deviceId === facts.record.deviceId &&
+      keysUnchanged(facts)
+      ? read.record
+      : failure("no_device");
+  }
+
+  /**
    * The API verified a signature by `key`, so it holds that key: resolves a
    * pending replacement. The new key is confirmed only after the record
    * names it, so a confirmed key never sits next to a record that names the
@@ -1203,7 +1625,9 @@ export function createDeviceSession(
    * again, and nothing is written or changed when it is gone, names another
    * device, or the key store no longer holds these keys, for example after
    * "This is not me" deleted the record and the key meanwhile. Writing the
-   * record from `facts` then would bring that account back.
+   * record from `facts` then would bring that account back. The same is
+   * checked again right before the write, and a deletion that begins during
+   * the write follows it (`recordChanges`).
    */
   async function keyHeld(
     facts: ReadyFacts,
@@ -1211,30 +1635,26 @@ export function createDeviceSession(
     keepBoth = false,
   ): Promise<SessionFailure | null> {
     const { keys } = facts;
-    let read: DeviceRecordRead;
-    try {
-      read = await deps.deviceRecords.read();
-    } catch {
-      return failure("record_unreadable");
+    const record = await recordStillHeld(facts);
+    if ("ok" in record) {
+      return record;
     }
-    const held = deps.keyStore.keys();
-    if (
-      read.kind !== "record" ||
-      read.record.deviceId !== facts.record.deviceId ||
-      held === null ||
-      held.current.publicKey !== keys.current.publicKey ||
-      held.previous?.publicKey !== keys.previous?.publicKey
-    ) {
-      return failure("no_device");
-    }
-    const record = read.record;
     // The API holds a key, so an earlier refusal of both keys was not about
     // them: the wait starts again at the next refusal.
     await changeNotes((notes) => ({ ...notes, keysRefused: null }));
     if (key === keys.current) {
       if (record.publicKey !== key.publicKey) {
-        if (!(await writeRecord({ ...record, publicKey: key.publicKey }))) {
-          return failure("record_not_saved");
+        const notSaved = await changeRecord(async () => {
+          const latest = await recordStillHeld(facts);
+          if ("ok" in latest) {
+            return latest;
+          }
+          return (await writeRecord({ ...latest, publicKey: key.publicKey }))
+            ? null
+            : failure("record_not_saved");
+        });
+        if (notSaved !== null) {
+          return notSaved;
         }
       }
       if (keys.previous !== null && signInsRunning === 0) {
@@ -1254,15 +1674,56 @@ export function createDeviceSession(
       }
     }
     if (facts.marker !== null && !markerNames(facts.marker, key)) {
-      await dropMarker();
+      await dropMarker(facts.signOuts);
     }
     return null;
+  }
+
+  /**
+   * Whether another device took the place of the one of `facts`, so that a
+   * late answer that ends that one changes nothing. A new device always has
+   * a new key: while the keys are the same, nothing is read, and the answer
+   * applies at once. Otherwise the record names another device, or a sign-in
+   * registers a new one. That sign-in stores its key before the record, and
+   * keeps the key when it got no answer; until then the record is gone, or,
+   * when it could not be deleted, still names the earlier device, but no key
+   * that the store holds. After a renewal of the same device it names one of
+   * them. A record that cannot be read does not show another device.
+   */
+  async function deviceReplaced(facts: ReadyFacts): Promise<boolean> {
+    if (keysUnchanged(facts)) {
+      return false;
+    }
+    let read: DeviceRecordRead;
+    try {
+      read = await deps.deviceRecords.read();
+    } catch {
+      return false;
+    }
+    if (read.kind === "corrupt") {
+      return false;
+    }
+    const held = deps.keyStore.keys();
+    if (read.kind === "record") {
+      const { deviceId, publicKey } = read.record;
+      if (deviceId !== facts.record.deviceId) {
+        return true;
+      }
+      if (
+        held?.current.publicKey === publicKey ||
+        held?.previous?.publicKey === publicKey
+      ) {
+        return false;
+      }
+    }
+    return signInsRunning > 0 || held !== null;
   }
 
   /**
    * Stops the device: publishes `revoked` or `removed` first, so the caller
    * stops local execution, then deletes the key, then the record, then the
    * sign-out marker. The record stays when the key could not be deleted.
+   * The listeners of `onDeletionEnded` are told right after the record.
    */
   async function deviceGone(kind: "revoked" | "removed"): Promise<void> {
     gone = kind;
@@ -1272,9 +1733,16 @@ export function createDeviceSession(
     publish();
     try {
       await deps.keyStore.delete();
-      await deps.deviceRecords.delete();
+      await changeRecord(() => deps.deviceRecords.delete());
     } catch {
       report("The device key or record could not be deleted.");
+    }
+    for (const listener of [...deletionListeners]) {
+      try {
+        listener();
+      } catch {
+        report("A deletion listener failed.");
+      }
     }
     await dropMarker();
     await setNotes(NO_SESSION_NOTES);
@@ -1343,12 +1811,13 @@ export function createDeviceSession(
   /**
    * Tries `candidates` in order, each with a new challenge, and applies a
    * certain answer: a token or `sign_in_required` proves that the API holds
-   * the key that signed (`keyHeld`), `device_revoked` deletes the device,
-   * and `auth_failed` moves on to the next candidate. Resolves with
-   * `all_refused` when every candidate got `auth_failed`. An answer that is
-   * not certain (no answer, a `5xx`, an answer that is not the API's, or a
-   * refused challenge) changes nothing, and neither does `auth_failed` or
-   * `sign_in_required` when the key store changed meanwhile.
+   * the key that signed (`keyHeld`), `device_revoked` deletes the device
+   * unless another one took its place (`deviceReplaced`), and `auth_failed`
+   * moves on to the next candidate. Resolves with `all_refused` when every
+   * candidate got `auth_failed`. An answer that is not certain (no answer, a
+   * `5xx`, an answer that is not the API's, or a refused challenge) changes
+   * nothing, and neither does `auth_failed` or `sign_in_required` when the
+   * key store changed meanwhile.
    */
   async function tryKeys(
     facts: ReadyFacts,
@@ -1377,7 +1846,9 @@ export function createDeviceSession(
             startedAtWall +
             ACCESS_TOKEN_LIFETIME_MS -
             ACCESS_TOKEN_RENEW_MARGIN_MS,
-          marked: facts.marker !== null && markerNames(facts.marker, key),
+          marked:
+            signedOutSince(facts) ||
+            (facts.marker !== null && markerNames(facts.marker, key)),
         };
       }
       if (!answer.signed) {
@@ -1401,11 +1872,18 @@ export function createDeviceSession(
           // resent copy of a request that it already answered.
           continue;
         case "device_revoked":
+          if (await deviceReplaced(facts)) {
+            return { kind: "failure", failure: failure("no_device") };
+          }
           await deviceGone("revoked");
           return { kind: "failure", failure: refused("device_revoked") };
         case "sign_in_required": {
           // The signature was verified first, so the API holds this key.
           const notHeld = await keyHeld(facts, key, keepBoth);
+          if (notHeld?.reason === "no_device") {
+            // The device or its key changed since the check above.
+            return { kind: "failure", failure: notHeld };
+          }
           if (notHeld !== null) {
             report("The device needs a sign-in, and its record was not saved.");
           }
@@ -1431,13 +1909,16 @@ export function createDeviceSession(
   }
 
   /**
-   * Mints an access token. With a pending replacement the new key is tried
-   * first and the previous key only after the new key got `auth_failed`.
+   * Mints an access token. Without a pending replacement the key counts as
+   * refused only after two rounds, each with a new challenge. With one the new
+   * key is tried first and the previous key only after the new key got
+   * `auth_failed`.
    * During the grace period of an uncertain sign-in, a token of the previous
-   * key is used but both keys are kept. When both keys are refused, the
-   * time is noted and both are kept; only a round at least
-   * `LOST_KEY_WAIT_MS` and less than `KEYS_REFUSED_MAX_AGE_MS` later that
-   * refuses both again, after the grace period and with no key
+   * key is used but both keys are kept. When both keys are refused, the new
+   * key is tried once more. When it is refused again, the time is noted and
+   * both are kept; only a round at least `LOST_KEY_WAIT_MS` and less than
+   * `KEYS_REFUSED_MAX_AGE_MS` later that refuses both again, after the grace
+   * period and with no key
    * authenticated in between (`keyHeld` ends the note), treats them as lost
    * (`keysLost`). A key is deleted otherwise
    * only after `device_revoked`; an answer that is not certain changes
@@ -1446,7 +1927,16 @@ export function createDeviceSession(
   async function mint(facts: ReadyFacts, origin: string): Promise<MintResult> {
     const { keys } = facts;
     if (!replacementToResolve(facts) || keys.previous === null) {
-      const result = await tryKeys(facts, origin, [keys.current], false);
+      // The API answers `auth_failed` also for a challenge that it lost, for
+      // example at a restart, and to a repeated copy of a request that it
+      // already answered. So the key is tried once more at once: after a
+      // refusal that counts, the device stays offline until a sign-in.
+      const result = await tryKeys(
+        facts,
+        origin,
+        [keys.current, keys.current],
+        false,
+      );
       if (result.kind !== "all_refused") {
         return result;
       }
@@ -1456,12 +1946,19 @@ export function createDeviceSession(
     }
     const held = await loadNotes();
     const keepBoth = graceActive(facts, held);
-    const result = await tryKeys(
+    let result = await tryKeys(
       facts,
       origin,
       [keys.current, keys.previous],
       keepBoth,
     );
+    if (result.kind === "all_refused") {
+      // One `auth_failed` does not prove that the API refuses the new key, as
+      // above, and the API may also have taken it between the two tries. So
+      // it is tried once more at once: after a refusal that counts, nothing
+      // tries again on its own until the wait has ended.
+      result = await tryKeys(facts, origin, [keys.current], keepBoth);
+    }
     if (result.kind !== "all_refused") {
       return result;
     }
@@ -1505,6 +2002,7 @@ export function createDeviceSession(
    * record drops it with the record.
    */
   async function keysLost(facts: ReadyFacts): Promise<SessionFailure> {
+    const signedOut = await signOutMarked();
     const held = deps.keyStore.keys();
     if (
       signInsRunning > 0 ||
@@ -1522,7 +2020,7 @@ export function createDeviceSession(
     lastFacts = {
       kind: "key_lost",
       record: facts.record,
-      signedOut: facts.marker !== null,
+      signedOut,
     };
     publish();
     try {
@@ -1568,7 +2066,14 @@ export function createDeviceSession(
     return null;
   }
 
+  /** A new token, unless the person signed out before the caller gets it. */
   async function mintForSession(started: number): Promise<TokenResult> {
+    const since = signOuts;
+    const result = await mintNow(started);
+    return result.ok && signOuts !== since ? failure("signed_out") : result;
+  }
+
+  async function mintNow(started: number): Promise<TokenResult> {
     try {
       const origin = originOrFailure();
       if (typeof origin !== "string") {
@@ -1625,24 +2130,30 @@ export function createDeviceSession(
     }
   }
 
-  /** A valid token: the cached one, or one new mint that concurrent callers share. */
+  /**
+   * A valid token: the cached one, or one new mint that concurrent callers
+   * share. A mint that started before the tokens were forgotten may still
+   * use the key that a sign-in replaced, so later callers do not share it:
+   * their own mint runs after it.
+   */
   function sessionToken(): Promise<TokenResult> {
     const token = cachedToken();
     if (token !== null) {
       return Promise.resolve({ ok: true, ...token });
     }
-    if (minting !== null) {
-      return minting;
+    if (minting !== null && minting.epoch === epoch) {
+      return minting.result;
     }
     const started = epoch;
-    const run = exclusive(() => mintForSession(started));
+    const result = exclusive(() => mintForSession(started));
+    const run = { epoch: started, result };
     minting = run;
-    void run.finally(() => {
+    void result.finally(() => {
       if (minting === run) {
         minting = null;
       }
     });
-    return run;
+    return result;
   }
 
   function dropToken(token: string): void {
@@ -1678,7 +2189,15 @@ export function createDeviceSession(
     if (lastFacts === null) {
       await settle();
     }
-    const held = await loadNotes();
+    let held: SessionNotes;
+    try {
+      held = await loadNotes();
+    } catch {
+      const facts = lastFacts;
+      return facts === null || facts.kind === "ready"
+        ? failure("record_unreadable")
+        : factsFailure(facts);
+    }
     return held.removal !== null && gone === null
       ? failure("removal_pending")
       : null;
@@ -1700,11 +2219,14 @@ export function createDeviceSession(
    * token acts for another one, for example after "This is not me" and a
    * sign-in with another GitHub account while the first request was on its
    * way, it is not sent, and the call is refused as `unauthorized`, as the
-   * `401` answered it.
+   * `401` answered it. `blockedBeforeSend`, when given, is asked with each
+   * token, before the request goes out with it, because a new token can show
+   * that the request no longer applies.
    */
   async function sendAuthorized<T>(
     call: AuthorizedRequest<T>,
     blockedBeforeRetry?: () => Promise<SessionFailure | null>,
+    blockedBeforeSend?: () => SessionFailure | null,
   ): Promise<SessionResult<T | null>> {
     const origin = originOrFailure();
     if (typeof origin !== "string") {
@@ -1733,7 +2255,11 @@ export function createDeviceSession(
           ? {}
           : { maxAnswerBytes: call.maxAnswerBytes }),
       });
-    const first = await sessionToken();
+    const tokenToSend = async (): Promise<TokenResult> => {
+      const token = await sessionToken();
+      return token.ok ? (blockedBeforeSend?.() ?? token) : token;
+    };
+    const first = await tokenToSend();
     if (!first.ok) {
       return first;
     }
@@ -1746,7 +2272,7 @@ export function createDeviceSession(
       if (blocked !== null) {
         return blocked;
       }
-      const second = await sessionToken();
+      const second = await tokenToSend();
       if (!second.ok) {
         return second;
       }
@@ -1810,7 +2336,7 @@ export function createDeviceSession(
     return answer.kind === "error" ? refused(answer.code) : uncertain(answer);
   }
 
-  /** The keys that a sign-out marker names now. */
+  /** Every key that the device holds: a sign-out or a removal now names them. */
   function markedKeys(facts: ReadyFacts): string[] {
     return [
       ...new Set(
@@ -1823,22 +2349,73 @@ export function createDeviceSession(
     ];
   }
 
-  async function markReported(facts: ReadyFacts): Promise<void> {
+  /** Writes the marker; `unsavedMarker` changes only when that succeeds. */
+  async function writeMarker(marker: SignOutMarker): Promise<boolean> {
+    try {
+      await deps.signOutMarkers.write(marker);
+      unsavedMarker = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function markReported(facts: ReadyFacts): Promise<void> {
     const marker: SignOutMarker = {
       publicKeys: facts.marker?.publicKeys ?? markedKeys(facts),
       reported: true,
     };
-    try {
-      await deps.signOutMarkers.write(marker);
-      unsavedMarker = null;
-    } catch {
-      // The file still says that the report is pending; the next report
-      // finds the sign-out on the API and marks it again.
-      report("The sign-out marker could not be written.");
-      if (unsavedMarker !== null) {
+    return changeMarker(async () => {
+      if (signedOutSince(facts)) {
+        // The later sign-out may name more keys; its own report marks it.
+        return;
+      }
+      if (!(await writeMarker(marker))) {
+        // The file still says that the report is pending; the next report
+        // finds the sign-out on the API and marks it again.
+        report("The sign-out marker could not be written.");
+        if (unsavedMarker !== null) {
+          unsavedMarker = marker;
+        }
+      }
+    });
+  }
+
+  /**
+   * Writes the marker of a sign-out that has just begun, with every key that
+   * the device holds, unless the file names them all already. If the first
+   * write fails, a second one follows at once, before anything waits for the
+   * network. A marker that cannot be written then holds in memory, and
+   * `reportInQueue` tries once more. The number of tries is a default until
+   * the Project Manager decides (#450).
+   */
+  function markSignedOut(facts: ReadyFacts): Promise<void> {
+    const publicKeys = markedKeys(facts);
+    const named = facts.marker?.publicKeys ?? [];
+    if (
+      unsavedMarker === null &&
+      publicKeys.every((key) => named.includes(key))
+    ) {
+      return Promise.resolve();
+    }
+    const marker: SignOutMarker = { publicKeys, reported: false };
+    return changeMarker(async () => {
+      if (!(await writeMarker(marker)) && !(await writeMarker(marker))) {
+        report(
+          "The sign-out could not be saved; it holds until the application quits.",
+        );
         unsavedMarker = marker;
       }
-    }
+    });
+  }
+
+  /** Tries again to write a marker that could not be written. */
+  function saveMarkerAgain(): Promise<void> {
+    return changeMarker(async () => {
+      if (unsavedMarker !== null && !(await writeMarker(unsavedMarker))) {
+        report("The sign-out marker could not be written.");
+      }
+    });
   }
 
   /**
@@ -1911,56 +2488,68 @@ export function createDeviceSession(
     }
   }
 
-  function reportSignOut(): Promise<SessionResult<"reported" | "pending">> {
-    return exclusive(() => reportSignOutNow(null));
+  /**
+   * Reports the sign-out after the use of the key that runs, and then tries
+   * again to save a marker that is held in memory only.
+   */
+  function reportInQueue(
+    firstToken: string | null,
+  ): Promise<SessionResult<"reported" | "pending">> {
+    const run = exclusive(async () => {
+      const result = await reportSignOutNow(firstToken);
+      await saveMarkerAgain();
+      return result;
+    });
+    reporting = run;
+    void run.finally(() => {
+      if (reporting === run) {
+        reporting = null;
+      }
+    });
+    return run;
   }
 
-  async function signOut(): Promise<SessionResult<"reported" | "pending">> {
-    let validToken: string | null = null;
-    const marked = await exclusive(async (): Promise<SessionFailure | null> => {
-      if (gone !== null) {
-        return failure("no_device");
-      }
-      const facts = await readFacts();
-      if (facts.kind !== "ready") {
-        return factsFailure(facts);
-      }
-      // The tokens are dropped first: from now on the key is not used for
-      // anything but the report, which uses a token that is still valid.
-      validToken =
-        facts.marker === null ? (cachedToken()?.token ?? null) : null;
-      forgetTokens();
-      accountMismatch = false;
-      // The key is not used after a sign-out, so a pending removal ends.
-      await changeNotes((held) => ({ ...held, removal: null }));
-      if (facts.marker === null) {
-        const marker: SignOutMarker = {
-          publicKeys: markedKeys(facts),
-          reported: false,
-        };
-        try {
-          await deps.signOutMarkers.write(marker);
-        } catch {
-          report(
-            "The sign-out could not be saved; it holds until the application quits.",
-          );
-          unsavedMarker = marker;
-        }
-      }
-      await settle();
-      return null;
-    });
-    if (marked !== null) {
-      return marked;
+  function reportSignOut(): Promise<SessionResult<"reported" | "pending">> {
+    return reporting ?? reportInQueue(null);
+  }
+
+  async function signOut(): Promise<
+    SessionResult<"reported" | "pending" | "not_saved">
+  > {
+    // Outside the key queue, so that it waits for the disk only. A use of
+    // the key that runs there finds the sign-out by `signedOutSince`.
+    let facts = await readFacts();
+    if (facts.kind === "key_lost") {
+      // A use of the key that runs there may have confirmed the new key
+      // between the read of the record and that of the keys, which then do
+      // not match. The record names the new key now.
+      facts = await readFacts();
     }
-    const firstToken: string | null = validToken;
-    const reported = await exclusive(() => reportSignOutNow(firstToken));
-    if (reported.ok || gone !== null) {
-      return reported;
+    if (gone !== null) {
+      return failure("no_device");
     }
+    if (facts.kind !== "ready") {
+      return factsFailure(facts);
+    }
+    // From now on the key is not used for anything but the report, which
+    // uses a token that is still valid.
+    const validToken = cachedToken()?.token ?? null;
+    signOuts += 1;
+    forgetTokens();
+    await markSignedOut(facts);
+    accountMismatch = false;
+    // The key is not used after a sign-out, so a pending removal ends.
+    await changeNotes((held) => ({ ...held, removal: null }));
+    await settle();
+    const report = reportInQueue(validToken);
+    if (unsavedMarker !== null) {
+      // The person learns it now, not when the network has answered.
+      return succeeded("not_saved");
+    }
+    const reported = await report;
     // The device is signed out already; the API learns it by
     // `reportSignOut`, and the state shows the pending report.
-    return succeeded("pending");
+    return reported.ok || gone !== null ? reported : succeeded("pending");
   }
 
   // ---- Removal and the device list ---------------------------------------
@@ -1969,7 +2558,7 @@ export function createDeviceSession(
     // In the key queue, so that the removal starts only after a mint or a
     // sign-out report that runs, and reads what that left behind.
     const noted = await exclusive(
-      async (): Promise<DeviceId | SessionFailure> => {
+      async (): Promise<ReadyFacts | SessionFailure> => {
         if (gone !== null) {
           return failure("no_device");
         }
@@ -1986,14 +2575,17 @@ export function createDeviceSession(
           // The API takes no request of a signed-out device: sign in first.
           return failure("signed_out");
         }
-        const deviceId = facts.record.deviceId;
+        const removal = {
+          deviceId: facts.record.deviceId,
+          publicKeys: markedKeys(facts),
+        };
         // Noted first, so that the removal holds across a restart.
-        await changeNotes((held) => ({ ...held, removal: { deviceId } }));
+        await changeNotes((held) => ({ ...held, removal }));
         await settle();
-        return deviceId;
+        return facts;
       },
     );
-    if (typeof noted !== "string") {
+    if ("ok" in noted) {
       return noted;
     }
     // Outside the queue: the request mints its token in the queue itself.
@@ -2031,19 +2623,60 @@ export function createDeviceSession(
     "unauthorized",
   ]);
 
+  /**
+   * Whether the noted removal names the current key. A sign-in after the
+   * removal makes its new key the current one before it asks the API.
+   */
+  function removalNamesCurrentKey(): boolean {
+    const removal = notes?.removal ?? null;
+    const keys = deps.keyStore.keys();
+    return (
+      removal !== null &&
+      keys !== null &&
+      (removal.publicKeys === null ||
+        removal.publicKeys.includes(keys.current.publicKey))
+    );
+  }
+
+  /**
+   * Why the revoke of a removal is not sent, or null while the removal
+   * holds. A mint can find out that the API holds the key of a sign-in after
+   * the removal, whose answer was lost: that sign-in has ended it. When the
+   * record cannot be read for a moment, a removal that names the current key
+   * holds, because no sign-in came after it. Any other one waits, because
+   * only the record shows which key the API holds.
+   */
+  function removalEnded(): SessionFailure | null {
+    const facts = lastFacts;
+    if (facts !== null && facts.kind !== "ready") {
+      return recordUnread() && removalNamesCurrentKey()
+        ? null
+        : factsFailure(facts);
+    }
+    return facts !== null && removalNoted(facts.record)
+      ? null
+      : failure("no_device");
+  }
+
   async function attemptRemoval(
-    deviceId: DeviceId,
+    facts: ReadyFacts,
   ): Promise<SessionResult<"removed" | "pending">> {
     const body: RevokeDeviceRequest = { reason: "removed" };
-    const result = await sendAuthorized({
-      route: AUTH_ROUTES.revokeDevice,
-      params: { deviceId },
-      body,
-      answer: "empty",
-    });
+    const result = await sendAuthorized(
+      {
+        route: AUTH_ROUTES.revokeDevice,
+        params: { deviceId: facts.record.deviceId },
+        body,
+        answer: "empty",
+      },
+      undefined,
+      removalEnded,
+    );
     if (result.ok) {
       // The API confirmed: only now are the key and the record deleted.
-      await deviceGone("removed");
+      if (!(await deviceReplaced(facts))) {
+        await deviceGone("removed");
+      }
       return succeeded("removed");
     }
     if (gone !== null) {
@@ -2242,7 +2875,7 @@ export function createDeviceSession(
     if (facts.kind !== "ready") {
       return factsFailure(facts);
     }
-    if (facts.marker !== null) {
+    if (facts.marker !== null || signedOutSince(facts)) {
       return failure("signed_out");
     }
     if (removalNoted(facts.record)) {
@@ -2251,17 +2884,17 @@ export function createDeviceSession(
     if (refusal !== null) {
       return refused(refusal);
     }
-    if (facts.keys.previous !== null) {
+    if (replacementToResolve(facts)) {
       return failure("replacement_pending");
     }
     try {
-      return succeeded(
-        webSocketAuthResponse(facts.keys.current, {
-          audience: origin,
-          deviceId: facts.record.deviceId,
-          challenge,
-        }),
-      );
+      const response = webSocketAuthResponse(facts.keys.current, {
+        audience: origin,
+        deviceId: facts.record.deviceId,
+        challenge,
+      });
+      connectionKey = facts.keys.current.publicKey;
+      return succeeded(response);
     } catch (error) {
       return isDeviceKeyError(error)
         ? keyStoreFailure(error)
@@ -2271,12 +2904,41 @@ export function createDeviceSession(
 
   // ---- Lifecycle ---------------------------------------------------------
 
+  /**
+   * Whether `authenticate` asks the API about both keys of a pending
+   * replacement although a token is cached. The previous key signed that
+   * token, so it says nothing about the new key. While a sign-in runs, the
+   * replacement is not resolved (`mintBlocked`), so the token answers.
+   */
+  function replacementAskDue(): boolean {
+    return (
+      cachedToken() !== null &&
+      lastFacts?.kind === "ready" &&
+      replacementToResolve(lastFacts) &&
+      signInsRunning === 0 &&
+      (replacementAskedAt === null ||
+        now() - replacementAskedAt >= REPLACEMENT_ASK_INTERVAL_MS)
+    );
+  }
+
+  /**
+   * A new mint, which tries the new key first. The cached token stays until
+   * the mint has a new one, so requests neither wait for it nor share it.
+   */
+  function askAboutReplacement(): Promise<TokenResult> {
+    replacementAskedAt = now();
+    const started = epoch;
+    return exclusive(() => mintForSession(started));
+  }
+
   async function authenticate(): Promise<SessionResult<SessionAccount>> {
     const blocked = await removalBlock();
     if (blocked !== null) {
       return blocked;
     }
-    const token = await sessionToken();
+    const token = await (replacementAskDue()
+      ? askAboutReplacement()
+      : sessionToken());
     if (!token.ok) {
       return token;
     }
@@ -2299,7 +2961,7 @@ export function createDeviceSession(
       removalNoted(facts.record)
     ) {
       // A removal that the API has not confirmed yet is retried.
-      await attemptRemoval(facts.record.deviceId);
+      await attemptRemoval(facts);
       return current;
     }
     return state;
@@ -2308,14 +2970,19 @@ export function createDeviceSession(
   function signInStarted(): void {
     signInsRunning += 1;
     signedInAtSignIn = current.kind === "signed_in";
+    notesUnknownAtSignIn = notes === null || earlierNotesStay;
+    void readRecordAgain();
   }
 
   async function signInFinished(
     outcome: FinishedSignIn,
   ): Promise<DeviceSessionState> {
+    const since = signOuts;
     signInsRunning = Math.max(0, signInsRunning - 1);
     const wasSignedIn = signedInAtSignIn;
+    const notesUnknown = notesUnknownAtSignIn;
     signedInAtSignIn = false;
+    notesUnknownAtSignIn = false;
     forgetTokens();
     if (outcome.kind === "signed_in") {
       // A GitHub sign-in ends a refusal, a pending removal, and a removed or
@@ -2325,10 +2992,15 @@ export function createDeviceSession(
       gone = null;
       refusal = null;
       accountMismatch = false;
-      await changeNotes((held) => ({ ...held, removal: null }));
+      // The record names the new key, so no note about a pending replacement
+      // applies either. The notes in memory end before the file does, so the
+      // device waits from here on, not only after a write that failed.
+      earlierNotesStay = notesUnknown;
+      await endNotes();
+      earlierNotesStay &&= notesUnsaved;
       try {
         if ((await deps.signOutMarkers.read()).kind === "corrupt") {
-          await dropMarker();
+          await dropMarker(since);
         }
       } catch {
         // An unreadable marker stays: it fails closed.
@@ -2361,23 +3033,73 @@ export function createDeviceSession(
   async function deviceRefused(
     code: "auth_failed" | "device_revoked" | "sign_in_required",
     deviceId: DeviceId,
-  ): Promise<DeviceSessionState> {
+  ): Promise<DeviceRefusalResult> {
+    const signer = connectionKey;
     const facts = await readFacts();
     if (
       (facts.kind !== "ready" && facts.kind !== "key_not_loaded") ||
       facts.record.deviceId !== deviceId
     ) {
       // Not this installation's device: a late close of a connection of a
-      // device that it no longer holds.
-      return current;
+      // device that it no longer holds. Or the record could not be read.
+      return { state: current, refusal: "stands" };
+    }
+    const held = deps.keyStore.keys();
+    if (
+      code !== "device_revoked" &&
+      signer !== null &&
+      held !== null &&
+      held.current.publicKey !== signer &&
+      held.previous?.publicKey !== signer
+    ) {
+      // The refusal is about a key that a sign-in replaced after the
+      // connection signed with it. `tryKeys` ignores a refusal as soon as
+      // the key was replaced; here one of the previous key applies while the
+      // device still holds that key. A revocation names the device, not the
+      // key.
+      return { state: current, refusal: "key_replaced" };
     }
     forgetTokens();
     if (code === "device_revoked") {
       await deviceGone("revoked");
-    } else {
-      refusal = code;
+      return { state: await settle(), refusal: "stands" };
     }
-    return settle();
+    refusal = code;
+    const state = await settle();
+    return { state, refusal: refusal === null ? "ended" : "stands" };
+  }
+
+  async function deviceAccepted(
+    deviceId: DeviceId,
+    signInExpiresAt: string,
+  ): Promise<boolean> {
+    const signer = connectionKey;
+    // Outside the key queue, so that nothing that waits for this waits for
+    // the network. A mint that runs there never writes the record then: it
+    // does so only while the record names another key than the current one.
+    const written = await changeRecord(async () => {
+      let read: DeviceRecordRead;
+      try {
+        read = await deps.deviceRecords.read();
+      } catch {
+        return false;
+      }
+      return (
+        current.kind === "signed_in" &&
+        signInsRunning === 0 &&
+        deps.keyStore.keys()?.current.publicKey === signer &&
+        read.kind === "record" &&
+        read.record.publicKey === signer &&
+        read.record.deviceId === deviceId &&
+        // False also for a value that is not a time.
+        Date.parse(signInExpiresAt) > Date.parse(read.record.signInExpiresAt) &&
+        (await writeRecord({ ...read.record, signInExpiresAt }))
+      );
+    });
+    if (written) {
+      await settle();
+    }
+    return written;
   }
 
   return Object.freeze({
@@ -2388,7 +3110,22 @@ export function createDeviceSession(
         listeners.delete(listener);
       };
     },
+    onDeletionEnded: (listener: () => void) => {
+      deletionListeners.add(listener);
+      return () => {
+        deletionListeners.delete(listener);
+      };
+    },
     refresh,
+    readRecordAgain,
+    close: () => {
+      closed = true;
+      stopRecordRetry();
+      if (cancelNotesRetry !== null) {
+        stopNotesRetry();
+        saveNotesAgain();
+      }
+    },
     signInStarted,
     signInFinished,
     authenticate,
@@ -2404,5 +3141,6 @@ export function createDeviceSession(
     lostKeyWaitEnd,
     signWebSocketChallenge,
     deviceRefused,
+    deviceAccepted,
   });
 }

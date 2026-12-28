@@ -244,6 +244,7 @@ function harness(
   const statuses: ConnectionStatus[] = [];
   const logs: string[] = [];
   const refusals: [DeviceRefusalCode, DeviceId][] = [];
+  const accepted: [DeviceId, string][] = [];
   const challenges: AuthChallengeFrame[] = [];
   const accountListeners = new Set<(status: AccountStatus) => void>();
   let status = options.status ?? accountStatus();
@@ -251,6 +252,8 @@ function harness(
     random: options.random ?? 0,
     sign: async (): Promise<ChallengeAnswer> => ({ ok: true, frame: RESPONSE }),
     openFails: false,
+    /** What the account service answers to a refusal. */
+    refused: undefined as "still_signed_in" | undefined,
   };
   const client: ConnectionClient = createConnectionClient({
     apiOrigin: options.apiOrigin ?? { ok: true, origin: ORIGIN },
@@ -268,6 +271,10 @@ function harness(
       },
       deviceRefused: async (code, deviceId) => {
         refusals.push([code, deviceId]);
+        return state.refused;
+      },
+      deviceAccepted: async (deviceId, signInExpiresAt) => {
+        accepted.push([deviceId, signInExpiresAt]);
       },
     },
     openSocket: (url, events) => {
@@ -365,6 +372,7 @@ function harness(
     statuses,
     logs,
     refusals,
+    accepted,
     challenges,
     state,
     advance,
@@ -433,6 +441,31 @@ test("a signed-in device connects, answers the challenge with one signed frame, 
   expect(h.client.sendAs(chatSendAs)).toBe("sent");
   expect(socket.sentJson()[1]).toEqual(chatSend());
   expect(h.logs).toEqual(["The connection to the API is authenticated."]);
+});
+
+test("each auth.ok of the current socket passes the end of the sign-in on once, and one of an earlier socket or for another device passes nothing", async () => {
+  const h = harness();
+  const first = h.last();
+  await h.authenticate();
+  expect(h.accepted).toEqual([[DEVICE_ID, AUTH_OK.signInExpiresAt]]);
+
+  // The socket closed; its `auth.ok` arrives late.
+  first.closed(1006);
+  first.receiveJson({
+    ...AUTH_OK,
+    signInExpiresAt: "2026-12-30T10:00:00.000Z",
+  });
+  expect(h.accepted).toHaveLength(1);
+
+  h.advance(1_000);
+  const second = h.last();
+  expect(second).not.toBe(first);
+  second.open();
+  second.receiveJson(CHALLENGE);
+  await flush();
+  second.receiveJson({ ...AUTH_OK, deviceId: OTHER_DEVICE_ID });
+  expect(h.accepted).toHaveLength(1);
+  expect(second.closes).toEqual([1000]);
 });
 
 test("no socket opens without a signed-in device with a loaded key or without an API origin", () => {
@@ -657,6 +690,46 @@ test("the close reasons that refuse the device stop the client and reach the ses
   }
 });
 
+test("a refusal after which the device is still signed in connects again as after key_replaced", async () => {
+  for (const [code, reason] of [
+    [4000, "auth_failed"],
+    [4003, "sign_in_required"],
+  ] as const) {
+    const h = harness();
+    h.state.refused = "still_signed_in";
+    // The server refuses the signature before `auth.ok`.
+    h.last().open();
+    h.last().receiveJson(CHALLENGE);
+    await flush();
+    h.last().closed(code, reason);
+    await flush();
+    expect(h.refusals, reason).toEqual([[reason, DEVICE_ID]]);
+    expect(h.sockets, reason).toHaveLength(2);
+    expect(h.client.status().state, reason).toBe("connecting");
+
+    // Again before the connection was stable: it waits, and never loops.
+    await h.authenticate();
+    h.last().closed(code, reason);
+    await flush();
+    expect(h.sockets, reason).toHaveLength(2);
+    expect(h.client.status(), reason).toMatchObject({
+      state: "waiting",
+      reason: "key_replaced",
+    });
+  }
+
+  const revoked = harness();
+  revoked.state.refused = "still_signed_in";
+  await revoked.authenticate();
+  revoked.last().closed(4002, "device_revoked");
+  await flush();
+  expect(revoked.sockets).toHaveLength(1);
+  expect(revoked.client.status()).toMatchObject({
+    state: "stopped",
+    reason: "device_revoked",
+  });
+});
+
 test("a refusal before auth.ok also reaches the session, and a close before the response does not", async () => {
   const h = harness();
   const socket = h.last();
@@ -726,6 +799,14 @@ test("connection_replaced offers one reconnect at a time, and a reconnect waits 
 const RECONNECTABLE_CLOSES = [
   [4004, "connection_replaced"],
   [4005, "protocol_violation"],
+] as const;
+
+/** The closes whose stop a sign-in of the device ends. */
+const SIGN_IN_CLOSES = [
+  ...RECONNECTABLE_CLOSES,
+  [4000, "auth_failed"],
+  [4002, "device_revoked"],
+  [4003, "sign_in_required"],
 ] as const;
 
 /** Account statuses without a device to connect as. */
@@ -1147,8 +1228,8 @@ test("the remembered connection_replaced or protocol_violation is forgotten afte
   }
 });
 
-test("a sign-in that succeeds while connection_replaced or protocol_violation holds and the device stays signed in ends the stop and connects", async () => {
-  for (const [code, reason] of RECONNECTABLE_CLOSES) {
+test("a sign-in that succeeds while any stop but update_required holds and the device stays signed in ends the stop and connects", async () => {
+  for (const [code, reason] of SIGN_IN_CLOSES) {
     for (const deviceFirst of [true, false]) {
       const label = `${reason}, ${String(deviceFirst)}`;
       // The last outcome is `signed_in` from an earlier sign-in.
@@ -1177,8 +1258,27 @@ test("a sign-in that succeeds while connection_replaced or protocol_violation ho
   }
 });
 
-test("a sign-in that was cancelled or failed, or an earlier signed_in outcome, keeps connection_replaced or protocol_violation while the device stays signed in", async () => {
-  for (const [code, reason] of RECONNECTABLE_CLOSES) {
+test("a sign-in that succeeds keeps update_required while the device stays signed in", async () => {
+  const signedIn = accountStatus({ lastOutcome: SIGNED_IN_OUTCOME });
+  const h = harness({ status: signedIn });
+  await h.authenticate();
+  h.last().closed(1008, "unsupported_version");
+  const stopped = h.client.status();
+  expect(stopped).toMatchObject({ reason: "update_required" });
+
+  for (const status of signInStatuses(signedIn, 2, DEVICE_ID, true)) {
+    h.emit(status);
+  }
+
+  expect(h.client.status()).toBe(stopped);
+  expect(h.sockets).toHaveLength(1);
+});
+
+test("a sign-in that was cancelled or failed, or an earlier signed_in outcome, keeps every stop while the device stays signed in", async () => {
+  for (const [code, reason] of [
+    ...SIGN_IN_CLOSES,
+    [1008, "unsupported_version"] as const,
+  ]) {
     for (const outcome of ["cancelled", "sign_in_failed"] as const) {
       const label = `${reason}, ${outcome}`;
       const signedIn = accountStatus({ lastOutcome: SIGNED_IN_OUTCOME });
@@ -2014,6 +2114,77 @@ test("messages reach the listeners only after auth.ok, and a failing listener st
   stop();
   h.last().receiveJson(PRESENCE);
   expect(received).toHaveLength(1);
+});
+
+/** `account.removed_from_workspace` for `workspaceId`. */
+function removedFrom(workspaceId: WorkspaceId) {
+  return {
+    protocolVersion: 0,
+    type: "account.removed_from_workspace",
+    workspaceId,
+    removedAt: new Date(WALL_START).toISOString(),
+  };
+}
+
+test("the end of a membership is recorded before any listener hears its frame, and kept until the workspace is subscribed again", async () => {
+  const h = harness();
+  const seen: [string, boolean, boolean][] = [];
+  // The first listener, as the workspace service is in the application.
+  h.client.onMessage((message) => {
+    if (message.kind === "frame") {
+      seen.push([
+        message.frame.type,
+        h.client.membershipEnded(WORKSPACE_ID),
+        h.client.membershipEnded(OTHER_WORKSPACE_ID),
+      ]);
+    }
+  });
+  await h.authenticate();
+  const unsubscribed = (reason: string) => ({
+    protocolVersion: 0,
+    type: "workspace.unsubscribed",
+    workspaceId: WORKSPACE_ID,
+    reason,
+  });
+  // The end of a subscription that the device asked for ends no membership.
+  h.last().receiveJson(unsubscribed("requested"));
+  h.last().receiveJson(unsubscribed("membership_ended"));
+  h.last().receiveJson(removedFrom(OTHER_WORKSPACE_ID));
+  // Another socket of the same device keeps them.
+  h.last().closed(1006);
+  h.advance(backoffDelayMs(0));
+  await h.authenticate();
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  // Only an active member is subscribed: the person was added again.
+  h.last().receiveJson({
+    protocolVersion: 0,
+    type: "workspace.subscribed",
+    workspaceId: WORKSPACE_ID,
+    onlineMemberIds: [],
+  });
+  expect(seen).toEqual([
+    ["workspace.unsubscribed", false, false],
+    ["workspace.unsubscribed", true, false],
+    ["account.removed_from_workspace", true, true],
+    ["workspace.subscribed", false, true],
+  ]);
+  expect(h.client.membershipEnded(OTHER_WORKSPACE_ID)).toBe(true);
+});
+
+test("a change of the device, a sign-out included, forgets the ended memberships", async () => {
+  const h = harness();
+  await h.authenticate();
+  h.last().receiveJson(removedFrom(WORKSPACE_ID));
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  await switchToOtherAccount(h, 2);
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(false);
+
+  h.last().receiveJson(removedFrom(WORKSPACE_ID));
+  // Another status of the same device keeps them.
+  h.emit(accountStatus({ revision: 3 }, OTHER_DEVICE_ID));
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(true);
+  h.emit(SIGNED_OUT);
+  expect(h.client.membershipEnded(WORKSPACE_ID)).toBe(false);
 });
 
 test("after auth.ok, 45 seconds without a message close the socket with 1000 and connect again, as any lost connection", async () => {

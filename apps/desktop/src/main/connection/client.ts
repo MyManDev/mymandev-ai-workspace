@@ -11,15 +11,25 @@
 // other code of the main process. It keeps the account and device of that
 // `auth.ok` for the socket's lifetime, and sends events only through
 // `sendAs`, which builds each event from the identity that the server binds
-// it to. It acts on each close reason as ADR 0014's table says, and backs off
-// between attempts. After `auth.ok` it closes the socket and connects again
-// when no message of any kind arrived for `CONNECTION_LIVENESS_BOUND_MS`
-// (#316); the server's `connection.heartbeat` keeps a live connection busy,
-// and the client passes it on to no one. After `auth.ok` it also drops a
-// well-formed server frame (#334) or event (#339) of a type that it does not
-// know, logs its type, and stays connected, so that a new server frame or
-// event type is additive; every other message that does not decode closes
-// the socket.
+// it to. It acts on each close reason as ADR 0014's table says, but connects
+// again after an `auth_failed` or a `sign_in_required` that was about a key
+// that the device replaced, and backs off between attempts. After `auth.ok`
+// it closes the socket and connects again when no message of any kind arrived
+// for `CONNECTION_LIVENESS_BOUND_MS` (#316); the server's
+// `connection.heartbeat` keeps a live connection busy, and the client passes
+// it on to no one. After `auth.ok` it also drops a well-formed server frame
+// (#334) or event (#339) of a type that it does not know, logs its type, and
+// stays connected, so that a new server frame or event type is additive;
+// every other message that does not decode closes the socket.
+//
+// Before it passes on a frame that ends the account's membership of a
+// workspace (`workspace.unsubscribed` with `membership_ended`, or
+// `account.removed_from_workspace`), the client records that end
+// (`membershipEnded`) until the workspace's next `workspace.subscribed`. The
+// host run supervisor asks it before each send, also when another
+// listener's change reaches it before its own listener hears the frame: the
+// server answers an event of that workspace by closing the whole connection
+// (`not_a_member`).
 //
 // The renderer gets the status only: fixed codes and a time. No frame,
 // nonce, signature, key, or user ID is logged or reaches the renderer. The
@@ -129,6 +139,17 @@ const RECONNECTABLE_STOPS: ReadonlySet<ConnectionStopReason> = new Set([
 ]);
 
 /**
+ * Whether a sign-in of the device that succeeds ends a stop with `reason`,
+ * also while the device stays signed in (`signInSucceeded`): every one but
+ * `update_required`, which the server's protocol version causes. The session
+ * moves a refused device out of the signed-in state, but not when it could
+ * not read the device's record.
+ */
+function endsWithSignIn(reason: ConnectionStopReason | null): boolean {
+  return reason !== null && reason !== "update_required";
+}
+
+/**
  * A stop of `RECONNECTABLE_STOPS` that ended because its device was no
  * longer eligible (#215), with that device (#217). When the same device is
  * eligible again and no new sign-in came between (`signedInAgain`), the
@@ -230,7 +251,11 @@ export type OpenSocket = (
 /** The part of the account service that the client uses. */
 export type ConnectionAccount = Pick<
   AccountService,
-  "status" | "onStatusChange" | "signWebSocketChallenge" | "deviceRefused"
+  | "status"
+  | "onStatusChange"
+  | "signWebSocketChallenge"
+  | "deviceRefused"
+  | "deviceAccepted"
 >;
 
 /** An event that a device sends: never one that only the server sends. */
@@ -327,6 +352,18 @@ export interface ConnectionClient {
   readonly unsubscribeWorkspace: (workspaceId: WorkspaceId) => void;
   /** The workspaces asked for, in the order they were asked for. */
   readonly workspaces: () => readonly WorkspaceId[];
+  /**
+   * Whether the server ended the account's membership of `workspaceId`
+   * (`workspace.unsubscribed` with `membership_ended`, or
+   * `account.removed_from_workspace`) since that workspace's last
+   * `workspace.subscribed`, which only an active member gets. The client
+   * records it before any `onMessage` listener hears the frame, so code that
+   * another listener's change reaches in the same call already sees it. The
+   * server closes the whole connection (`not_a_member`) at an event of such
+   * a workspace. A change of the device, a sign-out included, forgets every
+   * recorded end.
+   */
+  readonly membershipEnded: (workspaceId: WorkspaceId) => boolean;
   /**
    * The only way to send a client event. Builds it from the identity of the
    * current socket's `auth.ok` and sends it on that socket in the same call,
@@ -444,6 +481,8 @@ export function createConnectionClient(
   const statusListeners = new Set<(status: ConnectionStatus) => void>();
   const messageListeners = new Set<(message: ServerMessage) => void>();
   const workspaces = new Set<WorkspaceId>();
+  /** The workspaces whose membership ended; see `membershipEnded`. */
+  const endedMemberships = new Set<WorkspaceId>();
 
   const log = (message: string): void => {
     try {
@@ -461,9 +500,9 @@ export function createConnectionClient(
   /** A reconnectable stop that ended with its device, while that device is not eligible. */
   let remembered: RememberedStop | null = null;
   /**
-   * Whether a sign-in ran since the current stop of `RECONNECTABLE_STOPS`
-   * began, while it holds and while it is remembered: a sign-in that
-   * already ran when the stop came counts too.
+   * Whether a sign-in ran since the current stop began (`endsWithSignIn`),
+   * while it holds and while it is remembered: a sign-in that already ran
+   * when the stop came counts too.
    */
   let signInSeen = false;
   /** Whether the last account status showed a sign-in that runs. */
@@ -680,6 +719,21 @@ export function createConnectionClient(
     pump();
   }
 
+  /**
+   * The server holds a newer key of this device: reconnects with it, at
+   * once one time, and with a wait when it repeats before the connection
+   * was stable.
+   */
+  function reconnectWithNewKey(): void {
+    if (!keyReplacedReconnectUsed) {
+      keyReplacedReconnectUsed = true;
+      stopRetry();
+      pump();
+      return;
+    }
+    backOff("key_replaced");
+  }
+
   // ---- Socket events ------------------------------------------------------
 
   function opened(record: Live): void {
@@ -843,6 +897,10 @@ export function createConnectionClient(
             userId: decoded.frame.userId,
             deviceId: decoded.frame.deviceId,
           });
+          void account.deviceAccepted(
+            decoded.frame.deviceId,
+            decoded.frame.signInExpiresAt,
+          );
           return;
         }
         refuseMessage(record);
@@ -862,6 +920,9 @@ export function createConnectionClient(
         ) {
           // It only keeps the connection live, which it did above.
           return;
+        }
+        if (decoded.kind === "frame") {
+          followMembership(decoded.frame);
         }
         deliver(
           decoded.kind === "event"
@@ -921,6 +982,31 @@ export function createConnectionClient(
     }
   }
 
+  /**
+   * Records the end of a membership, or a new one, before any listener hears
+   * `frame`: a listener's change may reach other code, such as the host run
+   * supervisor through the grant store, before that code's own listener
+   * hears the frame.
+   */
+  function followMembership(frame: ServerFrame): void {
+    switch (frame.type) {
+      case "workspace.unsubscribed":
+        if (frame.reason === "membership_ended") {
+          endedMemberships.add(frame.workspaceId);
+        }
+        return;
+      case "account.removed_from_workspace":
+        endedMemberships.add(frame.workspaceId);
+        return;
+      case "workspace.subscribed":
+        // Only an active member gets it: the person was added again.
+        endedMemberships.delete(frame.workspaceId);
+        return;
+      default:
+        return;
+    }
+  }
+
   function deliver(message: ServerMessage): void {
     for (const listener of [...messageListeners]) {
       try {
@@ -946,28 +1032,39 @@ export function createConnectionClient(
     stopStable();
     log(`The connection to the API closed with code ${String(code)}.`);
     const deviceId = record.deviceId;
-    const refuse = (
+    const refuse = async (
       refusal: "auth_failed" | "device_revoked" | "sign_in_required",
-    ): void => {
-      if (deviceId !== null) {
-        // The session applies it for the device that the connection
-        // authenticated as; `device_revoked` deletes the key and stops
-        // local execution.
-        void account.deviceRefused(refusal, deviceId);
+    ): Promise<void> => {
+      if (deviceId === null) {
+        return;
+      }
+      // The session applies it for the device that the connection
+      // authenticated as; `device_revoked` deletes the key and stops
+      // local execution.
+      const answer = await account.deviceRefused(refusal, deviceId);
+      if (
+        answer === "still_signed_in" &&
+        refusal !== "device_revoked" &&
+        latch === refusal
+      ) {
+        // The refusal is over: it was about a key that a sign-in replaced,
+        // or something ended it meanwhile.
+        latch = null;
+        reconnectWithNewKey();
       }
     };
     switch (code) {
       case WS_CLOSE_CODES.auth_failed:
         stopWith("auth_failed");
-        refuse("auth_failed");
+        void refuse("auth_failed");
         return;
       case WS_CLOSE_CODES.device_revoked:
         stopWith("device_revoked");
-        refuse("device_revoked");
+        void refuse("device_revoked");
         return;
       case WS_CLOSE_CODES.sign_in_required:
         stopWith("sign_in_required");
-        refuse("sign_in_required");
+        void refuse("sign_in_required");
         return;
       case WS_CLOSE_CODES.connection_replaced:
         stopWith("connection_replaced");
@@ -976,15 +1073,7 @@ export function createConnectionClient(
         stopWith("protocol_violation");
         return;
       case WS_CLOSE_CODES.key_replaced:
-        if (!keyReplacedReconnectUsed) {
-          // The server holds a newer key of this device: reconnect at once,
-          // one time, with it.
-          keyReplacedReconnectUsed = true;
-          stopRetry();
-          pump();
-          return;
-        }
-        backOff("key_replaced");
+        reconnectWithNewKey();
         return;
       case WS_CLOSE_CODES.auth_timeout:
         backOff("timeout");
@@ -1102,10 +1191,12 @@ export function createConnectionClient(
     offlineReason = "reason" in eligible ? eligible.reason : undefined;
     const previous = target;
     target = next;
+    if (next !== previous) {
+      // The ends were those of the previous device's account.
+      endedMemberships.clear();
+    }
     signingIn = status.signIn.kind !== "idle";
-    const reconnectableStop =
-      remembered !== null || (latch !== null && RECONNECTABLE_STOPS.has(latch));
-    if (reconnectableStop && signingIn) {
+    if (signingIn && (remembered !== null || endsWithSignIn(latch))) {
       signInSeen = true;
     }
     if (next !== null && next !== previous) {
@@ -1131,13 +1222,14 @@ export function createConnectionClient(
       }
     } else if (
       next !== null &&
-      latch !== null &&
-      RECONNECTABLE_STOPS.has(latch) &&
+      endsWithSignIn(latch) &&
       signInSucceeded(signInSeen, status)
     ) {
       // A sign-in of this device succeeded while the stop held (#217). It
       // replaced the key, so a copy that another installation used stops
       // working (ADR 0014), and "The key is in use there" no longer holds.
+      // A refusal was about the key or the sign-in before it; a revoked
+      // device cannot sign in again.
       // A sign-in that was cancelled or failed keeps the stop.
       latch = null;
     }
@@ -1148,12 +1240,13 @@ export function createConnectionClient(
       // connection of the previous device, and their reconnect would now be
       // refused, so the status becomes the one of no device. A refusal of
       // the server (`auth_failed`, `device_revoked`, `sign_in_required`)
-      // stays: the session moves the device to the refused state right after
-      // it, which makes it ineligible, and only a GitHub sign-in ends it, as
-      // its sentence says. `update_required` stays as well: the server's
-      // protocol version does not change with a sign-out, nor with a new
-      // device. The stop is remembered with its device, so that the same
-      // device's return without a new sign-in brings it back (#217); a
+      // stays, unless it was about a key that the device replaced
+      // (`socketClosed`): the session moves the device to the refused state
+      // right after it, which makes it ineligible, and only a GitHub sign-in
+      // ends it, as its sentence says. `update_required` stays as well: the
+      // server's protocol version does not change with a sign-out, nor with
+      // a new device. The stop is remembered with its device, so that the
+      // same device's return without a new sign-in brings it back (#217); a
       // sign-in seen while it held still counts (`signInSeen`).
       if (previous !== null) {
         remembered = { reason: latch, deviceId: previous };
@@ -1282,6 +1375,8 @@ export function createConnectionClient(
       });
     },
     workspaces: () => Object.freeze([...workspaces]),
+    membershipEnded: (workspaceId: WorkspaceId) =>
+      endedMemberships.has(workspaceId),
     sendAs,
     identity: () => (live?.phase === "open" ? live.identity : null),
     onMessage: (listener: (message: ServerMessage) => void) => {

@@ -8,6 +8,7 @@ import { expect, test } from "vitest";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
+import type { ToolActionRecord } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
 import { GIT_TOOL_REFUSALS } from "./git-refusals.ts";
 import {
@@ -207,6 +208,50 @@ function changed(code: string, file: string): string {
   return `1 ${code} N... 100644 100644 100644 ${SHA} ${OTHER_SHA} ${file}`;
 }
 
+/** The setting that turns every hook off in the test's folder. */
+const HOOKS_OFF = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`;
+
+/** The settings that turn off a filter driver named `zz`. */
+const ZZ_OFF = Object.freeze([
+  "filter.zz.clean=",
+  "filter.zz.smudge=",
+  "filter.zz.process=",
+  "filter.zz.required=false",
+]);
+
+/** Answers that the repository configures a filter driver named `zz`. */
+function filterConfigured(harness: Harness): void {
+  harness.read.answer(
+    "--get-regexp",
+    ok("filter.zz.clean\0filter.zz.smudge\0"),
+  );
+}
+
+/**
+ * The name of a call's Git command and the `-c` settings in front of it,
+ * where `-c` with its setting and `--literal-pathspecs` are the only options
+ * that these tools put before a command's name.
+ */
+function commandOf(one: GitCall): {
+  readonly name: string;
+  readonly settings: readonly string[];
+} {
+  const settings: string[] = [];
+  let index = 0;
+  while (index < one.args.length) {
+    const option = one.args[index];
+    if (option === "-c") {
+      settings.push(one.args[index + 1] ?? "");
+      index += 2;
+    } else if (option === "--literal-pathspecs") {
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return { name: one.args[index] ?? "", settings };
+}
+
 test("the four tools name one capability each, and only a commit and a push are recorded before they act", () => {
   const harness = setup();
   const tools = [...harness.tools.values()];
@@ -350,9 +395,11 @@ test("a message that breaks the rules, and an unknown field, do not parse", () =
  * Messages that attribute the commit to an AI, which the schema refuses
  * (Project Manager decision of 2026-12-16). The bypasses are here as well:
  * another case, extra spaces, another separator between a trailer's name and
- * its value, a look-alike letter of another script, an invisible character, a
- * diacritic, a full-width letter, a trailer in a block that is not the last
- * one, and a value continued on an indented line.
+ * its value, a look-alike letter of another script, an invisible character
+ * (a default-ignorable letter or unassigned code point among them), a
+ * character that shows as a blank, a diacritic, a full-width letter, a line
+ * or a paragraph separator where a line feed would be, a trailer in a block
+ * that is not the last one, and a value continued on an indented line.
  */
 const ATTRIBUTING_MESSAGES: readonly string[] = [
   "chore: tidy\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
@@ -421,6 +468,42 @@ const ATTRIBUTING_MESSAGES: readonly string[] = [
   "chore: tidy\n\nCo-Authored-By: Cl\u200baude",
   "chore: tidy\n\nCo-Authored-By: Cl\u00e0ud\u00e9",
   "chore: tidy\n\nCo-Authored-By: \uff23laude",
+  // A default-ignorable code point that is no format character: the Hangul
+  // fillers U+115F, U+1160, U+3164, and U+FFA0, which are letters to
+  // Unicode, and U+2065 and U+E0080, which Unicode keeps unassigned. Each
+  // splits the name, and the filler U+3164 splits the key as well.
+  "chore: tidy\n\nCo-Authored-By: Cl\u115faude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u1160aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u3164aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\uffa0aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u2065aude",
+  "chore: tidy\n\nCo-Authored-By: Cl\u{e0080}aude",
+  "chore: tidy\n\nCo-Auth\u3164ored-By: Claude",
+  // A line or a paragraph separator where a line feed would be, which a
+  // viewer may break the line at, and a name behind a line separator on the
+  // role's own line, which a terminal shows on that line.
+  "fix: add the parser\u2029Generated with Claude Code",
+  "chore: tidy\u2028Co-Authored-By: Claude",
+  "chore: tidy\n\nCo-Authored-By: Jane\u2028Claude",
+  // A role behind a line separator with its name on the next line that is
+  // not blank, or on an indented line: the second reading takes both from
+  // its own lines, which a line feed ends as well.
+  "chore: tidy\u2028Co-Authored-By:\u2028Claude",
+  "chore: tidy\u2028Co-Authored-By: Jane\u2028 Claude",
+  "chore: tidy\u2028Co-Authored-By:\n\nClaude",
+  // A character that shows as a blank but is neither whitespace nor
+  // default-ignorable, read as a space: the Braille pattern blank U+2800 on
+  // a line of its own between a role and its name, and the Egyptian
+  // hieroglyph blanks U+13441 and U+13442, which are letters to Unicode,
+  // before and after a name, between two names, before a key, and after a
+  // role.
+  "chore: tidy\n\nCo-Authored-By:\n\u2800\nClaude",
+  "fix: x\n\nGenerated with\n\u2800\nClaude Code",
+  "Co-Authored-By: \u{13441}Claude",
+  "Co-Authored-By: Claude\u{13442}",
+  "chore: tidy\n\nCo-Authored-By: Jane\u{13441}Claude",
+  "\u{13441}Co-Authored-By: Claude",
+  "Generated with\u{13441} Claude Code",
   // Not the last block of the message, and indented under its name.
   "chore: tidy\n\nCo-Authored-By: Claude\n\nThe body comes afterwards.",
   "chore: tidy\n\nCo-Authored-By:\n  Claude <noreply@anthropic.com>",
@@ -435,8 +518,10 @@ const ATTRIBUTING_MESSAGES: readonly string[] = [
 /**
  * Messages that talk about this project's own work, which must pass: the
  * words are not the attribution. A provider's name in a subject or a body, a
- * co-author who is a person or a forge's bot, and a role word in a sentence
- * are all ordinary text.
+ * co-author who is a person or a forge's bot, a role word in a sentence, a
+ * role word behind a line separator with no AI named as its value, and a
+ * character that shows as a blank beside a person's name are all ordinary
+ * text.
  */
 const PLAIN_MESSAGES: readonly string[] = [
   "feat(desktop): register the write and the Git tools of a run",
@@ -458,6 +543,20 @@ const PLAIN_MESSAGES: readonly string[] = [
   // words that hold a name inside them must stay letter-adjacent.
   "chore: tidy\n\nAuthor: a maintainer who retailed the detailed chain",
   "fix(renderer): keep the cursor in the message box",
+  // Line separators inside ordinary prose: the segment after the first
+  // begins with a role word and names no AI there, and the AI named behind
+  // the second is no value of that role, so a reading that took the next
+  // segment, or the rest of the line, as the value would refuse it.
+  "docs: describe the parser\u2028Written by hand\u2028Claude adapter untouched",
+  // The same with a line feed in place of the second separator: the reading
+  // that cuts a line at a line separator cuts it at a line feed as well, so
+  // the AI named on the next line is no value of the role either.
+  "docs: describe the parser\u2028Written by hand\nThe Claude adapter is untouched",
+  // A character that shows as a blank, read as a space, with a person named
+  // and no AI: on a line of its own between a role and the name, and before
+  // a key and around the name.
+  "chore: tidy\n\nCo-Authored-By:\n\u2800\nJane Doe <jane@example.com>",
+  "chore: tidy\n\n\u{13441}Co-Authored-By: \u{13441}Jane Doe\u{13442}",
 ];
 
 test("a message that attributes the commit to an AI does not parse, and one that only talks about the work does", () => {
@@ -491,6 +590,28 @@ test("the attribution rule reads no text that UTF-8 cannot hold, and answers for
   expect(attributesCommitToAi("a\ud800b")).toBe(false);
   expect(attributesCommitToAi("\ud800Co-Authored-By: Claude")).toBe(true);
   expect(attributesCommitToAi("")).toBe(false);
+});
+
+test("a long run of sentence ends parses in well under a second, and a role behind it is still refused", () => {
+  const harness = setup();
+  // 4,095 ellipses and a line separator: a message of the longest length,
+  // which passes every rule and folds to 12,285 dots. The start of a role,
+  // while it could run over a sentence end, read the run again from every
+  // dot and held the main process for seconds; it takes milliseconds now,
+  // and the bound lies far above those and far below the seconds.
+  const message = `${"\u2026".repeat(4095)}\u2028`;
+  expect(message.length).toBe(GIT_TOOL_LIMITS.maxMessageLength);
+  // One parse first, so that the bound measures the rule and not the first
+  // compilation of its patterns on a busy machine.
+  expect(parses(harness, "git_commit", { message: "a\u2028b" })).toBe(true);
+  const started = performance.now();
+  expect(parses(harness, "git_commit", { message })).toBe(true);
+  expect(performance.now() - started).toBeLessThan(1_000);
+  expect(
+    parses(harness, "git_commit", {
+      message: `${"\u2026".repeat(4074)}\u2028Assisted-by: Claude`,
+    }),
+  ).toBe(false);
 });
 
 test("git_status answers the branch, the counts, and the changed paths, and leaves out a path that no tool could name", async () => {
@@ -603,11 +724,15 @@ test("git_diff runs with every program of a diff turned off, and shows the worki
   expect(patch.args).toContain("--no-ext-diff");
   expect(patch.args).toContain("--no-textconv");
   expect(patch.args).toContain("--ignore-submodules=all");
-  // Every command of a diff takes its pathspecs literally.
-  for (const entry of harness.read.calls.filter((one) =>
-    one.args.includes("diff"),
-  )) {
+  // Every command of a diff takes its pathspecs literally, and runs with the
+  // hooks off: a diff of the working tree writes the index when it finds a
+  // file whose timestamp changed while its content did not, and Git runs
+  // `post-index-change` for that.
+  const diffs = harness.read.calls.filter((one) => one.args.includes("diff"));
+  expect(diffs).toHaveLength(2);
+  for (const entry of diffs) {
     expect(entry.args).toContain("--literal-pathspecs");
+    expect(commandOf(entry).settings).toContain(HOOKS_OFF);
   }
   expect(patch.args).not.toContain("--staged");
   // The paths come after `--`, never as an option.
@@ -870,11 +995,13 @@ test("git_commit commits a file that Git does not track yet: only its name goes 
     result: { commit: SHA, branch: "main", paths: ["fresh.ts"] },
   });
   // The one `git add` these tools run: the name of the new file and nothing
-  // of its content, over the paths of this call alone.
+  // of its content, over the paths of this call alone, with the hooks off.
   const add = harness.read.call("add");
   expect(add.cwd).toBe(FOLDER);
   expect(add.args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "add",
     "--intent-to-add",
     "--",
@@ -1136,6 +1263,8 @@ test("a commit that failed while HEAD moved puts the index back as well, without
   ).toMatchObject({ ok: true, result: { commit: OTHER_SHA } });
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1212,6 +1341,8 @@ test("a commit that was not made leaves no index entry of a new file behind", as
   const undone = failing.read.call("reset");
   expect(undone.args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1276,6 +1407,8 @@ test("a commit whose HEAD cannot be read afterwards puts the index back all the 
   ).toEqual({ ok: false, code: "git_failed", reason: "timeout" });
   expect(harness.read.call("reset").args).toEqual([
     "--literal-pathspecs",
+    "-c",
+    `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`,
     "reset",
     "-q",
     "HEAD",
@@ -1287,6 +1420,57 @@ test("a commit whose HEAD cannot be read afterwards puts the index back all the 
   expect(
     harness.read.calls.filter((one) => one.args.includes("--verify")),
   ).toHaveLength(2);
+});
+
+test("the intent-to-add and the reset that puts the index back run with the hooks and the filter drivers off, on every path that puts the index back", async () => {
+  // Both write the index, for which Git runs `post-index-change`, and
+  // whenever Git writes the index, whatever its version, it reads again each
+  // tracked file whose timestamp is not older than the index and runs a
+  // filter driver's `clean` program for it; a reset of Git 2.36 or later also
+  // refreshes the index first, which does the same for a tracked file whose
+  // timestamp changed.
+  const failures: readonly ((harness: Harness) => void)[] = [
+    // The commit failed and `HEAD` did not move.
+    (harness) => harness.read.answer("commit", exited(1, "fatal: x")),
+    // The commit failed while `HEAD` moved.
+    (harness) => {
+      let reads = 0;
+      harness.read.answer("--verify", () => {
+        reads += 1;
+        return ok(`${reads === 1 ? SHA : OTHER_SHA}\n`);
+      });
+      harness.read.answer("commit", exited(1, "fatal: x"));
+    },
+    // `HEAD` could not be read after the commit.
+    (harness) => {
+      let reads = 0;
+      harness.read.answer("--verify", () => {
+        reads += 1;
+        return reads === 2 ? broke("timeout") : ok(`${SHA}\n`);
+      });
+    },
+    // The intent-to-add failed, after Git had written the index.
+    (harness) =>
+      harness.read.answer("add", exited(1, "fatal: unable to write index")),
+  ];
+  for (const fail of failures) {
+    const harness = setup({ "/repo/fresh.ts": statOf() });
+    // Registered first, so that it answers before the ready-made replies.
+    fail(harness);
+    readyToCommit(harness, ["? fresh.ts"]);
+    filterConfigured(harness);
+    await call(harness, "git_commit", {
+      message: "feat: fresh",
+      paths: ["fresh.ts"],
+    });
+    for (const name of ["add", "reset"]) {
+      const { settings } = commandOf(harness.read.call(name));
+      expect(settings, name).toContain(HOOKS_OFF);
+      for (const setting of ZZ_OFF) {
+        expect(settings, name).toContain(setting);
+      }
+    }
+  }
 });
 
 test("git_commit refuses a named path that the lexical rules refuse before anything runs", async () => {
@@ -1336,12 +1520,22 @@ const RUN = Object.freeze({
 }) as HeldRun;
 
 /**
- * The Git tools behind a dispatcher that allows `git.commit` and notes every
+ * The Git tools behind a dispatcher that allows `capability` and notes every
  * record and every folder it resolves, so that a refused message can be
- * followed all the way: an allowed call, then the schema, then nothing.
+ * followed all the way: an allowed call, then the schema, then nothing. For
+ * each record it also notes how many commands of each runner had run when
+ * the record was taken (`marks`).
  */
-function dispatched(harness: Harness) {
+function dispatched(
+  harness: Harness,
+  capability: "git.commit" | "git.push" = "git.commit",
+) {
   const records: EnforcementRecord[] = [];
+  const marks: {
+    readonly kind: EnforcementRecord["kind"];
+    readonly reads: number;
+    readonly pushes: number;
+  }[] = [];
   const resolutions: string[] = [];
   const dispatcher = createToolDispatcher({
     registry: createToolRegistry([...harness.tools.values()]),
@@ -1357,6 +1551,11 @@ function dispatched(harness: Harness) {
     recorder: {
       record: (entry) => {
         records.push(entry);
+        marks.push({
+          kind: entry.kind,
+          reads: harness.read.calls.length,
+          pushes: harness.push.calls.length,
+        });
         return undefined;
       },
     },
@@ -1366,12 +1565,12 @@ function dispatched(harness: Harness) {
   const context: ToolCallContext = {
     run: RUN,
     check: () => {
-      checks.push("git.commit");
+      checks.push(capability);
       return {
         allowed: true,
         request: {
           agentId: AGENT_ID,
-          capability: "git.commit",
+          capability,
           repositoryId: REPOSITORY_ID,
         },
         end: () => undefined,
@@ -1379,8 +1578,41 @@ function dispatched(harness: Harness) {
     },
     signal: harness.context.signal,
   };
-  return { dispatcher, context, records, resolutions, checks };
+  return { dispatcher, context, records, marks, resolutions, checks };
 }
+
+test("a commit of a file whose name holds a format character happens, and its action's record holds the name escaped", async () => {
+  const harness = setup();
+  // A Persian file name with the zero-width non-joiner (Project Manager
+  // decision of 2026-12-23): no longer refused with `record_failed`.
+  const name = "docs/\u0646\u0627\u0645\u0647\u200c\u0647\u0627.md";
+  readyToCommit(harness, [changed(".M", name)]);
+  const run = dispatched(harness);
+  expect(
+    await run.dispatcher.call(run.context, "git_commit", {
+      message: "docs: add a letter",
+      paths: [name],
+    }),
+  ).toEqual({
+    ok: true,
+    tool: "git_commit",
+    result: { commit: SHA, branch: "main", paths: [name] },
+  });
+  // Git got the name as it is, the character included.
+  const commit = harness.read.call("commit");
+  expect(commit.args.slice(commit.args.indexOf("--"))).toEqual(["--", name]);
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(run.records[0]).toMatchObject({
+    tool: "git_commit",
+    subjectKind: "path",
+    subject: "docs/\u0646\u0627\u0645\u0647<200C>\u0647\u0627.md",
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+});
 
 test("a message that attributes the commit to an AI runs no Git command and records no action", async () => {
   const harness = setup();
@@ -1427,6 +1659,54 @@ test("a message that attributes the commit to an AI runs no Git command and reco
     "tool_action_started",
     "tool_call_allowed",
   ]);
+});
+
+test("a message of nothing but whitespace and invisible characters is invalid input, and one with them beside its text parses", async () => {
+  // The set is the one that an action's record escapes and that the shell
+  // tool holds a command to (`isInvisibleCharacter`: `\p{Cf}`, `\p{DI}`,
+  // `\p{Zl}`, `\p{Zp}`; Project Manager decision of 2026-12-23 on #36), so
+  // a message of Hangul fillers or of a variation selector shows a reader
+  // of `git log` as little as one of zero-width characters does.
+  const harness = setup();
+  readyToCommit(harness);
+  const run = dispatched(harness);
+  const refused = [
+    ["the Hangul filler U+3164", "\u3164"],
+    ["the variation selector U+FE0F", "\ufe0f"],
+    ["whitespace and the Hangul choseong filler U+115F", " \u115f\n"],
+    ["the line separator U+2028", "\u2028"],
+  ] as const;
+  for (const [label, message] of refused) {
+    expect(
+      await run.dispatcher.call(run.context, "git_commit", { message }),
+      label,
+    ).toEqual({ ok: false, code: "invalid_input" });
+  }
+  // Refused by the schema: no Git command ran, no folder was resolved, and
+  // the one record of each call is of the call itself.
+  expect(harness.read.calls).toEqual([]);
+  expect(run.resolutions).toEqual([]);
+  expect(run.records).toMatchObject(
+    refused.map(() => ({
+      kind: "tool_call_allowed",
+      tool: "git_commit",
+      result: "invalid_input",
+    })),
+  );
+
+  // A character of the set beside a visible one is text and parses: the
+  // U+FE0F of an emoji, the zero-width joiner of an emoji sequence, and the
+  // zero-width non-joiner of a Persian word.
+  for (const [label, message] of [
+    ["an emoji with U+FE0F", "docs: \u2764\ufe0f the guide"],
+    ["an emoji sequence with U+200D", "feat: \u{1f468}\u200d\u{1f4bb} setup"],
+    [
+      "a Persian word with U+200C",
+      "docs: \u0646\u0627\u0645\u0647\u200c\u0647\u0627",
+    ],
+  ] as const) {
+    expect(parses(harness, "git_commit", { message }), label).toBe(true);
+  }
 });
 
 test("git_push goes only to the branch's configured upstream, with no force of any kind", async () => {
@@ -1781,6 +2061,92 @@ test("git_commit turns the filter drivers of the repository off, as every other 
   }
 });
 
+test("every command of the four tools that writes the index or a ref runs with the hooks off, and every one that reads the working tree with the filter drivers off", async () => {
+  // The audit of every Git command these tools run. Git runs
+  // `post-index-change` whenever it writes the index, `reference-transaction`
+  // whenever it changes a ref, and a filter driver's `clean` program whenever
+  // it reads a file of the working tree to compare it with the index or to
+  // stage it, which a command that writes the index does for each tracked
+  // file whose timestamp is not older than the index. The status writes no
+  // index (`GIT_OPTIONAL_LOCKS=0`), a staged diff writes none either and is
+  // held to the hooks off all the same, as every diff is, and the other
+  // commands neither write the index or a ref nor read the working tree. A
+  // command that this table does not place fails the test, so that a new one
+  // is placed before it runs.
+  const writes = ["diff", "add", "commit", "reset", "push"];
+  const readsWorkingTree = ["status", "diff", "add", "commit", "reset"];
+  const neither = ["rev-parse", "config", "var", "ls-files", "symbolic-ref"];
+  const calls: GitCall[] = [];
+
+  const status = setup();
+  filterConfigured(status);
+  status.read.answer("status", ok(porcelain([])));
+  expect(await call(status, "git_status")).toMatchObject({ ok: true });
+  calls.push(...status.read.calls);
+
+  for (const staged of [false, true]) {
+    const diff = setup({ "/repo/src/a.ts": statOf() });
+    filterConfigured(diff);
+    diff.read.answer("--name-only", ok("src/a.ts\0"));
+    expect(await call(diff, "git_diff", { staged })).toMatchObject({
+      ok: true,
+      result: { files: 1 },
+    });
+    calls.push(...diff.read.calls);
+  }
+
+  // A commit of a new file that fails, so that the index is put back, and
+  // one that is made.
+  for (const fails of [true, false]) {
+    const commit = setup({ "/repo/fresh.ts": statOf() });
+    readyToCommit(commit, ["? fresh.ts"]);
+    filterConfigured(commit);
+    if (fails) {
+      commit.read.answer("commit", exited(1, "fatal: x"));
+    }
+    expect(
+      await call(commit, "git_commit", {
+        message: "feat: fresh",
+        paths: ["fresh.ts"],
+      }),
+    ).toMatchObject({ ok: !fails });
+    calls.push(...commit.read.calls);
+  }
+
+  const push = setup();
+  filterConfigured(push);
+  push.read.answer("symbolic-ref", ok("main\n"));
+  push.read.answer("--get", (callArgs) =>
+    callArgs.args.includes("branch.main.remote")
+      ? ok("origin\0")
+      : ok("refs/heads/main\0"),
+  );
+  push.read.answer("status", ok(porcelain([])));
+  push.push.answer(
+    "push",
+    ok(`To remote\n\trefs/heads/main:refs/heads/main\tok\nDone\n`),
+  );
+  expect(await call(push, "git_push")).toMatchObject({ ok: true });
+  calls.push(...push.read.calls, ...push.push.calls);
+
+  const seen = new Set<string>();
+  for (const one of calls) {
+    const { name, settings } = commandOf(one);
+    seen.add(name);
+    if (writes.includes(name)) {
+      expect(settings, name).toContain(HOOKS_OFF);
+    }
+    if (readsWorkingTree.includes(name)) {
+      for (const setting of ZZ_OFF) {
+        expect(settings, name).toContain(setting);
+      }
+    }
+  }
+  expect([...seen].sort()).toEqual(
+    [...new Set([...writes, ...readsWorkingTree, ...neither])].sort(),
+  );
+});
+
 test("a commit that Git wrote before it was killed is answered as made, and one that moved nothing is the failure", async () => {
   // The output bound kills Git after the commit object and the ref are
   // written, so whether the commit was made is read from `HEAD`.
@@ -1980,5 +2346,255 @@ test("git_commit forbids Git to invent an identity, in the check and in the comm
   for (const one of harness.read.calls) {
     expect(one.args.join(" ")).not.toContain("user.name=");
     expect(one.args.join(" ")).not.toContain("user.email=");
+  }
+});
+
+// The record of a push holds the remote and the ref that it pushes to (#36,
+// Project Manager decision of 2026-12-23): the remote's name and the ref,
+// resolved before the record and named to Git exactly.
+
+/** The action's record of the one push that `run` recorded. */
+function pushAction(run: ReturnType<typeof dispatched>): ToolActionRecord {
+  const actions = run.records.filter(
+    (entry) => entry.kind === "tool_action_started",
+  );
+  expect(actions).toHaveLength(1);
+  return actions[0] as ToolActionRecord;
+}
+
+test("a push's action record holds the remote's name and the ref, and the push names exactly those: no Git command reads anything between the record and the push", async () => {
+  const harness = setup();
+  readyToPush(harness);
+  harness.read.answer("status", ok(porcelain([])));
+  harness.push.answer(
+    "push",
+    ok("To remote\n\trefs/heads/main:refs/heads/main\tok\nDone\n"),
+  );
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toEqual({
+    ok: true,
+    tool: "git_push",
+    result: {
+      branch: "main",
+      remote: "origin",
+      ref: "refs/heads/main",
+      result: "pushed",
+    },
+  });
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  const action = pushAction(run);
+  expect(action).toMatchObject({
+    tool: "git_push",
+    capability: "git.push",
+    subjectKind: "path",
+    subject: ".",
+    subjectTruncated: false,
+    subjectEscaped: false,
+    destination: { remote: "origin", ref: "refs/heads/main" },
+  });
+  // The push names exactly the recorded destination.
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    action.destination?.remote,
+    `refs/heads/main:${action.destination?.ref}`,
+  ]);
+  // Every command of the read runner, the configuration's included, ran
+  // before the record, and only the push ran after it.
+  expect(run.marks[0]).toEqual({
+    kind: "tool_action_started",
+    reads: harness.read.calls.length,
+    pushes: 0,
+  });
+  expect(
+    harness.read.calls.filter((one) => one.args.includes("--get")),
+  ).toHaveLength(3);
+  expect(harness.push.calls).toHaveLength(1);
+  // The remote's URL is read only to see that it is set, and no record holds
+  // it.
+  expect(JSON.stringify(run.records)).not.toContain("example.invalid");
+  // The folder resolved once, before the record.
+  expect(run.resolutions).toEqual([REPOSITORY_ID]);
+});
+
+test("a push reads its upstream once, before the record: a configuration that changes after it does not change the remote and the ref that it names", async () => {
+  const harness = setup();
+  // The branch's remote is `origin` at the first read, and another remote
+  // of the repository at any later one.
+  let reads = 0;
+  harness.read.answer("branch.main.remote", () => {
+    reads += 1;
+    return ok(reads === 1 ? "origin\0" : "elsewhere\0");
+  });
+  readyToPush(harness, {
+    "remote.elsewhere.url": ok("https://example.invalid/elsewhere.git\0"),
+  });
+  harness.push.answer("push", ok("To remote\n\tdone\n"));
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toMatchObject({
+    ok: true,
+    result: { remote: "origin" },
+  });
+  expect(reads).toBe(1);
+  expect(pushAction(run).destination).toEqual({
+    remote: "origin",
+    ref: "refs/heads/main",
+  });
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    "origin",
+    "refs/heads/main:refs/heads/main",
+  ]);
+});
+
+test("a push refused before anything is pushed answers as before and leaves no action's record: a detached HEAD, no upstream, a remote that is not a name or not configured, a ref that is not a branch ref, and a branch behind its upstream", async () => {
+  const behind = porcelain(
+    [],
+    [
+      `branch.oid ${SHA}`,
+      "branch.head main",
+      "branch.upstream origin/main",
+      "branch.ab +0 -1",
+    ],
+  );
+  const cases: readonly (readonly [
+    string,
+    (harness: Harness) => void,
+    string,
+  ])[] = [
+    [
+      "detached",
+      (harness) => harness.read.answer("symbolic-ref", exited(1)),
+      "detached_head",
+    ],
+    [
+      "no remote",
+      (harness) => readyToPush(harness, { "branch.main.remote": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "no merge",
+      (harness) => readyToPush(harness, { "branch.main.merge": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "an option",
+      (harness) =>
+        readyToPush(harness, {
+          "branch.main.remote": ok("--upload-pack=touch x\0"),
+        }),
+      "no_upstream",
+    ],
+    [
+      "no URL",
+      (harness) => readyToPush(harness, { "remote.origin.url": exited(1) }),
+      "no_upstream",
+    ],
+    [
+      "a tag",
+      (harness) =>
+        readyToPush(harness, { "branch.main.merge": ok("refs/tags/v1\0") }),
+      "no_upstream",
+    ],
+    [
+      "behind",
+      (harness) => {
+        readyToPush(harness);
+        harness.read.answer("status", ok(behind));
+      },
+      "behind_upstream",
+    ],
+  ];
+  for (const [label, ready, reason] of cases) {
+    const harness = setup();
+    ready(harness);
+    const run = dispatched(harness, "git.push");
+    expect(
+      await run.dispatcher.call(run.context, "git_push", {}),
+      label,
+    ).toEqual({ ok: false, code: "git_failed", reason });
+    expect(run.records, label).toHaveLength(1);
+    expect(run.records[0], label).toMatchObject({
+      kind: "tool_call_allowed",
+      tool: "git_push",
+      capability: "git.push",
+      path: null,
+      result: "git_failed",
+    });
+    expect(harness.push.calls, label).toEqual([]);
+  }
+});
+
+test("a destination is recorded whole up to the push's own bounds, 100 characters of a remote's name and 241 of a ref, and one beyond them is refused before anything is recorded or pushed", async () => {
+  const longestRemote = `r${"e".repeat(99)}`;
+  const longestRef = `refs/heads/${"b".repeat(230)}`;
+  expect([longestRemote.length, longestRef.length]).toEqual([100, 241]);
+  const harness = setup();
+  readyToPush(harness, {
+    "branch.main.remote": ok(`${longestRemote}\0`),
+    "branch.main.merge": ok(`${longestRef}\0`),
+    [`remote.${longestRemote}.url`]: ok("https://example.invalid/a.git\0"),
+  });
+  harness.push.answer("push", ok("To remote\n\tdone\n"));
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toMatchObject({
+    ok: true,
+  });
+  expect(pushAction(run).destination).toEqual({
+    remote: longestRemote,
+    ref: longestRef,
+  });
+  expect(harness.push.call("push").args.slice(-2)).toEqual([
+    longestRemote,
+    `refs/heads/main:${longestRef}`,
+  ]);
+
+  const tooLong: readonly Readonly<Record<string, GitOutcome>>[] = [
+    {
+      "branch.main.remote": ok(`${longestRemote}e\0`),
+      [`remote.${longestRemote}e.url`]: ok("https://example.invalid/a.git\0"),
+    },
+    { "branch.main.merge": ok(`${longestRef}b\0`) },
+  ];
+  for (const values of tooLong) {
+    const refused = setup();
+    readyToPush(refused, values);
+    const call = dispatched(refused, "git.push");
+    expect(await call.dispatcher.call(call.context, "git_push", {})).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    });
+    expect(call.records.map((entry) => entry.kind)).toEqual([
+      "tool_call_allowed",
+    ]);
+    expect(refused.push.calls).toEqual([]);
+  }
+});
+
+test("a ref or a remote's name that holds a character a reader would not see, a `<`, or any character outside ASCII is refused before anything is recorded or pushed, so a destination is never escaped", async () => {
+  const unseen: readonly Readonly<Record<string, GitOutcome>>[] = [
+    { "branch.main.merge": ok("refs/heads/ma\u200cin\0") },
+    { "branch.main.merge": ok("refs/heads/main\u2028\0") },
+    { "branch.main.merge": ok("refs/heads/ma\ufe0fin\0") },
+    { "branch.main.merge": ok("refs/heads/a<b\0") },
+    { "branch.main.merge": ok("refs/heads/caf\u00e9\0") },
+    { "branch.main.remote": ok("orig\u200bin\0") },
+    { "branch.main.remote": ok("orig<in\0") },
+  ];
+  for (const values of unseen) {
+    const harness = setup();
+    readyToPush(harness, values);
+    const run = dispatched(harness, "git.push");
+    const label = JSON.stringify(Object.keys(values));
+    expect(
+      await run.dispatcher.call(run.context, "git_push", {}),
+      label,
+    ).toEqual({ ok: false, code: "git_failed", reason: "no_upstream" });
+    expect(
+      run.records.map((entry) => entry.kind),
+      label,
+    ).toEqual(["tool_call_allowed"]);
+    expect(harness.push.calls, label).toEqual([]);
   }
 });

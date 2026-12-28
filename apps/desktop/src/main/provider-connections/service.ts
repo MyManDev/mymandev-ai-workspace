@@ -2,9 +2,9 @@
 // Manager's decisions of 2026-11-20 and 2026-11-23), in the main process:
 // the list that the server holds for this device (`GET
 // /provider-connections`, read with the account service's
-// `readWorkspaceData`, the same read as the permission screen's), a status
-// for each connection, and the two writes, registering and removing a
-// connection, sent with `sendWorkspaceAction`.
+// `readWorkspaceData`; the run form and the permission screen follow it),
+// a status for each connection, and the two writes, registering and
+// removing a connection, sent with `sendWorkspaceAction`.
 //
 // - Metadata to the server. A connection is its ID, its kind, its label,
 //   and when it was registered. A registration sends the kind and the label
@@ -38,23 +38,47 @@
 //   revoked, "This is not me", a lost key), is deleted again, because no
 //   later device can open it.
 // - Status. The status of each connection is computed here from a closed
-//   list (`providerConnectionStatus`): `unknown` while this device is
-//   offline or the last list read failed; otherwise `ready` when the key
-//   file of the connection exists and decrypts for this device and this
-//   connection, `credential_missing` when there is none or it is damaged or
-//   bound elsewhere, `model_missing` for a connection whose kind needs a
-//   model and whose key decrypts without a model of that kind's own closed
-//   list (#30, #31), and `unknown` while it was not checked yet or could
-//   not be checked. `ready` does not say that the provider accepts the
-//   key: no provider is called. Each listed connection is checked once
-//   after a list read lists it, and again after its key was stored or
-//   removed. A status check is the person acting on their own device, not
-//   a `provider.use` action, so it asks the permission enforcement point
-//   nothing.
+//   list (`providerConnectionStatus`), from two things: what the key file
+//   on this device holds, and what the provider answered the last time the
+//   person checked the key. `unknown` while this device is offline or the
+//   last list read failed; `credential_missing` when there is no key file
+//   or it is damaged or bound elsewhere; `model_missing` for a connection
+//   whose kind needs a model and whose key decrypts without a model of
+//   that kind's own closed list (#30, #31); and otherwise what the last
+//   check said: `not_checked`, `accepted`, `key_refused`,
+//   `billing_problem`, `model_refused`, or `check_failed`. The key file of
+//   each listed connection is checked after the first list read that lists
+//   it, and again after its key was stored or removed. A check that failed
+//   for a reason that may pass is made again with the next list read, but
+//   only once when the system may have been asked to decrypt the key,
+//   because that can bring up a system prompt that the person refused
+//   (`DECRYPTION_RECHECKS`). The check reads this device only and calls no
+//   provider.
+// - Checking a key against the provider (the Project Manager's decision of
+//   2026-12-22). `checkConnection` sends one request to the provider with
+//   the connection's own key, through the provider's adapter
+//   (key-check.ts, <kind>-check.ts), and records its verdict. It is the
+//   connection owner's own device-local setup action, not a `provider.use`
+//   action: `provider.use` governs an agent's use of a connection for a run
+//   (checked before `queued -> running`, D13, and again before every
+//   request of a run), and a person testing their own key on their own
+//   device is not an agent run. It therefore asks the permission
+//   enforcement point nothing and needs no capability and no grant. One
+//   check runs at a time, and none while a key action, a registration, or a
+//   removal runs (`busy`). The verdict is kept in the data folder
+//   (check-store.ts) with the model that was checked, so that it survives a
+//   restart; storing or removing a key drops it, and choosing another model
+//   makes it no longer apply, because the provider answered for the model
+//   that was sent. A key is replaced only after the verdict of the one
+//   before it was taken out of the file, so that a stop in between never
+//   leaves it for the new key; a write that failed holds no key back and is
+//   tried again.
 // - Removal. A connection's key file is deleted only after the server
-//   confirmed its removal (`ok`); every other answer keeps it. From that
-//   answer on, until the next reset, every key action for the connection is
-//   refused as `not_listed`, also while the list read after it waits.
+//   confirmed its removal: with the `ok` of the removal, or, when that
+//   answer was lost or the file could not be deleted, with a list read that
+//   no longer holds the connection (`removeUnlistedKeys`). Every other
+//   answer keeps it. From the `ok` on, every key action for the connection
+//   is refused as `not_listed`, also while the list read after it waits.
 // - Reads. The list loads once a device is signed in with a ready key, and
 //   again when the device or the account changes, when the connection
 //   reaches `connected`, and after every write that may have reached the
@@ -67,7 +91,11 @@
 //   state is built. A failed read is retried with the workspace service's
 //   backoff while connected; after `rate_limited`, also as the answer of a
 //   dropped read, nothing reads until its wait ended. A read that the
-//   account service held back (`heldBack`) waits for `onReadsResumed`.
+//   account service held back (`heldBack`), or whose answer an account
+//   action overtook (`overtaken`), waits for `onReadsResumed`.
+//   Until the first read succeeded, no list is held, which is not the same
+//   as a connection that is not listed: a run that needs a key meanwhile
+//   waits for the list (`listKnown`).
 // - Writes. One at a time: a second registration or removal while the
 //   first waits is refused as `busy` and never sent. A removal is accepted
 //   only for a connection of the list held now (`not_listed`). Every write
@@ -91,6 +119,7 @@ import {
 } from "@mymandev/protocol";
 import type {
   AccountStatus,
+  CheckProviderConnectionResult,
   ProviderConnectionStatusView,
   RegisterProviderConnectionRefusal,
   RegisterProviderConnectionResult,
@@ -113,10 +142,9 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient } from "../connection/client.ts";
-import {
-  type GrantStoreService,
-  signedInDevice,
-} from "../permissions/grant-store.ts";
+import { isHeldBack } from "../held-back-reads.ts";
+import { heldDevice, signedInDevice } from "../held-device.ts";
+import type { GrantStoreService } from "../permissions/grant-store.ts";
 import { isProviderKeyError } from "../provider-keys/errors.ts";
 import { isProviderKeyShape } from "../provider-keys/key-file.ts";
 import {
@@ -125,8 +153,29 @@ import {
   type ProviderModel,
 } from "../provider-keys/models.ts";
 import type { ProviderKeyStore } from "../provider-keys/store.ts";
+import { linkWriteRetryDelayMs } from "../repository-links/service.ts";
 import type { ScheduleTimer } from "../runtime.ts";
-import { workspaceRetryDelayMs } from "../workspace/service.ts";
+import {
+  RATE_LIMITED_RETRY_MS,
+  workspaceRetryDelayMs,
+} from "../workspace/service.ts";
+import type { ProviderCheckEntry, ProviderCheckStore } from "./check-store.ts";
+import {
+  type CheckProviderKey,
+  PROVIDER_KEY_CHECK_ABORTED,
+  type ProviderCheckVerdict,
+  type ProviderKeyCheckAnswer,
+  type ProviderKeyCheckRefusal,
+} from "./key-check.ts";
+
+/**
+ * The longest wait for the first list of this device's connections
+ * (`listKnown`): the pause after a read that the server answered with
+ * `rate_limited`, and the 30 seconds that the request after it may take
+ * (`API_REQUEST_TIMEOUT_MS`). A default until the Project Manager decides
+ * (#450).
+ */
+export const PROVIDER_LIST_WAIT_MS = RATE_LIMITED_RETRY_MS + 30_000;
 
 /**
  * The status of one connection; see `PROVIDER_CONNECTION_STATUSES` of the
@@ -150,7 +199,7 @@ export interface ProviderConnectionFacts {
    * succeeded, and this device is connected.
    */
   readonly listCurrent: boolean;
-  /** What the last check of the connection's key found. */
+  /** What the last check of the connection's key file found. */
   readonly key: ProviderKeyState;
   /**
    * The connection's kind needs a model (`kindNeedsModel`: a Claude or a
@@ -158,16 +207,62 @@ export interface ProviderConnectionFacts {
    * own closed list (#30, #31). Read only for a `ready` key.
    */
   readonly modelMissing: boolean;
+  /**
+   * The verdict of the last check of the key against the provider that
+   * still applies (the same model was checked), or null: never checked,
+   * checked with another model, or the key was stored or removed since.
+   * Read only for a `ready` key with the model it needs.
+   */
+  readonly check: ProviderCheckVerdict | null;
 }
 
 /**
- * The status of a connection from its facts, from a closed list (#33,
- * #30): `unknown` while the list is not current; otherwise `ready` for a
- * key that is `ready` with the model it needs, `model_missing` for a
- * `ready` key without it, `credential_missing` for a `missing` key, and
- * `unknown` for a key that was not checked or could not be checked. It asks
- * no permission and calls no provider: it is the person's own device
- * describing itself.
+ * The status of a connection from its facts, from a closed list (#32, #33,
+ * #30). Every case is one that the person acts on differently, and no two
+ * cases are the same thing said twice:
+ *
+ * - `unknown`: the list is not current, so nothing is claimed. The person
+ *   waits for this device to be online or for the list to load; no button
+ *   of this connection would do anything.
+ * - `credential_missing`: no usable key on this device. The person enters
+ *   a key here.
+ * - `model_missing`: a key is stored, but no model of the connection's own
+ *   kind is chosen for it. The person chooses one here, and enters no key.
+ * - `not_checked`: a key is stored with its model, and no check of it
+ *   against the provider applies. The person presses "Check". It is
+ *   separate from `check_failed` although the next step is the same
+ *   press, because nothing was ever learned here: a person who sees it
+ *   again after pressing learns that the button did nothing, where a
+ *   person who sees `check_failed` again learns that the provider cannot
+ *   be reached. Merging the two would make "never checked" and "the
+ *   provider could not be reached" one word.
+ * - `accepted`: the provider answered the last check with this key and this
+ *   model: it accepts the key and offers it that model. Billing and spend
+ *   limits are not part of the check; the provider checks them when an
+ *   agent runs.
+ * - `key_refused`: the provider refused the key itself, or refuses to let
+ *   it do this. The person replaces the key here, or gives it the right to
+ *   use the API at the provider.
+ * - `billing_problem`: the provider took the key and refused the request
+ *   for the key's organization (billing, a spend limit, an organization on
+ *   hold); a check answers it only when the provider answers the check's
+ *   own request with one of those codes. The person fixes
+ *   that at the provider; replacing the key here would change nothing. It
+ *   is the opposite action to `key_refused` on this very screen, which is
+ *   why it is not one case with it.
+ * - `model_refused`: the provider does not offer the chosen model to this
+ *   key. The person chooses another model here. It is separate from
+ *   `model_missing` although both open the same select, because there a
+ *   model was never chosen and nothing was asked of the provider, while
+ *   here the chosen one must be exchanged for a different one: choosing
+ *   the same again would change nothing. Merging them would also let a
+ *   provider's verdict wear the name of a condition that this device
+ *   decides alone.
+ * - `check_failed`: the last check could not be completed, and says
+ *   nothing about the key. The person tries again, now or later.
+ *
+ * It asks no permission: it is the person's own device describing itself
+ * and what the provider last answered them.
  */
 export function providerConnectionStatus(
   facts: ProviderConnectionFacts,
@@ -176,12 +271,29 @@ export function providerConnectionStatus(
     return "unknown";
   }
   switch (facts.key) {
-    case "ready":
-      return facts.modelMissing ? "model_missing" : "ready";
     case "missing":
       return "credential_missing";
     case "unknown":
       return "unknown";
+    case "ready":
+      break;
+  }
+  if (facts.modelMissing) {
+    return "model_missing";
+  }
+  switch (facts.check) {
+    case null:
+      return "not_checked";
+    case "accepted":
+      return "accepted";
+    case "key_refused":
+      return "key_refused";
+    case "billing_problem":
+      return "billing_problem";
+    case "model_refused":
+      return "model_refused";
+    case "failed":
+      return "check_failed";
   }
 }
 
@@ -197,6 +309,26 @@ export function providerKeyStateAfterFailure(error: unknown): ProviderKeyState {
     isProviderKeyError(error, "bound_elsewhere")
     ? "missing"
     : "unknown";
+}
+
+/**
+ * How often list reads repeat a check that failed when the system may have
+ * been asked to decrypt the key. A system that asks the person first gives
+ * `unreadable` when they refuse, so a repetition with every list read would
+ * ask them again at every reconnect. A default until the Project Manager
+ * decides (#450).
+ */
+const DECRYPTION_RECHECKS = 1;
+
+/**
+ * Whether a check failed because the folder or the file could not be read,
+ * so that the system was not asked to decrypt the key.
+ */
+function folderOrFileUnread(error: unknown): boolean {
+  return (
+    isProviderKeyError(error, "folder_unavailable") ||
+    isProviderKeyError(error, "read_failed")
+  );
 }
 
 /** The fixed code of a key store failure for a log line, never a value. */
@@ -228,6 +360,13 @@ export interface ProviderConnectionEntry {
    * always for a kind that has no model to choose.
    */
   readonly model: ProviderModel | null;
+  /**
+   * When the last check against the provider that still applies answered,
+   * ISO 8601 in UTC; null whenever the status is not one that a check
+   * decided, so that no time is shown beside a verdict that no longer
+   * holds.
+   */
+  readonly checkedAt: string | null;
 }
 
 /** The service's state. Every value is frozen. */
@@ -260,7 +399,7 @@ export type ProviderConnectionConnection = Pick<
 /** The part of the provider key store that the service uses; no way to read a key. */
 export type ProviderConnectionKeys = Pick<
   ProviderKeyStore,
-  "save" | "setModel" | "check" | "remove"
+  "save" | "setModel" | "check" | "remove" | "removeUnlisted"
 >;
 
 export interface ProviderConnectionServiceOptions {
@@ -273,6 +412,19 @@ export interface ProviderConnectionServiceOptions {
    */
   readonly keys?: ProviderConnectionKeys;
   /**
+   * The check of a key against its provider, by kind
+   * (`createProviderKeyCheckRegistry`). Without it, `checkConnection` is
+   * refused as `failed` and no connection is ever checked, as in tests of
+   * the list alone.
+   */
+  readonly check?: CheckProviderKey;
+  /**
+   * The verdicts of the last checks, kept in the data folder
+   * (check-store.ts). Without it, a verdict lasts only as long as this
+   * process; nothing else changes.
+   */
+  readonly checks?: ProviderCheckStore;
+  /**
    * The grant store, told after a removal that may have reached the API,
    * which revokes the connection's `provider.use` grants. Optional for
    * tests.
@@ -282,6 +434,11 @@ export interface ProviderConnectionServiceOptions {
   readonly scheduleTimer?: ScheduleTimer;
   /** A monotonic clock in milliseconds; defaults to `performance.now`. */
   readonly now?: () => number;
+  /**
+   * The wall clock, for the time of a check; defaults to `Date`. Only a
+   * check's own time is read from it.
+   */
+  readonly clock?: () => Date;
   /**
    * Receives fixed messages with a failure code at most, never a label or
    * an ID. An error that it throws is ignored.
@@ -322,7 +479,8 @@ export interface ProviderConnectionService {
    * `model` is required for a kind that has one to choose, and must be a
    * model of that kind's own closed list; it must be null for a kind that
    * has none. A model of another kind is refused (`invalid_model`). It is
-   * stored with the key. Never rejects.
+   * stored with the key. The verdict of the key before it is dropped first,
+   * and stays dropped when the new key could not be stored. Never rejects.
    */
   readonly saveKey: (
     providerConnectionId: string,
@@ -349,17 +507,46 @@ export interface ProviderConnectionService {
     providerConnectionId: string,
   ) => Promise<RemoveProviderKeyResult>;
   /**
+   * Checks the stored key of a connection of the list held now against its
+   * provider: one request through that provider's adapter, with the key and
+   * the model that are stored here, and records what it answered
+   * (`accepted`, `key_refused`, `billing_problem`, `model_refused`, or
+   * `failed`). It is the person's own setup action on their own device, not
+   * a `provider.use` action, and asks for no capability and no grant.
+   * Refused as `busy` while another check, a key action, a registration, or
+   * a removal runs, as `not_listed` for a connection that the list does not
+   * hold or whose removal the server confirmed, and with the reason of the
+   * credential it could not read (`credential_missing`, `model_missing`,
+   * `unreadable`) or `unsupported` for a kind with no adapter. A check that
+   * a close, a device change, or the connection's removal ended answers
+   * `failed` and records nothing. Never rejects, and never returns a key or
+   * the provider's own text.
+   */
+  readonly checkConnection: (
+    providerConnectionId: string,
+  ) => Promise<CheckProviderConnectionResult>;
+  /**
    * The kind of a connection of the list held now, or null: for an ID that
    * the list does not hold, for a connection whose removal the server
    * confirmed (its key file may remain when its deletion failed), while no
    * device is signed in, and after `close`. It reads nothing and never
    * throws. The Claude credential loader (credential.ts) asks it before it
    * opens a key, so that a run only ever reads the key of a listed Claude
-   * connection.
+   * connection. It is null for every ID until the first list was read, too:
+   * `listKnown` tells the two apart.
    */
   readonly connectionKind: (
     providerConnectionId: string,
   ) => ProviderConnection["kind"] | null;
+  /**
+   * Answers true once a list of the connections of the device signed in now
+   * is held: at once when it is held already, also after a later read
+   * failed, otherwise when the first read succeeds. It answers false when
+   * none came within `PROVIDER_LIST_WAIT_MS`, and at once when the device
+   * signs out or changes, when none is signed in, and after `close`. It
+   * asks for no read: the list is read again by itself. Never rejects.
+   */
+  readonly listKnown: () => Promise<boolean>;
   /** Stops listening and cancels the retry, for the quit. */
   readonly close: () => void;
 }
@@ -434,10 +621,34 @@ const DEVICE_KEY_ENDED_STATES: ReadonlySet<AccountStatus["device"]> = new Set([
 interface KeyFacts {
   readonly state: ProviderKeyState;
   readonly model: ProviderModel | null;
+  /**
+   * The checks of the stored key in a row, up to the last one, that failed
+   * when the system may have been asked to decrypt it.
+   */
+  readonly decryptionFailures: number;
 }
 
-const UNCHECKED: KeyFacts = Object.freeze({ state: "unknown", model: null });
-const NO_KEY: KeyFacts = Object.freeze({ state: "missing", model: null });
+const UNCHECKED: KeyFacts = Object.freeze({
+  state: "unknown",
+  model: null,
+  decryptionFailures: 0,
+});
+const NO_KEY: KeyFacts = Object.freeze({
+  state: "missing",
+  model: null,
+  decryptionFailures: 0,
+});
+
+/**
+ * The refusals of a check adapter that say what the key file holds now:
+ * the service reads that file again after one, so that the status follows
+ * the file instead of what it last read.
+ */
+const STALE_KEY_REFUSALS: ReadonlySet<ProviderKeyCheckRefusal> = new Set([
+  "credential_missing",
+  "model_missing",
+  "unreadable",
+]);
 
 const UNKNOWN = Object.freeze({ outcome: "unknown" } as const);
 const OK = Object.freeze({ outcome: "ok" } as const);
@@ -481,9 +692,10 @@ function scheduleWithSetTimeout(
 export function createProviderConnectionService(
   options: ProviderConnectionServiceOptions,
 ): ProviderConnectionService {
-  const { account, connection, grants, keys } = options;
+  const { account, check, checks, connection, grants, keys } = options;
   const schedule = options.scheduleTimer ?? scheduleWithSetTimeout;
   const now = options.now ?? (() => performance.now());
+  const clock = options.clock ?? (() => new Date());
 
   function log(message: string): void {
     try {
@@ -505,6 +717,8 @@ export function createProviderConnectionService(
   let readWaiting = false;
   /** A read was held back by the account service and waits for `onReadsResumed`. */
   let heldBack = false;
+  /** Reads went on (`onReadsResumed`) since the last read was sent. */
+  let resumed = false;
 
   let list: readonly ProviderConnection[] | null = null;
   let problem: WorkspaceReadFailure | null = null;
@@ -523,10 +737,14 @@ export function createProviderConnectionService(
   /** A key action (`saveKey`, `removeKey`) runs. */
   let keyAction = false;
   /**
-   * The connections whose removal the server confirmed since the last
-   * reset: no key action names them, also while the list still holds them.
+   * The connections whose removal the server confirmed: no key action names
+   * them, also while the list still holds them. A reset keeps them, so that
+   * a `saveKey` that waits while the person signs out stores no key for one
+   * of them; the server never gives an ID again.
    */
   const removedConnections = new Set<string>();
+  /** Ends each wait for the first list (`listKnown`) with its answer. */
+  const listWaits = new Set<(known: boolean) => void>();
   /** The last signed-in device, kept across a sign-out; only compared. */
   let lastDevice: string | null = null;
   /**
@@ -534,11 +752,47 @@ export function createProviderConnectionService(
    * device key ends (`DEVICE_KEY_ENDED_STATES`); a plain sign-out keeps it.
    */
   let deviceGeneration = 0;
-  /** What the last check of each listed connection's key found. */
+  /** What the last check of each listed connection's key file found. */
   const keyStates = new Map<string, KeyFacts>();
   /** The token of the check of each connection on its way; a newer one wins. */
   const keyChecks = new Map<string, number>();
   let lastKeyCheck = 0;
+  /**
+   * The verdict of the last check against the provider of each connection,
+   * by connection ID, as the data folder holds them. A verdict is kept
+   * across a sign-out: it belongs to the key of a connection, which stays.
+   * A connection belongs to one device, so a record of a connection that
+   * this device's list does not hold is never read, and the next list read
+   * drops it.
+   */
+  const checkRecords = new Map<string, ProviderCheckEntry>();
+  /**
+   * The checks on their way, by connection ID: a close and a reset abort
+   * all of them, the removal of a connection only its own.
+   */
+  const runningChecks = new Map<string, AbortController>();
+  /**
+   * A write of the check file runs; `checksDirty` asks for another, and
+   * stays set after a failed one until a write succeeds.
+   */
+  let writingChecks = false;
+  let checksDirty = false;
+  /** Ends with the writes on their way, or with the last ones. Never rejects. */
+  let checkWrites: Promise<void> = Promise.resolve();
+  /** The failed writes in a row, for the backoff. */
+  let checkWriteAttempt = 0;
+  let cancelCheckWriteRetry: (() => void) | null = null;
+  /**
+   * The first read of the check file answered, or failed. No write starts
+   * before it: the read deletes the temporary files that a stopped write
+   * left, and must not delete the one of a write on its way.
+   */
+  let checksLoaded = false;
+  /**
+   * That read failed and nothing was written since: the file may hold a
+   * verdict that `checkRecords` does not.
+   */
+  let checksUnread = false;
 
   let revision = 0;
   let dirty = false;
@@ -574,6 +828,20 @@ export function createProviderConnectionService(
               const model = modelFits(item.kind, facts.model)
                 ? facts.model
                 : null;
+              // The provider answered for the key and the model that were
+              // sent: a verdict holds only while that model is still the
+              // one stored here, and storing or removing a key drops the
+              // record, so no verdict ever describes another key.
+              const record = checkRecords.get(item.id);
+              const modelMissing = needsModel && model === null;
+              const verdict =
+                listCurrent &&
+                facts.state === "ready" &&
+                !modelMissing &&
+                record !== undefined &&
+                record.model === model
+                  ? record.verdict
+                  : null;
               return Object.freeze({
                 id: item.id,
                 kind: item.kind,
@@ -582,9 +850,11 @@ export function createProviderConnectionService(
                 status: providerConnectionStatus({
                   listCurrent,
                   key: facts.state,
-                  modelMissing: needsModel && model === null,
+                  modelMissing,
+                  check: verdict,
                 }),
                 model,
+                checkedAt: verdict === null ? null : (record?.at ?? null),
               });
             }),
           );
@@ -643,9 +913,195 @@ export function createProviderConnectionService(
     cancelRetry = null;
   }
 
+  /** Ends every check on its way; their answers are then dropped. */
+  function abortChecks(): void {
+    for (const controller of [...runningChecks.values()]) {
+      controller.abort();
+    }
+  }
+
+  /** Ends the check of one connection on its way, if one is. */
+  function abortCheck(id: string): void {
+    runningChecks.get(id)?.abort();
+  }
+
+  /**
+   * Writes the verdicts to the data folder, one write at a time; a change
+   * while one runs writes again after it. A failure is logged with fixed
+   * text and changes nothing that is shown: the verdicts stay in memory
+   * until the process ends. A failed write is tried again with the next
+   * change, and with the backoff of a failed write of the repository links
+   * (default until the Project Manager decides, #450), so that the file
+   * does not keep a verdict that was dropped. No write starts before the
+   * first read of the file answered (`checksLoaded`); a change made
+   * meanwhile is written then.
+   *
+   * A close does not stop the writes, as the seen claims' writes are not
+   * stopped (claims/service.ts): the file's write is asynchronous, so a
+   * close cannot flush it, and a verdict recorded just before the quit
+   * would otherwise never be written. The write on its way and the one
+   * after it for a later change still run while the quit is held back for
+   * the runtime's stop (`stopRuntimeOnQuit`). No check is recorded after
+   * the close, but a key action that was on its way when it came may still
+   * drop a verdict as it ends, which writes once more. A failed write that
+   * waits for its next try is tried once at the close, a write that is on
+   * its way then and fails is tried once more, and neither after that.
+   */
+  function persistChecks(): void {
+    if (checks === undefined) {
+      return;
+    }
+    checksDirty = true;
+    writeChecks();
+  }
+
+  function writeChecks(): void {
+    const store = checks;
+    if (store === undefined || !checksLoaded || !checksDirty || writingChecks) {
+      return;
+    }
+    stopCheckWriteRetry();
+    writingChecks = true;
+    checkWrites = (async () => {
+      let written = false;
+      while (checksDirty) {
+        checksDirty = false;
+        const startedClosed = closed;
+        try {
+          await store.write([...checkRecords.values()]);
+          written = true;
+        } catch {
+          written = false;
+          // The close started no write of its own while this one ran.
+          checksDirty ||= closed && !startedClosed;
+          log("The provider connection checks could not be kept.");
+        }
+      }
+      writingChecks = false;
+      if (written) {
+        checksUnread = false;
+        checkWriteAttempt = 0;
+        return;
+      }
+      checksDirty = true;
+      if (!closed) {
+        const delayMs = linkWriteRetryDelayMs(checkWriteAttempt);
+        checkWriteAttempt += 1;
+        cancelCheckWriteRetry = schedule(writeChecks, delayMs);
+      }
+    })();
+  }
+
+  function stopCheckWriteRetry(): void {
+    cancelCheckWriteRetry?.();
+    cancelCheckWriteRetry = null;
+  }
+
+  /**
+   * Reads the verdicts that the data folder holds, once, at the start. A
+   * check made before the read answered wins over the file, and a file that
+   * is not one of this format counts as no verdict. The answer comes once
+   * the read ended, also when it failed.
+   */
+  function loadChecks(): Promise<void> {
+    const store = checks;
+    if (store === undefined) {
+      return Promise.resolve();
+    }
+    return store.read().then(
+      (read) =>
+        run(() => {
+          checksLoaded = true;
+          if (read.kind === "entries") {
+            // The file's verdicts are taken in also after a close, since a
+            // verdict recorded before the read answered is written below,
+            // and that write replaces the file: without them it would lose
+            // every other connection's verdict. Only the memory is touched;
+            // nothing is pruned or shown once the service is closed.
+            for (const entry of read.entries) {
+              if (!checkRecords.has(entry.providerConnectionId)) {
+                checkRecords.set(entry.providerConnectionId, entry);
+              }
+            }
+            if (!closed) {
+              pruneChecks();
+              touch();
+            }
+          }
+          // A verdict recorded while the file was read is written now.
+          writeChecks();
+        }),
+      () => {
+        log("The provider connection checks could not be read.");
+        checksLoaded = true;
+        checksUnread = true;
+        writeChecks();
+      },
+    );
+  }
+
+  /** Forgets the verdicts of connections that the list no longer holds. */
+  function pruneChecks(): void {
+    if (list === null) {
+      return;
+    }
+    const listed = new Set<string>(list.map((item) => item.id));
+    let changed = false;
+    for (const id of [...checkRecords.keys()]) {
+      if (!listed.has(id)) {
+        checkRecords.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      touch();
+      persistChecks();
+    }
+  }
+
+  /**
+   * Forgets one connection's verdict before another key is stored for it,
+   * and answers once the file no longer holds it, or once a write failed.
+   * After the key would be too late: a stop, or a failed write, between the
+   * two would leave the verdict in the file, and the next start would show
+   * it for the new key.
+   */
+  async function dropCheckBeforeKey(id: string): Promise<void> {
+    // Until then, the file may hold a verdict that would be taken in later.
+    await checksRead;
+    run(() => {
+      dropCheck(id);
+      if (checksUnread) {
+        persistChecks();
+      }
+    });
+    // Tries a write that failed before again now.
+    writeChecks();
+    await checkWrites;
+  }
+
+  /** Forgets one connection's verdict: its key was stored, removed, or gone. */
+  function dropCheck(id: string): void {
+    if (checkRecords.delete(id)) {
+      touch();
+      persistChecks();
+    }
+  }
+
+  function endListWaits(known: boolean): void {
+    for (const end of [...listWaits]) {
+      end(known);
+    }
+  }
+
   /** Forgets everything: a sign-out, another account, or another device. */
   function reset(): void {
     epoch += 1;
+    // A wait never goes on for the list of another device.
+    endListWaits(false);
+    // A check of the device that is leaving answers for a key that this
+    // device may no longer open.
+    abortChecks();
     inFlight = false;
     again = false;
     readWaiting = false;
@@ -657,7 +1113,6 @@ export function createProviderConnectionService(
     rateLimitedUntil = null;
     keyStates.clear();
     keyChecks.clear();
-    removedConnections.clear();
     touch();
   }
 
@@ -706,6 +1161,7 @@ export function createProviderConnectionService(
     inFlight = true;
     again = false;
     heldBack = false;
+    resumed = false;
     const sent = epoch;
     void account
       .readWorkspaceData("listProviderConnections", {})
@@ -736,9 +1192,13 @@ export function createProviderConnectionService(
       reload();
       return;
     }
-    if (!result.ok && result.heldBack === true) {
-      // Never sent: not a failed read. It goes once reads go on.
+    if (isHeldBack(result)) {
+      // Held back or overtaken: not a failed read. It goes once reads go on,
+      // which may have been told before this answer arrived.
       heldBack = true;
+      if (resumed) {
+        readsResumed();
+      }
       return;
     }
     if (!result.ok) {
@@ -750,12 +1210,38 @@ export function createProviderConnectionService(
     attempt = 0;
     rateLimitedUntil = null;
     touch();
+    endListWaits(true);
+    removeUnlistedKeys();
     checkNewKeys();
   }
 
   /**
+   * Deletes the key files of connections that the list read just now does
+   * not hold. The server lists every connection of this device that is not
+   * removed and never gives an ID again, and an answer that is cut short is
+   * a failed read, so such a connection is gone for good. No key of a
+   * newer connection is taken: a key is stored only for a connection of a
+   * list held before, and each list is asked for after the one before it.
+   * A run at work keeps the key that it holds. A file that could not be
+   * deleted is tried again with the next list.
+   */
+  function removeUnlistedKeys(): void {
+    if (keys === undefined || list === null) {
+      return;
+    }
+    void keys
+      .removeUnlisted(list.map((item) => item.id))
+      .catch((error: unknown) => {
+        log(
+          `The provider keys of connections that are gone could not be deleted (${failureCode(error)}).`,
+        );
+      });
+  }
+
+  /**
    * Forgets the key state of connections that the list no longer holds, and
-   * checks the key of each listed connection that was not checked yet.
+   * checks the key of each listed connection that was not checked yet, or
+   * whose check failed for a reason that may have passed.
    */
   function checkNewKeys(): void {
     const listed = new Set<string>(list?.map((item) => item.id) ?? []);
@@ -764,11 +1250,22 @@ export function createProviderConnectionService(
         keyStates.delete(id);
       }
     }
+    pruneChecks();
     for (const id of listed) {
-      if (!keyStates.has(id) && !keyChecks.has(id)) {
+      if (keyCheckDue(id) && !keyChecks.has(id)) {
         checkKey(id);
       }
     }
+  }
+
+  /** Whether a list read checks the key of a listed connection. */
+  function keyCheckDue(id: string): boolean {
+    const facts = keyStates.get(id);
+    return (
+      facts === undefined ||
+      (facts.state === "unknown" &&
+        facts.decryptionFailures <= DECRYPTION_RECHECKS)
+    );
   }
 
   /**
@@ -810,6 +1307,7 @@ export function createProviderConnectionService(
                   kind !== undefined && modelFits(kind, found.model)
                     ? found.model
                     : null,
+                decryptionFailures: 0,
               })
             : NO_KEY,
         (error: unknown): KeyFacts => {
@@ -817,6 +1315,9 @@ export function createProviderConnectionService(
           return Object.freeze({
             state: providerKeyStateAfterFailure(error),
             model: null,
+            decryptionFailures: folderOrFileUnread(error)
+              ? 0
+              : (keyStates.get(id)?.decryptionFailures ?? 0) + 1,
           });
         },
       )
@@ -861,7 +1362,7 @@ export function createProviderConnectionService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== null && lastDevice !== null && next !== lastDevice) {
       deviceGeneration += 1;
     }
@@ -913,6 +1414,7 @@ export function createProviderConnectionService(
   }
 
   function readsResumed(): void {
+    resumed = true;
     if (heldBack) {
       heldBack = false;
       reload();
@@ -1046,9 +1548,16 @@ export function createProviderConnectionService(
     // The connection is gone at the server: from now on no key action
     // names it, although the list holds it until the next read answers.
     removedConnections.add(providerConnectionId);
+    // Its verdict goes with it, and a check of it that is on its way is
+    // ended: it would answer for a connection that no longer exists. The
+    // check of another connection goes on.
+    run(() => {
+      dropCheck(providerConnectionId);
+    });
+    abortCheck(providerConnectionId);
     // The server confirmed the removal: only now is the key file deleted
     // (D4). A failure is logged; the file stays bound to a connection that
-    // no longer exists, and the device's removal deletes it.
+    // no longer exists, and the next list read tries to delete it again.
     if (keys !== undefined) {
       try {
         await keys.remove(providerConnectionId);
@@ -1065,7 +1574,10 @@ export function createProviderConnectionService(
    * The ID of a connection of the list held now for a key action, with
    * the device signed in now, or the refusal of the action: `not_listed`
    * also for a connection whose removal the server confirmed, and `busy`
-   * while another key action, a registration, or a removal runs.
+   * while another key action, a registration, or a removal runs. A check
+   * against the provider is a key action here too (`keyAction`), so one
+   * check runs at a time and no key is stored or deleted under a check
+   * that is on its way.
    */
   function keyTarget(value: string):
     | {
@@ -1152,6 +1664,18 @@ export function createProviderConnectionService(
     model: ProviderModel | null,
   ): Promise<SaveProviderKeyResult> {
     const generation = deviceGeneration;
+    await dropCheckBeforeKey(target.id);
+    // What `keyTarget` found may have changed meanwhile. A sign-out alone
+    // does not hold the key back (D4).
+    if (generation !== deviceGeneration) {
+      return refused("not_signed_in");
+    }
+    if (
+      list?.some((item) => item.id === target.id) === false ||
+      removedConnections.has(target.id)
+    ) {
+      return refused("not_listed");
+    }
     try {
       await keys?.save(
         { deviceId: target.deviceId, providerConnectionId: target.id },
@@ -1175,6 +1699,19 @@ export function createProviderConnectionService(
       }
       return refused("not_signed_in");
     }
+    // The key that was checked is gone: the new one is unchecked, whatever
+    // the provider said of the one before it, and however often the system
+    // did not decrypt that one.
+    run(() => {
+      dropCheck(target.id);
+      const facts = keyStates.get(target.id);
+      if (facts !== undefined) {
+        keyStates.set(
+          target.id,
+          Object.freeze({ ...facts, decryptionFailures: 0 }),
+        );
+      }
+    });
     // A sign-out meanwhile keeps the key (D4): it is bound to this device,
     // and the next sign-in of this device checks it with the list.
     if (device === target.deviceId) {
@@ -1262,9 +1799,121 @@ export function createProviderConnectionService(
       keyAction = false;
     }
     if (started === epoch) {
-      run(() => checkKey(target.id));
+      run(() => {
+        // The verdict belonged to the key that is gone; a key entered
+        // again is unchecked. Also after a failed deletion, because what
+        // the file holds now is not known until the check below answers.
+        dropCheck(target.id);
+        checkKey(target.id);
+      });
     }
     return result;
+  }
+
+  /**
+   * Keeps the verdict of one check, with the model that the adapter's
+   * request named, which is the model the provider answered for, and the
+   * time it answered. The model that this service last read from the key
+   * file may be older: when the two differ, the key file is read again,
+   * so that the row compares the verdict with what the file holds now. A
+   * model that does not fit the connection's kind is kept as null, which
+   * matches no stored model. A clock or a write that fails changes no
+   * verdict that was already shown: the answer still reaches the person.
+   */
+  function recordCheck(
+    id: ProviderConnectionId,
+    verdict: ProviderCheckVerdict,
+    checked: string | null,
+  ): void {
+    try {
+      const item = list?.find((entry) => entry.id === id);
+      const model =
+        item !== undefined && modelFits(item.kind, checked) ? checked : null;
+      checkRecords.set(
+        id,
+        Object.freeze({
+          providerConnectionId: id,
+          model,
+          verdict,
+          at: clock().toISOString(),
+        }),
+      );
+      touch();
+      persistChecks();
+      if ((keyStates.get(id)?.model ?? null) !== model) {
+        checkKey(id);
+      }
+    } catch {
+      log("A provider connection check could not be recorded.");
+    }
+  }
+
+  async function checkConnection(
+    value: string,
+  ): Promise<CheckProviderConnectionResult> {
+    const target = keyTarget(value);
+    if ("outcome" in target) {
+      return target;
+    }
+    // While the device is paused, no key is opened and nothing is sent.
+    if (check === undefined || signedInDevice(account.status()) === null) {
+      return refused("failed");
+    }
+    // A check is a key action: one runs at a time, and no key is stored or
+    // deleted while one is on its way, so the key that is checked is still
+    // the stored one when the verdict is recorded.
+    keyAction = true;
+    const controller = new AbortController();
+    const id = target.id;
+    runningChecks.set(id, controller);
+    const started = epoch;
+    let answer: ProviderKeyCheckAnswer;
+    try {
+      answer = await check(
+        { providerConnectionId: id, kind: target.kind },
+        controller.signal,
+      );
+    } catch {
+      // An adapter that rejects says nothing about the key, and its error
+      // may hold the provider's own text: nothing is read from it.
+      log("A provider connection could not be checked.");
+      answer = PROVIDER_KEY_CHECK_ABORTED;
+    } finally {
+      keyAction = false;
+      if (runningChecks.get(id) === controller) {
+        runningChecks.delete(id);
+      }
+    }
+    if (answer.answer === "refused") {
+      if (
+        !closed &&
+        started === epoch &&
+        STALE_KEY_REFUSALS.has(answer.reason)
+      ) {
+        // The adapter found the key file otherwise than this service last
+        // read it: it is read again, so that the row shows what it holds
+        // now rather than `not_checked`.
+        run(() => checkKey(id));
+      }
+      return refused(answer.reason);
+    }
+    if (answer.answer === "aborted" || closed || started !== epoch) {
+      // The signal ended it, the service closed, or the device changed:
+      // the answer describes a key of another moment and is not recorded.
+      return refused("failed");
+    }
+    if (
+      list?.some((item) => item.id === id) !== true ||
+      removedConnections.has(id)
+    ) {
+      // The connection left the list, or its removal was confirmed, while
+      // the provider answered: no verdict is kept for a connection that
+      // the list no longer holds.
+      return refused("not_listed");
+    }
+    const { verdict, model } = answer;
+    run(() => recordCheck(id, verdict, model));
+    return Object.freeze({ outcome: "ok", verdict });
   }
 
   function connectionKind(value: string): ProviderConnection["kind"] | null {
@@ -1279,6 +1928,24 @@ export function createProviderConnectionService(
     return listed.kind;
   }
 
+  function listKnown(): Promise<boolean> {
+    if (closed || device === null) {
+      return Promise.resolve(false);
+    }
+    if (list !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const end = (known: boolean) => {
+        listWaits.delete(end);
+        cancelWait();
+        resolve(known);
+      };
+      listWaits.add(end);
+      const cancelWait = schedule(() => end(false), PROVIDER_LIST_WAIT_MS);
+    });
+  }
+
   const removers = [
     account.onStatusChange((status) => run(() => accountChanged(status))),
     account.onReadsResumed(() => run(readsResumed)),
@@ -1291,6 +1958,9 @@ export function createProviderConnectionService(
   // The first state is revision 0.
   current = buildState();
   dirty = false;
+  // The verdicts of the last checks come from the data folder, so that the
+  // status says what the provider answered before the restart.
+  const checksRead = loadChecks();
 
   return Object.freeze({
     state: () => current,
@@ -1306,17 +1976,23 @@ export function createProviderConnectionService(
     saveKey,
     setModel,
     removeKey,
+    checkConnection,
     connectionKind,
+    listKnown,
     close: () => {
       if (closed) {
         return;
       }
       closed = true;
+      stopCheckWriteRetry();
+      writeChecks();
       for (const remover of removers) {
         remover();
       }
       listeners.clear();
       stopRetry();
+      abortChecks();
+      endListWaits(false);
     },
   });
 }

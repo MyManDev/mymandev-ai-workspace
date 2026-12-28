@@ -558,6 +558,28 @@ test("a second delivery with the same ID changes nothing and writes no second au
   assert.equal((await auditsOf(deliveryId)).length, 1);
 });
 
+test("a second delivery with the same ID does not refuse a sign-in that is in progress", async (t) => {
+  const clock = fakeClock();
+  const app = await webhookApp(t, { githubId: 4018, now: clock.now });
+  await signInDevice(app);
+  clock.advance(60_000);
+  const deliveryId = randomUUID();
+  const body = revokedBody(senderOf(4018));
+  assert.equal((await deliver(app, { body, deliveryId })).statusCode, 204);
+
+  clock.advance(60_000);
+  const grant = await signInCode(app);
+  clock.advance(1_000);
+  assert.equal((await deliver(app, { body, deliveryId })).statusCode, 204);
+  assert.equal((await postNewDevice(app, grant)).statusCode, 200);
+
+  // A new delivery is a new revocation, also for a sign-in in progress.
+  const next = await signInCode(app);
+  clock.advance(1_000);
+  assert.equal((await deliver(app, { body })).statusCode, 204);
+  assert.equal((await postNewDevice(app, next)).statusCode, 401);
+});
+
 test("a revocation drops the cached access tokens of the account's devices and no others", async (t) => {
   // The app's own store is the one whose issue() mints the tokens.
   const issue = t.mock.method(AccessTokens.prototype, "issue");

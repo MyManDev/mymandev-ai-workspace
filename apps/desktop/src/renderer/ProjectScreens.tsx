@@ -1,39 +1,38 @@
 import type {
   AgentBridge,
+  ConnectionBridge,
   GrantBridge,
   ProjectRepositoriesBridge,
+  ProviderConnectionsBridge,
 } from "../shared/desktop-bridge.ts";
-import { PermissionGrants } from "./PermissionGrants.tsx";
+import {
+  PermissionGrants,
+  type HeldGrantActions,
+} from "./PermissionGrants.tsx";
 import {
   describePermissionScreen,
   type CapabilityView,
 } from "./permission-view.ts";
 import { StatementText } from "./StatementText.tsx";
 
-// The other screens of the open project. Tasks and decisions show
-// placeholder content only, and come in later milestones. The permission
-// screen grants and revokes permissions (#342) and shows what each
-// permission allows. The chat screen is in ChatScreen.tsx.
+// The other screens of the open project. Tasks show placeholder content
+// only, and come in a later milestone. The permission screen grants and
+// revokes permissions (#342) and shows what each permission allows. The chat
+// screen is in ChatScreen.tsx, and the decisions screen in
+// DecisionsScreen.tsx.
+
+/** The title of the Permissions screen, which "Open Permissions" focuses. */
+export const PERMISSIONS_TITLE_ID = "permissions-title";
 
 export function TasksScreen() {
   return (
     <section aria-labelledby="tasks-title">
-      <h2 id="tasks-title">Tasks</h2>
+      <h2 id="tasks-title" tabIndex={-1}>
+        Tasks
+      </h2>
       <p>No tasks yet.</p>
       <p className="placeholder-note">
         The tasks of this project, for people and agents, appear here.
-      </p>
-    </section>
-  );
-}
-
-export function DecisionsScreen() {
-  return (
-    <section aria-labelledby="decisions-title">
-      <h2 id="decisions-title">Decisions</h2>
-      <p>No decisions yet.</p>
-      <p className="placeholder-note">
-        The decisions made in this project appear here.
       </p>
     </section>
   );
@@ -66,15 +65,26 @@ export function PermissionsScreen({
   agents,
   projectRepositories,
   grants,
+  providerConnections,
+  connection,
+  heldGrantActions,
+  projectId = "",
 }: {
   readonly agents?: AgentBridge | undefined;
   readonly projectRepositories?: ProjectRepositoriesBridge | undefined;
   readonly grants?: GrantBridge | undefined;
+  readonly providerConnections?: ProviderConnectionsBridge | undefined;
+  readonly connection?: ConnectionBridge | undefined;
+  /** The grant section's actions, which the shell holds. */
+  readonly heldGrantActions?: HeldGrantActions | undefined;
+  readonly projectId?: string | undefined;
 } = {}) {
   const view = describePermissionScreen();
   return (
-    <section aria-labelledby="permissions-title">
-      <h2 id="permissions-title">Permissions</h2>
+    <section aria-labelledby={PERMISSIONS_TITLE_ID}>
+      <h2 id={PERMISSIONS_TITLE_ID} tabIndex={-1}>
+        Permissions
+      </h2>
       <p>
         An agent gets only the permissions that its owner grants, each for one
         capability on one repository or on one AI provider connection.
@@ -83,6 +93,10 @@ export function PermissionsScreen({
         agents={agents}
         projectRepositories={projectRepositories}
         grants={grants}
+        providerConnections={providerConnections}
+        connection={connection}
+        heldActions={heldGrantActions}
+        projectId={projectId}
       />
       <ul className="permission-statements">
         {view.statements.map((statement, index) => (

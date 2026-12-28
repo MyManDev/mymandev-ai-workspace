@@ -6,6 +6,7 @@ import type {
   StartSignInResult,
   DeviceActionFailure,
   DeviceKeyState,
+  DeviceNotesProblem,
   DeviceState,
   ForgetResult,
   RemoveDeviceResult,
@@ -65,6 +66,8 @@ export const SIGN_IN_OUTCOME_MESSAGES: Readonly<
   system_protection_unavailable:
     "The system cannot protect the device key, so the sign-in did not start. On Windows and macOS, make the system's key storage available, for example by unlocking the keychain. On Linux, a secret service such as GNOME Keyring or KDE Wallet is needed for now.",
   key_store_failed: "The device key could not be created or changed.",
+  key_file_held:
+    "Another program, for example a backup or a virus scanner, holds a file of the application, so the sign-in was stopped. Start it again in a moment.",
   record_unreadable:
     "The device record of this installation cannot be read, so the sign-in was stopped and the device key is kept.",
   listener_unavailable:
@@ -261,6 +264,16 @@ export function signInRetryNote(
   return `A new sign-in can start after ${format.format(shown)}.`;
 }
 
+/**
+ * Whether a new sign-in cannot start yet at `now` (milliseconds), so that
+ * the panel shows the time of `signInRetryNote`: the connection status then
+ * asks for none either. False without a known account status.
+ */
+export function signInMustWait(view: AccountView, now: number): boolean {
+  const at = view.kind === "known" ? signInRetryAt(view.status) : undefined;
+  return at !== undefined && now < at;
+}
+
 /** The clock and the timer of `watchSignInRetry`; the tests replace them. */
 export interface SignInRetryClock {
   /** The time in milliseconds, as `Date.now()` reads it. */
@@ -408,6 +421,28 @@ export const REPLACEMENT_PENDING_ENDED_MESSAGE =
   "The sign-in did not start, because the device key of the last sign-in was not confirmed yet. A new sign-in can start now.";
 
 /**
+ * The message in place of one that asks for a new sign-in
+ * (`START_AGAIN_OUTCOMES`), while none can start (`notesRefuseSignIn`).
+ */
+export const SIGN_IN_BLOCKED_BY_NOTES_MESSAGE =
+  "The last sign-in did not finish, and a new one cannot start before the notes about this device can be read.";
+
+/** The outcomes whose message asks the person to start the sign-in again. */
+const START_AGAIN_OUTCOMES: ReadonlySet<SignInOutcomeCode> =
+  new Set<SignInOutcomeCode>([
+    "timed_out",
+    "sign_in_failed",
+    "sign_in_required",
+    "no_answer",
+    "server_error",
+    "unexpected_response",
+    "uncertain_refusal",
+    "key_file_held",
+    "key_changed",
+    "record_not_saved",
+  ]);
+
+/**
  * The message for the last outcome in the panel at `now` (milliseconds),
  * or undefined while a sign-in runs or before the first outcome:
  * `describeOutcome`, except for a start refused as `replacement_pending`
@@ -417,7 +452,12 @@ export const REPLACEMENT_PENDING_ENDED_MESSAGE =
  * status no longer reports the pending replacement, for example when a key
  * authenticated and the device is signed in again (#303). Without a time,
  * the main process did not know when the replacement can be resolved, and
- * the refusal stays as it is.
+ * the refusal stays as it is. The outcome of a sign-in that succeeded is
+ * shown only while the device is signed in (`deviceSignedIn`): the status
+ * keeps it when the device is removed or revoked later, or when the server
+ * asks for a new sign-in, and the panel then says that instead. While the
+ * device's notes let no sign-in start, no outcome asks for one
+ * (`SIGN_IN_BLOCKED_BY_NOTES_MESSAGE`).
  */
 export function describeLastOutcome(
   status: AccountStatus,
@@ -426,6 +466,12 @@ export function describeLastOutcome(
   const outcome = status.lastOutcome;
   if (outcome === null || status.signIn.kind !== "idle") {
     return undefined;
+  }
+  if (outcome.code === "signed_in" && !deviceSignedIn(status)) {
+    return undefined;
+  }
+  if (START_AGAIN_OUTCOMES.has(outcome.code) && notesRefuseSignIn(status)) {
+    return { role: "alert", text: SIGN_IN_BLOCKED_BY_NOTES_MESSAGE };
   }
   if (
     outcome.code === "replacement_pending" &&
@@ -455,7 +501,7 @@ export const DEVICE_KEY_PROBLEM_MESSAGES: Readonly<
   newer_format:
     "A newer version of the application stored the device key. Update the application to use it.",
   local_data_folder_missing:
-    "The device key cannot be stored, because the local application data folder of this system is not set.",
+    "The device key cannot be stored, because the local application data folder of this system is not set to a folder on a local drive.",
   failed: "The device key could not be read.",
 });
 
@@ -530,6 +576,42 @@ export const DEVICE_STATE_MESSAGES: Readonly<
     "The server revoked this device, for example because it was removed from another device, and its key was deleted. Sign in with GitHub to add it again as a new device.",
 });
 
+/**
+ * The messages for a device that is `unavailable` because of its notes, in
+ * place of the one in `DEVICE_STATE_MESSAGES`. They name the notes, and what
+ * a removal in them can still do.
+ */
+export const DEVICE_NOTES_MESSAGES: Readonly<
+  Record<DeviceNotesProblem, string>
+> = Object.freeze({
+  unreadable:
+    "The notes that this installation keeps about this device cannot be read. A removal of this device may wait in them, so the device is not used. Sign in with GitHub to replace the notes and use this device again; a removal that waits is then cancelled.",
+  not_replaced:
+    "The server accepted the sign-in, but the earlier notes about this device could not be replaced yet, so the device is not used. This is tried again while the application runs. If the notes are still there when it closes, a removal that waits in them can still remove this device and its keys at the next start.",
+});
+
+/**
+ * The message for notes that cannot be read while a pending key replacement
+ * refuses a new sign-in (`notesRefuseSignIn`).
+ */
+export const DEVICE_NOTES_PENDING_MESSAGE =
+  "The notes that this installation keeps about this device cannot be read. A removal of this device may wait in them, so the device is not used until they can be read.";
+
+/** The message for the device's notes, or none when they are not the reason. */
+function describeDeviceNotes(
+  status: AccountStatus,
+): OutcomeMessage | undefined {
+  if (status.device !== "unavailable" || status.deviceNotes === undefined) {
+    return undefined;
+  }
+  return {
+    role: "alert",
+    text: notesRefuseSignIn(status)
+      ? DEVICE_NOTES_PENDING_MESSAGE
+      : DEVICE_NOTES_MESSAGES[status.deviceNotes],
+  };
+}
+
 /** States of the device that the panel announces at once. */
 const DEVICE_STATE_ALERTS: ReadonlySet<DeviceState> = new Set<DeviceState>([
   "auth_failed",
@@ -561,10 +643,11 @@ export const AUTH_FAILED_WAIT_MESSAGE =
 
 /**
  * The message for the state of the device in the panel at `now`
- * (milliseconds): `describeDeviceState`, except for `auth_failed` while
- * the panel shows when a new sign-in can start (`signInRetryAt`), which
- * reads `AUTH_FAILED_WAIT_MESSAGE` instead of asking for a sign-in that
- * cannot start yet (#303).
+ * (milliseconds): `describeDeviceState`, except for a device that waits for
+ * its notes (`describeDeviceNotes`), and for `auth_failed` while the panel
+ * shows when a new sign-in can start (`signInRetryAt`), which reads
+ * `AUTH_FAILED_WAIT_MESSAGE` instead of asking for a sign-in that cannot
+ * start yet (#303).
  */
 export function describeDeviceStatus(
   status: AccountStatus,
@@ -573,7 +656,7 @@ export function describeDeviceStatus(
   const at = signInRetryAt(status);
   return status.device === "auth_failed" && at !== undefined && now < at
     ? { role: "alert", text: AUTH_FAILED_WAIT_MESSAGE }
-    : describeDeviceState(status.device);
+    : (describeDeviceNotes(status) ?? describeDeviceState(status.device));
 }
 
 /** The device states in which the panel offers "Sign in with GitHub". */
@@ -589,14 +672,36 @@ const SIGN_IN_STATES: ReadonlySet<DeviceState> = new Set<DeviceState>([
   "revoked",
 ]);
 
+/** Whether the device waits for notes that cannot be read. */
+function notesUnreadable(status: AccountStatus): boolean {
+  return status.device === "unavailable" && status.deviceNotes === "unreadable";
+}
+
+/**
+ * Whether the notes cannot be read and a pending key replacement refuses
+ * the sign-in that would end them: only the notes can say how it ends.
+ * After `record_not_saved` it refuses none, because the next start first
+ * writes the record that the flow kept, which resolves the replacement.
+ */
+function notesRefuseSignIn(status: AccountStatus): boolean {
+  return (
+    notesUnreadable(status) &&
+    status.replacementPending &&
+    status.lastOutcome?.code !== "record_not_saved"
+  );
+}
+
 /**
  * Whether the panel offers a GitHub sign-in: without an account, or when
  * the device needs one (after a sign-out, a refusal of the API, a lost key,
- * or a removal).
+ * or a removal), or while its notes cannot be read, because a sign-in ends
+ * them (Project Manager decision of 2026-12-24).
  */
 export function offersSignIn(status: AccountStatus): boolean {
   return (
-    status.account.kind === "signed_out" || SIGN_IN_STATES.has(status.device)
+    status.account.kind === "signed_out" ||
+    SIGN_IN_STATES.has(status.device) ||
+    (notesUnreadable(status) && !notesRefuseSignIn(status))
   );
 }
 
@@ -636,6 +741,14 @@ export const SIGN_IN_RENEWAL_WINDOW_MS = 6 * 24 * 60 * 60 * 1000;
 
 /** The label of the action that renews the sign-in (D4 on #95). */
 export const RENEW_SIGN_IN_LABEL = "Renew the sign-in";
+
+/**
+ * What a renewal ends, below the panel's actions. The server closes the device's
+ * connection once the renewal replaced the key, and a run does not outlive
+ * a lost connection.
+ */
+export const RENEWAL_ENDS_RUNS_NOTE =
+  "Renewing the sign-in ends the agent runs at work on this device.";
 
 /**
  * The fixed sentences that ask the person to renew the sign-in: from 6 days
@@ -792,6 +905,22 @@ export function startMessage(
   return result?.outcome === "refused"
     ? START_REFUSAL_MESSAGES[result.reason]
     : undefined;
+}
+
+/** The answer to an action of the panel. */
+export type ActionAnswer = { readonly outcome: string } | boolean | undefined;
+
+/**
+ * Whether the answer to an action of the panel says that the action did
+ * something, so that a status takes its button away, for a cancel also after
+ * the answer. A refusal, a failure, and "Keep" do nothing, and neither do a
+ * cancel without a sign-in to cancel and a start that did not follow it.
+ */
+export function tookEffect(result: ActionAnswer): boolean {
+  if (typeof result !== "object") {
+    return result === true;
+  }
+  return !["refused", "failed", "cancelled"].includes(result.outcome);
 }
 
 /** A wait for the sign-in of the account status to become idle. */
@@ -960,6 +1089,8 @@ export const DEVICE_ACTION_MESSAGES = Object.freeze({
   busy: "Wait until the sign-in or the current change of the account is finished.",
   notSignedIn: "This installation holds no account.",
   signOutFailed: "The sign-out could not be completed. Try again.",
+  signOutNotSaved:
+    "The sign-out could not be saved on this computer. This device may be signed in again after a restart of the application.",
   removeFailed: "The device could not be removed. Try again.",
   forgottenAtServer:
     "The account was removed from this installation, and the server removed this device from it.",
@@ -993,6 +1124,11 @@ export function signOutMessage(result: SignOutResult): string | undefined {
     case "signed_out":
     case "pending":
       return undefined;
+    case "failed":
+      // The code without a cause of its own: the sign-out is not on the disk.
+      return result.reason === "failed"
+        ? DEVICE_ACTION_MESSAGES.signOutNotSaved
+        : deviceActionMessage(result);
     default:
       return deviceActionMessage(result);
   }

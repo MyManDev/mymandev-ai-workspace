@@ -38,6 +38,7 @@ import {
   joinRequestDialogsOpen,
   type JoinRequestActionKind,
   type JoinRequestActionRequest,
+  type JoinRequestActions,
   type JoinRequestActionsView,
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
@@ -78,6 +79,7 @@ function person(
     login: "octocat",
     verifiedAt: "2026-11-06T22:30:00.000Z",
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -426,6 +428,14 @@ test("deny, deny all, block, the approval, Deny and invite instead, and an unblo
   expect(describeJoinRequestQuestion(BLOCK_REQUEST)?.text).toBe(
     "The request ends, and this account cannot ask to join this workspace again until it is unblocked.",
   );
+  // Deny, deny all, and block have the danger color. Deny and invite instead
+  // has not, because it mainly creates an invitation.
+  for (const request of [DENY, DENY_ALL, BLOCK_REQUEST]) {
+    expect(describeJoinRequestQuestion(request)?.danger).toBe(true);
+  }
+  for (const request of [INVITE, APPROVE]) {
+    expect(describeJoinRequestQuestion(request)?.danger).toBeUndefined();
+  }
   // An unblock asks as a block does (the decision of 2026-11-13).
   expect(describeJoinRequestQuestion(UNBLOCK)).toEqual({
     title: "Unblock this account?",
@@ -1166,6 +1176,71 @@ test("Deny and invite instead stops at a switch: an answer after it sends no nex
   expect(fourth.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
 });
 
+test("Deny and invite instead sends no denial once the person left the screen, and says so when the screen shows its workspace again, unless the session ended", async () => {
+  /** An invitation on its way as the person leaves the screen. */
+  async function left() {
+    const create = pending<CreateInvitationResult>();
+    const setup = controllerWith({ create: create.answer, deny: OK });
+    await setup.actions.start(INVITE);
+    setup.actions.choose(UNCLAIMED);
+    const creating = setup.actions.confirm();
+    setup.actions.screenLeft();
+    return { ...setup, create, creating };
+  }
+  /** The screen opens again: first without people, then with them. */
+  function reopen(actions: JoinRequestActions, people = known()) {
+    actions.listChanged({ kind: "pending" }, { kind: "pending" });
+    actions.listChanged(people, listed());
+  }
+  const unseen = {
+    ...IDLE_JOIN_REQUEST_ACTIONS,
+    message: INVITE_INSTEAD_MESSAGES.unseen,
+  };
+
+  // The answer comes while the screen is not shown. Another workspace that
+  // the screen shows first says nothing, and leaving it changes nothing.
+  const away = await left();
+  away.create.resolve(CREATED);
+  expect(await away.creating).toBe(false);
+  expect(away.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+  reopen(away.actions, known({ workspaceId: OTHER_WORKSPACE }));
+  expect(away.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+  away.actions.screenLeft();
+  reopen(away.actions);
+  expect(away.last()).toEqual(unseen);
+
+  // The answer comes after the screen is shown again: nothing else starts
+  // before it.
+  const back = await left();
+  reopen(back.actions);
+  expect(back.last()).toEqual({ ...IDLE_JOIN_REQUEST_ACTIONS, running: true });
+  await back.actions.start(DENY);
+  expect(back.last().dialog).toBeUndefined();
+  back.create.resolve(CREATED);
+  expect(await back.creating).toBe(false);
+  expect(back.last()).toEqual(unseen);
+
+  // A sign-out while the screen is not shown: nothing in the next session.
+  const ended = await left();
+  ended.actions.sessionEnded();
+  ended.create.resolve(CREATED);
+  expect(await ended.creating).toBe(false);
+  reopen(ended.actions);
+  expect(ended.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+
+  // A create that did not happen says nothing, as after a switch.
+  const refused = await left();
+  refused.create.resolve({ outcome: "unknown" });
+  expect(await refused.creating).toBe(false);
+  reopen(refused.actions);
+  expect(refused.last()).toEqual(IDLE_JOIN_REQUEST_ACTIONS);
+
+  for (const { calls, views } of [away, back, ended, refused]) {
+    expect(calls.map((call) => call.name)).toEqual(["create"]);
+    expect(JSON.stringify(views)).not.toContain(CODE);
+  }
+});
+
 test("a sign-out while the code of Deny and invite instead shows drops the code, also while the denial is on its way", async () => {
   // While the denial is on its way: its answer after the sign-out shows nothing.
   const deny = pending<JoinRequestActionResult>();
@@ -1414,6 +1489,99 @@ test("#266: the code of Deny and invite instead stays while the account keeps th
     await actions.confirm();
     const before = views.length;
     actions.listChanged(people, joinRequests);
+    expect(views).toHaveLength(before);
+    expect(last().code?.code).toBe(CODE);
+  }
+});
+
+test("a removal of the invited person drops the code of Deny and invite instead at once and keeps the dialog open without it, before the code shows, while the denial is on its way, and after it", async () => {
+  const personRemoved = known({
+    revision: 5,
+    people: READY.people.map((entry) =>
+      entry.memberId === UNCLAIMED ? { ...entry, former: true } : entry,
+    ),
+  });
+  const expected = { ...WITHOUT_CODE, removed: true };
+  for (const when of ["create", "deny", "after"] as const) {
+    const create = pending<CreateInvitationResult>();
+    const deny = pending<JoinRequestActionResult>();
+    const { actions, calls, views, last } = controllerWith({
+      create: create.answer,
+      deny: deny.answer,
+    });
+    await actions.start(INVITE);
+    actions.choose(UNCLAIMED);
+    const done = actions.confirm();
+    if (when === "create") {
+      actions.listChanged(personRemoved, listed());
+      // A reload before the answer changes nothing.
+      actions.listChanged(known({ status: "loading", people: [] }), listed());
+    }
+    create.resolve(CREATED);
+    await settle();
+    let before = 0;
+    if (when !== "create") {
+      expect(last().code?.code, when).toBe(CODE);
+      before = views.length;
+    }
+    if (when === "deny") {
+      actions.listChanged(personRemoved, listed());
+      expect(last().code, when).toEqual(expected);
+    }
+    deny.resolve({ outcome: "ok" });
+    expect(await done, when).toBe(true);
+    if (when === "after") {
+      before = views.length;
+      actions.listChanged(personRemoved, listed());
+    }
+    expect(last(), when).toEqual({
+      running: false,
+      message: "The invitation was created, and the request was denied.",
+      dialog: undefined,
+      code: expected,
+    });
+    expect(
+      calls.map((call) => call.name),
+      when,
+    ).toEqual(["create", "deny"]);
+    expect(JSON.stringify(views.slice(before)), when).not.toContain(CODE);
+    // A demotion afterwards leaves the sentence as it is.
+    const shown = views.length;
+    actions.listChanged(personRemoved, NOT_ALLOWED);
+    expect(views, when).toHaveLength(shown);
+    actions.closeCode();
+    expect(last().code, when).toBeUndefined();
+  }
+});
+
+test("the code of Deny and invite instead stays while the invited person is not known to be removed: a claim, and people that are not ready", async () => {
+  const former = READY.people.map((entry) =>
+    entry.memberId === UNCLAIMED ? { ...entry, former: true } : entry,
+  );
+  for (const people of [
+    known({
+      people: READY.people.map((entry) =>
+        entry.memberId === UNCLAIMED
+          ? person(UNCLAIMED, "Margaret", { login: "margaret" })
+          : entry,
+      ),
+    }),
+    known({ status: "loading", people: former }),
+    known({
+      status: "unavailable",
+      problem: "failed",
+      people: former,
+    } as Partial<PeopleView>),
+  ]) {
+    const { actions, views, last } = controllerWith({
+      create: () => Promise.resolve(CREATED),
+      deny: OK,
+    });
+    await actions.start(INVITE);
+    actions.choose(UNCLAIMED);
+    await actions.confirm();
+    const before = views.length;
+    actions.listChanged(people, listed());
     expect(views).toHaveLength(before);
     expect(last().code?.code).toBe(CODE);
   }

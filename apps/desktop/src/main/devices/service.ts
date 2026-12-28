@@ -40,8 +40,8 @@
 //   the list holds now or the device of a notice held now, never this
 //   installation's, and a lift of the registration lock, accepted while the
 //   last list reported a lock. While one runs, the triggers of a load wait,
-//   because every read answers `unavailable` under the lock; the list loads
-//   once when it ended, through the account service's `onDeviceAction`. A
+//   because the account service holds back every read under the lock; the
+//   list loads once when it ended, through its `onDeviceAction`. A
 //   revocation as lost starts the advice of ADR 0014, which stays until the
 //   person dismisses it or the list is dropped.
 //
@@ -66,6 +66,8 @@ import type {
   WorkspaceReadResult,
 } from "../api-reads.ts";
 import type { ConnectionClient, ServerMessage } from "../connection/client.ts";
+import { answerOnceReadsGoOn, isHeldBack } from "../held-back-reads.ts";
+import { heldDevice } from "../held-device.ts";
 import type { ScheduleTimer } from "../runtime.ts";
 import type { DeviceList } from "../session/session.ts";
 import { workspaceRetryDelayMs } from "../workspace/service.ts";
@@ -136,6 +138,7 @@ export type DeviceListAccount = Pick<
   | "status"
   | "onStatusChange"
   | "readDeviceList"
+  | "onReadsResumed"
   | "onDeviceAction"
   | "revokeOtherDevice"
   | "liftRegistrationLock"
@@ -248,22 +251,6 @@ const NO_LOCK: LiftRegistrationLockResult = Object.freeze({
 /** A device action whose account service rejected: whether it acted is not known. */
 const ACTION_UNKNOWN = Object.freeze({ outcome: "unknown" as const });
 
-/**
- * The signed-in device, or null, under the same condition as the workspace
- * service. The device ID is only compared; it never reaches a log.
- */
-function signedInDevice(status: AccountStatus): string | null {
-  if (
-    status.apiOrigin === "set" &&
-    status.device === "signed_in" &&
-    status.deviceKey === "ready" &&
-    status.account.kind === "signed_in"
-  ) {
-    return status.account.deviceId;
-  }
-  return null;
-}
-
 function scheduleWithSetTimeout(
   callback: () => void,
   delayMs: number,
@@ -299,7 +286,7 @@ export function createDeviceListService(
   }
 
   let closed = false;
-  /** The signed-in device, compared only; see `signedInDevice`. */
+  /** The device that the service works for, compared only; see `heldDevice`. */
   let device: string | null = null;
   /** Changes with every reset, so that an answer for an earlier device is dropped. */
   let epoch = 0;
@@ -340,9 +327,9 @@ export function createDeviceListService(
   /**
    * The device actions of this service on their way (`revokeDevice`,
    * `liftRegistrationLock`). The account service holds its action lock
-   * meanwhile and answers every read `unavailable`, so a trigger waits
-   * (`heldBack`) instead of showing that as a problem: the API's revocation
-   * frame, for example, reaches this device before the answer.
+   * meanwhile and holds back every read, so a trigger waits (`heldBack`)
+   * for the end of the action: the API's revocation frame, for example,
+   * reaches this device before the answer.
    */
   let ownActions = 0;
   /** A trigger came while an own device action ran. */
@@ -488,8 +475,7 @@ export function createDeviceListService(
     inFlight = true;
     again = false;
     const sent = epoch;
-    void account
-      .readDeviceList()
+    void answerOnceReadsGoOn(account, () => account.readDeviceList())
       .catch((): WorkspaceReadResult<never> => ({
         ok: false,
         reason: "unavailable",
@@ -506,8 +492,9 @@ export function createDeviceListService(
       return;
     }
     inFlight = false;
-    if (again) {
+    if (again || isHeldBack(result)) {
       // A trigger came after this load was sent: only a newer answer counts.
+      // Or it was held back or overtaken, and reads go on now.
       // A sign-in that began meanwhile makes it wait. The server's wait
       // after `rate_limited` still holds for this account and device, so
       // the newer load goes at its end.
@@ -616,7 +603,7 @@ export function createDeviceListService(
   }
 
   function accountChanged(status: AccountStatus): void {
-    const next = signedInDevice(status);
+    const next = heldDevice(device, status);
     if (next !== device) {
       if (device !== null) {
         reset();

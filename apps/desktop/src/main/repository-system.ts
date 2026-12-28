@@ -1,11 +1,12 @@
-// Connects the repository service to the system: Node.js's `execFile` and
+// Connects the repository service to the system: Node.js's `spawn` and
 // `fs.watch`, the file system checks, and the folder dialog options. It
 // imports no Electron value, so the integration test can use it.
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, watch } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
+import { createGitExecFile } from "./git-exec.ts";
 import { createGitInspector } from "./git-inspector.ts";
 import {
   buildGitEnvironment,
@@ -17,9 +18,20 @@ import {
 } from "./git-process.ts";
 import {
   createRepositoryService,
+  type FolderIdentity,
   type RepositoryService,
 } from "./repositories.ts";
 import { watchRepository } from "./repository-watcher.ts";
+import { createSystemKillProcessTree } from "./shell-process.ts";
+
+/**
+ * Starts the Git processes of both runners below. A command that is stopped
+ * ends with everything that it started.
+ */
+const execFile = createGitExecFile({
+  spawn,
+  killTree: createSystemKillProcessTree(),
+});
 
 /** True when `file` is a regular file that this process may execute. */
 export async function isExecutableFile(file: string): Promise<boolean> {
@@ -46,8 +58,24 @@ export async function isDirectory(folder: string): Promise<boolean> {
 }
 
 /**
+ * The device and the file number of `folder`, null when there is no folder, or
+ * undefined when the folder cannot be read. A file system may give a new
+ * folder the number of a deleted one, so a replacement is noticed in most
+ * cases, not in all.
+ */
+export async function folderIdentity(folder: string): Promise<FolderIdentity> {
+  try {
+    const info = await stat(folder, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}` : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
+  }
+}
+
+/**
  * The Git runner of this process: the `git` found in an absolute folder of
- * `PATH`, run with `execFile` and the minimal environment built from
+ * `PATH`, run without a shell and with the minimal environment built from
  * `environment`.
  */
 export function createSystemGitRunner(
@@ -92,6 +120,7 @@ export function createSystemRepositoryService(
     pathApi: path,
     caseInsensitivePaths: process.platform === "win32",
     newMountId: randomUUID,
+    identityOf: folderIdentity,
     onError,
   });
 }

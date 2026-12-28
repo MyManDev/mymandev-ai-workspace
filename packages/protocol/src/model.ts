@@ -150,6 +150,26 @@ export const PROVIDER_KINDS = Object.freeze(["claude", "codex"] as const);
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
 /**
+ * The states of a decision (#43). The server never stores one: it works the
+ * state out when it answers, from the stored answer, the decision's end time,
+ * and its run (`DecisionSchema`).
+ *
+ * - `open`: no answer yet, the time has not ended, and the run has not
+ *   finished.
+ * - `answered`: the answer is stored. It stays, also when the run fails
+ *   afterwards.
+ * - `expired`: the time ended without an answer.
+ * - `ended`: the run finished before the time ended, without an answer.
+ */
+export const DECISION_STATES = Object.freeze([
+  "open",
+  "answered",
+  "expired",
+  "ended",
+] as const);
+export type DecisionState = (typeof DECISION_STATES)[number];
+
+/**
  * Reason codes in `reason` when the server cancels a run with a `system`
  * actor (P-60). The desktop shows a known code as its own text. They are
  * the server's alone: it refuses an agent's transition with one of them
@@ -322,6 +342,15 @@ export const API_ERROR_STATUS = Object.freeze({
    */
   run_limit: 409,
   /**
+   * A question over a count limit of `DECISION_COUNT_LIMITS` (#43): a run that
+   * already asked 3, or a project that already has 100 open decisions. No
+   * wait of a fixed length frees a place, so the answer carries no
+   * `Retry-After`: a place in the project comes free when a decision closes,
+   * and one in the run never does. Only
+   * `POST /projects/:projectId/runs/:runId/decisions` answers it.
+   */
+  decision_limit: 409,
+  /**
    * A registration in a project that already holds 20 repositories that are
    * not removed (#286). No time frees a place, only removing a repository
    * does, so the answer carries no `Retry-After`. Only
@@ -492,6 +521,15 @@ export const CHAT_HISTORY_PAGE = Object.freeze({
 export const RECENT_FINISHED_RUNS = 50;
 
 /**
+ * How many closed decisions the server puts in the project's decision list
+ * (#43): the most recently closed ones, the most recent first. The list also
+ * holds every open decision. The answer's schema accepts up to
+ * `MAX_ANSWER_LIST_ITEMS` closed decisions, so that raising this count never
+ * breaks an older desktop.
+ */
+export const RECENT_CLOSED_DECISIONS = 50;
+
+/**
  * How many claims the server puts in a workspace's list of recent claims
  * (#208): its most recent claims, the most recent first, whatever their age.
  * A count and no time window, so that a claim that the owner or an admin
@@ -617,4 +655,10 @@ export const LIMITS = Object.freeze({
    * database, so a body within this limit always fits there.
    */
   messageBody: 16_000,
+  /** The question of a decision (#43). */
+  decisionQuestion: 2_000,
+  /** One choice of a decision. */
+  decisionChoice: 200,
+  /** The answer of a decision. */
+  decisionAnswer: 4_000,
 } as const);

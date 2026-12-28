@@ -35,9 +35,9 @@ export const MOUNT_REFUSAL_MESSAGES: Readonly<Record<MountRefusal, string>> =
     "already-mounted": "This repository is already in the list.",
     limit: "The list is full. Remove a repository first.",
     "git-missing":
-      "Git was not found. Install Git, make sure it is on the PATH, and try again.",
+      "Git was not found. Install Git, make sure it is on the PATH, and try again. On Windows, restart the application first.",
     "git-unsupported":
-      "The installed Git is too old. Install Git 2.15 or later and try again.",
+      "The installed Git is too old or does not work. Git 2.15 or later is needed. The application uses the first Git on the PATH that it was started with.",
     "unsupported-path": "The path of the selected folder is not supported.",
     failed: "The selected folder could not be read.",
   });
@@ -51,7 +51,7 @@ export const REPOSITORY_PROBLEM_MESSAGES: Readonly<
     "Git does not trust this folder because it belongs to another user.",
   "git-missing": "Git was not found.",
   "git-unsupported":
-    "The installed Git is too old: Git 2.15 or later is needed.",
+    "The installed Git is too old or does not work. Git 2.15 or later is needed.",
   timeout: "Git took too long to read the status.",
   "too-large": "The status is too large to show.",
   "unsupported-config":

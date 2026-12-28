@@ -70,9 +70,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   /** Ends the open sign-in. */
   cancelSignIn: "account:cancel-sign-in",
   /**
-   * Loads a device key that a passphrase protects (Linux). The passphrase is
-   * the only secret that crosses IPC, from the renderer to the main process,
-   * and it is never sent back.
+   * Loads a device key that a passphrase protects (Linux). The renderer
+   * sends the passphrase; no channel ever sends it back.
    */
   unlockDeviceKey: "account:unlock-key",
   /**
@@ -314,6 +313,19 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   subscribeClaimMarks: "claims:subscribe-marks",
   /**
+   * The notices of ownership transfers (#546), each until the person
+   * dismisses it: the workspace's name, who the owner is now, and when.
+   * Never an ID of the protocol.
+   */
+  getOwnershipNotices: "ownership-notices:get-state",
+  /**
+   * The notices of ownership transfers. The calling frame then receives
+   * every later state on `EVENT_CHANNELS.ownershipNoticesChanged`.
+   */
+  subscribeOwnershipNotices: "ownership-notices:subscribe-state",
+  /** Dismisses the notices that the renderer showed, by their IDs. */
+  dismissOwnershipNotices: "ownership-notices:dismiss",
+  /**
    * What the renderer may know of the open project's agent activity: its
    * agents with their owners' names, and its newest runs. Read-only.
    */
@@ -341,12 +353,41 @@ export const INVOKE_CHANNELS = Object.freeze({
    */
   takeRunRequestOutcome: "agents:take-run-request-outcome",
   /**
+   * Stops a run that this device hosts and that is queued, running, or
+   * waiting here for its owner's answer (#35, third part; #42), by the
+   * run's ID alone. The main process decides from what it holds whether the
+   * run is this device's to stop; the answer is a fixed result.
+   */
+  stopRun: "agents:stop-run",
+  /**
    * Creates an agent in the open project (#294), by the project ID and the
    * agent's name. The main process sends it from this device, which the
    * API makes the agent's host device, as the signed-in account, which
    * owns it. The renderer never names a device, an owner, or a provider.
    */
   createAgent: "agents:create",
+  /**
+   * What the renderer may know of the commands of the shell tool that run
+   * on this device now (#36): a handle, the command's text as the record of
+   * the action keeps it, and the start time of each. No field other than
+   * the command's text holds a folder, which the agent's own text can; never
+   * an agent or a run.
+   */
+  getShellActivity: "shell:get-state",
+  /**
+   * The running commands. The calling frame then receives every later state
+   * on `EVENT_CHANNELS.shellActivityChanged`.
+   */
+  subscribeShellActivity: "shell:subscribe-state",
+  /**
+   * Stops one running command after the person pressed the stop button, by
+   * the handle that the state carried: the kill of its process tree is
+   * started, not awaited, unless its process has already exited, and its
+   * tool call is answered as a stopped command is. A handle that names no
+   * running command stops nothing, and the run itself is never cancelled
+   * here.
+   */
+  stopShellCommand: "shell:stop-command",
   /**
    * What the renderer may know of the grants of the open project's agents
    * (#342), from this device's grant records: never an account or a host
@@ -379,7 +420,7 @@ export const INVOKE_CHANNELS = Object.freeze({
   /**
    * What the renderer may know of the open project's chat: the newest
    * messages that fit the view's limits, with their authors' names, and the
-   * person's messages that the server has not stored yet.
+   * person's messages that are not known to be stored.
    */
   getChatState: "chat:get-state",
   /**
@@ -398,6 +439,24 @@ export const INVOKE_CHANNELS = Object.freeze({
    * within the backoff after a page did not load.
    */
   loadOlderChatMessages: "chat:load-older",
+  /**
+   * What the renderer may know of the open project's decisions (#43): the
+   * open and the last closed ones, with names instead of member IDs, and how
+   * many this device may answer.
+   */
+  getDecisionState: "decisions:get-state",
+  /**
+   * The decisions. The calling frame then receives every later state on
+   * `EVENT_CHANNELS.decisionStateChanged`.
+   */
+  subscribeDecisionState: "decisions:subscribe-state",
+  /**
+   * Answers an open decision of the open project, by the project ID, the
+   * decision ID, and a text (#43): only the agent's owner, on the agent's
+   * host device. The main process checks all of them before it sends the
+   * answer.
+   */
+  answerDecision: "decisions:answer",
   /**
    * What the renderer may know of the account's devices: the device list,
    * the end of a registration lock in force, and the notices of new devices
@@ -438,8 +497,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   dismissLostDeviceAdvice: "devices:dismiss-advice",
   /**
    * What the renderer may know of this device's AI provider connections
-   * (#32): each one's ID, kind, label, registration time, and status, never
-   * a credential.
+   * (#32): each one's ID, kind, label, registration time, status with the
+   * time of the check that decided it, and model, never a credential.
    */
   getProviderConnections: "provider-connections:get-state",
   /**
@@ -457,6 +516,13 @@ export const INVOKE_CHANNELS = Object.freeze({
    * revokes its `provider.use` grants.
    */
   removeProviderConnection: "provider-connections:remove",
+  /**
+   * Checks the stored key of a provider connection of this device against
+   * its provider (#32): one request with that key, whose verdict becomes
+   * the connection's status. The renderer sends the connection's ID only,
+   * and no key crosses in either direction.
+   */
+  checkProviderConnection: "provider-connections:check",
   /**
    * Stores the API key of a provider connection of this device, encrypted
    * with the system's protection (#33). The renderer sends the key once;
@@ -521,10 +587,20 @@ export const EVENT_CHANNELS = Object.freeze({
    */
   claimMarksChanged: "claims:marks-changed",
   /**
+   * The notices of ownership transfers after changes, at most one every
+   * 50 ms, to the frames that subscribed.
+   */
+  ownershipNoticesChanged: "ownership-notices:state-changed",
+  /**
    * The agent activity after changes, at most one every 50 ms, to the
    * frames that subscribed.
    */
   agentStateChanged: "agents:state-changed",
+  /**
+   * The commands of the shell tool that run on this device, after every
+   * start and every end, to the frames that subscribed (#36).
+   */
+  shellActivityChanged: "shell:state-changed",
   /**
    * The grants of the open project's agents after changes, at most one
    * every 50 ms, to the frames that subscribed (#342).
@@ -535,6 +611,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * that subscribed.
    */
   chatStateChanged: "chat:state-changed",
+  /**
+   * The open project's decisions after changes, at most one every 50 ms, to
+   * the frames that subscribed (#43).
+   */
+  decisionStateChanged: "decisions:state-changed",
   /**
    * The device list state after changes, at most one every 50 ms, to the
    * frames that subscribed.

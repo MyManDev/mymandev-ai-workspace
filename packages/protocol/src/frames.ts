@@ -312,6 +312,8 @@ export type WorkspaceUnsubscribeFrame = z.infer<
  * deduplicated by message ID. Applying the reloaded state over events that
  * arrived first would lose them, because the HTTP answer carries no event
  * IDs. Presence comes only over the connection and applies at once.
+ * The server may send a fresh one for a live subscription without a new
+ * `workspace.subscribe`, and the device reloads after it as after any other.
  */
 export const WorkspaceSubscribedFrameSchema = z
   .object({

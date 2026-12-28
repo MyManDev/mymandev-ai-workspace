@@ -2,8 +2,8 @@ import type { RuntimeState, RuntimeStatus } from "../shared/ipc-contract.ts";
 
 /**
  * The work of the local runtime. The runtime is a placeholder: it has no work
- * of its own yet, opens no network connection, and touches no file. Later
- * milestones add theirs here, for example agent execution (M3).
+ * of its own, opens no network connection, and touches no file. Agents do not
+ * run in it: the host run supervisor (`agents/run-supervisor.ts`) runs them.
  */
 export interface RuntimeHooks {
   readonly start: () => Promise<void>;

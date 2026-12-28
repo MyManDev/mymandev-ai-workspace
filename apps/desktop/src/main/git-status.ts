@@ -279,23 +279,51 @@ export function redactRemoteUrl(url: string): string {
 }
 
 /**
+ * Splits "<url> (fetch)" or "<url> (push)", also with a filter after it, as in
+ * "<url> (fetch) [blob:none]"; null for anything else. It only searches for
+ * fixed texts: the address comes from the repository's configuration, and a
+ * regular expression with the filter takes quadratic time on an address that
+ * repeats " (fetch) [".
+ */
+function splitRemoteAddress(
+  text: string,
+): { readonly url: string; readonly kind: "fetch" | "push" } | null {
+  const hasFilter = text.endsWith("]");
+  const endOf = (kind: "fetch" | "push") => {
+    const marker = ` (${kind})`;
+    if (hasFilter) {
+      return text.lastIndexOf(`${marker} [`);
+    }
+    return text.endsWith(marker) ? text.length - marker.length : -1;
+  };
+  const fetchEnd = endOf("fetch");
+  const pushEnd = endOf("push");
+  const end = Math.max(fetchEnd, pushEnd);
+  return end < 1
+    ? null
+    : { url: text.slice(0, end), kind: end === fetchEnd ? "fetch" : "push" };
+}
+
+/**
  * Parses the output of `git remote -v`: "<name>\t<url> (fetch)" and
- * "<name>\t<url> (push)" lines. Keeps the first fetch and push URL of each
- * remote, in the order of the output, with credentials removed.
+ * "<name>\t<url> (push)" lines. In a partial clone the filter follows, as in
+ * "(fetch) [blob:none]"; it is left out. Keeps the first fetch and push URL of
+ * each remote, in the order of the output, with credentials removed.
  */
 export function parseRemotes(output: string): GitRemote[] {
   const remotes = new Map<
     string,
     { fetchUrl: string | null; pushUrl: string | null }
   >();
-  for (const line of output.split("\n")) {
-    const match = /^([^\t]+)\t(.+) \((fetch|push)\)$/.exec(
-      line.endsWith("\r") ? line.slice(0, -1) : line,
-    );
-    if (match === null) {
+  for (const rawLine of output.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const nameEnd = line.indexOf("\t");
+    const address = splitRemoteAddress(line.slice(nameEnd + 1));
+    if (nameEnd < 1 || address === null) {
       continue;
     }
-    const [, name = "", url = "", kind] = match;
+    const name = line.slice(0, nameEnd);
+    const { url, kind } = address;
     const remote = remotes.get(name) ?? { fetchUrl: null, pushUrl: null };
     if (kind === "fetch") {
       remote.fetchUrl ??= redactRemoteUrl(url);

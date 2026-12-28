@@ -1,6 +1,7 @@
 // The models that a person may choose for a provider connection (#30, the
 // Project Manager's decisions of 2026-11-26 and, for the Claude list, of
-// 2026-11-27; #31, for the Codex list, of 2026-12-18). There is no default
+// 2026-11-27 and 2026-12-25; #31, for the Codex list, of 2026-12-18). There
+// is no default
 // model: the person chooses the model of a connection when they enter its
 // API key, and the choice is kept on this device next to the key, in the
 // same encrypted payload of the provider key store (key-file.ts). Each
@@ -36,8 +37,9 @@ export type ProviderModel = ProviderModelView;
 
 /**
  * The models that a Claude connection may use, in the order that the
- * Account screen offers them: Claude Fable 5.2, then the Opus, Sonnet, and
- * Haiku of the current Claude family, from the most capable to the fastest.
+ * Account screen offers them: Claude Fable 5.2, then the current Opus,
+ * Sonnet, and Haiku, from the most capable to the fastest, then the Opus and
+ * the Sonnet before them.
  */
 export const CLAUDE_MODELS: readonly ClaudeModel[] = CLAUDE_MODEL_VIEWS;
 

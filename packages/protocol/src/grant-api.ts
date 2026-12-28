@@ -16,7 +16,7 @@
 // device. The answer holds what the permission screen needs and never the
 // host device or a record fact.
 //
-// Provisional (#75): the Project Manager's decisions leave open the paths,
+// Provisional (#450): the Project Manager's decisions leave open the paths,
 // the error codes, the count limits, the bounds of a lifetime, and the event
 // payloads. Each such choice below is the conservative one and is marked
 // "Provisional"; the README lists them with their alternatives under "Open
@@ -36,7 +36,7 @@ function route(method: ApiRoute["method"], path: string): ApiRoute {
 
 /**
  * The grant routes. Every path parameter is an ID, and no route takes a
- * query. Provisional (#75): the paths. A write starts with the agent, as the
+ * query. Provisional (#450): the paths. A write starts with the agent, as the
  * agent activity routes start with the project: an agent ID names its
  * project and its workspace. The record list has no parameter, so a device
  * can only ever ask for its own records; the list of one agent's grants
@@ -125,7 +125,7 @@ function errors(...codes: readonly ApiErrorCode[]): readonly ApiErrorCode[] {
  *   with `Retry-After`, after every other refusal (#75, decision of
  *   2026-11-23).
  *
- * Provisional (#75): the other codes.
+ * Provisional (#450): the other codes.
  */
 export const GRANT_ROUTE_ERRORS = Object.freeze({
   listGrantRecords: errors(),
@@ -136,7 +136,7 @@ export const GRANT_ROUTE_ERRORS = Object.freeze({
 
 /**
  * How long a grant with an expiry may live, in seconds: from 1 minute to 365
- * days. Provisional (#75): ADR 0015 (P-71) sets no maximum for the other
+ * days. Provisional (#450): ADR 0015 (P-71) sets no maximum for the other
  * capabilities; these bounds only keep a lifetime that is sent sensible, and
  * a grant that must live longer is granted without an expiry.
  * `terminal.execute` has its own maximum, `SHELL_GRANT_MAX_LIFETIME_SECONDS`.
@@ -164,7 +164,7 @@ export const SHELL_GRANT_MAX_LIFETIME_SECONDS = 2_592_000;
  *   a check. An expired grant counts until it is revoked, as it keeps its
  *   place in the database. A grant over either limit answers its own code,
  *   `grant_limit`, without `Retry-After`, because no time frees a place
- *   (#75, decision of 2026-11-14). Provisional (#75): both values.
+ *   (#75, decision of 2026-11-14). Provisional (#450): both values.
  * - `perDay`: at most 200 grants of one account within 24 hours, on all its
  *   agents together, revoked ones included; the renewal of an expired grant
  *   counts as a grant. A grant over it answers `rate_limited` with
@@ -442,7 +442,7 @@ export type AgentGrantListResponse = z.infer<
  * revocation fields, and for `provider.use` no provider connection, because
  * a connection belongs to the agent's host device, which other accounts
  * never see (#110). The granting person is the agent's owner, whom the
- * agent list shows as `ownerMemberId`. Provisional (#75): these fields.
+ * agent list shows as `ownerMemberId`. Provisional (#450): these fields.
  */
 export const WorkspaceGrantSchema = z
   .discriminatedUnion("capability", [
@@ -490,7 +490,7 @@ export type AgentGrantCreatedPayload = z.infer<
  * The payload of `agent.grant.revoked`: exactly one grant, its agent, and
  * the time that the server stored as `revoked_at`. It names no account, so
  * it does not say who revoked the grant, and it gives no reason.
- * Provisional (#75): these fields.
+ * Provisional (#450): these fields.
  */
 export const AgentGrantRevokedPayloadSchema = z.object({
   grantId: PermissionGrantIdSchema,

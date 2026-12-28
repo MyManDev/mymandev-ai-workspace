@@ -41,7 +41,8 @@ export const CLOSE_FAILED_MESSAGE =
  * The entry point registers it right after `stopRuntimeOnQuit`, so the
  * runtime's listener runs first at every `will-quit`: it holds back the first
  * quit and starts the runtime's stop, and the closables then close in the
- * same event, while the stop settles.
+ * same event, while the stop settles. It then also waits for the commands that
+ * the closables killed.
  */
 export function closeOnQuit(
   host: ClosingHost,

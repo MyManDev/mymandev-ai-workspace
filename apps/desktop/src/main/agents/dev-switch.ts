@@ -1,14 +1,14 @@
 // The development agent switch (#28, D2, D4, and D5, and the Project
-// Manager's decisions of 2026-11-05): the test source of the agent activity
-// until #35 lets agents run. In an unpackaged development build only, it
+// Manager's decisions of 2026-11-05): the test source of the agent activity.
+// It uses no AI provider. In an unpackaged development build only, it
 // moves the unfinished runs of the agent that `db:dev-seed` created through
 // allowed transitions, as that agent, over the real connection.
 //
 // - It runs only when `devAgentSwitchSettings` finds the agent ID in
 //   `MYMANDEV_DEV_AGENT_SWITCH` and the ID of the agent's host device, the
-//   one passed to `db:dev-seed`, in `MYMANDEV_DEV_AGENT_DEVICE`. The agent
-//   list never shows the host device, so the second variable is how the
-//   switch knows it.
+//   one passed to `db:dev-seed`, in `MYMANDEV_DEV_AGENT_DEVICE`. The switch
+//   knows the host device from this variable only, not from the agent list,
+//   which gives it to the agent's owner since #342.
 // - Before every send, it checks that the signed-in device is the host
 //   device, that the open project lists the agent, that the agent is not
 //   disabled, that its owner is the account's own person in the workspace,

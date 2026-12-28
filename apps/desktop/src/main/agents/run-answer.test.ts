@@ -9,8 +9,12 @@ import {
 import { expect, test } from "vitest";
 import {
   WORKSPACE_ACTION_FAILURES,
+  workspaceActionFailed,
+  workspaceActionHeldBack,
   type WorkspaceActionResult,
+  workspaceActionSent,
 } from "../api-actions.ts";
+import type { AccountStatus } from "../../shared/ipc-contract.ts";
 import {
   chatAnswerBody,
   createRunAnswerPoster,
@@ -24,6 +28,8 @@ const OTHER_PROJECT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000016" as ProjectId;
 const RUN_ID = "0192f0a0-7b3c-7d4e-8f50-000000000001" as RunId;
 const AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000002" as AgentId;
 const OTHER_AGENT_ID = "0192f0a0-7b3c-7d4e-8f50-000000000012" as AgentId;
+const DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000042";
+const OTHER_DEVICE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000052";
 const MEMBER_ID = "0192f0a0-7b3c-7d4e-8f50-000000000022";
 const MESSAGE_ID = "0192f0a0-7b3c-7d4e-8f50-000000000032";
 
@@ -32,6 +38,7 @@ const POST = Object.freeze({
   runId: RUN_ID,
   agentId: AGENT_ID,
   body: "The answer.",
+  signal: new AbortController().signal,
 });
 
 function stored(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -82,6 +89,10 @@ test("a body over the chat's limit is cut, never inside a surrogate pair, and en
   }
 });
 
+function signedInAs(deviceId: string): AccountStatus {
+  return { account: { kind: "signed_in", deviceId } } as AccountStatus;
+}
+
 function account(
   result: WorkspaceActionResult<{ message: ChatMessage }> | Error,
 ) {
@@ -89,6 +100,8 @@ function account(
   return {
     sent,
     service: {
+      status: () => signedInAs(DEVICE_ID),
+      onWritesResumed: () => () => undefined,
       sendWorkspaceAction: (async (...args: unknown[]) => {
         sent.push(args);
         if (result instanceof Error) {
@@ -149,10 +162,172 @@ test("each failure of the write maps to a failure of the post", async () => {
       ok: false,
       reason: expected[reason] ?? "answer_refused",
     });
+    expect(fake.sent, reason).toHaveLength(1);
   }
   const throwing = account(new Error("boom"));
   await expect(createRunAnswerPoster(throwing.service)(POST)).resolves.toEqual({
     ok: false,
     reason: "answer_unknown",
   });
+});
+
+type AnswerResult = WorkspaceActionResult<{ message: ChatMessage }>;
+
+const HELD_BACK: AnswerResult = workspaceActionHeldBack();
+const STORED: AnswerResult = { ok: true, value: { message: stored() } };
+
+/**
+ * An account service that answers the writes with `results` in order, and
+ * whose `resume` tells that writes go on.
+ */
+function holdingAccount(...results: readonly AnswerResult[]) {
+  const listeners = new Set<() => void>();
+  const fake = {
+    sent: 0,
+    deviceId: DEVICE_ID as string,
+    listeners,
+    resume: () => {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    /** Runs once a write was answered and before its caller goes on. */
+    answered: () => undefined as void,
+    service: {
+      status: () => signedInAs(fake.deviceId),
+      onWritesResumed: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      sendWorkspaceAction: (async () => {
+        const result = results[fake.sent];
+        fake.sent += 1;
+        fake.answered();
+        return result;
+      }) as never,
+    },
+  };
+  return fake;
+}
+
+/** Lets every promise that can go on go on. */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("an answer that the account service held back waits, and is sent again each time that writes go on, until it is posted", async () => {
+  const fake = holdingAccount(HELD_BACK, HELD_BACK, STORED);
+  const posted = createRunAnswerPoster(fake.service)(POST);
+  await settle();
+  expect(fake.sent).toBe(1);
+  // A second confirmation opened before the answer could go.
+  fake.resume();
+  await settle();
+  expect(fake.sent).toBe(2);
+  fake.resume();
+  await expect(posted).resolves.toEqual({ ok: true });
+  expect(fake.sent).toBe(3);
+  expect(fake.listeners.size).toBe(0);
+});
+
+test("an answer is not left waiting when writes go on right after it was held back", async () => {
+  const fake = holdingAccount(HELD_BACK, STORED);
+  fake.answered = () => {
+    fake.answered = () => undefined;
+    fake.resume();
+  };
+  await expect(createRunAnswerPoster(fake.service)(POST)).resolves.toEqual({
+    ok: true,
+  });
+  expect(fake.sent).toBe(2);
+});
+
+test("two answers that wait at the same time are each sent once more", async () => {
+  const fake = holdingAccount(HELD_BACK, HELD_BACK, STORED, STORED);
+  const post = createRunAnswerPoster(fake.service);
+  const both = [post(POST), post(POST)];
+  await settle();
+  expect(fake.sent).toBe(2);
+  fake.resume();
+  await expect(Promise.all(both)).resolves.toEqual([
+    { ok: true },
+    { ok: true },
+  ]);
+  expect(fake.sent).toBe(4);
+  expect(fake.listeners.size).toBe(0);
+});
+
+test("an answer that waited is not sent again after a failure that is not held back, also one that may have been sent", async () => {
+  for (const [result, reason] of [
+    [workspaceActionFailed("unavailable"), "answer_unavailable"],
+    [
+      workspaceActionSent(workspaceActionFailed("unavailable")),
+      "answer_unavailable",
+    ],
+    [workspaceActionFailed("not_signed_in"), "answer_unavailable"],
+    [workspaceActionFailed("too_soon", 1_000), "answer_unavailable"],
+    [workspaceActionSent(workspaceActionFailed("unknown")), "answer_unknown"],
+    [workspaceActionSent(workspaceActionFailed("conflict")), "answer_refused"],
+  ] as const) {
+    const fake = holdingAccount(HELD_BACK, result, STORED);
+    const posted = createRunAnswerPoster(fake.service)(POST);
+    await settle();
+    fake.resume();
+    await expect(posted).resolves.toEqual({ ok: false, reason });
+    expect(fake.sent).toBe(2);
+    expect(fake.listeners.size).toBe(0);
+  }
+});
+
+test("the abort of the run ends the wait at once, and nothing is sent afterwards", async () => {
+  const fake = holdingAccount(HELD_BACK, STORED);
+  const controller = new AbortController();
+  const posted = createRunAnswerPoster(fake.service)({
+    ...POST,
+    signal: controller.signal,
+  });
+  await settle();
+  controller.abort();
+  await expect(posted).resolves.toMatchObject({ ok: false });
+  expect(fake.listeners.size).toBe(0);
+  fake.resume();
+  await settle();
+  expect(fake.sent).toBe(1);
+
+  // Aborted while the answer was on its way back, and before the post.
+  const late = holdingAccount(HELD_BACK, STORED);
+  const lateController = new AbortController();
+  late.answered = () => lateController.abort();
+  await expect(
+    createRunAnswerPoster(late.service)({
+      ...POST,
+      signal: lateController.signal,
+    }),
+  ).resolves.toMatchObject({ ok: false });
+  expect(late.sent).toBe(1);
+  const early = holdingAccount(STORED);
+  await expect(
+    createRunAnswerPoster(early.service)({
+      ...POST,
+      signal: AbortSignal.abort(),
+    }),
+  ).resolves.toMatchObject({ ok: false });
+  expect(early.sent).toBe(0);
+  expect(early.listeners.size).toBe(0);
+});
+
+test("an answer that waited is never sent with the sign-in of another device", async () => {
+  const fake = holdingAccount(HELD_BACK, STORED);
+  const posted = createRunAnswerPoster(fake.service)(POST);
+  await settle();
+  fake.deviceId = OTHER_DEVICE_ID;
+  fake.resume();
+  await expect(posted).resolves.toEqual({
+    ok: false,
+    reason: "answer_unavailable",
+  });
+  expect(fake.sent).toBe(1);
+  expect(fake.listeners.size).toBe(0);
 });

@@ -8,11 +8,12 @@ The "People" screen shows the people of the selected workspace.
 - Each person shows their name in this workspace, their role ("Owner", "Admin", or "Member"), and their GitHub login with the date it was last checked. Look at the GitHub login, not only the name: anyone can choose a name.
 - A person who has not joined yet shows "Not claimed yet" instead of a login.
 - Your own person has "(you)" after the name.
+- Each person who has joined, other than a former member, shows "Online" while they have this workspace open in the app on a connected device, and "Offline" otherwise. While your own device is not connected, nobody shows either.
 - People who were removed or left are listed under "Former members".
 
 ## People who have not joined yet
 
-The owner and the admins can add a person by name before that person joins. Choose "Add person" and enter a name of at most 64 characters. The person shows as "Not claimed yet" until someone joins as that person with an invitation code (see [Inviting people](inviting-people.md)). Joining as a person is called claiming it.
+The owner and the admins can add a person by name before that person joins. Under "Add a person", enter a name of at most 64 characters and choose "Add person". The person shows as "Not claimed yet" until someone joins as that person with an invitation code (see [Inviting people](inviting-people.md)). Joining as a person is called claiming it.
 
 On such a person, the owner and the admins have "Rename" and "Remove".
 

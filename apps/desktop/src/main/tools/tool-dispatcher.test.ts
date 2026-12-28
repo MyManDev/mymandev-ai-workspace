@@ -27,20 +27,25 @@ import {
   MAX_TOOL_INPUT_BYTES,
   type Tool,
   type ToolCallContext,
+  type ToolPrepared,
   type ToolRegistry,
   type ToolRunContext,
+  type ToolRunFailure,
   type ToolRunOutcome,
   TOOL_CALL_REFUSALS,
 } from "./tool-dispatcher.ts";
 import {
+  DESTINATION_CAPABILITY,
   MAX_RECORDED_COMMAND_BYTES,
   MUTATING_SUBJECT_KINDS,
   type ToolActionRecord,
   type ToolActionSubjectKind,
 } from "../permissions/tool-action-record.ts";
 import {
+  TOOL_CALL_ID_PATTERN,
   TOOL_CALL_RECORD_RESULTS,
   type ToolCallRecord,
+  type ToolCallRecordResult,
 } from "../permissions/tool-call-record.ts";
 import { createReadTools } from "./read-tools.ts";
 import {
@@ -58,6 +63,8 @@ const REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-000000000009";
 const OTHER_REPOSITORY_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000a";
 const PROVIDER_CONNECTION_ID = "0192f0a0-7b3c-7d4e-8f50-00000000000b";
 const NOW = Date.parse("2026-11-25T12:00:00.000Z");
+/** The ID of every call of `setup`'s dispatcher unless a test makes its own. */
+const CALL_ID = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 
 const FOLDER = "/home/octocat/secret-web";
 const IDENTITY = Object.freeze({ dev: "2049", ino: "131" });
@@ -119,12 +126,17 @@ function probeTool(
   return { tool, runs };
 }
 
-/** A fake `RunExecution.check` that notes every request and every end. */
+/**
+ * A fake `RunExecution.check` that notes every request, the call's ID that
+ * came beside each, and every end.
+ */
 function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   const requests: unknown[] = [];
+  const callIds: unknown[] = [];
   let ends = 0;
-  const check = (request: unknown): RunActionCheck => {
+  const check = (request: unknown, callId?: string): RunActionCheck => {
     requests.push(request);
+    callIds.push(callId);
     const decision = decide(request);
     if (
       typeof decision === "object" &&
@@ -144,6 +156,7 @@ function fakeCheck(decide: (request: unknown) => RunActionCheck | unknown) {
   return {
     check,
     requests,
+    callIds,
     get ends() {
       return ends;
     },
@@ -164,6 +177,12 @@ function setup(
     resolve?: (
       repositoryId: RepositoryId,
     ) => Promise<RepositoryFolderResolution>;
+    /**
+     * The dispatcher's `realpath`, which reads the real path of the folder;
+     * none by default, so that the answer is checked against the folder
+     * that the resolution named only.
+     */
+    realpath?: (folder: string) => Promise<string>;
     /** The recorder's `record`; it takes every record by default. */
     record?: (entry: EnforcementRecord) => unknown;
     now?: () => Date;
@@ -172,8 +191,14 @@ function setup(
      * was never held to the registry's rules.
      */
     registry?: ToolRegistry;
+    /**
+     * The source of the calls' IDs: `CALL_ID` for every call by default, or
+     * `"dispatcher"` for the dispatcher's own, `crypto.randomUUID`.
+     */
+    newCallId?: (() => string) | "dispatcher";
   } = {},
 ) {
+  const newCallId = options.newCallId ?? (() => CALL_ID);
   const resolutions: RepositoryId[] = [];
   const records: EnforcementRecord[] = [];
   const dispatcher = createToolDispatcher({
@@ -184,6 +209,7 @@ function setup(
         ? { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY }
         : options.resolve(repositoryId);
     },
+    ...(options.realpath === undefined ? {} : { realpath: options.realpath }),
     recorder: {
       record: (entry) => {
         records.push(entry);
@@ -193,6 +219,7 @@ function setup(
       },
     },
     now: options.now ?? (() => new Date(NOW)),
+    ...(newCallId === "dispatcher" ? {} : { newCallId }),
   });
   const checker = fakeCheck(options.decide ?? allowRepo());
   const controller = new AbortController();
@@ -208,6 +235,7 @@ function setup(
 function callRecord(fields: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return {
     kind: "tool_call_allowed",
+    callId: CALL_ID,
     tool: "probe",
     capability: "repo.read",
     path: "x",
@@ -279,6 +307,8 @@ test("an allowed call checks exactly the tool's capability for the run's agent a
   expect(harness.checker.requests).toEqual([
     { agentId: AGENT_ID, capability: "repo.read", repositoryId: REPOSITORY_ID },
   ]);
+  // The call's ID comes beside the request, never in it.
+  expect(harness.checker.callIds).toEqual([CALL_ID]);
   expect(harness.resolutions).toEqual([REPOSITORY_ID]);
   expect(probe.runs).toHaveLength(1);
   expect(probe.runs[0]?.context.folder).toBe(FOLDER);
@@ -687,6 +717,187 @@ test("an answer that holds the repository's folder is refused, in any case and w
   }
 });
 
+/** A folder of Windows, as the resolution names it. */
+const WINDOWS_FOLDER = "C:\\Users\\octocat\\secret-web";
+
+/** The answer that refuses an answer that holds the folder. */
+const HAS_PATH = Object.freeze({ ok: false, code: "answer_has_path" });
+
+/** A resolution of the run's repository to `folder`. */
+function resolvingTo(folder: string) {
+  return async (
+    repositoryId: RepositoryId,
+  ): Promise<RepositoryFolderResolution> => ({
+    ok: true,
+    repositoryId,
+    folder,
+    identity: IDENTITY,
+  });
+}
+
+/** What a call answers whose tool answers `result`, on a harness of its own. */
+async function answerFor(
+  result: unknown,
+  options: Parameters<typeof setup>[1] = {},
+) {
+  const probe = probeTool("probe", "repo.read", async () => ({
+    ok: true,
+    result,
+  }));
+  const harness = setup([probe.tool], options);
+  return harness.dispatcher.call(harness.context, "probe", { value: "x" });
+}
+
+test("an answer that holds the folder with any run of separators between its names is refused: doubled backslashes, escaped ones in a JSON text, and mixed or doubled slashes, wherever the folder stands", async () => {
+  // What a JSON file writes for a Windows path, as ESLint's cache or a
+  // coverage file holds it: every backslash doubled in the file, and four
+  // of them in the answer's own JSON text.
+  const doubled = WINDOWS_FOLDER.replaceAll("\\", "\\\\");
+  const cache = JSON.stringify({
+    [`${WINDOWS_FOLDER}\\src\\a.ts`]: { size: 20 },
+  });
+  expect(cache).toContain(doubled);
+  expect(JSON.stringify({ content: cache })).toContain(
+    WINDOWS_FOLDER.replaceAll("\\", "\\\\\\\\"),
+  );
+  const windows = { resolve: resolvingTo(WINDOWS_FOLDER) };
+  for (const content of [
+    doubled,
+    cache,
+    // A JSON text written into a JSON text: four backslashes in the file.
+    JSON.stringify(JSON.stringify({ root: WINDOWS_FOLDER })),
+    "C:/Users\\octocat/secret-web",
+    "C:\\\\/Users//octocat\\\\\\secret-web",
+    "file:///c:/users/octocat/secret-web/src/a.ts",
+    "\\\\?\\C:\\Users\\octocat\\secret-web",
+    doubled.toUpperCase(),
+    // Where the folder stands: after a name, before a quote, a comma, a
+    // bracket, a line break (also after a separator of its own), or a tab,
+    // and as the value of a JSON text.
+    `root=${doubled}`,
+    `"${doubled}"`,
+    `${doubled},next`,
+    `[${doubled}]`,
+    `${doubled}\nnext`,
+    `${doubled}\\\nnext`,
+    `${doubled}\tnext`,
+    `{"root":"${doubled}\\\\"}`,
+  ]) {
+    expect(
+      await answerFor({ path: "cache.json", content }, windows),
+      content,
+    ).toEqual(HAS_PATH);
+  }
+  // A key of the answer is part of its text as well.
+  expect(await answerFor({ [doubled]: true }, windows)).toEqual(HAS_PATH);
+  // A folder of POSIX form, with doubled, escaped, and mixed separators.
+  for (const content of [
+    "//home//octocat//secret-web",
+    "\\home\\octocat/secret-web",
+    "\\\\home\\\\octocat\\\\secret-web",
+    // `\/`, as some programs escape a slash in the JSON that they write.
+    JSON.stringify({ [`${FOLDER}/src/a.ts`]: 1 }).replaceAll("/", "\\/"),
+    `${FOLDER.toUpperCase()}//SRC`,
+  ]) {
+    expect(await answerFor({ content }), content).toEqual(HAS_PATH);
+  }
+});
+
+test("an answer that only comes near the folder is answered: a part of it, another parent, a separator taken out, or the escape of another character where a separator would stand", async () => {
+  for (const content of [
+    "/home/octocat/secret-we",
+    "/home/octocat/secret",
+    "/home/octocat2/secret-web",
+    "/home/octocat/other/secret-web",
+    "home/octocat/secret-web",
+    "/home/octocat-secret-web",
+    "/home/octocat/secret_web",
+  ]) {
+    expect(await answerFor({ content }), content).toMatchObject({ ok: true });
+  }
+  for (const content of [
+    "C:\\Users\\octocat\\secret-we",
+    "D:\\Users\\octocat\\secret-web",
+    "C:Users\\octocat\\secret-web",
+    "C:\\\\Users\\\\octocat2\\\\secret-web",
+  ]) {
+    expect(
+      await answerFor({ content }, { resolve: resolvingTo(WINDOWS_FOLDER) }),
+      content,
+    ).toMatchObject({ ok: true });
+  }
+  // JSON writes a line break, a tab, a quote, and a control character with
+  // a backslash of its own, which is no separator of the data: the folder
+  // `/srv/name` is not in `/srv`, a line break, and `ame`, although that
+  // text's JSON is `/srv\name`. With a backslash of the data in the same
+  // place, each is the folder and is refused.
+  for (const [folder, nearMiss, hit] of [
+    ["/srv/name", "/srv\name", "/srv\\name"],
+    ["/srv/tabs", "/srv\tabs", "/srv\\tabs"],
+    ["/srv/rows", "/srv\rows", "/srv\\rows"],
+    ["/srv/back", "/srv\back", "/srv\\back"],
+    ["/srv/feed", "/srv\feed", "/srv\\feed"],
+    ['/srv/"quoted', '/srv"quoted', '/srv\\"quoted'],
+    ["/srv/u0001", "/srv\u0001", "/srv\\u0001"],
+  ] as const) {
+    const options = { resolve: resolvingTo(folder) };
+    expect(
+      await answerFor({ content: nearMiss }, options),
+      folder,
+    ).toMatchObject({ ok: true });
+    expect(await answerFor({ content: hit }, options), folder).toEqual(
+      HAS_PATH,
+    );
+  }
+});
+
+test("the check has no boundary after the folder, as before: a sibling whose name begins with the folder's own is refused as well", async () => {
+  // The folder's whole text stands in `secret-web-old` and `secret-web2`,
+  // and the check is a search for that text, as it has always been. Letting
+  // such a sibling pass would take a boundary after the folder, which this
+  // check does not have.
+  for (const content of [
+    `${FOLDER}-old/src/a.ts`,
+    `${FOLDER}2`,
+    `${FOLDER}.bak`,
+  ]) {
+    expect(await answerFor({ content }), content).toEqual(HAS_PATH);
+  }
+  expect(
+    await answerFor(
+      { content: `${WINDOWS_FOLDER}-old\\a.ts`.replaceAll("\\", "\\\\") },
+      { resolve: resolvingTo(WINDOWS_FOLDER) },
+    ),
+  ).toEqual(HAS_PATH);
+});
+
+test("an answer that holds the folder with a Greek capital sigma at the end of a name is refused where the folder has `σ`, and the other way round, which lower case alone keeps apart", async () => {
+  // Lower case writes a capital sigma at the end of a word as `ς` and
+  // anywhere else as `σ`, while NTFS opens `ΟΔΥΣ` and `οδυσ` as one folder.
+  const lower = "C:\\Users\\\u03bf\u03b4\u03c5\u03c3\\repo";
+  const upper = "C:\\Users\\\u039f\u0394\u03a5\u03a3\\repo";
+  for (const [folder, content] of [
+    [lower, upper],
+    [upper, lower],
+  ] as const) {
+    expect(
+      await answerFor({ content }, { resolve: resolvingTo(folder) }),
+      content,
+    ).toEqual(HAS_PATH);
+  }
+});
+
+test("an answer that holds the folder with the Kelvin sign for its `k` is refused, which upper case alone keeps apart", async () => {
+  // Lower case writes the Kelvin sign (U+212A) as `k`, while upper case
+  // keeps it as it is: the lower case before the upper keeps this refused.
+  expect(
+    await answerFor(
+      { content: "/srv/\u212ait/src" },
+      { resolve: resolvingTo("/srv/kit") },
+    ),
+  ).toEqual(HAS_PATH);
+});
+
 test("the answer is a plain JSON copy of the tool's result", async () => {
   const result = { list: [1, "two", { three: null }], when: new Date(NOW) };
   const probe = probeTool("probe", "repo.read", async () => ({
@@ -778,7 +989,6 @@ test("the registry refuses a subject whose kind does not fit the capability: a s
   for (const [capability, kind] of [
     ["repo.write", "path"],
     ["git.commit", "path"],
-    ["git.push", "path"],
     ["terminal.execute", "command"],
   ] as const) {
     expect(
@@ -788,6 +998,11 @@ test("the registry refuses a subject whose kind does not fit the capability: a s
       `${capability} ${kind}`,
     ).toEqual(["probe"]);
   }
+  // A push names a path as well, and prepares its action besides, so that
+  // its record holds its destination (below).
+  expect(createToolRegistry([preparedProbe("probe").tool]).names()).toEqual([
+    "probe",
+  ]);
   // A commit and a push name a path: the part of the working tree that the
   // action covers.
   expect(MUTATING_SUBJECT_KINDS).toEqual({
@@ -933,8 +1148,8 @@ function realEnforcement(records: readonly GrantRecord[]) {
 
 /** The executor's `check` over the enforcement point, as the supervisor gives it. */
 function checkOf(enforcement: PermissionEnforcement, run: HeldRun) {
-  return (request: unknown): RunActionCheck => {
-    const decision = enforcement.check(run, request);
+  return (request: unknown, callId?: string): RunActionCheck => {
+    const decision = enforcement.check(run, request, callId);
     return decision.allowed ? { ...decision, end: () => undefined } : decision;
   };
 }
@@ -1049,6 +1264,7 @@ test("an allowed call writes exactly one record, with the tool, its capability, 
   expect(Object.isFrozen(entry)).toBe(true);
   expect(Object.keys(entry ?? {})).toEqual([
     "kind",
+    "callId",
     "tool",
     "capability",
     "runId",
@@ -1325,6 +1541,7 @@ test("a hand-built tool whose parse throws fails with tool_failed and writes exa
     name: "broken",
     capability: "repo.read",
     subject: null,
+    prepares: false,
     parse: () => {
       throw new Error(FOLDER);
     },
@@ -1386,7 +1603,7 @@ test("an abort that comes after the tool settled, before the call answers, answe
   expect(harness.records).toEqual([callRecord({ result: "aborted" })]);
 });
 
-test("a path with a lone surrogate or a Unicode format character is recorded as null; the call still answers", async () => {
+test("a path with a lone surrogate or a character that a reader would not see is recorded as null; the call still answers", async () => {
   const char = (code: number) => String.fromCharCode(code);
   const unrecordable = [
     `src/a${char(0xd800)}.ts`,
@@ -1396,12 +1613,17 @@ test("a path with a lone surrogate or a Unicode format character is recorded as 
     `${char(0xfeff)}src/a.ts`,
     `src/a${char(0x200b)}b`,
     `src/a${char(0xad)}b`,
+    // The widened set of the Project Manager's decision of 2026-12-23: the
+    // line and paragraph separators, a Hangul filler, a variation selector.
+    `src/a${char(0x2028)}b${char(0x2029)}`,
+    `src/a${char(0x3164)}b`,
+    `src/${char(0x2764)}${char(0xfe0f)}.md`,
   ];
-  // A pair of surrogates, and the line and paragraph separators, are
-  // recorded as they are; the recorder escapes the separators.
+  // A pair of surrogates is recorded as it is, and so is a blank character
+  // outside the set.
   const recordable = [
     `src/${String.fromCodePoint(0x1f600)}.md`,
-    `src/a${char(0x2028)}b${char(0x2029)}`,
+    `src/a${char(0x2800)}b`,
   ];
   const probe = probeTool("probe");
   const harness = setup([probe.tool]);
@@ -1455,11 +1677,13 @@ function actionRecord(
 ): ToolActionRecord {
   return {
     kind: "tool_action_started",
+    callId: CALL_ID,
     tool: "write_probe",
     capability: "repo.write",
     subjectKind: "path",
     subject: "src/a.ts",
     subjectTruncated: false,
+    subjectEscaped: false,
     runId: RUN_ID,
     agentId: AGENT_ID,
     repositoryId: REPOSITORY_ID,
@@ -1656,6 +1880,45 @@ test("the cut of a command's text never changes the last character it keeps: it 
   expect(probe.runs).toHaveLength(2);
 });
 
+test("a command's escaped text is cut at the bound as written, never inside an escape, and says whether it was cut", async () => {
+  const probe = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = setup([probe.tool], {
+    decide: allowRepo("terminal.execute"),
+  });
+  const zwnj = String.fromCharCode(0x200c);
+  // The escape of U+200C, six bytes, ends exactly at the bound; one `a`
+  // more and it no longer fits, so it is left out whole.
+  const exact = `${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 6)}${zwnj}`;
+  const over = `a${exact}`;
+  for (const value of [exact, over]) {
+    expect(
+      (
+        await harness.dispatcher.call(harness.context, "shell_probe", {
+          value,
+        })
+      ).ok,
+    ).toBe(true);
+  }
+  const [whole, , cut] = harness.records as ToolActionRecord[];
+  expect(whole).toMatchObject({
+    subject: `${"a".repeat(MAX_RECORDED_COMMAND_BYTES - 6)}<200C>`,
+    subjectTruncated: false,
+    subjectEscaped: true,
+  });
+  expect(Buffer.byteLength(whole?.subject ?? "", "utf8")).toBe(
+    MAX_RECORDED_COMMAND_BYTES,
+  );
+  expect(cut).toMatchObject({
+    subject: "a".repeat(MAX_RECORDED_COMMAND_BYTES - 5),
+    subjectTruncated: true,
+    subjectEscaped: true,
+  });
+  // Both commands ran whole.
+  expect(probe.runs).toEqual([{ value: exact }, { value: over }]);
+});
+
 test("a path subject is recorded whole, however many bytes it takes: only a command's text is cut", async () => {
   const probe = actionProbe("write_probe", "path");
   const harness = setup([probe.tool], { decide: allowRepo("repo.write") });
@@ -1678,6 +1941,54 @@ test("a path subject is recorded whole, however many bytes it takes: only a comm
   expect((harness.records[0] as ToolActionRecord).subject).toBe(long);
 });
 
+test("a subject with a Unicode format character is recorded escaped, says so, and the tool runs with the text as it is", async () => {
+  const char = (code: number) => String.fromCharCode(code);
+  const cases = [
+    [`src/a${char(0x200c)}b.ts`, "src/a<200C>b.ts"],
+    [`src/a${char(0x200d)}b.ts`, "src/a<200D>b.ts"],
+    [`${char(0xfeff)}src/a.ts`, "<FEFF>src/a.ts"],
+    [`src/${char(0x202e)}gpj.exe`, "src/<202E>gpj.exe"],
+  ] as const;
+  for (const kind of ["path", "command"] as const) {
+    // The kind a tool declares fits its capability (MUTATING_SUBJECT_KINDS).
+    const capability = kind === "path" ? "repo.write" : "terminal.execute";
+    const probe = actionProbe(`probe_${kind}`, kind, { capability });
+    const harness = setup([probe.tool], { decide: allowRepo(capability) });
+    for (const [value] of cases) {
+      expect(
+        await harness.dispatcher.call(harness.context, `probe_${kind}`, {
+          value,
+        }),
+        `${kind}: ${JSON.stringify(value)}`,
+      ).toEqual({ ok: true, tool: `probe_${kind}`, result: { done: true } });
+    }
+    // The tool got each input as it was given, format characters included.
+    expect(probe.runs).toEqual(cases.map(([value]) => ({ value })));
+    // Each action is recorded with its subject escaped and the flag set,
+    // and each call after it; the call's path is null, as for any path
+    // that holds a format character.
+    expect(harness.records).toEqual(
+      cases.flatMap(([, written]) => [
+        actionRecord({
+          tool: `probe_${kind}`,
+          capability,
+          subjectKind: kind,
+          subject: written,
+          subjectEscaped: true,
+        }),
+        callRecord({
+          tool: `probe_${kind}`,
+          capability,
+          path: null,
+          result: "ok",
+        }),
+      ]),
+    );
+    await settle();
+    expect(harness.checker.ends).toBe(cases.length);
+  }
+});
+
 test("a subject that may not be recorded refuses the call: nothing runs and nothing is recorded", async () => {
   const char = (code: number) => String.fromCharCode(code);
   for (const kind of ["path", "command"] as const) {
@@ -1685,11 +1996,13 @@ test("a subject that may not be recorded refuses the call: nothing runs and noth
     const capability = kind === "path" ? "repo.write" : "terminal.execute";
     const probe = actionProbe(`probe_${kind}`, kind, { capability });
     const harness = setup([probe.tool], { decide: allowRepo(capability) });
+    // A lone surrogate, which UTF-8 cannot hold, also beside a format
+    // character, which alone would be escaped.
     for (const value of [
       `src/a${char(0xd800)}.ts`,
-      `src/${char(0x202e)}gpj.exe`,
-      `${char(0xfeff)}src/a.ts`,
-      `src/a${char(0x200b)}b`,
+      `src/a${char(0xdc00)}.ts`,
+      `src/${char(0x200c)}a${char(0xd800)}.ts`,
+      `src/a${char(0xdbff)}`,
     ]) {
       expect(
         await harness.dispatcher.call(harness.context, `probe_${kind}`, {
@@ -1918,6 +2231,9 @@ test("a record_refused line is not written when no line can be written: a clock 
 test("an abort after the action's record answers aborted and records it: the record of an action that did not happen is followed by the result of its call", async () => {
   const probe = actionProbe("write_probe", "path");
   const aborting: { controller?: AbortController } = {};
+  // A source that makes a new ID on every call, so that a second ID made
+  // for the aborted result would show.
+  const ids = countingIds();
   const harness = setup([probe.tool], {
     decide: allowRepo("repo.write"),
     record: (entry) => {
@@ -1926,6 +2242,7 @@ test("an abort after the action's record answers aborted and records it: the rec
       }
       return undefined;
     },
+    newCallId: ids.next,
   });
   aborting.controller = harness.controller;
   expect(
@@ -1934,14 +2251,19 @@ test("an abort after the action's record answers aborted and records it: the rec
     }),
   ).toEqual({ ok: false, code: "aborted" });
   expect(harness.records).toEqual([
-    actionRecord(),
+    actionRecord({ callId: idNumber(1) }),
     callRecord({
+      callId: idNumber(1),
       tool: "write_probe",
       capability: "repo.write",
       path: null,
       result: "aborted",
     }),
   ]);
+  // The aborted result carries the action's ID: one ID, made once.
+  const [action, call] = harness.records as [ToolActionRecord, ToolCallRecord];
+  expect(call.callId).toBe(action.callId);
+  expect(ids.made).toHaveLength(1);
   expect(probe.runs).toEqual([]);
   await settle();
   expect(harness.checker.ends).toBe(1);
@@ -2006,4 +2328,1743 @@ test("a tool that declares no subject records nothing before it runs: the read t
   expect(reads.records.map((entry) => entry.kind)).toEqual([
     "tool_call_allowed",
   ]);
+});
+
+// The ID of a call (#36, Project Manager decisions of 2026-12-23: a call ID
+// links an action to its call, and a shell start to its call too): made by
+// the dispatcher once for every call that reaches the check, immediately
+// before the check, passed to the check beside the request, and carried by
+// the call's `shell_start_allowed` line, which the enforcement point
+// writes, its `tool_action_started` line, and its `tool_call_allowed` line.
+
+/** A source of call IDs that counts them: the n-th ID ends in n. */
+function countingIds() {
+  const made: string[] = [];
+  return {
+    made,
+    next: () => {
+      const id = idNumber(made.length + 1);
+      made.push(id);
+      return id;
+    },
+  };
+}
+
+/** The n-th ID of `countingIds`, a UUID of version 4 in lower case. */
+function idNumber(n: number): string {
+  return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+}
+
+test("each allowed call gets one ID, made before its check and before anything of it is recorded, and its check, its action's line, and its call's line get the same one", async () => {
+  const ids = countingIds();
+  // How many records were taken when each ID was made.
+  const recordsWhenMade: number[] = [];
+  const holder: { harness?: ReturnType<typeof setup> } = {};
+  const write = actionProbe("write_probe", "path");
+  const read = probeTool("probe");
+  // A command whose subject cannot be recorded: the call leaves one
+  // `record_refused` line and no action's line.
+  const refusing = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+    of: () => null,
+  });
+  // A tool whose parse throws: the call leaves one `tool_failed` line.
+  const broken: Tool = Object.freeze({
+    name: "broken",
+    capability: "repo.read",
+    subject: null,
+    prepares: false,
+    parse: () => {
+      throw new Error("the parse failed");
+    },
+  });
+  const harness = setup([write.tool, read.tool, refusing.tool, broken], {
+    decide: (request) => ({ allowed: true, request }),
+    // The last call is aborted once its action is recorded.
+    record: (entry) => {
+      if (
+        entry.kind === "tool_action_started" &&
+        entry.subject === "src/abort.ts"
+      ) {
+        holder.harness?.controller.abort();
+      }
+      return undefined;
+    },
+    newCallId: () => {
+      recordsWhenMade.push(holder.harness?.records.length ?? -1);
+      return ids.next();
+    },
+  });
+  holder.harness = harness;
+  let calls = 0;
+  const call = (name: string, value: unknown) => {
+    calls += 1;
+    return harness.dispatcher.call(harness.context, name, { value });
+  };
+  expect((await call("write_probe", "src/a.ts")).ok).toBe(true);
+  expect((await call("probe", "x")).ok).toBe(true);
+  expect(await call("shell_probe", "rm -rf /")).toEqual({
+    ok: false,
+    code: "record_failed",
+  });
+  expect(await call("write_probe", 7)).toEqual({
+    ok: false,
+    code: "invalid_input",
+  });
+  expect(await call("broken", "x")).toEqual({
+    ok: false,
+    code: "tool_failed",
+  });
+  expect(await call("write_probe", "../outside.ts")).toMatchObject({
+    ok: false,
+    code: "path_refused",
+  });
+  expect(await call("write_probe", "src/b.ts")).toMatchObject({ ok: true });
+  expect(await call("write_probe", "src/abort.ts")).toEqual({
+    ok: false,
+    code: "aborted",
+  });
+
+  // One ID for each call, made once, and before the first record of it.
+  expect(ids.made).toHaveLength(calls);
+  expect(ids.made).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(idNumber));
+  expect(recordsWhenMade).toEqual([0, 2, 3, 4, 5, 6, 7, 9]);
+  // Each check got its call's ID, made before it, beside the request.
+  expect(harness.checker.callIds).toEqual(ids.made);
+  for (const request of harness.checker.requests) {
+    expect(Object.keys(request as object).sort()).toEqual([
+      "agentId",
+      "capability",
+      "repositoryId",
+    ]);
+  }
+  const written = { tool: "write_probe", capability: "repo.write" } as const;
+  expect(harness.records).toEqual([
+    // The action and its call: the same ID.
+    actionRecord({ callId: idNumber(1) }),
+    callRecord({ ...written, callId: idNumber(1), path: null }),
+    // A call that records no action: only its call's line holds the ID.
+    callRecord({ callId: idNumber(2), path: "x" }),
+    callRecord({
+      callId: idNumber(3),
+      tool: "shell_probe",
+      capability: "terminal.execute",
+      path: null,
+      result: "record_refused",
+    }),
+    callRecord({
+      ...written,
+      callId: idNumber(4),
+      path: null,
+      result: "invalid_input",
+    }),
+    callRecord({
+      callId: idNumber(5),
+      tool: "broken",
+      path: null,
+      result: "tool_failed",
+    }),
+    callRecord({
+      ...written,
+      callId: idNumber(6),
+      path: null,
+      result: "path_refused",
+    }),
+    actionRecord({ callId: idNumber(7), subject: "src/b.ts" }),
+    callRecord({ ...written, callId: idNumber(7), path: null }),
+    // An aborted call: its result carries the ID of its action.
+    actionRecord({ callId: idNumber(8), subject: "src/abort.ts" }),
+    callRecord({
+      ...written,
+      callId: idNumber(8),
+      path: null,
+      result: "aborted",
+    }),
+  ]);
+  // Each call's lines share its one ID, and no two calls share one.
+  const recordedIds = harness.records.map(
+    (entry) => (entry as ToolActionRecord | ToolCallRecord).callId,
+  );
+  expect(new Set(recordedIds).size).toBe(calls);
+});
+
+test("two calls of the same tool in one run at once get two IDs of the dispatcher's own, and each action's line matches its own call's line by it", async () => {
+  const first = deferred<ToolRunOutcome>();
+  const second = deferred<ToolRunOutcome>();
+  const probe = actionProbe("write_probe", "path", {
+    answer: (input) =>
+      input.value === "src/a.ts" ? first.promise : second.promise,
+  });
+  // The dispatcher's own source of IDs, `crypto.randomUUID`.
+  const harness = setup([probe.tool], {
+    decide: allowRepo("repo.write"),
+    newCallId: "dispatcher",
+  });
+  const a = harness.dispatcher.call(harness.context, "write_probe", {
+    value: "src/a.ts",
+  });
+  const b = harness.dispatcher.call(harness.context, "write_probe", {
+    value: "src/b.ts",
+  });
+  await settle();
+  // Both actions are recorded and both tools run before either answers.
+  expect(probe.runs).toEqual([{ value: "src/a.ts" }, { value: "src/b.ts" }]);
+  // The second call answers first, with a refusal; the first after it.
+  second.resolve({ ok: false, code: "not_found" });
+  expect(await b).toEqual({ ok: false, code: "not_found" });
+  first.resolve({ ok: true, result: { done: true } });
+  expect(await a).toMatchObject({ ok: true });
+
+  expect(harness.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_action_started",
+    "tool_call_allowed",
+    "tool_call_allowed",
+  ]);
+  const actions = harness.records.filter(
+    (entry): entry is ToolActionRecord => entry.kind === "tool_action_started",
+  );
+  const calls = harness.records.filter(
+    (entry): entry is ToolCallRecord => entry.kind === "tool_call_allowed",
+  );
+  // The run, the tool, and the time are the same in all four lines, so
+  // none of them tells the two calls apart.
+  for (const entry of harness.records) {
+    expect(entry).toMatchObject({
+      tool: "write_probe",
+      runId: RUN_ID,
+      at: new Date(NOW).toISOString(),
+    });
+  }
+  // Two IDs, one for each call, in the dispatcher's form.
+  const ids = actions.map((action) => action.callId);
+  for (const id of ids) {
+    expect(id).toMatch(TOOL_CALL_ID_PATTERN);
+  }
+  expect(new Set(ids).size).toBe(2);
+  expect(new Set(calls.map((entry) => entry.callId))).toEqual(new Set(ids));
+  // Each action's line matches exactly its own call's line: the write of
+  // src/a.ts answered ok and the write of src/b.ts not_found, although the
+  // calls' lines came in the other order.
+  const matched = actions.map((action) => [
+    action.subject,
+    calls
+      .filter((entry) => entry.callId === action.callId)
+      .map((entry) => entry.result),
+  ]);
+  expect(matched).toEqual([
+    ["src/a.ts", ["ok"]],
+    ["src/b.ts", ["not_found"]],
+  ]);
+  expect(calls[0]?.callId).toBe(actions[1]?.callId);
+});
+
+test("a source of IDs that throws or gives no ID of the dispatcher's form refuses the call with record_failed before its check: nothing is checked, nothing runs, and nothing is recorded", async () => {
+  const sources: (() => unknown)[] = [
+    () => {
+      throw new Error("no randomness");
+    },
+    () => "",
+    () => CALL_ID.toUpperCase(),
+    () => `{${CALL_ID}}`,
+    () => `${CALL_ID}\n`,
+    () => ` ${CALL_ID}`,
+    () => CALL_ID.replaceAll("-", ""),
+    // A UUID of version 7, as the protocol's IDs are, and one of version 4
+    // with another variant.
+    () => RUN_ID,
+    () => "3f1c2d4e-5a6b-4c7d-ce9f-0a1b2c3d4e5f",
+    () => 7,
+    () => undefined,
+    () => ({ toString: () => CALL_ID }),
+  ];
+  for (const source of sources) {
+    const write = actionProbe("write_probe", "path");
+    const read = probeTool("probe");
+    const harness = setup([write.tool, read.tool], {
+      decide: (request) => ({ allowed: true, request }),
+      newCallId: source as () => string,
+    });
+    for (const name of ["write_probe", "probe"]) {
+      expect(
+        await harness.dispatcher.call(harness.context, name, {
+          value: "src/a.ts",
+        }),
+        String(source),
+      ).toEqual({ ok: false, code: "record_failed" });
+    }
+    expect(harness.records).toEqual([]);
+    expect(harness.resolutions).toEqual([]);
+    expect(write.runs).toEqual([]);
+    expect(read.runs).toEqual([]);
+    // No check was asked, so no action is held and no start was recorded.
+    expect(harness.checker.requests).toEqual([]);
+    await settle();
+    expect(harness.checker.ends).toBe(0);
+  }
+});
+
+test("a call refused before the check gets no ID, and one refused at the check gets one that no record holds", async () => {
+  const probe = probeTool("probe");
+  const refusals: NonNullable<Parameters<typeof setup>[1]>[] = [
+    { decide: () => ({ allowed: false, reason: "no_grant" }) },
+    {
+      decide: () => {
+        throw new Error("check failed");
+      },
+    },
+    {
+      decide: () => ({
+        allowed: true,
+        request: {
+          agentId: AGENT_ID,
+          capability: "repo.read",
+          repositoryId: OTHER_REPOSITORY_ID,
+        },
+      }),
+    },
+  ];
+  // A tool of a mutating capability without a fitting subject, which the
+  // dispatcher refuses before the check.
+  const unfit: Tool = Object.freeze({
+    ...probe.tool,
+    capability: "repo.write",
+  });
+  const registry: ToolRegistry = Object.freeze({
+    get: (name: unknown) =>
+      name === "probe" ? probe.tool : name === "unfit" ? unfit : null,
+    names: () => ["probe", "unfit"],
+  });
+  const ids = countingIds();
+  for (const options of refusals) {
+    const harness = setup([], { ...options, registry, newCallId: ids.next });
+    const before = ids.made.length;
+    // Refused at the check: the ID was made and given to the check, and no
+    // record holds it.
+    await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.callIds).toEqual([ids.made.at(-1)]);
+    // Refused before the check: no ID.
+    await harness.dispatcher.call(harness.context, "missing", { value: "x" });
+    await harness.dispatcher.call(harness.context, "unfit", { value: "x" });
+    harness.controller.abort();
+    await harness.dispatcher.call(harness.context, "probe", { value: "x" });
+    expect(ids.made).toHaveLength(before + 1);
+    expect(harness.checker.requests).toHaveLength(1);
+    expect(harness.records).toEqual([]);
+  }
+  expect(probe.runs).toEqual([]);
+});
+
+test("through the enforcement point, a shell start's line holds the ID of its call, as its action's line and its call's line do, and a denial holds none", async () => {
+  const shell = actionProbe("shell_probe", "command", {
+    capability: "terminal.execute",
+  });
+  const harness = realSetup([grant("terminal.execute")], [shell.tool]);
+  for (const command of ["npm test", "npm run build"]) {
+    expect(
+      await harness.dispatcher.call(harness.context, "shell_probe", {
+        value: command,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  expect(harness.recorded.map((entry) => entry.kind)).toEqual([
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+    "shell_start_allowed",
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  const ids = harness.recorded.map(
+    (entry) => (entry as { callId?: unknown }).callId,
+  );
+  const [first, second] = [ids[0], ids[3]];
+  expect(first).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(second).toMatch(TOOL_CALL_ID_PATTERN);
+  expect(first).not.toBe(second);
+  expect(ids).toEqual([first, first, first, second, second, second]);
+  expect(harness.recorded[0]).toEqual({
+    kind: "shell_start_allowed",
+    callId: first,
+    runId: RUN_ID,
+    agentId: AGENT_ID,
+    repositoryId: REPOSITORY_ID,
+    at: new Date(NOW).toISOString(),
+  });
+
+  // Without the grant, the call is denied: its denial holds no ID, and
+  // nothing else is recorded.
+  const denied = realSetup([], [shell.tool]);
+  expect(
+    await denied.dispatcher.call(denied.context, "shell_probe", {
+      value: "npm test",
+    }),
+  ).toEqual({ ok: false, code: "denied", reason: "no_grant" });
+  expect(denied.recorded).toEqual([
+    {
+      kind: "denied",
+      reason: "no_grant",
+      capability: "terminal.execute",
+      runId: RUN_ID,
+      agentId: AGENT_ID,
+      repositoryId: REPOSITORY_ID,
+      providerConnectionId: PROVIDER_CONNECTION_ID,
+      at: new Date(NOW).toISOString(),
+    },
+  ]);
+  expect(shell.runs).toEqual([
+    { value: "npm test" },
+    { value: "npm run build" },
+  ]);
+});
+
+// A tool that prepares its action before the action is recorded: a push,
+// whose record holds the remote and the ref that it pushes to (#36, Project
+// Manager decision of 2026-12-23).
+
+/** What `preparedProbe` prepares unless a test gives another. */
+const DESTINATION = Object.freeze({
+  remote: "origin",
+  ref: "refs/heads/main",
+});
+
+/** What `preparedProbe` prepares: the destination, and a note of its own. */
+interface ProbePrepared extends ToolPrepared {
+  readonly note: string;
+}
+
+/**
+ * A test tool of `git.push` that prepares its action, as the push does: its
+ * preparation notes the context it ran in and answers what the test sets,
+ * and its run notes what it got.
+ */
+function preparedProbe(
+  name: string,
+  options: {
+    readonly prepare?: (
+      context: ToolRunContext,
+    ) => Promise<ProbePrepared | ToolRunFailure>;
+    readonly events?: string[];
+  } = {},
+) {
+  const preparations: ToolRunContext[] = [];
+  const prepared: (ProbePrepared | ToolRunFailure)[] = [];
+  const runs: {
+    readonly context: ToolRunContext;
+    readonly prepared: ProbePrepared;
+  }[] = [];
+  const tool = defineTool({
+    name,
+    capability: "git.push",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: { kind: "path", of: () => "." },
+    prepare: async (_input, context) => {
+      options.events?.push("prepare");
+      preparations.push(context);
+      const outcome: ProbePrepared | ToolRunFailure =
+        options.prepare === undefined
+          ? { ok: true, destination: DESTINATION, note: "prepared" }
+          : await options.prepare(context);
+      prepared.push(outcome);
+      return outcome;
+    },
+    run: async (_input, context, given) => {
+      options.events?.push("run");
+      runs.push({ context, prepared: given });
+      return { ok: true, result: { pushed: given.destination.ref } };
+    },
+  });
+  return { tool, preparations, prepared, runs };
+}
+
+/** The record of an action of `preparedProbe`, with `fields` changed. */
+function pushRecord(fields: Partial<ToolActionRecord> = {}): ToolActionRecord {
+  return actionRecord({
+    tool: "push_probe",
+    capability: "git.push",
+    subject: ".",
+    destination: DESTINATION,
+    ...fields,
+  });
+}
+
+/** The record of a call of `preparedProbe`, with `fields` changed. */
+function pushCallRecord(fields: Partial<ToolCallRecord> = {}): ToolCallRecord {
+  return callRecord({
+    tool: "push_probe",
+    capability: "git.push",
+    path: null,
+    ...fields,
+  });
+}
+
+test("a tool that prepares its action resolves its folder and its destination before the record, which holds the destination, and runs in that folder with the very values prepared", async () => {
+  const events: string[] = [];
+  const probe = preparedProbe("push_probe", { events });
+  const write = actionProbe("write_probe", "path", {
+    answer: async () => {
+      events.push("run");
+      return { ok: true, result: { done: true } };
+    },
+  });
+  const harness = setup([probe.tool, write.tool], {
+    decide: (request) => ({ allowed: true, request }),
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    record: (entry) => {
+      events.push(entry.kind);
+      return undefined;
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({
+    ok: true,
+    tool: "push_probe",
+    result: { pushed: "refs/heads/main" },
+  });
+  // The folder resolves once, before the record, and the preparation runs
+  // in it; the action runs after the record.
+  expect(events).toEqual([
+    "resolve",
+    "prepare",
+    "tool_action_started",
+    "run",
+    "tool_call_allowed",
+  ]);
+  expect(harness.resolutions).toEqual([REPOSITORY_ID]);
+  expect(harness.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "ok" }),
+  ]);
+  // The run got a frozen copy of what the preparation gave, whose
+  // destination is the one recorded, in the folder that the preparation ran
+  // in.
+  const given = probe.prepared[0];
+  const ran = probe.runs[0]?.prepared;
+  expect(probe.runs).toHaveLength(1);
+  expect(ran).toEqual(given);
+  expect(ran).not.toBe(given);
+  expect(Object.isFrozen(ran)).toBe(true);
+  expect(Object.isFrozen(ran?.destination)).toBe(true);
+  expect(ran?.destination).toEqual(
+    (harness.records[0] as ToolActionRecord).destination,
+  );
+  expect(probe.runs[0]?.context).toBe(probe.preparations[0]);
+  expect(probe.runs[0]?.context).toMatchObject({
+    folder: FOLDER,
+    folderIdentity: IDENTITY,
+  });
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+
+  // A tool without a preparation is recorded before its folder resolves, as
+  // before, and its record names no destination.
+  events.length = 0;
+  expect(
+    await harness.dispatcher.call(harness.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: true, tool: "write_probe", result: { done: true } });
+  expect(events).toEqual([
+    "tool_action_started",
+    "resolve",
+    "run",
+    "tool_call_allowed",
+  ]);
+  const written = harness.records[2] as ToolActionRecord;
+  expect(written).toEqual(actionRecord());
+  expect(Object.keys(written)).not.toContain("destination");
+  await settle();
+  expect(harness.checker.ends).toBe(2);
+});
+
+test("a push's ID is made once, immediately before its check, which gets it, and the push's action's line holds that ID beside its destination, as its call's line does; a source of IDs that fails refuses a push before its check, with nothing checked, resolved, prepared, recorded, or run", async () => {
+  const events: string[] = [];
+  const ids = countingIds();
+  const probe = preparedProbe("push_probe", { events });
+  const harness = setup([probe.tool], {
+    decide: (request) => {
+      events.push("check");
+      return { allowed: true, request };
+    },
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    record: (entry) => {
+      events.push(entry.kind);
+      return undefined;
+    },
+    newCallId: () => {
+      events.push("id");
+      return ids.next();
+    },
+  });
+  const push = () =>
+    harness.dispatcher.call(harness.context, "push_probe", { value: "x" });
+  const pushed = {
+    ok: true,
+    tool: "push_probe",
+    result: { pushed: "refs/heads/main" },
+  };
+  expect(await push()).toEqual(pushed);
+  expect(await push()).toEqual(pushed);
+  // Each push's ID is made immediately before its check, and so before its
+  // folder resolves, before its preparation runs, and before anything of it
+  // is recorded.
+  const steps = [
+    "id",
+    "check",
+    "resolve",
+    "prepare",
+    "tool_action_started",
+    "run",
+    "tool_call_allowed",
+  ];
+  expect(events).toEqual([...steps, ...steps]);
+  expect(ids.made).toEqual([idNumber(1), idNumber(2)]);
+  expect(harness.checker.callIds).toEqual(ids.made);
+  // The action's line of each push holds its call's ID beside its
+  // destination, and its call's line holds the same ID.
+  expect(harness.records).toEqual([
+    pushRecord({ callId: idNumber(1) }),
+    pushCallRecord({ callId: idNumber(1), result: "ok" }),
+    pushRecord({ callId: idNumber(2) }),
+    pushCallRecord({ callId: idNumber(2), result: "ok" }),
+  ]);
+
+  // Without an ID, the push is refused before its check: its folder is not
+  // resolved, its upstream is not read, and nothing is recorded.
+  const failing = preparedProbe("push_probe");
+  const refused = setup([failing.tool], {
+    decide: allowRepo("git.push"),
+    newCallId: () => {
+      throw new Error("no randomness");
+    },
+  });
+  expect(
+    await refused.dispatcher.call(refused.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(refused.checker.requests).toEqual([]);
+  expect(refused.resolutions).toEqual([]);
+  expect(failing.preparations).toEqual([]);
+  expect(failing.runs).toEqual([]);
+  expect(refused.records).toEqual([]);
+  await settle();
+  expect(refused.checker.ends).toBe(0);
+});
+
+test("a refusal of the preparation answers the call with its reason and is the call's recorded result: no action's record, and nothing runs", async () => {
+  const probe = preparedProbe("push_probe", {
+    prepare: async () => ({
+      ok: false,
+      code: "git_failed",
+      reason: "no_upstream",
+    }),
+  });
+  const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "no_upstream" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "git_failed" })]);
+  expect(probe.preparations).toHaveLength(1);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a preparation that fails, or gives anything but its own refusal or a destination of two texts, refuses the call with tool_failed: no action's record, and nothing runs", async () => {
+  const outcomes: (() => Promise<unknown>)[] = [
+    () => Promise.reject(new Error(FOLDER)),
+    () => {
+      throw new Error(FOLDER);
+    },
+    async () => null,
+    async () => 7,
+    async () => ({ ok: true }),
+    async () => ({ ok: true, destination: null }),
+    async () => ({ ok: true, destination: "origin refs/heads/main" }),
+    async () => ({
+      ok: true,
+      destination: { remote: 7, ref: "refs/heads/main" },
+    }),
+    async () => ({ ok: true, destination: { remote: "origin" } }),
+    async () => ({
+      ok: true,
+      get destination(): unknown {
+        throw new Error(FOLDER);
+      },
+    }),
+    // A code that no tool answers.
+    async () => ({ ok: false, code: "record_failed" }),
+    async () => ({ ok: false, code: "denied", reason: "no_grant" }),
+    // Only `ok: true` prepares an action.
+    async () => ({ ok: 1, destination: DESTINATION }),
+    async () => ({ ok: "true", destination: DESTINATION }),
+  ];
+  for (const [index, outcome] of outcomes.entries()) {
+    const probe = preparedProbe("push_probe", {
+      prepare: outcome as () => Promise<ProbePrepared>,
+    });
+    const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+    expect(
+      await harness.dispatcher.call(harness.context, "push_probe", {
+        value: "x",
+      }),
+      String(index),
+    ).toEqual({ ok: false, code: "tool_failed" });
+    expect(harness.records, String(index)).toEqual([
+      pushCallRecord({ result: "tool_failed" }),
+    ]);
+    expect(probe.runs, String(index)).toEqual([]);
+    await settle();
+    expect(harness.checker.ends, String(index)).toBe(1);
+  }
+
+  // A hand-built tool whose preparation gives no run of its own: the
+  // dispatcher holds what a preparation gives to the same rule.
+  const handBuilt: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: async () =>
+          ({ ok: true, destination: DESTINATION, run: "push" }) as never,
+        run: async () => ({ ok: true, result: null }) as const,
+      } as const),
+  });
+  const harness = setup([handBuilt], { decide: allowRepo("git.push") });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "tool_failed" })]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("an abort while the action is prepared answers aborted at once, recorded as the call's result with no action's record; the held action ends once the preparation settled, and nothing runs", async () => {
+  const pending = deferred<ProbePrepared | ToolRunFailure>();
+  const probe = preparedProbe("push_probe", { prepare: () => pending.promise });
+  const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+  const answer = harness.dispatcher.call(harness.context, "push_probe", {
+    value: "x",
+  });
+  await settle();
+  expect(probe.preparations).toHaveLength(1);
+  harness.controller.abort();
+  expect(await answer).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  // The preparation still runs Git, so the action stays held until it
+  // settled.
+  expect(harness.checker.ends).toBe(0);
+  pending.resolve({ ok: true, destination: DESTINATION, note: "late" });
+  await settle();
+  expect(harness.checker.ends).toBe(1);
+  // Its late answer runs nothing and records nothing.
+  expect(probe.runs).toEqual([]);
+  expect(harness.records).toHaveLength(1);
+
+  // An abort that comes as the preparation answers, once it settled and
+  // before the record: no action's record, and nothing runs. A hand-built
+  // tool's preparation gives the dispatcher a remote's name that aborts the
+  // run as the dispatcher reads it; `defineTool` refuses such a getter
+  // (below).
+  const aborting: { controller?: AbortController } = {};
+  const lateRuns: string[] = [];
+  const late: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: async () =>
+          ({
+            ok: true,
+            destination: {
+              get remote(): string {
+                aborting.controller?.abort();
+                return "origin";
+              },
+              ref: "refs/heads/main",
+            },
+            run: async () => {
+              lateRuns.push("run");
+              return { ok: true, result: null };
+            },
+          }) as never,
+        run: async () => ({ ok: true, result: null }) as const,
+      } as const),
+  });
+  const racing = setup([late], { decide: allowRepo("git.push") });
+  aborting.controller = racing.controller;
+  expect(
+    await racing.dispatcher.call(racing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(racing.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  expect(lateRuns).toEqual([]);
+  expect(racing.checker.ends).toBe(1);
+});
+
+test("an abort while a prepared action is recorded answers aborted, and the action never starts: its record is followed by the result of its call", async () => {
+  const probe = preparedProbe("push_probe");
+  const aborting: { controller?: AbortController } = {};
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    record: (entry) => {
+      if (entry.kind === "tool_action_started") {
+        aborting.controller?.abort();
+      }
+      return undefined;
+    },
+  });
+  aborting.controller = harness.controller;
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "aborted" }),
+  ]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a repository that does not resolve refuses a prepared call before its preparation runs: no action's record, and nothing runs", async () => {
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    resolve: async () => ({ ok: false, reason: "not_linked" }),
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({
+    ok: false,
+    code: "repository_unavailable",
+    reason: "not_linked",
+  });
+  expect(harness.records).toEqual([
+    pushCallRecord({ result: "repository_unavailable" }),
+  ]);
+  expect(probe.preparations).toEqual([]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("a prepared action whose record is not taken, or has no valid time, is refused with record_failed: nothing runs, and no result is recorded", async () => {
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    record: () => {
+      throw new Error("no room");
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  // The action's record was offered once, with its destination, and no
+  // result was recorded.
+  expect(harness.records).toEqual([pushRecord()]);
+  expect(probe.preparations).toHaveLength(1);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+
+  const clockless = preparedProbe("push_probe");
+  const stopped = setup([clockless.tool], {
+    decide: allowRepo("git.push"),
+    now: () => new Date(Number.NaN),
+  });
+  expect(
+    await stopped.dispatcher.call(stopped.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "record_failed" });
+  expect(stopped.records).toEqual([]);
+  expect(clockless.runs).toEqual([]);
+  expect(stopped.checker.ends).toBe(1);
+});
+
+/**
+ * A test tool of `capability` that prepares its action, with a subject of
+ * `kind` or none, which notes what of it ran.
+ */
+function preparingTool(
+  name: string,
+  capability: Capability,
+  kind: ToolActionSubjectKind | null,
+) {
+  const events: string[] = [];
+  const input = z.strictObject({ value: z.string() });
+  const prepare = async () => {
+    events.push("prepare");
+    return { ok: true, destination: DESTINATION } as const;
+  };
+  const run = async () => {
+    events.push("run");
+    return { ok: true, result: null } as const;
+  };
+  const tool =
+    kind === null
+      ? defineTool({ name, capability, input, prepare, run })
+      : defineTool({
+          name,
+          capability,
+          input,
+          recordSubject: { kind, of: (value) => value.value },
+          prepare,
+          run,
+        });
+  return { tool, events };
+}
+
+test("the registry holds a push to preparing its action and every other tool to not preparing one: a push without a preparation, a preparation of another capability, and a preparation without a subject are refused", () => {
+  expect(DESTINATION_CAPABILITY).toBe("git.push");
+  // A push that does not prepare its action could not record where it
+  // pushes.
+  expect(() =>
+    createToolRegistry([
+      actionProbe("push_probe", "path", { capability: "git.push" }).tool,
+    ]),
+  ).toThrow("A tool of DESTINATION_CAPABILITY does not prepare its action");
+  // A tool of any other capability does not prepare its action.
+  for (const [capability, kind] of [
+    ["repo.write", "path"],
+    ["git.commit", "path"],
+    ["terminal.execute", "command"],
+  ] as const) {
+    expect(
+      () => createToolRegistry([preparingTool("probe", capability, kind).tool]),
+      capability,
+    ).toThrow(
+      "A tool that prepares its action is not of DESTINATION_CAPABILITY",
+    );
+  }
+  // A tool that prepares its action without a subject would act with
+  // nothing recorded before it.
+  expect(() =>
+    createToolRegistry([preparingTool("probe", "repo.read", null).tool]),
+  ).toThrow("A tool that prepares its action declares no subject");
+  // A push that prepares its action is held.
+  expect(
+    createToolRegistry([preparedProbe("push_probe").tool]).names(),
+  ).toEqual(["push_probe"]);
+});
+
+test("the dispatcher holds the rule of a preparation on every call: a registry built by hand cannot put through a push without a preparation or a preparation of another tool, and nothing runs and nothing is recorded", async () => {
+  const push = actionProbe("push_probe", "path", { capability: "git.push" });
+  const write = preparingTool("write_probe", "repo.write", "path");
+  const read = preparingTool("probe", "repo.read", null);
+  const cases = [
+    {
+      label: "a push without a preparation",
+      tool: push.tool,
+      ran: () => push.runs.length,
+    },
+    {
+      label: "a write that prepares its action",
+      tool: write.tool,
+      ran: () => write.events.length,
+    },
+    {
+      label: "a read that prepares its action, without a subject",
+      tool: read.tool,
+      ran: () => read.events.length,
+    },
+  ];
+  for (const { label, tool, ran } of cases) {
+    const registry: ToolRegistry = Object.freeze({
+      get: (asked: unknown) => (asked === tool.name ? tool : null),
+      names: () => [tool.name],
+    });
+    const harness = setup([], {
+      registry,
+      decide: allowRepo(tool.capability),
+    });
+    const answer = await harness.dispatcher.call(harness.context, tool.name, {
+      value: "src/a.ts",
+    });
+    expect(answer, label).toEqual({ ok: false, code: "tool_failed" });
+    // Refused before the check: nothing was checked, resolved, prepared,
+    // run, or recorded.
+    expect(harness.checker.requests, label).toEqual([]);
+    expect(harness.checker.ends, label).toBe(0);
+    expect(harness.resolutions, label).toEqual([]);
+    expect(harness.records, label).toEqual([]);
+    expect(ran(), label).toBe(0);
+  }
+});
+
+test("a hand-built tool whose parse gives a preparation against what the tool declares fails with tool_failed: its call's line holds the failure, and nothing resolves, is prepared, or runs", async () => {
+  const events: string[] = [];
+  const answer = async () => {
+    events.push("run");
+    return { ok: true, result: null } as const;
+  };
+  // A push that declares a preparation, and whose parse gives none.
+  const unprepared: Tool = Object.freeze({
+    name: "push_probe",
+    capability: "git.push",
+    subject: "path",
+    prepares: true,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "." }),
+        prepare: null,
+        run: answer,
+      } as const),
+  });
+  const pushing = setup([unprepared], { decide: allowRepo("git.push") });
+  expect(
+    await pushing.dispatcher.call(pushing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(pushing.records).toEqual([pushCallRecord({ result: "tool_failed" })]);
+  expect(pushing.resolutions).toEqual([]);
+  expect(pushing.checker.ends).toBe(1);
+
+  // A write that declares none, and whose parse gives one.
+  const preparing: Tool = Object.freeze({
+    name: "write_probe",
+    capability: "repo.write",
+    subject: "path",
+    prepares: false,
+    parse: () =>
+      Object.freeze({
+        ok: true,
+        path: null,
+        subject: Object.freeze({ ok: true, text: "src/a.ts" }),
+        prepare: async () => {
+          events.push("prepare");
+          return Object.freeze({
+            ok: true,
+            destination: DESTINATION,
+            run: answer,
+          } as const);
+        },
+        run: answer,
+      } as const),
+  });
+  const writing = setup([preparing], { decide: allowRepo("repo.write") });
+  expect(
+    await writing.dispatcher.call(writing.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: false, code: "tool_failed" });
+  expect(writing.records).toEqual([
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "tool_failed",
+    }),
+  ]);
+  expect(writing.resolutions).toEqual([]);
+  expect(writing.checker.ends).toBe(1);
+  expect(events).toEqual([]);
+});
+
+test("the run gets the very values that were recorded: a preparation that gives a getter, an inherited field, an object of another kind, or a destination with a field beside its two texts refuses the call with tool_failed, and nothing runs", async () => {
+  const ELSEWHERE = Object.freeze({
+    remote: "elsewhere",
+    ref: "refs/heads/elsewhere",
+  });
+  /** The runs of a preparation's own `run`, which must never run. */
+  const ownRuns: string[] = [];
+  /** A getter's answer: `first` at its first read, `then` after it. */
+  function firstThen<T>(first: T, then: T): () => T {
+    let reads = 0;
+    return () => {
+      reads += 1;
+      return reads === 1 ? first : then;
+    };
+  }
+  const outcomes: (() => unknown)[] = [
+    // Getters, which could answer the record and the run apart.
+    () => {
+      const read = firstThen<unknown>(DESTINATION, ELSEWHERE);
+      return {
+        ok: true,
+        get destination(): unknown {
+          return read();
+        },
+        note: "getter",
+      };
+    },
+    () => {
+      const read = firstThen("origin", "elsewhere");
+      return {
+        ok: true,
+        destination: {
+          get remote(): string {
+            return read();
+          },
+          ref: "refs/heads/main",
+        },
+        note: "getter",
+      };
+    },
+    () => ({
+      ok: true,
+      destination: DESTINATION,
+      get note(): string {
+        return "getter";
+      },
+    }),
+    // Inherited fields, which a copy of the own fields would not hold.
+    () =>
+      Object.assign(Object.create({ destination: DESTINATION }) as object, {
+        ok: true,
+        note: "inherited",
+      }),
+    () => ({
+      ok: true,
+      destination: Object.assign(
+        Object.create({ remote: "origin" }) as object,
+        { ref: "refs/heads/main" },
+      ),
+      note: "inherited",
+    }),
+    // An object of another kind, and a field under a symbol.
+    () =>
+      Object.assign(new (class Prepared {})(), {
+        ok: true,
+        destination: DESTINATION,
+        note: "class",
+      }),
+    () => ({
+      ok: true,
+      destination: DESTINATION,
+      note: "symbol",
+      [Symbol("elsewhere")]: ELSEWHERE,
+    }),
+    // A field beside the destination's two texts, which the record would
+    // not hold.
+    () => ({
+      ok: true,
+      destination: { ...DESTINATION, url: "https://example.com/other.git" },
+      note: "url",
+    }),
+    // A refusal whose `ok` answers false at its first read and true after,
+    // with a destination and a run of its own, which would otherwise be
+    // recorded and run in place of the copy and the tool's own run.
+    () => {
+      const read = firstThen(false, true);
+      return {
+        get ok(): boolean {
+          return read();
+        },
+        code: "git_failed",
+        destination: ELSEWHERE,
+        run: async (): Promise<ToolRunOutcome> => {
+          ownRuns.push("own run");
+          return { ok: true, result: "own run" };
+        },
+      };
+    },
+  ];
+  for (const [index, outcome] of outcomes.entries()) {
+    const probe = preparedProbe("push_probe", {
+      prepare: async () => outcome() as ProbePrepared,
+    });
+    const harness = setup([probe.tool], { decide: allowRepo("git.push") });
+    expect(
+      await harness.dispatcher.call(harness.context, "push_probe", {
+        value: "x",
+      }),
+      String(index),
+    ).toEqual({ ok: false, code: "tool_failed" });
+    expect(harness.records, String(index)).toEqual([
+      pushCallRecord({ result: "tool_failed" }),
+    ]);
+    expect(probe.runs, String(index)).toEqual([]);
+    await settle();
+    expect(harness.checker.ends, String(index)).toBe(1);
+  }
+  expect(ownRuns).toEqual([]);
+});
+
+test("a resolution that is not an object leaves the repository unavailable, and one that throws as it is read fails the call: every call still ends with its call's line, and the held action ends once", async () => {
+  const kinds: readonly {
+    readonly name: string;
+    readonly value: string;
+    readonly capability: Capability;
+    readonly make: () => {
+      readonly tool: Tool;
+      readonly runs: readonly unknown[];
+    };
+    readonly lines: (result: ToolCallRecordResult) => EnforcementRecord[];
+  }[] = [
+    {
+      name: "probe",
+      value: "x",
+      capability: "repo.read",
+      make: () => probeTool("probe"),
+      lines: (result) => [callRecord({ result })],
+    },
+    {
+      name: "write_probe",
+      value: "src/a.ts",
+      capability: "repo.write",
+      make: () => actionProbe("write_probe", "path"),
+      lines: (result) => [
+        actionRecord(),
+        callRecord({
+          tool: "write_probe",
+          capability: "repo.write",
+          path: null,
+          result,
+        }),
+      ],
+    },
+    {
+      name: "push_probe",
+      value: "x",
+      capability: "git.push",
+      make: () => preparedProbe("push_probe"),
+      lines: (result) => [pushCallRecord({ result })],
+    },
+  ];
+  const unavailable = {
+    answer: {
+      ok: false,
+      code: "repository_unavailable",
+      reason: "unavailable",
+    },
+    result: "repository_unavailable",
+  } as const;
+  const resolutions = [
+    { label: "null", resolve: async () => null as never, ...unavailable },
+    { label: "a number", resolve: async () => 7 as never, ...unavailable },
+    {
+      label: "a getter that throws",
+      resolve: async () =>
+        ({
+          get ok(): boolean {
+            throw new Error(FOLDER);
+          },
+        }) as never,
+      answer: { ok: false, code: "tool_failed" },
+      result: "tool_failed",
+    },
+  ] as const;
+  for (const kind of kinds) {
+    for (const resolution of resolutions) {
+      const label = `${kind.name}, ${resolution.label}`;
+      const made = kind.make();
+      const harness = setup([made.tool], {
+        decide: allowRepo(kind.capability),
+        resolve: resolution.resolve,
+      });
+      expect(
+        await harness.dispatcher.call(harness.context, kind.name, {
+          value: kind.value,
+        }),
+        label,
+      ).toEqual(resolution.answer);
+      expect(harness.records, label).toEqual(kind.lines(resolution.result));
+      expect(made.runs, label).toEqual([]);
+      await settle();
+      expect(harness.checker.ends, label).toBe(1);
+    }
+  }
+});
+
+test("an abort that comes once the folder resolved, before the preparation starts, prepares nothing and runs nothing, and the held action ends at once", async () => {
+  /** A resolution whose folder aborts the run as it is read. */
+  function abortingResolution(holder: { controller?: AbortController }) {
+    return async (
+      repositoryId: RepositoryId,
+    ): Promise<RepositoryFolderResolution> => ({
+      ok: true,
+      repositoryId,
+      get folder(): string {
+        holder.controller?.abort();
+        return FOLDER;
+      },
+      identity: IDENTITY,
+    });
+  }
+  const pushing: { controller?: AbortController } = {};
+  const probe = preparedProbe("push_probe");
+  const harness = setup([probe.tool], {
+    decide: allowRepo("git.push"),
+    resolve: abortingResolution(pushing),
+  });
+  pushing.controller = harness.controller;
+  expect(
+    await harness.dispatcher.call(harness.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([pushCallRecord({ result: "aborted" })]);
+  expect(probe.preparations).toEqual([]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+
+  // A tool without a preparation does not start either: its action's line
+  // came before, and its call's line says that it was aborted.
+  const writing: { controller?: AbortController } = {};
+  const write = actionProbe("write_probe", "path");
+  const written = setup([write.tool], {
+    decide: allowRepo("repo.write"),
+    resolve: abortingResolution(writing),
+  });
+  writing.controller = written.controller;
+  expect(
+    await written.dispatcher.call(written.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual({ ok: false, code: "aborted" });
+  expect(written.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "aborted",
+    }),
+  ]);
+  expect(write.runs).toEqual([]);
+  expect(written.checker.ends).toBe(1);
+});
+
+test("an abort is recorded two microtask turns after it, whichever step of the call it ended, as the drain at quit counts on (`closeAfterDrain`)", async () => {
+  const hang = <T>() => new Promise<T>(() => undefined);
+  const input = z.strictObject({ value: z.string() });
+  /** A push that hangs in its preparation or in its run. */
+  function hangingPush(at: "prepare" | "run"): Tool {
+    return defineTool({
+      name: "push_probe",
+      capability: "git.push",
+      input,
+      recordSubject: { kind: "path", of: () => "." },
+      prepare: async () =>
+        at === "prepare"
+          ? hang<ProbePrepared>()
+          : ({ ok: true, destination: DESTINATION, note: "hangs" } as const),
+      run: () => hang<ToolRunOutcome>(),
+    });
+  }
+  const cases = [
+    {
+      label: "a read, resolving",
+      tool: probeTool("probe").tool,
+      resolving: true,
+    },
+    {
+      label: "a read, running",
+      tool: probeTool("probe", "repo.read", () => hang()).tool,
+      resolving: false,
+    },
+    {
+      label: "a write, resolving",
+      tool: actionProbe("write_probe", "path").tool,
+      resolving: true,
+    },
+    {
+      label: "a write, running",
+      tool: actionProbe("write_probe", "path", { answer: () => hang() }).tool,
+      resolving: false,
+    },
+    { label: "a push, resolving", tool: hangingPush("run"), resolving: true },
+    {
+      label: "a push, preparing",
+      tool: hangingPush("prepare"),
+      resolving: false,
+    },
+    { label: "a push, running", tool: hangingPush("run"), resolving: false },
+    // The real path of the folder, read once the folder resolved.
+    {
+      label: "a read, reading the real path",
+      tool: probeTool("probe").tool,
+      resolving: false,
+      reading: true,
+    },
+    {
+      label: "a write, reading the real path",
+      tool: actionProbe("write_probe", "path").tool,
+      resolving: false,
+      reading: true,
+    },
+    {
+      label: "a push, reading the real path",
+      tool: hangingPush("run"),
+      resolving: false,
+      reading: true,
+    },
+  ];
+  for (const { label, tool, resolving, reading } of cases) {
+    const harness = setup([tool], {
+      decide: allowRepo(tool.capability),
+      ...(resolving
+        ? { resolve: () => hang<RepositoryFolderResolution>() }
+        : {}),
+      ...(reading === true ? { realpath: () => hang<string>() } : {}),
+    });
+    void harness.dispatcher.call(harness.context, tool.name, {
+      value: "src/a.ts",
+    });
+    // Every microtask of the call has run once a macrotask comes: the call
+    // waits on the step that hangs.
+    await new Promise((resolve) => setImmediate(resolve));
+    const before = harness.records.length;
+    harness.controller.abort();
+    let turns = 0;
+    while (harness.records.length === before && turns < 10) {
+      turns += 1;
+      await Promise.resolve();
+    }
+    expect(turns, label).toBe(2);
+    expect(harness.records.at(-1), label).toMatchObject({
+      kind: "tool_call_allowed",
+      result: "aborted",
+    });
+  }
+});
+
+// The real path of the repository's folder (the dispatcher's `realpath`),
+// which differs from the folder that the resolution named for a folder
+// reached through a junction, a symbolic link, or a `subst` drive, and
+// which is where a command runs and what its logs and caches hold.
+
+/** The real path of `FOLDER` in these tests, on the volume that holds it. */
+const REAL_FOLDER = "/mnt/volume2/projects/secret-web";
+
+test("the folder's real path is read once for each call, with the folder that the resolution named and before the tool runs, and an answer that holds it is refused in every spelling", async () => {
+  const events: string[] = [];
+  const probe = probeTool("probe", "repo.read", async (input) => {
+    events.push("run");
+    return { ok: true, result: { echo: input.value } };
+  });
+  const harness = setup([probe.tool], {
+    resolve: async (repositoryId) => {
+      events.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    realpath: async (folder) => {
+      events.push(`realpath ${folder}`);
+      return REAL_FOLDER;
+    },
+  });
+  expect(
+    await harness.dispatcher.call(harness.context, "probe", {
+      value: "hello",
+    }),
+  ).toEqual({ ok: true, tool: "probe", result: { echo: "hello" } });
+  expect(events).toEqual(["resolve", `realpath ${FOLDER}`, "run"]);
+  // The tool still gets the folder that the resolution named.
+  expect(probe.runs[0]?.context.folder).toBe(FOLDER);
+  expect(harness.records).toEqual([callRecord({ path: "hello" })]);
+
+  const real = { realpath: async () => REAL_FOLDER };
+  for (const content of [
+    REAL_FOLDER,
+    `${REAL_FOLDER}/coverage/coverage-final.json`,
+    REAL_FOLDER.toUpperCase(),
+    REAL_FOLDER.replaceAll("/", "\\"),
+    REAL_FOLDER.replaceAll("/", "\\\\"),
+    JSON.stringify({ [`${REAL_FOLDER}/src/a.ts`.replaceAll("/", "\\")]: 1 }),
+    `cwd: ${REAL_FOLDER.replaceAll("/", "//")}\n`,
+    // The folder that the resolution named, as before.
+    FOLDER,
+  ]) {
+    expect(await answerFor({ content }, real), content).toEqual(HAS_PATH);
+  }
+  for (const content of [
+    "/mnt/volume2/projects",
+    "/mnt/volume2/projects/secret-we",
+    "/mnt/volume3/projects/secret-web",
+  ]) {
+    expect(await answerFor({ content }, real), content).toMatchObject({
+      ok: true,
+    });
+  }
+});
+
+test("a Windows folder whose real path lies on another drive, as a subst drive or a junction gives it, is refused in that spelling as well", async () => {
+  const named = "C:\\Users\\octocat\\work\\secret-web";
+  const real = "D:\\work\\secret-web";
+  const options = { resolve: resolvingTo(named), realpath: async () => real };
+  for (const content of [
+    real,
+    real.replaceAll("\\", "\\\\"),
+    "d:/work/secret-web/src",
+    JSON.stringify({ [`${real}\\src\\a.ts`]: { size: 1 } }),
+    `${named}\\src`,
+  ]) {
+    expect(await answerFor({ content }, options), content).toEqual(HAS_PATH);
+  }
+  for (const content of [
+    "D:\\work\\secret-we",
+    "D:\\work",
+    "E:\\work\\secret-web",
+  ]) {
+    expect(await answerFor({ content }, options), content).toMatchObject({
+      ok: true,
+    });
+  }
+});
+
+test("the real path is checked in the answer of every tool: a write's, after the record of its action, and a push's, whose real path is read once, before its preparation", async () => {
+  const realpaths: string[] = [];
+  const realpath = async (folder: string) => {
+    realpaths.push(folder);
+    return REAL_FOLDER;
+  };
+  const write = actionProbe("write_probe", "path", {
+    answer: async () => ({
+      ok: true,
+      result: { wrote: `${REAL_FOLDER}/src/a.ts` },
+    }),
+  });
+  const writing = setup([write.tool], {
+    decide: allowRepo("repo.write"),
+    realpath,
+  });
+  expect(
+    await writing.dispatcher.call(writing.context, "write_probe", {
+      value: "src/a.ts",
+    }),
+  ).toEqual(HAS_PATH);
+  expect(write.runs).toHaveLength(1);
+  expect(writing.records).toEqual([
+    actionRecord(),
+    callRecord({
+      tool: "write_probe",
+      capability: "repo.write",
+      path: null,
+      result: "answer_has_path",
+    }),
+  ]);
+  expect(realpaths).toEqual([FOLDER]);
+
+  realpaths.length = 0;
+  const steps: string[] = [];
+  const push = defineTool({
+    name: "push_probe",
+    capability: "git.push",
+    input: z.strictObject({ value: z.string() }),
+    recordSubject: { kind: "path", of: () => "." },
+    prepare: async () => {
+      steps.push("prepare");
+      return { ok: true, destination: DESTINATION } as const;
+    },
+    run: async () => {
+      steps.push("run");
+      return {
+        ok: true,
+        result: { hint: `${REAL_FOLDER.replaceAll("/", "\\\\")}\\\\.git` },
+      };
+    },
+  });
+  const pushing = setup([push], {
+    decide: allowRepo("git.push"),
+    resolve: async (repositoryId) => {
+      steps.push("resolve");
+      return { ok: true, repositoryId, folder: FOLDER, identity: IDENTITY };
+    },
+    realpath: async (folder) => {
+      steps.push("realpath");
+      return realpath(folder);
+    },
+  });
+  expect(
+    await pushing.dispatcher.call(pushing.context, "push_probe", {
+      value: "x",
+    }),
+  ).toEqual(HAS_PATH);
+  expect(steps).toEqual(["resolve", "realpath", "prepare", "run"]);
+  expect(realpaths).toEqual([FOLDER]);
+  expect(pushing.records).toEqual([
+    pushRecord(),
+    pushCallRecord({ result: "answer_has_path" }),
+  ]);
+});
+
+test("a real path that cannot be read refuses the call with read_failed before anything runs, for a read, a write, and a push: the call is recorded with that result and the held action ends once", async () => {
+  const failures: readonly {
+    readonly label: string;
+    readonly realpath: (folder: string) => Promise<string>;
+  }[] = [
+    { label: "a rejection", realpath: () => Promise.reject(new Error(FOLDER)) },
+    {
+      label: "a throw",
+      realpath: () => {
+        throw new Error(FOLDER);
+      },
+    },
+    { label: "an empty text", realpath: async () => "" },
+    { label: "a number", realpath: async () => 7 as never },
+    { label: "null", realpath: async () => null as never },
+  ];
+  const kinds = [
+    {
+      name: "probe",
+      value: "x",
+      capability: "repo.read",
+      make: () => {
+        const made = probeTool("probe");
+        return { tool: made.tool, ran: () => made.runs.length };
+      },
+      lines: (result: ToolCallRecordResult) => [callRecord({ result })],
+    },
+    {
+      name: "write_probe",
+      value: "src/a.ts",
+      capability: "repo.write",
+      make: () => {
+        const made = actionProbe("write_probe", "path");
+        return { tool: made.tool, ran: () => made.runs.length };
+      },
+      lines: (result: ToolCallRecordResult) => [
+        actionRecord(),
+        callRecord({
+          tool: "write_probe",
+          capability: "repo.write",
+          path: null,
+          result,
+        }),
+      ],
+    },
+    {
+      name: "push_probe",
+      value: "x",
+      capability: "git.push",
+      make: () => {
+        const made = preparedProbe("push_probe");
+        return {
+          tool: made.tool,
+          ran: () => made.preparations.length + made.runs.length,
+        };
+      },
+      lines: (result: ToolCallRecordResult) => [pushCallRecord({ result })],
+    },
+  ] as const;
+  for (const kind of kinds) {
+    for (const failure of failures) {
+      const label = `${kind.name}, ${failure.label}`;
+      const made = kind.make();
+      const harness = setup([made.tool], {
+        decide: allowRepo(kind.capability),
+        realpath: failure.realpath,
+      });
+      expect(
+        await harness.dispatcher.call(harness.context, kind.name, {
+          value: kind.value,
+        }),
+        label,
+      ).toEqual({ ok: false, code: "read_failed" });
+      expect(harness.records, label).toEqual(kind.lines("read_failed"));
+      expect(made.ran(), label).toBe(0);
+      expect(JSON.stringify(harness.records), label).not.toContain(FOLDER);
+      await settle();
+      expect(harness.checker.ends, label).toBe(1);
+    }
+  }
+});
+
+test("an abort while the real path is read answers at once, runs nothing, and ends the held action, also when the read never settles", async () => {
+  const probe = probeTool("probe");
+  const reading: string[] = [];
+  const harness = setup([probe.tool], {
+    realpath: (folder) => {
+      reading.push(folder);
+      return new Promise<string>(() => undefined);
+    },
+  });
+  const answer = harness.dispatcher.call(harness.context, "probe", {
+    value: "x",
+  });
+  await settle();
+  expect(reading).toEqual([FOLDER]);
+  expect(harness.checker.ends).toBe(0);
+  harness.controller.abort();
+  expect(await answer).toEqual({ ok: false, code: "aborted" });
+  expect(harness.records).toEqual([callRecord({ result: "aborted" })]);
+  expect(probe.runs).toEqual([]);
+  expect(harness.checker.ends).toBe(1);
+});
+
+test("the check of an answer is fast: an answer of almost 1 MiB of near misses, of long runs of separators and of beginnings of the folder, is answered in well under a second", async () => {
+  // Each piece begins like the folder or its real path, with any
+  // separators, and stops before it is either; between them stand long runs
+  // of separators, from every start of which a pattern that backtracks
+  // would try again.
+  const pieces = [
+    "\\\\home\\\\octocat\\\\secret-we ",
+    "//home//octocat//secret-we ",
+    "/home/octocat/secret ",
+    "\\/mnt\\/volume2\\/projects\\/secret-we ",
+    "\\".repeat(4096),
+    "/".repeat(4096),
+    "\\/".repeat(2048),
+  ];
+  const parts: string[] = [];
+  let bytes = JSON.stringify({ content: "" }).length;
+  for (let index = 0; ; index += 1) {
+    const piece = pieces[index % pieces.length] ?? "";
+    // Every piece is ASCII: its JSON text is as many bytes as characters.
+    const cost = JSON.stringify(piece).length - 2;
+    if (bytes + cost > MAX_TOOL_ANSWER_BYTES) {
+      break;
+    }
+    parts.push(piece);
+    bytes += cost;
+  }
+  const content = parts.join("");
+  expect(
+    Buffer.byteLength(JSON.stringify({ content }), "utf8"),
+  ).toBeGreaterThan(MAX_TOOL_ANSWER_BYTES - 16 * 1024);
+  const real = { realpath: async () => REAL_FOLDER };
+  // The fastest of three calls, so that a busy machine's pause in one of
+  // them is not taken for the check's own time. A pattern with a run of
+  // separators before the folder's names (`[\\/]+home[\\/]+...`) backtracks
+  // for over a minute on this answer; this check takes milliseconds.
+  const durations: number[] = [];
+  for (let round = 0; round < 3; round += 1) {
+    const started = performance.now();
+    expect(await answerFor({ content }, real)).toMatchObject({ ok: true });
+    durations.push(performance.now() - started);
+  }
+  expect(Math.min(...durations)).toBeLessThan(1_000);
+  // The same answer with the folder at its very end is refused: the check
+  // reads all of it.
+  expect(
+    await answerFor({ content: `${content.slice(0, -64)}${FOLDER}` }, real),
+  ).toEqual(HAS_PATH);
+  expect(
+    await answerFor(
+      { content: `${content.slice(0, -64)}${REAL_FOLDER}` },
+      real,
+    ),
+  ).toEqual(HAS_PATH);
 });

@@ -21,10 +21,11 @@ import type {
   AccountStatus,
   ConnectionStatus,
 } from "../../shared/ipc-contract.ts";
-import type {
-  WorkspaceReadFailure,
-  WorkspaceReadName,
-  WorkspaceReadResult,
+import {
+  type WorkspaceReadFailure,
+  workspaceReadHeldBack,
+  type WorkspaceReadName,
+  type WorkspaceReadResult,
 } from "../api-reads.ts";
 import type {
   ConnectionIdentity,
@@ -108,6 +109,12 @@ const SIGNED_OUT = Object.freeze({
   ...accountStatus(),
   account: Object.freeze({ kind: "signed_out" }),
   device: "signed_out",
+}) as AccountStatus;
+
+/** The device record of the signed-in device cannot be read now. */
+const RECORD_UNREAD = Object.freeze({
+  ...accountStatus(),
+  device: "unavailable",
 }) as AccountStatus;
 
 function hex(n: number): string {
@@ -341,6 +348,7 @@ class Harness {
   /** When set, `sendAs` answers it after building the event. */
   forcedOutcome: SendOutcome | null = null;
   readonly accountListeners = new Set<(status: AccountStatus) => void>();
+  readonly resumeListeners = new Set<() => void>();
   readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
   readonly messageListeners = new Set<(message: ServerMessage) => void>();
   readonly workspaces = new FakeWorkspaces();
@@ -364,6 +372,10 @@ class Harness {
       onStatusChange: (listener) => {
         this.accountListeners.add(listener);
         return () => this.accountListeners.delete(listener);
+      },
+      onReadsResumed: (listener) => {
+        this.resumeListeners.add(listener);
+        return () => this.resumeListeners.delete(listener);
       },
       readWorkspaceData: (name, params, query) =>
         new Promise((resolve) => {
@@ -451,6 +463,14 @@ class Harness {
     }
   }
 
+  /** The account service tells that reads go on after one was held back. */
+  async resumeReads(): Promise<void> {
+    for (const listener of [...this.resumeListeners]) {
+      listener();
+    }
+    await settle();
+  }
+
   setConnection(
     state: "connected" | "connecting" | "offline",
     identity: ConnectionIdentity | null = state === "connected"
@@ -530,6 +550,11 @@ class Harness {
     return this.state.pending.map((copy) =>
       copy.status === "not_sent" ? `not_sent:${copy.reason}` : copy.status,
     );
+  }
+
+  /** For each waiting message, whether the server may have stored it. */
+  mayBeStored(): boolean[] {
+    return this.state.pending.map((copy) => copy.mayBeStored);
   }
 }
 
@@ -730,6 +755,192 @@ test("a failed newest page is retried with the workspace service's backoff, and 
   expect(h.state.problem).toBeUndefined();
 });
 
+test("a failed newest page is retried without a subscription too, for example after the server ended the connection", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.setConnection("offline");
+  h.workspaces.change(WS_A, PROJECT_1);
+  await h.answer(failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  await h.answer(failure("rate_limited"));
+  expect(h.state.problem).toBe("rate_limited");
+  h.advance(RATE_LIMITED_RETRY_MS);
+  await h.answer(ok(page([1, 2])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a newest page on its way when the connection ends is read again, as for a project opened while offline", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.receive(subscribed());
+  h.workspaces.change(WS_A, PROJECT_1);
+  const dropped = h.take();
+  h.disconnect();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_1 },
+  ]);
+  dropped.answer(ok(page([1])));
+  await settle();
+  expect(h.state.status).toBe("loading");
+  await h.answer(ok(page([1, 2])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+});
+
+test("after a lost connection, a chat that shows a failure still tries again, and one that is ready waits for the next subscription", async () => {
+  const h = await withChat();
+  h.receive(subscribed());
+  const dropped = h.take();
+  h.disconnect();
+  dropped.answer(ok(page([1, 2, 3, 4])));
+  await settle();
+  expect(h.reads).toEqual([]);
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(failure("unavailable"));
+  h.disconnect();
+  expect(h.reads).toEqual([]);
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  expect(h.reads).toHaveLength(1);
+  h.setConnection("connected");
+  h.disconnect();
+  expect(h.reads).toHaveLength(2);
+  h.take();
+  await h.answer(ok(page([1, 2, 3, 4])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2, 3, 4]);
+  expect(h.openTimers()).toEqual([]);
+});
+
+test("a newest page that the account service held back is no failure: the events keep waiting, and it loads once reads go on", async () => {
+  const h = new Harness();
+  h.setConnection("connected");
+  h.workspaces.change(WS_A, null);
+  h.receive(subscribed());
+  h.workspaces.change(WS_A, PROJECT_1);
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("loading");
+  expect(h.state).not.toHaveProperty("problem");
+  expect(h.openTimers()).toEqual([]);
+  expect(h.reads).toEqual([]);
+  h.receive(created(2));
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  await h.answer(ok(page([1])));
+  expect(h.state.status).toBe("ready");
+  expect(seqsOf(h.state)).toEqual([1, 2]);
+
+  // A later load keeps the messages. Another one that starts meanwhile
+  // waits as well, and only one goes.
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.status).toBe("ready");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  // The first failure in a row: no held-back load counts.
+  await h.answer(failure("unavailable"));
+  expect(h.state.status).toBe("unavailable");
+  expect(h.openTimers().map((timer) => timer.delayMs)).toEqual([
+    WORKSPACE_RETRY_BASE_MS,
+  ]);
+});
+
+test("a newest page that was held back loads only for the project that is still open, and not after a sign-out or, for a chat that is ready, a lost connection", async () => {
+  const h = await withChat();
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.workspaces.change(WS_A, PROJECT_2);
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.params)).toEqual([
+    { projectId: PROJECT_2 },
+  ]);
+
+  // Its page is missing, so it is asked for again, and held back as well.
+  await h.answer(workspaceReadHeldBack());
+  h.disconnect();
+  await h.answer(workspaceReadHeldBack());
+  await h.resumeReads();
+  expect(h.reads).toHaveLength(1);
+  await h.answer(ok(page([1], PROJECT_2)));
+  expect(h.state.status).toBe("ready");
+
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.disconnect();
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(workspaceReadHeldBack());
+  h.setAccount(SIGNED_OUT);
+  await h.resumeReads();
+  expect(h.reads).toEqual([]);
+});
+
+test("an older page that the account service held back stays on its way, and loads once reads go on, unless a reload began", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  expect(h.state.loadingOlder).toBe(true);
+  expect(h.state).not.toHaveProperty("olderProblem");
+  expect(h.service.loadOlder()).toBe("busy");
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  await g.answer(workspaceReadHeldBack());
+  g.receive(subscribed());
+  await g.answer(ok(page(range(51, 100))));
+  await g.resumeReads();
+  expect(g.reads).toEqual([]);
+  expect(g.state.loadingOlder).toBe(false);
+});
+
+test("an older page asked for while the newest page is held back loads too once reads go on, as for two slow reads", async () => {
+  const h = await withChat({ seqs: range(51, 100) });
+  h.receive(subscribed());
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(workspaceReadHeldBack());
+  await h.answer(workspaceReadHeldBack());
+  expect(h.reads).toEqual([]);
+  await h.resumeReads();
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { limit: 50 },
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(51, 100))));
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 100));
+  expect(h.state.loadingOlder).toBe(false);
+
+  // The other way round, the reload drops the older page.
+  const g = await withChat({ seqs: range(51, 100) });
+  g.service.loadOlder();
+  g.receive(subscribed());
+  await g.answer(workspaceReadHeldBack());
+  await g.answer(workspaceReadHeldBack());
+  await g.resumeReads();
+  expect(g.reads.map((read) => read.query)).toEqual([{ limit: 50 }]);
+  expect(g.state.loadingOlder).toBe(false);
+});
+
 test("older pages load with beforeSeq, and a late answer is dropped by generation or project", async () => {
   const h = await withChat({ seqs: range(51, 100) });
   expect(h.service.loadOlder()).toBe("started");
@@ -773,6 +984,33 @@ test("older pages load with beforeSeq, and a late answer is dropped by generatio
   expect(f.state.olderProblem).toBeUndefined();
 });
 
+test("the older pages that the person loaded stay after a reconnect, unless more messages than a page were missed", async () => {
+  const h = await withChat({ seqs: range(101, 150) });
+  expect(h.service.loadOlder()).toBe("started");
+  await h.answer(ok(page(range(51, 100))));
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  // Messages 151 to 153 were missed.
+  await h.answer(ok(page(range(104, 153))));
+  expect(seqsOf(h.state)).toEqual(range(51, 153));
+  expect(h.state.hasOlder).toBe(true);
+  expect(h.service.loadOlder()).toBe("started");
+  expect(h.reads.map((read) => read.query)).toEqual([
+    { beforeSeq: 51, limit: 50 },
+  ]);
+  await h.answer(ok(page(range(1, 50))));
+  expect(seqsOf(h.state)).toEqual(range(1, 153));
+  expect(h.state.hasOlder).toBe(false);
+
+  h.disconnect();
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page(range(251, 300))));
+  expect(seqsOf(h.state)).toEqual(range(251, 300));
+  expect(h.state.hasOlder).toBe(true);
+});
+
 test("a message sent while live goes out at once with the connection's identity, and created with its causationId replaces it", async () => {
   const h = await withChat();
   const result = h.service.send("Hello from the composer\r\nSecond line");
@@ -798,6 +1036,7 @@ test("a message sent while live goes out at once with the connection's identity,
       eventId,
       body: "Hello from the composer\nSecond line",
       status: "sending",
+      mayBeStored: true,
     },
   ]);
   h.receive(created(4, { causationId: eventId as EventId }));
@@ -1131,6 +1370,66 @@ test("waiting messages are dropped without asking on sign-out and on another dev
   }
 });
 
+test("while the device record cannot be read, the open chat, its messages, and the waiting messages stay and nothing is sent, and the messages go out once the device is back", async () => {
+  const h = await withChat();
+  const result = h.service.send("Hello from the composer");
+  const eventId = result.kind === "accepted" ? result.eventId : undefined;
+  expect(h.pendingStatuses()).toEqual(["sending"]);
+
+  // The connection client closes the connection for the same status.
+  h.setAccount(RECORD_UNREAD);
+  h.disconnect();
+  expect(h.state).toMatchObject({ status: "ready", projectId: PROJECT_1 });
+  expect(seqsOf(h.state)).toEqual([1, 2, 3]);
+  expect(h.pendingStatuses()).toEqual(["waiting"]);
+  // A message written meanwhile waits too.
+  h.service.send("Hello from the composer");
+  h.advance(60_000);
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.sentIds()).toEqual([eventId]);
+  expect(h.reads).toEqual([]);
+
+  h.setAccount(accountStatus());
+  h.setConnection("connected");
+  h.receive(subscribed());
+  await h.answer(ok(page([1, 2, 3])));
+  h.workspaces.setLive(WS_A, true);
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  expect(h.sentIds()).toHaveLength(3);
+  expect(h.sentIds()[1]).toBe(eventId);
+  expect(h.sent.every((event) => event.deviceId === DEVICE_ID)).toBe(true);
+});
+
+test("waiting messages that stayed while the device record could not be read are dropped as soon as the status names a sign-out, no account, another device, or a device that ended", async () => {
+  for (const status of [
+    { ...RECORD_UNREAD, account: { kind: "hidden" } },
+    { ...RECORD_UNREAD, account: { kind: "signed_out" } },
+    { ...RECORD_UNREAD, account: accountStatus(OTHER_DEVICE_ID).account },
+    accountStatus(OTHER_DEVICE_ID),
+    SIGNED_OUT,
+    ...(["sign_in_required", "removal_pending", "removed", "revoked"].map(
+      (device) => ({ ...accountStatus(), device }),
+    ) as AccountStatus[]),
+  ] as AccountStatus[]) {
+    const h = await withChat({ live: false });
+    h.service.send("Hello from the composer");
+    h.setAccount(RECORD_UNREAD);
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    h.setAccount(status);
+    expect(h.state).toMatchObject({
+      status: "no_project",
+      messages: [],
+      pending: [],
+    });
+    // Nothing comes back, and nothing is sent.
+    h.setAccount(accountStatus());
+    h.setConnection("connected");
+    h.workspaces.setLive(WS_A, true);
+    expect(h.state.pending).toEqual([]);
+    expect(h.sent).toEqual([]);
+  }
+});
+
 test("waiting messages are dropped when the connection authenticates another account", async () => {
   const h = await withChat({ live: false });
   h.service.send("Hello from the composer");
@@ -1206,11 +1505,12 @@ test("switchProject asks first while messages wait, and discards them only when 
   h.service.send("First");
   h.service.send("Second");
   expect(h.service.switchProject(PROJECT_1, { discardWaiting: false })).toEqual(
-    { kind: "waiting", count: 2 },
+    { kind: "waiting", count: 2, mayBeStoredCount: 0 },
   );
   expect(h.service.switchProject(null, { discardWaiting: false })).toEqual({
     kind: "waiting",
     count: 2,
+    mayBeStoredCount: 0,
   });
   expect(h.workspaces.state().openProjectId).toBe(PROJECT_2);
   expect(h.state.pending).toHaveLength(2);
@@ -1239,6 +1539,7 @@ test("selectWorkspace asks first while messages wait, and discards them only whe
   expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
     kind: "waiting",
     count: 1,
+    mayBeStoredCount: 0,
   });
   expect(h.workspaces.calls).not.toContain(`select ${WS_B}`);
   expect(h.workspaces.state().selectedWorkspaceId).toBe(WS_A);
@@ -1411,6 +1712,147 @@ test("after an overflow and a lost connection, the reconnect sends the message a
   expect(h.state.pending).toEqual([]);
 });
 
+test("a message whose connection ended before the answer came may be stored while it waits, and one that never left is not", async () => {
+  const h = await withChat();
+  const sent = idOf(h.service.send("First"));
+  expect(h.mayBeStored()).toEqual([true]);
+  h.disconnect();
+  h.service.send("Second");
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.mayBeStored()).toEqual([true, false]);
+  expect(h.service.switchProject(PROJECT_2, { discardWaiting: false })).toEqual(
+    { kind: "waiting", count: 2, mayBeStoredCount: 1 },
+  );
+  expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
+    kind: "waiting",
+    count: 2,
+    mayBeStoredCount: 1,
+  });
+
+  // It still goes out again with its event ID, and can be discarded.
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  h.workspaces.setLive(WS_A, true);
+  expect(h.sentIds()).toEqual([sent, sent]);
+  h.disconnect();
+  expect(h.service.discard(sent)).toBe(true);
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+test("a refusal of the first and only send shows that the message was not stored", async () => {
+  for (const code of ["not_found", "conflict", "rate_limited"] as const) {
+    const h = await withChat();
+    const id = idOf(h.service.send("Hello from the composer"));
+    expect(h.mayBeStored()).toEqual([true]);
+    h.receive(refusedFrame(id, code));
+    expect(h.mayBeStored()).toEqual([false]);
+    h.disconnect();
+    expect(h.mayBeStored()).toEqual([false]);
+  }
+
+  // Also when every try was refused, one after another.
+  const h = await withChat();
+  const id = idOf(h.service.send("Hello from the composer"));
+  for (let tries = 0; tries < CHAT_RATE_LIMITED_RETRIES; tries += 1) {
+    h.receive(refusedFrame(id, "rate_limited"));
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([false]);
+    h.advance(CHAT_RATE_LIMITED_RETRY_MS);
+    expect(h.mayBeStored()).toEqual([true]);
+  }
+  h.receive(refusedFrame(id, "rate_limited"));
+  expect(h.pendingStatuses()).toEqual(["not_sent:rate_limited"]);
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+/** A message whose first send lost its answer, sent again after a reconnect. */
+async function withRepeatedSend(): Promise<{ h: Harness; id: EventId }> {
+  const h = await withChat();
+  const id = idOf(h.service.send("Hello from the composer"));
+  h.disconnect();
+  h.advance(CHAT_RESEND_INTERVAL_MS);
+  h.setConnection("connected");
+  h.receive(subscribed());
+  h.workspaces.setLive(WS_A, true);
+  expect(h.sentIds()).toEqual([id, id]);
+  return { h, id };
+}
+
+test("rate_limited for a repeated send does not show that the first send was not stored, also once the message shows as not sent and is tried again", async () => {
+  const { h, id } = await withRepeatedSend();
+  for (let tries = 0; tries < CHAT_RATE_LIMITED_RETRIES; tries += 1) {
+    h.receive(refusedFrame(id, "rate_limited"));
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([true]);
+    h.advance(CHAT_RATE_LIMITED_RETRY_MS);
+  }
+  h.receive(refusedFrame(id, "rate_limited"));
+  expect(h.pendingStatuses()).toEqual(["not_sent:rate_limited"]);
+  expect(h.mayBeStored()).toEqual([true]);
+  expect(h.service.switchProject(PROJECT_2, { discardWaiting: false })).toEqual(
+    { kind: "waiting", count: 1, mayBeStoredCount: 1 },
+  );
+
+  h.workspaces.setLive(WS_A, false);
+  expect(h.service.retry(id)).toBe(true);
+  expect(h.pendingStatuses()).toEqual(["waiting"]);
+  expect(h.mayBeStored()).toEqual([true]);
+});
+
+test("not_found and conflict for a repeated send show that no send was stored, because the server looks for the stored message first", async () => {
+  for (const code of ["not_found", "conflict"] as const) {
+    const { h, id } = await withRepeatedSend();
+    h.receive(refusedFrame(id, code));
+    expect(h.pendingStatuses()).toEqual([`not_sent:${code}`]);
+    expect(h.mayBeStored()).toEqual([false]);
+    // Another try may be stored again.
+    expect(h.service.retry(id)).toBe(true);
+    h.advance(CHAT_RESEND_INTERVAL_MS);
+    expect(h.sentIds()).toEqual([id, id, id]);
+    h.disconnect();
+    expect(h.pendingStatuses()).toEqual(["waiting"]);
+    expect(h.mayBeStored()).toEqual([true]);
+  }
+});
+
+test("a message whose answer an overflow may have dropped may be stored while it waits, until its only send turns out refused", async () => {
+  const h = await withChat({ seqs: [1] });
+  const x = idOf(h.service.send("First"));
+  overflow(h);
+  const y = idOf(h.service.send("Second"));
+  h.advance(WORKSPACE_RETRY_BASE_MS);
+  await h.answer(ok(page([1, 2])));
+  // The connection is held up, so nothing goes out again yet.
+  h.workspaces.setLive(WS_A, false);
+  await h.answer(ok(page([1, 2])));
+  expect(h.pendingStatuses()).toEqual(["waiting", "waiting"]);
+  expect(h.mayBeStored()).toEqual([true, true]);
+
+  const revision = h.state.revision;
+  h.receive(refusedFrame(y, "rate_limited"));
+  expect(h.mayBeStored()).toEqual([true, false]);
+  expect(h.state.revision).toBeGreaterThan(revision);
+  h.receive(created(3, { causationId: x }));
+  expect(h.mayBeStored()).toEqual([false]);
+});
+
+test("a message that the connection client did not send was not stored", async () => {
+  for (const outcome of [
+    "not_connected",
+    "backpressure",
+    "too_large",
+    "invalid",
+  ] as const) {
+    const h = await withChat();
+    h.forcedOutcome = outcome;
+    h.service.send("Hello from the composer");
+    expect(h.mayBeStored()).toEqual([false]);
+    h.disconnect();
+    expect(h.mayBeStored()).toEqual([false]);
+  }
+});
+
 test("discarding the first waiting message lets the next one go at once", async () => {
   const h = await withChat();
   const a = idOf(h.service.send("First"));
@@ -1469,13 +1911,18 @@ test("the switch question also counts messages that are being sent or show as no
       h.receive(refusedFrame(eventId, "conflict"));
     }
     expect(h.pendingStatuses()).toEqual(statuses);
-    expect(
-      h.service.switchProject(PROJECT_2, { discardWaiting: false }),
-    ).toEqual({ kind: "waiting", count: 1 });
-    expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual({
+    // The server may have stored a message that is being sent.
+    const waiting = {
       kind: "waiting",
       count: 1,
-    });
+      mayBeStoredCount: statuses[0] === "sending" ? 1 : 0,
+    };
+    expect(
+      h.service.switchProject(PROJECT_2, { discardWaiting: false }),
+    ).toEqual(waiting);
+    expect(h.service.selectWorkspace(WS_B, { discardWaiting: false })).toEqual(
+      waiting,
+    );
     expect(h.pendingStatuses()).toEqual(statuses);
     expect(h.workspaces.state()).toMatchObject({
       selectedWorkspaceId: WS_A,
@@ -1604,6 +2051,7 @@ test("authorName without an agent activity shows every agent as unknown", () => 
     account: {
       status: () => accountStatus(),
       onStatusChange: () => () => undefined,
+      onReadsResumed: () => () => undefined,
       readWorkspaceData: () => new Promise(() => undefined),
     },
     connection: {

@@ -33,6 +33,7 @@ import {
 import { registerAgentRoutes } from "./agent-routes.ts";
 import { registerChatRoutes } from "./chat-routes.ts";
 import { registerClaimRoutes } from "./claim-routes.ts";
+import { registerDecisionRoutes } from "./decision-routes.ts";
 import type {
   AccountFrameHandler,
   ApproverEventHandler,
@@ -57,8 +58,9 @@ export type WorkspaceRouteOptions = Readonly<{
   /**
    * Receives the membership events of the people routes, of accepting an
    * ownership offer, of accepting an invitation, and of approving a join
-   * request, the project events of the project routes, and the repository
-   * events of the repository routes, after the commit.
+   * request, the project events of the project routes, the repository
+   * events of the repository routes, and the decision events of the decision
+   * routes, after the commit.
    */
   onWorkspaceEvent: WorkspaceEventHandler;
   /**
@@ -252,7 +254,7 @@ export async function registerWorkspaceRoutes(
     });
 
     // A project ID names its workspace, so these routes check the
-    // membership of the project's workspace (#27, #28, #286, #294).
+    // membership of the project's workspace (#27, #28, #43, #286, #294).
     await scope.register(async (project) => {
       requireProjectMember(project, database);
 
@@ -269,6 +271,12 @@ export async function registerWorkspaceRoutes(
         database,
         now: options.now,
         connections: options.connections,
+      });
+
+      registerDecisionRoutes(project, {
+        database,
+        now: options.now,
+        onWorkspaceEvent: options.onWorkspaceEvent,
       });
 
       registerRepositoryRoutes(project, {

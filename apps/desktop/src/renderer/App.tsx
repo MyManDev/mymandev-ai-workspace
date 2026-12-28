@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -14,6 +15,7 @@ import type {
   ClaimMarksBridge,
   ClaimsBridge,
   ConnectionBridge,
+  DecisionBridge,
   DeviceListBridge,
   GrantBridge,
   InvitationActionsBridge,
@@ -22,23 +24,38 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
   ProjectRepositoriesBridge,
   ProviderConnectionsBridge,
   RepositoryBridge,
   RuntimeBridge,
+  ShellBridge,
   WorkspaceBridge,
 } from "../shared/desktop-bridge.ts";
 import type {
   ClaimMarksView,
   ClaimsView,
+  DecisionsView,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
 import { AccountScreen } from "./AccountScreen.tsx";
-import { initialAccountView, type AccountView } from "./account-view.ts";
-import { ChatScreen } from "./ChatScreen.tsx";
+import {
+  RunningCommandsIndicator,
+  useHeldAgentCreateForms,
+} from "./AgentPanel.tsx";
+import {
+  initialAccountView,
+  signInMustWait,
+  signInRetryAt,
+  signInRetryReading,
+  watchSignInRetry,
+  type AccountView,
+} from "./account-view.ts";
+import { CHAT_TITLE_ID, ChatScreen } from "./ChatScreen.tsx";
+import { createChatDrafts, type ChatDrafts } from "./chat-view.ts";
 import {
   type ClaimMarksScreenView,
   followClaimMarks,
@@ -48,10 +65,17 @@ import {
 import { hasUnseenClaims, isShellDialogOpen } from "./claims-view.ts";
 import {
   CreateDialogBox,
+  HOME_TITLE_ID,
   useCreation,
   type CreationControls,
 } from "./Creation.tsx";
 import { createdOpenPaths } from "./creation-view.ts";
+import {
+  DecisionsScreen,
+  useHeldDecisions,
+  type HeldDecisions,
+} from "./DecisionsScreen.tsx";
+import { decisionsWaitingForMe } from "./decisions-view.ts";
 import {
   CONNECTION_ACTION_LABELS,
   CONNECTION_STATUS_TEXT_ID,
@@ -60,29 +84,59 @@ import {
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
   initialConnectionView,
+  isConnected,
   type ConnectionAction,
   type ConnectionView,
   type DeviceRemovalView,
 } from "./connection-status.ts";
-import { JoinScreen } from "./JoinScreen.tsx";
+import {
+  useHeldDeviceActions,
+  type HeldDeviceActions,
+} from "./DevicesSection.tsx";
+import { describeHome, type HomeView } from "./home-view.ts";
+import {
+  JoinScreen,
+  useHeldJoinActions,
+  useHeldJoinInvitation,
+  type HeldJoinActions,
+} from "./JoinScreen.tsx";
 import {
   ProjectNav,
   WorkspaceNav,
   type WorkspaceSidebar,
 } from "./Navigation.tsx";
-import { PeopleScreen } from "./PeopleScreen.tsx";
-import { ProjectPanel } from "./ProjectPanel.tsx";
-import { useClaimsScreen } from "./RecentClaims.tsx";
+import { OwnershipNotices } from "./OwnershipNotices.tsx";
 import {
-  DecisionsScreen,
-  PermissionsScreen,
-  TasksScreen,
-} from "./ProjectScreens.tsx";
+  PeopleScreen,
+  useHeldPeople,
+  useHeldPeopleActions,
+  type HeldPeopleActions,
+} from "./PeopleScreen.tsx";
+import { watchClockReads } from "./people-actions-view.ts";
+import {
+  useHeldGrantActions,
+  type HeldGrantActions,
+} from "./PermissionGrants.tsx";
+import { ProjectPanel } from "./ProjectPanel.tsx";
+import {
+  useHeldProviderConnectionActions,
+  type HeldProviderConnectionActions,
+} from "./ProviderConnectionsSection.tsx";
+import { useClaimsScreen } from "./RecentClaims.tsx";
+import { PermissionsScreen, TasksScreen } from "./ProjectScreens.tsx";
 import {
   describeRuntimeView,
   initialRuntimeView,
   type RuntimeView,
 } from "./runtime-status.ts";
+import {
+  followScreenKeys,
+  holdScreenStart,
+  keepScreenPlace,
+  screenScroller,
+  screenStart,
+  scrollScreen,
+} from "./screen-scroll.ts";
 import {
   createShellState,
   HOME_VIEW,
@@ -100,6 +154,7 @@ import {
   homeSignIn,
   IDLE_HOME_SIGN_IN_START,
   initialWorkspacePanelView,
+  noDeviceSignedIn,
   type HomeSignIn,
   type HomeSignInStartView,
   type SwitchQuestion,
@@ -108,6 +163,7 @@ import {
   AboutScreen,
   HomeScreen,
   showAccountScreen,
+  type FocusAfterShow,
 } from "./WorkspaceScreens.tsx";
 
 export interface AppProps {
@@ -144,16 +200,22 @@ export interface AppProps {
   readonly claims?: ClaimsBridge | undefined;
   /** Which other workspaces hold an unseen claim, from the preload script; undefined outside Electron. */
   readonly claimMarks?: ClaimMarksBridge | undefined;
+  /** The notices of ownership transfers; undefined outside Electron. */
+  readonly ownershipNotices?: OwnershipNoticesBridge | undefined;
   /** The account's own join requests from the preload script; undefined outside Electron. */
   readonly ownJoinRequests?: OwnJoinRequestsBridge | undefined;
   /** The own join request actions from the preload script; undefined outside Electron. */
   readonly ownJoinRequestActions?: OwnJoinRequestActionsBridge | undefined;
   /** The open project's agent activity from the preload script; undefined outside Electron. */
   readonly agents?: AgentBridge | undefined;
+  /** The commands of the shell tool that run on this device, from the preload script; undefined outside Electron. */
+  readonly shell?: ShellBridge | undefined;
   /** The grants of the open project's agents from the preload script; undefined outside Electron. */
   readonly grants?: GrantBridge | undefined;
   /** The open project's chat from the preload script; undefined outside Electron. */
   readonly chat?: ChatBridge | undefined;
+  /** The open project's decisions from the preload script; undefined outside Electron. */
+  readonly decisions?: DecisionBridge | undefined;
   /** The account's devices from the preload script; undefined outside Electron. */
   readonly devices?: DeviceListBridge | undefined;
   /** This device's AI provider connections from the preload script; undefined outside Electron. */
@@ -174,6 +236,11 @@ export interface AppProps {
    * until the first state.
    */
   readonly initialClaimMarksState?: ClaimMarksView | undefined;
+  /**
+   * The decisions shown until the bridge delivers them, for tests and
+   * previews. Without it, the decisions screen waits for the first state.
+   */
+  readonly initialDecisionsState?: DecisionsView | undefined;
   /** The view shown first. An invalid view shows the home screen. */
   readonly initialView?: ShellView;
 }
@@ -194,36 +261,81 @@ export function App({
   joinRequestActions,
   claims,
   claimMarks,
+  ownershipNotices,
   ownJoinRequests,
   ownJoinRequestActions,
   agents,
+  shell,
   grants,
   chat,
+  decisions,
   devices,
   providerConnections,
   initialWorkspaceState,
   initialClaimsState,
   initialClaimMarksState,
+  initialDecisionsState,
   initialView = HOME_VIEW,
 }: AppProps) {
   const [state, dispatch] = useReducer(shellReducer, initialView, (view) =>
     createShellState(initialWorkspaceState?.projects ?? [], view),
   );
+  // The composer of each project's chat, which outlives the chat screen.
+  const [chatDrafts] = useState(createChatDrafts);
+  // The open project's decisions, and the answers begun, which outlive the
+  // decisions screen.
+  const heldDecisions = useHeldDecisions(
+    decisions,
+    state.view.screen === "decisions" ? state.view.projectId : null,
+    initialDecisionsState,
+  );
+  const endDecisions = heldDecisions.actions?.sessionEnded;
+  // The forms that create an agent, which outlive the agent panel.
+  const agentForms = useHeldAgentCreateForms();
+  const endAgentForms = agentForms.sessionEnded;
+  // The grant and revoke actions, which outlive the permission screen.
+  const heldGrantActions = useHeldGrantActions(grants);
+  const endGrantActions = heldGrantActions?.sessionEnded;
+  // The people actions, which outlive the people screen.
+  const heldPeople = useHeldPeople(peopleActions);
+  const endPeopleSession = heldPeople.people?.sessionEnded;
+  // The invitation code of the join screen, whose answers outlive it.
+  const heldJoinInvitation = useHeldJoinInvitation(invitationActions);
+  const endJoinSession = heldJoinInvitation.invitation?.sessionEnded;
+  const onSignedOut = useCallback(() => {
+    chatDrafts.sessionEnded();
+    endDecisions?.();
+    endAgentForms();
+    endGrantActions?.();
+    endPeopleSession?.();
+    endJoinSession?.();
+  }, [
+    chatDrafts,
+    endDecisions,
+    endAgentForms,
+    endGrantActions,
+    endPeopleSession,
+    endJoinSession,
+  ]);
   const { sidebar: workspaceSidebar, question } = useWorkspaces(
     workspaces,
+    chat,
     initialWorkspaceState,
     dispatch,
     isProjectView(state.view) ? state.view.projectId : null,
+    onSignedOut,
   );
   const runtimeView = useRuntimeView(runtime);
   const connectionView = useConnectionView(connection);
   const accountView = useAccountView(account);
+  const signInWaits = useSignInWait(accountView);
   const removal = useDeviceRemoval(account, accountView);
   const onActionFocus = useConnectionStatusFocus(
     describeConnectionView(connectionView, accountView).actions,
   );
   const focusAfterShow = useFocusAfterShow(state.view);
-  const homeCase = homeSignIn(workspaceSidebar.view, accountView);
+  const onKeep = useFocusAfterKeep(question.question, question.onKeep);
+  const homeCase = homeSignIn(workspaceSidebar.view, accountView, signInWaits);
   const homeStart = useHomeSignInStart(
     account,
     accountView,
@@ -245,6 +357,29 @@ export function App({
     state.view.screen === "home",
     openPaths,
   );
+  const heldPeopleActions = useHeldPeopleActions(
+    heldPeople,
+    { invitations, invitationActions, joinRequests, joinRequestActions },
+    state.view.screen === "people",
+    workspaceSidebar.view,
+  );
+  const heldJoinActions = useHeldJoinActions(
+    heldJoinInvitation,
+    { ownJoinRequests, ownJoinRequestActions },
+    state.view.screen === "join",
+    accountView,
+    workspaceSidebar.view,
+  );
+  const heldDeviceActions = useHeldDeviceActions(
+    devices,
+    state.view.screen === "account",
+    accountView,
+  );
+  const heldProviderConnectionActions = useHeldProviderConnectionActions(
+    providerConnections,
+    state.view.screen === "account",
+    accountView,
+  );
   // The shell follows the claims for the sidebar's marker; the people
   // screen follows them on its own while it is shown.
   const claimsView = useClaimsScreen(claims, initialClaimsState);
@@ -261,12 +396,24 @@ export function App({
 
   return (
     <div className={open === undefined ? "shell" : "shell shell-project"}>
-      <header className="shell-header">
-        <h1>{PRODUCT_NAME}</h1>
-        <div className="shell-status">
+      <div className="shell-side">
+        <header className="shell-header">
+          <h1>{PRODUCT_NAME}</h1>
+        </header>
+        <WorkspaceNav
+          state={state}
+          dispatch={dispatch}
+          workspaces={workspaceSidebar}
+          creation={creation}
+          unseenClaims={unseenClaims}
+          markedWorkspaces={marked}
+        />
+        <OwnershipNotices bridge={ownershipNotices} />
+        <footer className="shell-status">
           <ConnectionStatusIndicator
             view={connectionView}
             account={accountView}
+            signInWaits={signInWaits}
             onReconnect={
               connection === undefined
                 ? undefined
@@ -281,47 +428,55 @@ export function App({
             removal={removal.view}
           />
           <RuntimeStatusIndicator view={runtimeView} />
-        </div>
-      </header>
-      <WorkspaceNav
-        state={state}
-        dispatch={dispatch}
-        workspaces={workspaceSidebar}
-        creation={creation}
-        unseenClaims={unseenClaims}
-        markedWorkspaces={marked}
-      />
+        </footer>
+      </div>
       {open === undefined ? null : (
         <ProjectNav
           project={open.project}
           screen={open.view.screen}
+          decisionsWaiting={decisionsWaitingForMe(
+            heldDecisions.state.view,
+            open.project.id,
+          )}
           dispatch={dispatch}
         />
       )}
       <main className="shell-main">
+        {/*
+         * The commands that run on this device (#36), above whichever screen
+         * is shown, with a project open or not: while a command runs there
+         * is a visible indicator and a stop button on every screen.
+         */}
+        <RunningCommandsIndicator shell={shell} />
         <ScreenContent
           view={state.view}
           electronVersion={electronVersion}
           workspaceBridge={workspaces}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
-          invitationActions={invitationActions}
           joinRequests={joinRequests}
-          joinRequestActions={joinRequestActions}
+          heldPeopleActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
+          heldJoinActions={heldJoinActions}
           workspaces={workspaceSidebar}
           account={account}
-          accountView={accountView}
           chat={chat}
+          chatDrafts={chatDrafts}
+          heldDecisions={heldDecisions}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
+          connection={connection}
+          connected={isConnected(connectionView)}
+          heldGrantActions={heldGrantActions}
+          home={describeHome(workspaceSidebar.view, state.projects)}
+          unseenClaims={unseenClaims}
           homeSignIn={homeCase}
           homeStart={homeStart.view}
           onStartSignIn={homeStart.onStart}
@@ -335,12 +490,14 @@ export function App({
           panel={open.view.panel}
           projectId={open.project.id}
           dispatch={dispatch}
+          focusAfterShow={focusAfterShow}
           agents={agents}
+          agentForms={agentForms}
           repositories={repositories}
           projectRepositories={projectRepositories}
         />
       )}
-      <SwitchQuestionDialog {...question} />
+      <SwitchQuestionDialog {...question} onKeep={onKeep} />
       {creation === undefined ? null : (
         <CreateDialogBox
           dialog={creation.view.dialog}
@@ -358,24 +515,30 @@ function ScreenContent({
   electronVersion,
   workspaceBridge,
   people,
-  peopleActions,
   invitations,
-  invitationActions,
   joinRequests,
-  joinRequestActions,
+  heldPeopleActions,
   claims,
   shellDialogOpen,
   ownJoinRequests,
-  ownJoinRequestActions,
+  heldJoinActions,
   workspaces,
   account,
-  accountView,
   chat,
+  chatDrafts,
+  heldDecisions,
   devices,
+  heldDeviceActions,
   providerConnections,
+  heldProviderConnectionActions,
   agents,
   projectRepositories,
   grants,
+  connection,
+  connected,
+  heldGrantActions,
+  home,
+  unseenClaims,
   homeSignIn,
   homeStart,
   onStartSignIn,
@@ -388,42 +551,61 @@ function ScreenContent({
   /** The workspace functions, for the copy of the workspace ID. */
   readonly workspaceBridge: WorkspaceBridge | undefined;
   readonly people: PeopleBridge | undefined;
-  readonly peopleActions: PeopleActionsBridge | undefined;
   readonly invitations: InvitationsBridge | undefined;
-  readonly invitationActions: InvitationActionsBridge | undefined;
   readonly joinRequests: JoinRequestsBridge | undefined;
-  readonly joinRequestActions: JoinRequestActionsBridge | undefined;
+  /** The people screen's actions that outlive it. */
+  readonly heldPeopleActions: HeldPeopleActions;
   readonly claims: ClaimsBridge | undefined;
   /** Whether a modal dialog of the shell is open, for the people screen. */
   readonly shellDialogOpen: boolean;
   readonly ownJoinRequests: OwnJoinRequestsBridge | undefined;
-  readonly ownJoinRequestActions: OwnJoinRequestActionsBridge | undefined;
+  /** The join screen's actions that outlive it. */
+  readonly heldJoinActions: HeldJoinActions;
   /** The workspace part of the sidebar, for the join screen. */
   readonly workspaces: WorkspaceSidebar;
   readonly account: AccountBridge | undefined;
-  /** The account status that the shell follows, for the join screen. */
-  readonly accountView: AccountView;
   readonly chat: ChatBridge | undefined;
+  /** The composer of each project, which outlives the chat screen. */
+  readonly chatDrafts: ChatDrafts;
+  readonly heldDecisions: HeldDecisions;
   readonly devices: DeviceListBridge | undefined;
+  /** The devices section's actions that outlive the account screen. */
+  readonly heldDeviceActions: HeldDeviceActions;
   readonly providerConnections: ProviderConnectionsBridge | undefined;
+  /** The AI providers section's actions that outlive the account screen. */
+  readonly heldProviderConnectionActions: HeldProviderConnectionActions;
   /** For the permission screen (#342) and the chat's run request (#35). */
   readonly agents: AgentBridge | undefined;
   readonly projectRepositories: ProjectRepositoriesBridge | undefined;
   readonly grants: GrantBridge | undefined;
+  /** For the permission screen's reads after a failed one (#559). */
+  readonly connection: ConnectionBridge | undefined;
+  /** Whether the device is known to be connected, for the chat. */
+  readonly connected: boolean;
+  /** The permission screen's actions that outlive it. */
+  readonly heldGrantActions: HeldGrantActions | undefined;
+  /** What the home screen shows of the workspaces and the projects. */
+  readonly home: HomeView;
+  /** Whether the selected workspace has a claim that the account has not seen. */
+  readonly unseenClaims: boolean;
   /** What the home screen says about the sign-in. */
   readonly homeSignIn: HomeSignIn;
   /** The sign-in that the home screen started. */
   readonly homeStart: HomeSignInStartView;
   readonly onStartSignIn: () => void;
   readonly dispatch: Dispatch<ShellAction>;
-  readonly focusAfterShow: (id: string) => void;
-  /** The creates, for the home screen's form; undefined without the bridge. */
+  readonly focusAfterShow: FocusAfterShow;
+  /** The creates, for the home screen; undefined without the bridge. */
   readonly creation: CreationControls | undefined;
 }) {
+  useEffect(() => followScreenKeys(document), []);
+  useScreenStart(view);
   switch (view.screen) {
     case "home":
       return (
         <HomeScreen
+          home={home}
+          unseenClaims={unseenClaims}
           signIn={homeSignIn}
           start={homeStart}
           onStartSignIn={onStartSignIn}
@@ -437,7 +619,9 @@ function ScreenContent({
         <AccountScreen
           account={account}
           devices={devices}
+          heldDeviceActions={heldDeviceActions}
           providerConnections={providerConnections}
+          heldProviderConnectionActions={heldProviderConnectionActions}
         />
       );
     case "people":
@@ -445,11 +629,9 @@ function ScreenContent({
         <PeopleScreen
           workspaces={workspaceBridge}
           people={people}
-          peopleActions={peopleActions}
           invitations={invitations}
-          invitationActions={invitationActions}
           joinRequests={joinRequests}
-          joinRequestActions={joinRequestActions}
+          heldActions={heldPeopleActions}
           claims={claims}
           shellDialogOpen={shellDialogOpen}
         />
@@ -457,10 +639,8 @@ function ScreenContent({
     case "join":
       return (
         <JoinScreen
-          invitationActions={invitationActions}
           ownJoinRequests={ownJoinRequests}
-          ownJoinRequestActions={ownJoinRequestActions}
-          account={accountView}
+          heldActions={heldJoinActions}
           workspaces={workspaces.view}
           onOpenWorkspace={workspaces.onSelect}
         />
@@ -468,12 +648,15 @@ function ScreenContent({
     case "about":
       return <AboutScreen electronVersion={electronVersion} />;
     case "chat":
-      // Each project gets its own screen, so no draft moves to another one.
+      // Each project gets its own screen, so no run form moves to another
+      // one; the drafts keep each project's composer.
       return (
         <ChatScreen
           key={view.projectId}
           chat={chat}
           projectId={view.projectId}
+          connected={connected}
+          drafts={chatDrafts}
           agents={agents}
           providerConnections={providerConnections}
           projectRepositories={projectRepositories}
@@ -482,32 +665,69 @@ function ScreenContent({
     case "tasks":
       return <TasksScreen />;
     case "decisions":
-      return <DecisionsScreen />;
+      return (
+        <DecisionsScreen
+          key={view.projectId}
+          projectId={view.projectId}
+          held={heldDecisions}
+        />
+      );
     case "permissions":
-      // Each project gets its own screen, so no choice of the form or
-      // sentence of an answer moves to another one.
+      // Each project gets its own screen, so no choice of the form moves to
+      // another one; the shell holds each project's actions.
       return (
         <PermissionsScreen
           key={view.projectId}
           agents={agents}
           projectRepositories={projectRepositories}
           grants={grants}
+          providerConnections={providerConnections}
+          connection={connection}
+          heldGrantActions={heldGrantActions}
+          projectId={view.projectId}
         />
       );
   }
 }
 
 /**
+ * Shows each screen from its start, not from where the last one was scrolled
+ * to; a new screen is never scrolled down. When another width of the window
+ * changes what scrolls, a screen that the person scrolled keeps its place
+ * (`keepScreenPlace`). The chat goes to its newest message on its own.
+ */
+function useScreenStart(view: ShellView): void {
+  const { screen } = view;
+  const projectId = isProjectView(view) ? view.projectId : undefined;
+  useLayoutEffect(() => {
+    if (screen === "chat") {
+      return undefined;
+    }
+    const start = screenStart(document);
+    if (screenScroller(document).scrollTop > start) {
+      scrollScreen(document, start);
+    }
+    const stops = [holdScreenStart(document), keepScreenPlace(document)];
+    return () => stops.forEach((stop) => stop());
+  }, [screen, projectId]);
+}
+
+/**
  * Follows the workspace state while the shell is mounted, reports the open
  * project to the main process at the start and after every change,
  * switches workspaces, and asks the person before a switch while chat
- * messages wait to be sent. The logic is in `createWorkspaceSidebar`.
+ * messages wait to be sent. The question follows the chat while it is
+ * open. The logic is in `createWorkspaceSidebar`.
+ * `onSignedOut` is called with every state without a signed-in device as it
+ * arrives, because a render can skip a state that the next one follows.
  */
 function useWorkspaces(
   workspaces: WorkspaceBridge | undefined,
+  chat: ChatBridge | undefined,
   initialState: WorkspaceView | undefined,
   dispatch: Dispatch<ShellAction>,
   openProjectId: string | null,
+  onSignedOut: () => void,
 ): {
   readonly sidebar: WorkspaceSidebar;
   readonly question: {
@@ -532,11 +752,17 @@ function useWorkspaces(
         : createWorkspaceSidebar(
             workspaces,
             dispatch,
-            setView,
+            (next) => {
+              if (noDeviceSignedIn(next)) {
+                onSignedOut();
+              }
+              setView(next);
+            },
             setMessage,
             setQuestion,
+            chat,
           ),
-    [workspaces, dispatch],
+    [workspaces, chat, dispatch, onSignedOut],
   );
 
   useEffect(() => controller?.start(), [controller]);
@@ -566,20 +792,54 @@ function useWorkspaces(
  * for a button that leaves the page with its own screen, where the focus
  * would drop to the page. The returned function names the element by its
  * ID before the button changes the view; each change of the view takes the
- * request, also when the element is not there.
+ * request, also when the element is not there. A request for a view that is
+ * shown already changes no view and is taken at once. A screen that scrolls on
+ * its own is not scrolled by the focus (`preventScroll`).
  */
-function useFocusAfterShow(view: ShellView): (id: string) => void {
-  const pending = useRef<string | undefined>(undefined);
+function useFocusAfterShow(view: ShellView): FocusAfterShow {
+  const pending = useRef<Parameters<FocusAfterShow> | undefined>(undefined);
+  const [requests, setRequests] = useState(0);
   useEffect(() => {
-    const id = pending.current;
+    const request = pending.current;
     pending.current = undefined;
-    if (id !== undefined) {
-      document.getElementById(id)?.focus();
+    if (request !== undefined) {
+      const [id, options] = request;
+      document.getElementById(id)?.focus(options);
     }
-  }, [view]);
-  return useCallback((id: string) => {
-    pending.current = id;
+  }, [view, requests]);
+  return useCallback((...request: Parameters<FocusAfterShow>) => {
+    pending.current = request;
+    setRequests((count) => count + 1);
   }, []);
+}
+
+/**
+ * `keep`, the answer "Keep" to the question before a switch, with the focus
+ * after it. The dialog gives the focus back as it closes, but a row of the
+ * home screen had moved it to the chat's title, and that chat leaves the page
+ * as the shell goes back. So a focus that fell to the page goes to the title
+ * of the chat or the home screen that the shell then shows. The effect of the
+ * dialog runs before this one.
+ */
+function useFocusAfterKeep(
+  question: SwitchQuestion | undefined,
+  keep: () => void,
+): () => void {
+  const kept = useRef(false);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (kept.current && (active === null || active === document.body)) {
+      const title =
+        document.getElementById(CHAT_TITLE_ID) ??
+        document.getElementById(HOME_TITLE_ID);
+      title?.focus({ preventScroll: true });
+    }
+    kept.current = false;
+  }, [question]);
+  return useCallback(() => {
+    kept.current = true;
+    keep();
+  }, [keep]);
 }
 
 /**
@@ -595,7 +855,7 @@ function useHomeSignInStart(
   accountView: AccountView,
   home: HomeSignIn | undefined,
   dispatch: Dispatch<ShellAction>,
-  focusAfterShow: (id: string) => void,
+  focusAfterShow: FocusAfterShow,
 ): {
   readonly view: HomeSignInStartView;
   readonly onStart: () => void;
@@ -637,6 +897,46 @@ function useAccountView(account: AccountBridge | undefined): AccountView {
     );
   }, [account]);
   return view;
+}
+
+/**
+ * Whether a new sign-in cannot start yet (`signInMustWait`), for the
+ * connection indicator, which shows on every screen, and the home screen.
+ * The clock is read as in the account panel, so that all of them change
+ * their sentences at the same time and by themselves: when the time of the wait changes
+ * (`signInRetryReading`), when it comes (`watchSignInRetry`), and, while
+ * there is one, when the window gets the focus or becomes visible, because
+ * a timer can fire late after the computer slept.
+ */
+function useSignInWait(account: AccountView): boolean {
+  const retryAt =
+    account.kind === "known" ? signInRetryAt(account.status) : undefined;
+  const [heldReading, setReading] = useState(() =>
+    signInRetryReading(undefined, retryAt),
+  );
+  const reading = signInRetryReading(heldReading, retryAt);
+  if (reading !== heldReading) {
+    setReading(reading);
+  }
+  const { now } = reading;
+  useEffect(
+    () =>
+      watchSignInRetry(retryAt, now, (later) =>
+        setReading(Object.freeze({ retryAt, now: later })),
+      ),
+    [retryAt, now],
+  );
+  const timed = retryAt !== undefined;
+  useEffect(
+    () =>
+      timed
+        ? watchClockReads(window, document, () =>
+            setReading((last) => Object.freeze({ ...last, now: Date.now() })),
+          )
+        : undefined,
+    [timed],
+  );
+  return signInMustWait(account, now);
 }
 
 /**
@@ -715,7 +1015,7 @@ function useConnectionView(
  * "Remove this device and register again" for the connection indicator,
  * through the account bridge, while the shell is mounted. The logic is in
  * `createDeviceRemoval`; the account status and a reconnect from the
- * header end the message of the last removal.
+ * sidebar end the message of the last removal.
  */
 function useDeviceRemoval(
   account: AccountBridge | undefined,
@@ -741,7 +1041,7 @@ function useDeviceRemoval(
 
 /**
  * Moves the focus to the connection indicator's status paragraph, without
- * scrolling, when the header button that had the focus went away with its
+ * scrolling, when the status button that had the focus went away with its
  * action (`focusesStatus`), for example once a removal is confirmed and
  * the status becomes `offline`, so that the focus does not drop to the
  * page. The returned function notes which button has the focus. Chromium
@@ -782,7 +1082,7 @@ function useConnectionStatusFocus(
 }
 
 /**
- * The connection status in the header: the state, a fixed sentence about
+ * The connection status in the sidebar: the state, a fixed sentence about
  * the reason, and "Retry now", or "Reconnect here once" and "Remove this
  * device and register again", where the person can act. An action shows
  * only with its handler. The main process confirms a removal in a native
@@ -795,6 +1095,7 @@ function useConnectionStatusFocus(
 export function ConnectionStatusIndicator({
   view,
   account,
+  signInWaits = false,
   onReconnect,
   onReconnecting,
   onRemoveDevice,
@@ -804,6 +1105,8 @@ export function ConnectionStatusIndicator({
   readonly view: ConnectionView;
   /** The account status: it decides the sign-in sentence and the actions after `connection_replaced`. */
   readonly account: AccountView;
+  /** Whether a new sign-in cannot start yet, so that no sentence asks for one. */
+  readonly signInWaits?: boolean | undefined;
   readonly onReconnect?: (() => void) | undefined;
   /**
    * The removal's `reconnecting`: "Retry now" and "Reconnect here once"
@@ -824,6 +1127,7 @@ export function ConnectionStatusIndicator({
     view,
     account,
     removal.message,
+    signInWaits,
   );
   const reconnect =
     onReconnect === undefined

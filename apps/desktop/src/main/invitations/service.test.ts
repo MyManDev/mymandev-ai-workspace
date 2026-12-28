@@ -6,7 +6,10 @@ import {
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
-import type { WorkspaceReadResult } from "../api-reads.ts";
+import {
+  workspaceReadHeldBack,
+  type WorkspaceReadResult,
+} from "../api-reads.ts";
 import type { ServerMessage } from "../connection/client.ts";
 import type {
   PersonState,
@@ -124,13 +127,28 @@ function fakeAccount() {
     readonly resolve: (result: ListResult) => void;
     readonly reject: (error: unknown) => void;
   }[] = [];
+  const resumeListeners = new Set<() => void>();
   const account = {
     readWorkspaceData: (name: string, params: unknown) =>
       new Promise<ListResult>((resolve, reject) => {
         reads.push({ name, params, resolve, reject });
       }),
+    onReadsResumed: (listener: () => void) => {
+      resumeListeners.add(listener);
+      return () => resumeListeners.delete(listener);
+    },
   } as unknown as InvitationServiceOptions["account"];
-  return { account, reads };
+  return {
+    account,
+    reads,
+    /** Tells that reads go on after one was held back. */
+    async resumeReads() {
+      for (const listener of [...resumeListeners]) {
+        listener();
+      }
+      await settle();
+    },
+  };
 }
 
 function fakeConnection() {
@@ -1059,6 +1077,70 @@ test("a failed load keeps what was loaded, shows the problem, and is retried wit
   expect(live.account.reads).toHaveLength(5);
   expect(live.timers.pending().map((timer) => timer.delayMs)).toEqual([60_000]);
   expect(live.service.state()).toMatchObject({ problem: "rate_limited" });
+});
+
+test("a load that the account service held back is no failure: what was shown stays, and one load goes once reads go on", async () => {
+  const live = setup();
+  live.service.load();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  const loading = live.service.state();
+  expect(loading).toMatchObject({ status: "loading", invitations: [] });
+  expect(loading).not.toHaveProperty("problem");
+  expect(live.timers.pending()).toEqual([]);
+  // The triggers that come meanwhile merge into the load that waits.
+  live.connection.receive(subscribed());
+  expect(live.service.reload(WORKSPACE)).toBe(true);
+  expect(live.account.reads).toHaveLength(1);
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(2);
+  live.account.reads[1]?.resolve(list(INVITATION));
+  await settle();
+  expect(live.service.state().status).toBe("ready");
+
+  // A real failure is shown and waits as before, and the held-back retry
+  // after it does not count in the backoff.
+  live.service.reload(WORKSPACE);
+  live.account.reads[2]?.resolve({ ok: false, reason: "unavailable" });
+  await settle();
+  live.timers.fire();
+  live.account.reads[3]?.resolve(workspaceReadHeldBack());
+  await settle();
+  expect(live.service.state()).toMatchObject({
+    status: "unavailable",
+    problem: "unavailable",
+    invitations: [{ id: INVITATION }],
+  });
+  expect(live.timers.pending()).toEqual([]);
+  await live.account.resumeReads();
+  live.account.reads[4]?.resolve({ ok: false, reason: "unavailable" });
+  await settle();
+  expect(live.timers.pending().map((timer) => timer.delayMs)).toEqual([4_000]);
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(5);
+});
+
+test("a load that was held back goes only for the workspace that is still selected, and only once its gate is live", async () => {
+  const live = setup();
+  live.service.load();
+  live.account.reads[0]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.workspaces.set({ selected: OTHER_WORKSPACE });
+  live.account.reads[1]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.workspaces.set({ gateLive: false });
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(2);
+  live.workspaces.set({ gateLive: true });
+  expect(live.account.reads.slice(2).map((read) => read.params)).toEqual([
+    { workspaceId: OTHER_WORKSPACE },
+  ]);
+
+  live.account.reads[2]?.resolve(workspaceReadHeldBack());
+  await settle();
+  live.workspaces.set({ status: "signed_out", selected: null, people: [] });
+  await live.account.resumeReads();
+  expect(live.account.reads).toHaveLength(3);
 });
 
 test("a read that rejects, and a list that names another workspace, are failures", async () => {

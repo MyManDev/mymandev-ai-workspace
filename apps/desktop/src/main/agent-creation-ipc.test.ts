@@ -251,6 +251,17 @@ test("an ID that is not one is invalid without a request, and a name outside the
   });
 });
 
+test("while the device record cannot be read, a creation is unavailable rather than signed out, and nothing is sent", async () => {
+  const h = harness();
+  h.setStatus({ ...SIGNED_IN, device: "unavailable" });
+  expect(expectParsed(await h.creation.create(PROJECT, NAME))).toEqual({
+    outcome: "refused",
+    reason: "unavailable",
+    retryAfterMs: null,
+  });
+  expect(h.sent).toEqual([]);
+});
+
 test("without a signed-in device with a ready key, nothing is sent", async () => {
   const h = harness();
   for (const status of [

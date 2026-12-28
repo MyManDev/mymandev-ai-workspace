@@ -17,12 +17,14 @@ import {
   mkdtemp,
   readFile,
   rm,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import type { RunActionCheck } from "../agents/run-executor.ts";
 import {
   buildGitEnvironment,
   buildGitPushEnvironment,
@@ -31,11 +33,19 @@ import {
   GIT_PUSH_GLOBAL_ARGS,
   parseGitVersion,
 } from "../git-process.ts";
+import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
+import { enforcementRecordLine } from "../permissions/file-recorder.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { isExecutableFile } from "../repository-system.ts";
 import { createGitTools, GIT_TOOL_LIMITS } from "./git-tools.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
-import type { Tool, ToolRunOutcome } from "./tool-dispatcher.ts";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+  type Tool,
+  type ToolCallContext,
+  type ToolRunOutcome,
+} from "./tool-dispatcher.ts";
 
 // These tests touch the real file system, so one of them takes a hundred times
 // what a test of the fake file system takes, and on a busy machine a single
@@ -1088,6 +1098,84 @@ test(
 );
 
 test(
+  "a push through the dispatcher records where its commits go before it pushes, and they arrive there; the record never holds the remote's address",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote } = await withRemote(base, home);
+    git(repo, home, "config", "branch.main.remote", "origin");
+    git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+    const identity = await identityOf(repo);
+    const records: EnforcementRecord[] = [];
+    // What the remote held when the action's record was taken.
+    const remoteAtRecord: (string | null)[] = [];
+    const dispatcher = createToolDispatcher({
+      registry: createToolRegistry([...toolsFor(home).values()]),
+      resolveFolder: async (repositoryId) => ({
+        ok: true,
+        repositoryId,
+        folder: repo,
+        identity,
+      }),
+      recorder: {
+        record: (entry) => {
+          records.push(entry);
+          if (entry.kind === "tool_action_started") {
+            remoteAtRecord.push(remoteHead(remote, home));
+          }
+          return undefined;
+        },
+      },
+      now: () => new Date(),
+    });
+    const run = Object.freeze({
+      runId: "0192f0a0-7b3c-7d4e-8f50-000000000001",
+      agentId: "0192f0a0-7b3c-7d4e-8f50-000000000002",
+      hostDeviceId: "0192f0a0-7b3c-7d4e-8f50-000000000004",
+      repositoryId: "0192f0a0-7b3c-7d4e-8f50-000000000009",
+      providerConnectionId: null,
+    }) as HeldRun;
+    const context: ToolCallContext = {
+      run,
+      check: (request) =>
+        ({ allowed: true, request, end: () => undefined }) as RunActionCheck,
+      signal: new AbortController().signal,
+    };
+    expect(await dispatcher.call(context, "git_push", {})).toEqual({
+      ok: true,
+      tool: "git_push",
+      result: {
+        branch: "main",
+        remote: "origin",
+        ref: "refs/heads/main",
+        result: "pushed",
+      },
+    });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
+    // The record came before the push: the remote held nothing yet.
+    expect(remoteAtRecord).toEqual([null]);
+    expect(records.map((entry) => entry.kind)).toEqual([
+      "tool_action_started",
+      "tool_call_allowed",
+    ]);
+    expect(records[0]).toMatchObject({
+      tool: "git_push",
+      capability: "git.push",
+      subject: ".",
+      destination: { remote: "origin", ref: "refs/heads/main" },
+    });
+    // The recorder takes the line, which names the remote and the ref and
+    // never the remote's address, a folder of this test here.
+    const line = enforcementRecordLine(records[0])?.line ?? "";
+    expect(line).toContain(
+      '"destination":{"remote":"origin","ref":"refs/heads/main"}',
+    );
+    expect(line).not.toContain("remote.git");
+    expect(JSON.stringify(records)).not.toContain(path.basename(base));
+  },
+);
+
+test(
   "a Git tool refuses a folder that is no longer the folder the link recorded",
   { timeout: TIMEOUT },
   async () => {
@@ -1278,6 +1366,180 @@ test(
       "README.md",
     );
     expect(existsSync(marker)).toBe(true);
+  },
+);
+
+/**
+ * A file's path as the shell that runs a hook or a filter driver takes it on
+ * every platform: with forward slashes, which it reads on Windows as well.
+ */
+function shellPath(file: string): string {
+  return file.split(path.sep).join("/");
+}
+
+/**
+ * Gives the repository a `post-index-change` hook, which Git runs whenever it
+ * writes the index, and answers the marker that the hook leaves: a file
+ * outside the repository, which nothing that a command does in it removes.
+ */
+async function indexHook(base: string, repo: string): Promise<string> {
+  const marker = path.join(base, "post-index-change-ran");
+  const hook = path.join(repo, ".git", "hooks", "post-index-change");
+  await writeFile(
+    hook,
+    `#!/bin/sh\necho ran >> '${shellPath(marker)}'\nexit 0\n`,
+  );
+  await chmod(hook, 0o755);
+  return marker;
+}
+
+/**
+ * Gives a file another timestamp and keeps its size, so that a command that
+ * refreshes the index reads its content again.
+ */
+async function retime(file: string, seconds: number): Promise<void> {
+  await utimes(file, seconds, seconds);
+}
+
+test(
+  "no hook and no filter driver of the repository runs for a commit of a new file that is made or that fails after the intent-to-add, although a plain intent-to-add and reset run them",
+  { timeout: TIMEOUT },
+  async (context) => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const hookRan = await indexHook(base, repo);
+    // A clean filter that passes the content through and leaves a marker
+    // outside the repository as well. `.gitattributes`, which chooses the
+    // driver, is a file an agent may write.
+    const cleanRan = path.join(base, "clean-ran");
+    git(
+      repo,
+      home,
+      "config",
+      "filter.zz.clean",
+      `cat; echo ran >> '${shellPath(cleanRan)}'`,
+    );
+    await writeFile(path.join(repo, ".gitattributes"), "README.md filter=zz\n");
+    git(repo, home, "add", ".gitattributes");
+    git(repo, home, "commit", "--quiet", "-m", "chore: attributes");
+    if (!existsSync(hookRan)) {
+      // Those two commands wrote the index, so the hook would have run: a
+      // Git older than 2.22, which has no such hook, or a temporary folder
+      // where nothing may be executed keeps it from running here.
+      context.skip("Git runs no post-index-change hook here");
+    }
+    await clearMarkers(repo);
+    await rm(hookRan);
+    await rm(cleanRan, { force: true });
+    const readme = path.join(repo, "README.md");
+
+    // Made. A command that refreshes the index reads README.md again now,
+    // which is when a clean filter runs.
+    await retime(readme, 1_000_000_000);
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: fresh",
+        paths: ["fresh.txt"],
+      }),
+    ).toMatchObject({ ok: true, result: { paths: ["fresh.txt"] } });
+    expect(existsSync(hookRan)).toBe(false);
+    expect(existsSync(cleanRan)).toBe(false);
+
+    // Failed after the intent-to-add: Git refuses a partial commit while a
+    // merge is going on, after the name was written into the index, and the
+    // reset puts the index back.
+    const before = head(repo, home);
+    await retime(readme, 1_000_001_000);
+    await writeFile(path.join(repo, "second.txt"), "second\n");
+    await writeFile(path.join(repo, ".git", "MERGE_HEAD"), `${before}\n`);
+    const index = path.join(repo, ".git", "index");
+    const indexBefore = await readFile(index);
+    // Git's own refusal, answered as `failed`, with the index written by the
+    // intent-to-add and the reset: a refusal of the tool before the
+    // intent-to-add (`nothing_staged`, `not_tracked`, and the others) would
+    // leave no marker as well, without running either.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "feat: second",
+        paths: ["second.txt"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "failed" });
+    expect((await readFile(index)).equals(indexBefore)).toBe(false);
+    expect(existsSync(hookRan)).toBe(false);
+    expect(existsSync(cleanRan)).toBe(false);
+    expect(hooksThatRan(repo)).toEqual([]);
+    expect(head(repo, home)).toBe(before);
+    // Read after the markers, since a plain status writes the index.
+    expect(git(repo, home, "status", "--porcelain").trim()).toBe(
+      "?? second.txt",
+    );
+
+    // The controls: the same hook runs for a plain intent-to-add of the same
+    // path and for a plain reset of it, so this test would see a regression.
+    await rm(hookRan, { force: true });
+    git(repo, home, "add", "--intent-to-add", "--", "second.txt");
+    expect(existsSync(hookRan)).toBe(true);
+    await rm(hookRan);
+    await rm(cleanRan, { force: true });
+    await retime(readme, 1_000_002_000);
+    git(repo, home, "reset", "-q", "HEAD", "--", "second.txt");
+    expect(existsSync(hookRan)).toBe(true);
+    // The reset refreshes the index before it writes it, which runs the
+    // filter for README.md, on Git 2.36 and later: an older Git skipped the
+    // refresh for `--quiet`, so the control of the filter holds from 2.36 on.
+    const version = parseGitVersion(git(repo, home, "version"));
+    const refreshesQuietReset =
+      version !== undefined &&
+      (version[0] > 2 || (version[0] === 2 && version[1] >= 36));
+    if (refreshesQuietReset) {
+      expect(existsSync(cleanRan)).toBe(true);
+    } else {
+      console.info(
+        "skipped: Git refreshes no index for `git reset --quiet` here (before 2.36), so the control of the filter has nothing to show",
+      );
+    }
+  },
+);
+
+test(
+  "git_diff runs no hook of the repository, although a diff writes the index when a file's timestamp changed and a plain diff then runs one",
+  { timeout: TIMEOUT },
+  async (context) => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const hookRan = await indexHook(base, repo);
+    const readme = path.join(repo, "README.md");
+    const index = path.join(repo, ".git", "index");
+
+    // The control first, which also says whether Git runs the hook here: a
+    // plain diff reads a file whose timestamp changed while its content did
+    // not, refreshes the index, and writes it.
+    await retime(readme, 1_000_000_000);
+    expect(git(repo, home, "diff")).toBe("");
+    if (!existsSync(hookRan)) {
+      context.skip("Git runs no post-index-change hook here");
+    }
+    await rm(hookRan);
+
+    // The tool's diff writes the index as well, and runs no hook for it.
+    await retime(readme, 1_000_001_000);
+    const before = await readFile(index);
+    expect(await run(tools, "git_diff", repo)).toEqual({
+      ok: true,
+      result: {
+        path: null,
+        staged: false,
+        patch: "",
+        files: 0,
+        omitted: 0,
+        truncated: false,
+      },
+    });
+    expect((await readFile(index)).equals(before)).toBe(false);
+    expect(existsSync(hookRan)).toBe(false);
   },
 );
 

@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProviderConnectionsBridge } from "../shared/desktop-bridge.ts";
+import type { AccountView } from "./account-view.ts";
 import { deviceTimeFormat, formatDeviceTime } from "./device-view.ts";
-import { syncModal } from "./JoinRequests.tsx";
+import { keepHeldEnter } from "./held-enter.ts";
+import {
+  decideFocusAfterLeave,
+  focusOnButtonOrPage,
+  syncModal,
+} from "./JoinRequests.tsx";
 import {
   createProviderConnectionActions,
   describeProviderConnections,
@@ -10,7 +16,6 @@ import {
   initialProviderConnectionSectionView,
   modelsOffered,
   PROVIDER_CONNECTION_MESSAGES,
-  PROVIDER_KIND_NAMES,
   PROVIDER_KINDS_OFFERED,
   type ProviderConnectionActions,
   type ProviderConnectionActionsView,
@@ -20,6 +25,7 @@ import {
   type ProviderConnectionTarget,
   type ProviderKindView,
 } from "./provider-connection-view.ts";
+import { PROVIDER_KIND_NAMES } from "./repeated-names.ts";
 
 /** The ID of the section's title, which takes the focus without a tab stop. */
 export const PROVIDER_CONNECTIONS_TITLE_ID = "provider-connections-title";
@@ -27,9 +33,26 @@ export const PROVIDER_CONNECTIONS_TITLE_ID = "provider-connections-title";
 /** The ID of the status paragraph of the section's actions. */
 export const PROVIDER_CONNECTION_MESSAGE_ID = "provider-connection-message";
 
-/** The element ID of a connection's label, by its place in the list, never its ID. */
-export function providerConnectionLabelId(index: number): string {
-  return `provider-connection-label-${String(index)}`;
+/**
+ * The element ID of what names a connection, its label and its provider, by
+ * its place in the list, never its ID.
+ */
+export function providerConnectionNameId(index: number): string {
+  return `provider-connection-name-${String(index)}`;
+}
+
+/** The form of a connection: of its key, or of its model without the key. */
+export type ProviderForm = "key" | "model";
+
+/**
+ * The element ID of the button that opens a connection's form, by its place
+ * in the list, never its ID.
+ */
+export function providerFormOpenerId(
+  form: ProviderForm,
+  index: number,
+): string {
+  return `provider-${form}-open-${String(index)}`;
 }
 
 /** The ID of the key field of the open key form. */
@@ -47,7 +70,7 @@ export interface ProviderConnectionHandlers {
   readonly onKind: (kind: string) => void;
   readonly onLabel: (text: string) => void;
   readonly onRegister: () => void;
-  readonly onRemove: (row: ProviderConnectionRow) => void;
+  readonly onRemove: (row: ProviderConnectionRow, button: Element) => void;
   readonly onAskKey: (row: ProviderConnectionRow) => void;
   readonly onKey: (text: string) => void;
   readonly onModel: (model: string) => void;
@@ -56,7 +79,8 @@ export interface ProviderConnectionHandlers {
   readonly onAskModel: (row: ProviderConnectionRow) => void;
   readonly onSaveModel: () => void;
   readonly onCancelModel: () => void;
-  readonly onRemoveKey: (row: ProviderConnectionRow) => void;
+  readonly onRemoveKey: (row: ProviderConnectionRow, button: Element) => void;
+  readonly onCheck: (row: ProviderConnectionRow, button: Element) => void;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }
@@ -80,10 +104,14 @@ export interface ProviderConnectionsContentProps {
  * rendered, so that a screen reader announces a new text, and with the
  * bridge a second one for the sentence of the last action. Each connection
  * shows its provider, its label, as text that a person entered with
- * `dir="auto"` and never translated, when it was added, and its status with
- * its sentence, which one hint above the list describes
- * (`aria-describedby`), so that nobody reads "Ready" as a provider that
- * accepted the key; its buttons are described by the label: "Enter an API
+ * `dir="auto"` and never translated, both in one with a number when they
+ * repeat (`ProviderConnectionRow.label`), when it was added, and its status
+ * with its sentence, which one hint above the list describes
+ * (`aria-describedby`), so that nobody takes a verdict of an earlier check
+ * for what the provider says now; a status that a check decided also shows
+ * when that check answered. Its buttons are described by the label and the
+ * provider, because two providers may have one label: "Check
+ * the connection" while a key and its model are stored (#32), "Enter an API
  * key" (or "Replace the API key" once one is stored), "Remove the API key"
  * while one may be stored, and "Remove". The key form opens under its
  * connection with one password field that is never prefilled (#33), and for
@@ -172,16 +200,21 @@ function ConnectionItem({
   readonly handlers: ProviderConnectionHandlers | undefined;
 }) {
   const { running } = actions;
-  const labelId = providerConnectionLabelId(index);
+  const nameId = providerConnectionNameId(index);
   const keyOpen = actions.keyFor?.id === row.id;
   const modelOpen = actions.modelFor?.id === row.id;
   return (
     <li>
-      <p className="device-name">
-        <span className="device-label" id={labelId} dir="auto" translate="no">
+      <p className="device-name" id={nameId}>
+        <span className="device-label" dir="auto" translate="no">
           {row.label}
-        </span>{" "}
-        <span className="device-mark">{row.kindName}</span>
+        </span>
+        {row.kindName === null ? null : (
+          <>
+            {" "}
+            <span className="device-mark">{row.kindName}</span>
+          </>
+        )}
       </p>
       <dl className="account-facts">
         <dt>{PROVIDER_CONNECTION_MESSAGES.added}</dt>
@@ -194,6 +227,16 @@ function ConnectionItem({
         <dd aria-describedby={PROVIDER_CONNECTION_STATUS_HINT_ID}>
           {row.statusName}. {row.statusText}
         </dd>
+        {row.checkedAt === null ? null : (
+          <>
+            <dt>{PROVIDER_CONNECTION_MESSAGES.checked}</dt>
+            <dd>
+              <time dateTime={row.checkedAt}>
+                {formatDeviceTime(row.checkedAt, format)}
+              </time>
+            </dd>
+          </>
+        )}
         {row.modelName === null ? null : (
           <>
             <dt>{PROVIDER_CONNECTION_MESSAGES.model}</dt>
@@ -203,11 +246,27 @@ function ConnectionItem({
       </dl>
       {handlers === undefined ? null : (
         <div className="account-actions">
-          {keyOpen ? null : (
+          {row.mayCheck ? (
             <button
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
+              aria-disabled={running ? "true" : undefined}
+              onClick={
+                running
+                  ? undefined
+                  : (event) => handlers.onCheck(row, event.currentTarget)
+              }
+            >
+              {PROVIDER_CONNECTION_MESSAGES.check}
+            </button>
+          ) : null}
+          {keyOpen ? null : (
+            <button
+              id={providerFormOpenerId("key", index)}
+              type="button"
+              className="panel-action"
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={running ? undefined : () => handlers.onAskKey(row)}
             >
@@ -218,9 +277,10 @@ function ConnectionItem({
           )}
           {row.modelAction === null || modelOpen ? null : (
             <button
+              id={providerFormOpenerId("model", index)}
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
               onClick={running ? undefined : () => handlers.onAskModel(row)}
             >
@@ -233,9 +293,13 @@ function ConnectionItem({
             <button
               type="button"
               className="panel-action"
-              aria-describedby={labelId}
+              aria-describedby={nameId}
               aria-disabled={running ? "true" : undefined}
-              onClick={running ? undefined : () => handlers.onRemoveKey(row)}
+              onClick={
+                running
+                  ? undefined
+                  : (event) => handlers.onRemoveKey(row, event.currentTarget)
+              }
             >
               {PROVIDER_CONNECTION_MESSAGES.removeKey}
             </button>
@@ -243,9 +307,13 @@ function ConnectionItem({
           <button
             type="button"
             className="panel-action"
-            aria-describedby={labelId}
+            aria-describedby={nameId}
             aria-disabled={running ? "true" : undefined}
-            onClick={running ? undefined : () => handlers.onRemove(row)}
+            onClick={
+              running
+                ? undefined
+                : (event) => handlers.onRemove(row, event.currentTarget)
+            }
           >
             {PROVIDER_CONNECTION_MESSAGES.remove}
           </button>
@@ -255,6 +323,7 @@ function ConnectionItem({
       !keyOpen ||
       actions.keyFor === undefined ? null : (
         <KeyForm
+          row={row}
           target={actions.keyFor}
           actions={actions}
           handlers={handlers}
@@ -264,6 +333,7 @@ function ConnectionItem({
       !modelOpen ||
       actions.modelFor === undefined ? null : (
         <ModelForm
+          row={row}
           target={actions.modelFor}
           actions={actions}
           handlers={handlers}
@@ -274,12 +344,35 @@ function ConnectionItem({
 }
 
 /**
+ * What a connection is called in a question and in the title of its form:
+ * its label as text, then its provider unless the label names it. A form
+ * takes it from the connection's row, because the number of a repeated name
+ * can change while the form is open.
+ */
+function ConnectionName({
+  label,
+  kindName,
+}: Pick<ProviderConnectionTarget, "label" | "kindName">) {
+  return (
+    <>
+      <span dir="auto" translate="no">
+        {label}
+      </span>
+      {kindName === null ? null : <> ({kindName})</>}
+    </>
+  );
+}
+
+/**
  * The required model select of a connection whose kind has a model to
  * choose (#30, #31): labelled "Model", with a first option "Choose a model"
  * that is no model, so that nothing is chosen for the person, then the
  * models that `kind` offers (`modelsOffered`) by their names, and never a
  * model of another kind. A native `select`, so it is reached with the
- * keyboard and announced with its label, its hint, and its problem.
+ * keyboard and announced with its label, its hint, and its problem. It is
+ * the first field of both forms, so it takes the focus as one opens. While
+ * an action runs, it keeps the focus and ignores a choice, because a
+ * `select` has no `readOnly`.
  */
 function ModelSelect({
   kind,
@@ -298,13 +391,18 @@ function ModelSelect({
       <select
         id={PROVIDER_MODEL_INPUT_ID}
         className="account-input"
+        autoFocus
         required
         aria-required="true"
         value={actions.draftModel}
-        disabled={actions.running}
+        aria-disabled={actions.running ? "true" : undefined}
         aria-invalid={actions.modelProblem === undefined ? undefined : "true"}
         aria-describedby="provider-model-hint provider-model-problem"
-        onChange={(event) => handlers.onModel(event.currentTarget.value)}
+        onChange={(event) => {
+          if (!actions.running) {
+            handlers.onModel(event.currentTarget.value);
+          }
+        }}
       >
         <option value="">{PROVIDER_CONNECTION_MESSAGES.modelChoose}</option>
         {modelsOffered(kind).map((model) => (
@@ -329,10 +427,12 @@ function ModelSelect({
  * models, "Store the model", and "Cancel".
  */
 function ModelForm({
+  row,
   target,
   actions,
   handlers,
 }: {
+  readonly row: ProviderConnectionRow;
   readonly target: ProviderConnectionTarget;
   readonly actions: ProviderConnectionActionsView;
   readonly handlers: ProviderConnectionHandlers;
@@ -352,10 +452,7 @@ function ModelForm({
     >
       <h4 id="provider-model-title">
         {PROVIDER_CONNECTION_MESSAGES.model}:{" "}
-        <span dir="auto" translate="no">
-          {target.label}
-        </span>{" "}
-        ({target.kindName})
+        <ConnectionName label={row.label} kindName={row.kindName} />
       </h4>
       <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
       <div className="account-actions">
@@ -387,13 +484,16 @@ function ModelForm({
  * the key stays on this device and is never shown again; an alert for a
  * key that is not sent; "Store the key" and "Cancel". The field has no
  * `maxLength` and no autocomplete, and spelling is not checked, so that no
- * spelling service sees it.
+ * spelling service sees it. The first field takes the focus as the form
+ * opens, because the button that opened it leaves the page.
  */
 function KeyForm({
+  row,
   target,
   actions,
   handlers,
 }: {
+  readonly row: ProviderConnectionRow;
   readonly target: ProviderConnectionTarget;
   readonly actions: ProviderConnectionActionsView;
   readonly handlers: ProviderConnectionHandlers;
@@ -414,10 +514,7 @@ function KeyForm({
     >
       <h4 id="provider-key-title">
         {PROVIDER_CONNECTION_MESSAGES.keyLabel}:{" "}
-        <span dir="auto" translate="no">
-          {target.label}
-        </span>{" "}
-        ({target.kindName})
+        <ConnectionName label={row.label} kindName={row.kindName} />
       </h4>
       {target.needsModel ? (
         <ModelSelect kind={target.kind} actions={actions} handlers={handlers} />
@@ -429,6 +526,7 @@ function KeyForm({
         id={PROVIDER_KEY_INPUT_ID}
         className="account-input"
         type="password"
+        autoFocus={!target.needsModel}
         autoComplete="off"
         autoCapitalize="off"
         autoCorrect="off"
@@ -622,6 +720,7 @@ export function ProviderConnectionQuestionContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
@@ -629,17 +728,14 @@ export function ProviderConnectionQuestionContent({
       >
         <h2 id="provider-connection-dialog-title">{texts.title}</h2>
         <p className="people-dialog-name" id="provider-connection-dialog-name">
-          <span dir="auto" translate="no">
-            {question.label}
-          </span>{" "}
-          ({question.kindName})
+          <ConnectionName label={question.label} kindName={question.kindName} />
         </p>
         <p id="provider-connection-dialog-text">{texts.text}</p>
         <div className="people-dialog-actions">
           <button type="button" className="panel-action" onClick={onCancel}>
             {PROVIDER_CONNECTION_MESSAGES.cancel}
           </button>
-          <button type="submit" className="panel-action">
+          <button type="submit" className="panel-action button-danger">
             {texts.confirm}
           </button>
         </div>
@@ -655,15 +751,57 @@ export function focusProviderConnectionsTitle(
   root.getElementById(PROVIDER_CONNECTIONS_TITLE_ID)?.focus();
 }
 
+/** An open form: which one, and of which connection. */
+export interface OpenProviderForm {
+  readonly form: ProviderForm;
+  readonly connectionId: string;
+}
+
+function openProviderForm(
+  actions: ProviderConnectionActionsView,
+): OpenProviderForm | undefined {
+  if (actions.keyFor !== undefined) {
+    return { form: "key", connectionId: actions.keyFor.id };
+  }
+  return actions.modelFor === undefined
+    ? undefined
+    : { form: "model", connectionId: actions.modelFor.id };
+}
+
+/**
+ * Moves the focus after the form `closed` left the page in `root`, the
+ * page's document, while it is on the page, where it falls with the form:
+ * to the button that opened the form, which is back in its row of `rows`,
+ * or to the section's title when that button is gone.
+ */
+export function focusAfterProviderForm(
+  root: Pick<Document, "getElementById" | "activeElement" | "body">,
+  closed: OpenProviderForm,
+  rows: readonly ProviderConnectionRow[] | null,
+): void {
+  if (!focusOnButtonOrPage(root.activeElement, root.body, null)) {
+    return;
+  }
+  const index = rows?.findIndex((row) => row.id === closed.connectionId) ?? -1;
+  const opener = root.getElementById(providerFormOpenerId(closed.form, index));
+  if (opener === null) {
+    focusProviderConnectionsTitle(root);
+  } else {
+    opener.focus();
+  }
+}
+
 /**
  * The section's handlers on `controller`: each passes the person's input
  * on. A confirmed removal moves the focus to the section's title once the
  * main process removed the connection, because its "Remove" button leaves
- * the page with it.
+ * the page with it. `acted` remembers the pressed button of a check and of
+ * both removals, whose leaving the section decides.
  */
 export function providerConnectionHandlers(
   controller: ProviderConnectionActions,
   focusTitle: () => void,
+  acted: { current: Element | null },
 ): ProviderConnectionHandlers {
   return {
     onKind: controller.editKind,
@@ -671,7 +809,10 @@ export function providerConnectionHandlers(
     onRegister: () => {
       void controller.register();
     },
-    onRemove: controller.askRemove,
+    onRemove: (row, button) => {
+      acted.current = button;
+      controller.askRemove(row);
+    },
     onAskKey: controller.askKey,
     onKey: controller.editKey,
     onModel: controller.editModel,
@@ -684,7 +825,14 @@ export function providerConnectionHandlers(
       void controller.saveModel();
     },
     onCancelModel: controller.cancelModel,
-    onRemoveKey: controller.askRemoveKey,
+    onRemoveKey: (row, button) => {
+      acted.current = button;
+      controller.askRemoveKey(row);
+    },
+    onCheck: (row, button) => {
+      acted.current = button;
+      void controller.check(row);
+    },
     onConfirm: () => {
       void controller.confirm().then((removed) => {
         if (removed) {
@@ -697,17 +845,83 @@ export function providerConnectionHandlers(
 }
 
 /**
+ * The provider connection actions, which the shell holds for the section,
+ * with what they show, but never a typed API key; the controller is
+ * undefined without the bridge.
+ */
+export interface HeldProviderConnectionActions {
+  readonly controller: ProviderConnectionActions | undefined;
+  readonly view: ProviderConnectionActionsView;
+}
+
+const NO_HELD_ACTIONS: HeldProviderConnectionActions = Object.freeze({
+  controller: undefined,
+  view: IDLE_PROVIDER_CONNECTION_ACTIONS,
+});
+
+/**
+ * Holds the provider connection actions while the shell is mounted. An
+ * action's answer can come after the person left the Account screen, for
+ * example that a connection could not be removed: the actions then know it,
+ * because `shown` says whether the shell shows the screen, and they say it
+ * once the screen is shown again. A sign-out and another device, which end
+ * that, come from `account`, because the connections are followed only
+ * while the section is shown. The state of the shell never gets a typed API
+ * key, because React can keep an earlier state of a part that stays
+ * mounted; the section follows the key itself.
+ */
+export function useHeldProviderConnectionActions(
+  bridge: ProviderConnectionsBridge | undefined,
+  shown: boolean,
+  account: AccountView,
+): HeldProviderConnectionActions {
+  const [view, setView] = useState(IDLE_PROVIDER_CONNECTION_ACTIONS);
+  const controller = useMemo(
+    () =>
+      bridge === undefined
+        ? undefined
+        : createProviderConnectionActions(bridge, (next) =>
+            setView(
+              next.draftKey === ""
+                ? next
+                : Object.freeze({ ...next, draftKey: "" }),
+            ),
+          ),
+    [bridge],
+  );
+  useEffect(() => {
+    if (!shown) {
+      controller?.screenLeft();
+    }
+  }, [shown, controller]);
+  useEffect(() => controller?.accountChanged(account), [controller, account]);
+  return { controller, view };
+}
+
+/**
  * The section as the Account screen shows it: it follows the connections
- * while it is shown, runs its actions (`createProviderConnectionActions`),
- * which follow every model, and shows the question before a removal.
- * Without the bridge, it says that the connections are not available and
- * offers nothing.
+ * while it is shown, passes every model on to the actions that the shell
+ * holds (`createProviderConnectionActions`), and shows the question before
+ * a removal. Without the bridge, it says that the connections are not
+ * available and offers nothing.
+ *
+ * The focus is not lost with a control that leaves the page: after a form
+ * closed, it goes to the button that opened it (`focusAfterProviderForm`),
+ * and once the pressed button of an action has left, for example "Remove
+ * the API key" after the key is gone, to the section's title
+ * (`decideFocusAfterLeave`, #274).
  */
 export function ProviderConnectionsSection({
   providerConnections,
+  heldActions = NO_HELD_ACTIONS,
 }: {
   /** The provider connection functions from the preload script; undefined outside Electron. */
   readonly providerConnections: ProviderConnectionsBridge | undefined;
+  /**
+   * The provider connection actions, which the shell holds
+   * (`useHeldProviderConnectionActions`); none without it.
+   */
+  readonly heldActions?: HeldProviderConnectionActions | undefined;
 }) {
   const [view, setView] = useState(() =>
     initialProviderConnectionSectionView(providerConnections !== undefined),
@@ -720,21 +934,47 @@ export function ProviderConnectionsSection({
     [providerConnections],
   );
   const model = useMemo(() => describeProviderConnections(view), [view]);
-  const [actions, setActions] = useState(IDLE_PROVIDER_CONNECTION_ACTIONS);
-  const controller = useMemo(
-    () =>
-      providerConnections === undefined
-        ? undefined
-        : createProviderConnectionActions(providerConnections, setActions),
-    [providerConnections],
+  const { controller } = heldActions;
+  useEffect(
+    () => controller?.follow(model, view.kind),
+    [controller, model, view.kind],
   );
-  useEffect(() => controller?.follow(model), [controller, model]);
+  const [draftKey, setDraftKey] = useState("");
+  useEffect(() => controller?.followKey(setDraftKey), [controller]);
+  const actions = useMemo(
+    () => ({ ...heldActions.view, draftKey }),
+    [heldActions.view, draftKey],
+  );
+  const openForm = useRef<OpenProviderForm | undefined>(undefined);
+  useEffect(() => {
+    const before = openForm.current;
+    openForm.current = openProviderForm(actions);
+    if (before !== undefined && openForm.current === undefined) {
+      focusAfterProviderForm(document, before, model.rows);
+    }
+  }, [actions, model]);
+  const acted = useRef<Element | null>(null);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        acted,
+        actions.question !== undefined,
+        actions.running,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      focusProviderConnectionsTitle(document);
+    }
+  }, [actions, model]);
   const handlers = useMemo(
     () =>
       controller === undefined
         ? undefined
-        : providerConnectionHandlers(controller, () =>
-            focusProviderConnectionsTitle(document),
+        : providerConnectionHandlers(
+            controller,
+            () => focusProviderConnectionsTitle(document),
+            acted,
           ),
     [controller],
   );

@@ -1,4 +1,8 @@
-import { type Database, recordGitHubRevocation } from "@mymandev/database";
+import {
+  type Database,
+  isRecordedGitHubDelivery,
+  recordGitHubRevocation,
+} from "@mymandev/database";
 import { AUTH_ROUTES } from "@mymandev/protocol";
 import type { FastifyInstance } from "fastify";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -137,6 +141,20 @@ export async function registerGitHubWebhook(
         !sender.success
       ) {
         throw new ApiError("bad_request");
+      }
+      // Before the revocation is noted in memory: a redelivery is no news, and
+      // noting it would refuse a sign-in that is in progress. When the look
+      // fails, the revocation is noted, and the transaction decides.
+      const recorded = await isRecordedGitHubDelivery(
+        database,
+        deliveryId,
+      ).catch(() => false);
+      if (recorded) {
+        request.log.info(
+          { githubEvent: event, outcome: "already_processed" },
+          "GitHub webhook",
+        );
+        return reply.code(204).send();
       }
       const subject = String(sender.data.id);
       const now = options.now();

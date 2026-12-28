@@ -193,6 +193,7 @@ function controllerWith(
       return answer();
     };
   const views: OwnJoinRequestActionsView[] = [];
+  let now = 0;
   const actions = createOwnJoinRequestActions(
     {
       ownJoinRequestActions: {
@@ -204,11 +205,16 @@ function controllerWith(
       } as unknown as Pick<OwnJoinRequestsBridge, "load">,
     },
     (view) => views.push(view),
+    () => now,
   );
   actions.accountChanged(status);
   actions.listChanged(list);
   const last = () => views.at(-1) ?? IDLE_OWN_JOIN_REQUEST_ACTIONS;
-  return { actions, calls, views, last };
+  /** Moves the clock, which starts at 0, to `time`. */
+  const setNow = (time: number) => {
+    now = time;
+  };
+  return { actions, calls, views, last, setNow };
 }
 
 /** An answer that waits until the test resolves it. */
@@ -1053,6 +1059,32 @@ test("a refresh before the first state ends its sentence with the first state", 
   expect(last().listMessage).toBeUndefined();
 });
 
+test("a refresh empties the sentence at its start, so that the same answer twice is a new sentence (#319)", async () => {
+  for (const [answer, sentence] of [
+    [{ outcome: "loading" }, OWN_JOIN_REQUEST_REFRESH_MESSAGES.loading],
+    [
+      { outcome: "refused", reason: "too_soon" },
+      OWN_JOIN_REQUEST_REFRESH_MESSAGES.too_soon,
+    ],
+    [undefined, OWN_JOIN_REQUEST_REFRESH_MESSAGES.failed],
+  ] as const) {
+    const load = pending<OwnJoinRequestLoadResult>();
+    const { actions, last } = controllerWith({ load: load.answer });
+    for (const round of ["first", "second"]) {
+      const done = actions.refresh();
+      // The start empties the sentence, so that the same one is new again.
+      expect(last().listMessage, round).toBeUndefined();
+      if (answer === undefined) {
+        load.reject();
+      } else {
+        load.resolve(answer);
+      }
+      await done;
+      expect(last().listMessage, round).toBe(sentence);
+    }
+  }
+});
+
 test("a refresh's answer after a sign-out, or after an action that started meanwhile, shows nothing", async () => {
   const load = pending<OwnJoinRequestLoadResult>();
   const first = controllerWith({ load: load.answer });
@@ -1265,4 +1297,185 @@ test("a withdrawal's row may still leave only after the answers after which the 
       reason === "not_found" || reason === "conflict" ? "may_leave" : "stays",
     );
   }
+});
+
+/** What the screen shows of its actions after an answer that says nothing. */
+const EMPTY = { ...IDLE_OWN_JOIN_REQUEST_ACTIONS, name: "The Octocat" };
+
+/** A create and a withdrawal, each of which still ran as the person left the screen. */
+const LEFT = {
+  create: async () => {
+    const answer = pending<CreateJoinRequestResult>();
+    const controller = controllerWith({ create: answer.answer });
+    controller.actions.editWorkspaceId(OTHER_WORKSPACE);
+    controller.actions.editName("Kate");
+    const done = controller.actions.submit();
+    controller.actions.screenLeft();
+    await settle();
+    return { ...controller, ...answer, done, place: "formMessage" as const };
+  },
+  withdraw: async () => {
+    const answer = pending<WithdrawJoinRequestResult>();
+    const controller = controllerWith({ withdraw: answer.answer });
+    controller.actions.startWithdraw(WITHDRAW);
+    const done = controller.actions.confirmWithdraw();
+    controller.actions.screenLeft();
+    await settle();
+    return { ...controller, ...answer, done, place: "listMessage" as const };
+  },
+};
+
+test("a request and a withdrawal that still run when the person leaves the screen let nothing else start until their answer, which the screen says when it is shown again, once; the fields' texts go at once", async () => {
+  for (const kind of ["create", "withdraw"] as const) {
+    const refusal = refused("rate_limited", 60_000);
+    const start = OWN_JOIN_REQUEST_NOT_DONE_MESSAGES[kind];
+    // The person comes back before the answer.
+    const back = await LEFT[kind]();
+    expect(back.last(), kind).toEqual({ ...EMPTY, running: true });
+    back.actions.listChanged({ kind: "pending" });
+    back.actions.listChanged(listed());
+    back.actions.editWorkspaceId(WORKSPACE);
+    back.actions.startWithdraw(WITHDRAW);
+    await back.actions.submit();
+    await back.actions.refresh();
+    expect(back.last(), kind).toEqual({ ...EMPTY, running: true });
+    expect(back.calls, kind).toHaveLength(1);
+    back.resolve(refusal as never);
+    await back.done;
+    expect(back.last()[back.place], kind).toContain(start);
+    expect(back.last().running, kind).toBe(false);
+
+    // The answer comes first: the sentence waits for the first own join
+    // requests, so that a screen reader announces it, and says what is left
+    // of the server's wait.
+    for (const [passed, wait] of [
+      [0, "1 minute"],
+      [20_000, "40 seconds"],
+      // A wait that is over is the shortest one.
+      [3 * 3_600_000, "1 second"],
+    ] as const) {
+      const away = await LEFT[kind]();
+      away.resolve(refusal as never);
+      await away.done;
+      away.setNow(passed);
+      away.actions.listChanged({ kind: "pending" });
+      expect(away.last(), kind).toEqual(EMPTY);
+      away.actions.listChanged(listed());
+      expect(away.last()[away.place], kind).toContain(start);
+      expect(away.last()[away.place], kind).toContain(`Try again in ${wait}.`);
+      away.actions.screenLeft();
+      away.actions.listChanged(listed());
+      expect(away.last(), kind).toEqual(EMPTY);
+    }
+  }
+});
+
+test("the sentence of a confirmed request that comes while the screen is not shown says nothing that a decision meanwhile makes untrue; an answer on the screen keeps the usual one", async () => {
+  const sent = "Your request to join was sent.";
+  const older = "for this workspace, so no new one was made.";
+  for (const [name, late, usual] of [
+    [
+      "Kate",
+      `${sent} It shows under Your join requests.`,
+      OWN_JOIN_REQUEST_DONE_MESSAGES.create,
+    ],
+    // Another name: the account's pending request answered.
+    [
+      "Kathy",
+      `You already had a pending request ${older} It shows under Your join requests, with the name it was sent with.`,
+      OWN_JOIN_REQUEST_DONE_MESSAGES.createPending,
+    ],
+  ] as const) {
+    const answer = created(name);
+    const away = await LEFT.create();
+    away.resolve(answer);
+    await away.done;
+    away.actions.listChanged(
+      listed({
+        requests: [
+          request(NEW_REQUEST, {
+            workspaceId: OTHER_WORKSPACE,
+            requestedName: name,
+            decision: "denied",
+            decidedAt: "2026-11-12T09:00:00.000Z",
+          }),
+        ],
+      }),
+    );
+    expect(away.last(), name).toEqual({ ...EMPTY, formMessage: late });
+
+    const back = await LEFT.create();
+    back.actions.listChanged(listed());
+    back.resolve(answer);
+    await back.done;
+    expect(back.last(), name).toEqual({ ...EMPTY, formMessage: usual });
+  }
+});
+
+test("while the screen is not shown, a sign-out and another device end the answer of a request and of a withdrawal, before it comes and after it", async () => {
+  for (const kind of ["create", "withdraw"] as const) {
+    for (const next of [SIGNED_OUT, signedIn({ deviceId: OTHER_DEVICE })]) {
+      for (const answered of [false, true]) {
+        const { actions, last, resolve, done } = await LEFT[kind]();
+        if (answered) {
+          resolve(refused("unavailable") as never);
+          await done;
+        }
+        actions.accountChanged(next);
+        actions.accountChanged(account());
+        // The new session is not locked until the old answer arrives.
+        expect(last().running, kind).toBe(false);
+        resolve(refused("unavailable") as never);
+        await done;
+        actions.listChanged(listed());
+        expect(last(), kind).toEqual(EMPTY);
+      }
+    }
+  }
+});
+
+test("without an action that runs, leaving the screen ends the fields' texts and problems, the question, the sentence, and the answer of a refresh", async () => {
+  const load = pending<OwnJoinRequestLoadResult>();
+  const { actions, last } = controllerWith({
+    load: load.answer,
+    withdraw: () => Promise.resolve({ outcome: "ok" }),
+  });
+  actions.startWithdraw(WITHDRAW);
+  await actions.confirmWithdraw();
+  actions.editWorkspaceId("no ID");
+  actions.editName(" ");
+  await actions.submit();
+  actions.startWithdraw(WITHDRAW);
+  expect(last()).toMatchObject({
+    workspaceId: "no ID",
+    name: " ",
+    nameProblem: "Enter a name.",
+    listMessage: OWN_JOIN_REQUEST_DONE_MESSAGES.withdraw,
+    withdrawal: WITHDRAW,
+  });
+  const refreshed = actions.refresh();
+  actions.screenLeft();
+  expect(last()).toEqual(EMPTY);
+  load.resolve({ outcome: "refused", reason: "too_soon" });
+  await refreshed;
+  actions.listChanged(listed());
+  expect(last()).toEqual(EMPTY);
+  await expect(actions.confirmWithdraw()).resolves.toBe("none");
+});
+
+test("leaving the screen before its first own join requests drops the fields' texts, and keeps a sentence that waited for the next time", async () => {
+  const { actions, last, resolve, done } = await LEFT.create();
+  resolve(refused("workspace_not_found") as never);
+  await done;
+  actions.listChanged({ kind: "pending" });
+  actions.editWorkspaceId(WORKSPACE);
+  actions.editName("Kathy");
+  expect(last()).toMatchObject({ workspaceId: WORKSPACE, name: "Kathy" });
+  actions.screenLeft();
+  expect(last()).toEqual(EMPTY);
+  actions.listChanged(listed());
+  expect(last()).toEqual({
+    ...EMPTY,
+    formMessage: `${OWN_JOIN_REQUEST_NOT_DONE_MESSAGES.create} ${OWN_JOIN_REQUEST_REFUSAL_MESSAGES.workspace_not_found}`,
+  });
 });

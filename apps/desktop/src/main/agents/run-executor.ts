@@ -1,14 +1,17 @@
 // The executor interface of the host run supervisor (#35, second part): what
 // runs a run on this device, one implementation for each provider kind. The
 // provider adapters (#30 for Claude, #31 for Codex) implement it; `index.ts`
-// registers the Claude executor (`claude-executor.ts`), so a run of a Codex
-// connection still fails with `no_executor` until #31.
+// registers the Claude executor (`claude-executor.ts`) and the Codex executor
+// (`codex-executor.ts`), and a run of a provider kind without one fails with
+// `no_executor`.
 //
 // The supervisor (`run-supervisor.ts`) owns the run's lifecycle: it sends
 // `queued -> running` and starts the executor only after the server's
 // acknowledgement, and it sends the terminal transition from the executor's
 // outcome. An executor never sends a transition, never reads the network on
 // the run's behalf without a check, and never decides which run comes next.
+// When it asks the agent's owner a question (`RunExecution.ask`, #42), the
+// supervisor stores the question and sends the transitions of the wait.
 import type {
   MessageId,
   ProjectId,
@@ -20,6 +23,7 @@ import type {
   HeldRun,
 } from "../permissions/enforcement.ts";
 import type { PermissionRequest } from "@mymandev/permissions";
+import type { RunQuestion, RunQuestionRefusal } from "./run-questions.ts";
 
 /**
  * The outcome of one execution. A `failed` reason must be a code: lowercase
@@ -67,6 +71,45 @@ export type RunActionOffer =
   | { readonly allowed: true; readonly request: PermissionRequest }
   | { readonly allowed: false; readonly reason: EnforcementDenialReason };
 
+/**
+ * A question that an executor asks the run's agent's owner
+ * (`RunExecution.ask`): the question, and its choices, none or 2 to 4
+ * different single lines. The executor checks both against the protocol's
+ * limits before it asks (`LIMITS.decisionQuestion`, `LIMITS.decisionChoice`,
+ * `DECISION_CHOICES`); the supervisor passes them on as they came.
+ */
+export type RunAskedQuestion = Pick<RunQuestion, "question" | "choices">;
+
+/**
+ * What `RunExecution.ask` answers. It never rejects.
+ *
+ * - `answered`: the agent's owner answered, and the server acknowledged the
+ *   run's `awaiting_input -> running`, so the same execution goes on. `body`
+ *   is the person's untrusted text, plain text that gives no permission;
+ *   `answeredAt` is the server's time of the answer.
+ * - `refused`: nothing waits for an answer, and the run's state did not
+ *   change, so the run goes on. The question was not stored, except that with
+ *   `unavailable` it may have been all the same (the server's replies to it
+ *   were lost), and still nothing waits for its answer. An executor must give
+ *   the model a fixed sentence for `reason`, never text of the server. It is
+ *   `unavailable` also without a `RunQuestions`, and `conflict` while another
+ *   question of the run is stored or waits.
+ * - `ended`: the run ended before it went on with an answer, for example by
+ *   the owner's stop, the end of the wait (`no_answer`), a sign-out, or a
+ *   lost connection; also when the answer came, but the run ended before the
+ *   server acknowledged `awaiting_input -> running`. The run's signal is
+ *   aborted, and the executor ends at once, as after every abort; the
+ *   supervisor reports the run, or the server already ended it.
+ */
+export type RunQuestionOutcome =
+  | {
+      readonly outcome: "answered";
+      readonly body: string;
+      readonly answeredAt: string;
+    }
+  | { readonly outcome: "refused"; readonly reason: RunQuestionRefusal }
+  | { readonly outcome: "ended" };
+
 /** What an executor gets for one run. Every value is frozen. */
 export interface RunExecution {
   /**
@@ -86,7 +129,8 @@ export interface RunExecution {
    * Aborted when the run must stop at once: a grant that the run relies on
    * stopped being active, the device signed out or changed, the connection
    * was lost, the server finished the run (for example a cancellation), the
-   * server refused one of the run's transitions, or the app quits (#55,
+   * server refused one of the run's transitions, the agent's owner stopped
+   * the run on this device (#35, third part), or the app quits (#55,
    * decision of 2026-11-19). See `RunExecutor`.
    */
   readonly signal: AbortSignal;
@@ -99,8 +143,21 @@ export interface RunExecution {
    * aborts the run at the first denial, reporting it `cancelled`. Every
    * check after the abort, and every check without an enforcement point,
    * denies with `check_failed`. Never throws.
+   *
+   * `callId` is the ID of the tool call that the check is for, which the
+   * tool dispatcher makes before the check and passes beside the request
+   * (#36, Project Manager decision of 2026-12-23); it is neither part of
+   * the request nor of the held action. The enforcement point writes it in
+   * the record of an allowed shell start, and denies such a start without
+   * a valid one (`record_failed`). A check that no tool call makes, such as
+   * the executor's own check of `provider.use`, passes `undefined`. The
+   * argument is required, so that a wrapper which drops it does not
+   * compile.
    */
-  readonly check: (request: unknown) => RunActionCheck;
+  readonly check: (
+    request: unknown,
+    callId: string | undefined,
+  ) => RunActionCheck;
   /**
    * Decides one request of the run's agent with the enforcement point
    * without acting on it: whether the capability is granted at all, which a
@@ -114,6 +171,21 @@ export interface RunExecution {
    * with `check_failed`. Never throws.
    */
   readonly offer: (request: unknown) => RunActionOffer;
+  /**
+   * Asks the agent's owner `question` and waits for the answer (#42; the
+   * Project Manager's decision of 2026-12-24 on #42, its scope draft). The
+   * supervisor stores the question as a decision (`RunQuestions`), reports the
+   * run `awaiting_input` while it waits, and `running` again once the answer
+   * came; see "Questions" in `run-supervisor.ts`. The executor checks the text
+   * against the protocol's limits before (`RunAskedQuestion`); the decision
+   * service refuses a text beyond them with `unavailable`, before any request.
+   * One question at a time: another `ask` before the first one answered is
+   * refused with `conflict`. While it waits, the executor holds no action,
+   * sends no provider request, and runs no tool, so a change of the grants
+   * finds nothing to check again; the answer allows nothing, and every action
+   * after it is checked as before. Never rejects (`RunQuestionOutcome`).
+   */
+  readonly ask: (question: RunAskedQuestion) => Promise<RunQuestionOutcome>;
 }
 
 /**
@@ -137,6 +209,11 @@ export interface RunExecution {
  *
  * Before each action and each process start, the executor calls
  * `execution.check`, and acts only when it is allowed.
+ *
+ * An executor settles only once its `execution.ask` answered. One that
+ * settles while its question waits ends the wait, and its outcome is
+ * reported from the run's state then; a `completed` then counts as `failed`
+ * with `executor_failed`, because the question was not answered.
  */
 export interface RunExecutor {
   readonly start: (execution: RunExecution) => Promise<RunExecutionOutcome>;

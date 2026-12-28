@@ -191,12 +191,14 @@ test("relativeInside tells folders inside the working tree from those outside", 
   ).toBeUndefined();
 });
 
-test("a linked worktree also watches its Git directory and the common one, without subfolders", () => {
-  const { fake, changes } = start({
-    topLevel: "/home/user/feature",
-    gitDir: "/home/user/project/.git/worktrees/feature",
-    commonDir: "/home/user/project/.git",
-  });
+const WORKTREE: RepositoryLocation = {
+  topLevel: "/home/user/feature",
+  gitDir: "/home/user/project/.git/worktrees/feature",
+  commonDir: "/home/user/project/.git",
+};
+
+test("a linked worktree also watches its Git directory and the common one without their subfolders, and all refs", () => {
+  const { fake, changes } = start(WORKTREE);
 
   expect(
     fake.watchers.map(({ path: watched, options }) => [
@@ -207,6 +209,7 @@ test("a linked worktree also watches its Git directory and the common one, witho
     ["/home/user/feature", true],
     ["/home/user/project/.git/worktrees/feature", false],
     ["/home/user/project/.git", false],
+    ["/home/user/project/.git/refs", true],
   ]);
   const [workTree, gitDir, commonDir] = fake.watchers;
   // In the working tree, a ".git" file is a file like any other.
@@ -217,6 +220,71 @@ test("a linked worktree also watches its Git directory and the common one, witho
   commonDir?.emit("change", "objects");
   commonDir?.emit("change", "logs");
   expect(changes()).toBe(3);
+});
+
+test("a submodule watches its Git directory, which is also the common one, once, and all refs", () => {
+  const { fake } = start({
+    topLevel: "/home/user/project/library",
+    gitDir: "/home/user/project/.git/modules/library",
+    commonDir: "/home/user/project/.git/modules/library",
+  });
+
+  expect(
+    fake.watchers.map(({ path: watched, options }) => [
+      watched,
+      options.recursive,
+    ]),
+  ).toEqual([
+    ["/home/user/project/library", true],
+    ["/home/user/project/.git/modules/library", false],
+    ["/home/user/project/.git/modules/library/refs", true],
+  ]);
+});
+
+test("in a linked worktree, a change of any ref is reported, but not its lock file", () => {
+  for (const [location, pathApi, names] of [
+    [
+      WORKTREE,
+      path.posix,
+      ["remotes/origin/side", "heads/side", "logs/side", null],
+    ],
+    [WINDOWS_WORKTREE, path.win32, ["remotes\\origin\\side", "heads\\side"]],
+  ] as const) {
+    const { fake, changes } = start(location, fakeWatch(), pathApi);
+    const refs = fake.watchers.at(-1);
+    expect(refs?.path).toBe(pathApi.join(location.commonDir, "refs"));
+
+    refs?.emit("rename", pathApi.join("remotes", "origin", "side.lock"));
+    expect(changes()).toBe(0);
+    for (const name of names) {
+      refs?.emit("change", name);
+    }
+    expect(changes()).toBe(names.length);
+  }
+});
+
+test("when the refs of a linked worktree cannot be watched, or no longer, the other watchers go on", () => {
+  const refsFolder = "/home/user/project/.git/refs";
+  const refused = start(
+    WORKTREE,
+    fakeWatch((watched) => watched === refsFolder),
+  );
+  const failed = start(WORKTREE);
+  const refs = failed.fake.watchers.find(({ path: p }) => p === refsFolder);
+  expect(refs).toBeDefined();
+  refs?.fail(new Error("ENOSPC"));
+  expect(refs?.closed).toBe(true);
+
+  for (const { handle, fake, errors, changes } of [refused, failed]) {
+    const others = fake.watchers.filter(({ path: p }) => p !== refsFolder);
+    expect(handle?.recursive).toBe(true);
+    expect(others.map(({ closed }) => closed)).toEqual([false, false, false]);
+    others[0]?.emit("change", "file.txt");
+    others[1]?.emit("change", "HEAD");
+    others[2]?.emit("change", "packed-refs");
+    expect(changes()).toBe(3);
+    expect(errors).toEqual([]);
+  }
 });
 
 test("without recursive watching, the top-level folder alone is watched", () => {
@@ -266,4 +334,49 @@ test("an error of the working tree watcher closes everything and is reported onc
   expect(fake.watchers.every(({ closed }) => closed)).toBe(true);
   fake.watchers[1]?.emit("change", "HEAD");
   expect(changes()).toBe(0);
+});
+
+// Windows reports the deletion of a watched folder as an event that names the
+// folder itself, again and again until its watcher is closed.
+const WINDOWS_WORKTREE: RepositoryLocation = {
+  topLevel: "C:\\Users\\user\\feature",
+  gitDir: "C:\\Users\\user\\project\\.git\\worktrees\\feature",
+  commonDir: "C:\\Users\\user\\project\\.git",
+};
+
+test("on Windows, the deletion of the working tree's folder closes everything and is reported once as an error", () => {
+  const { fake, errors, changes } = start(
+    WINDOWS_WORKTREE,
+    fakeWatch(),
+    path.win32,
+  );
+  const [workTree] = fake.watchers;
+
+  workTree?.emit("rename", "\\\\?\\C:\\Users\\user\\feature");
+  workTree?.emit("rename", "\\\\?\\C:\\Users\\user\\feature");
+
+  expect(errors).toEqual([expect.any(Error)]);
+  expect(changes()).toBe(0);
+  expect(fake.watchers.every(({ closed }) => closed)).toBe(true);
+});
+
+test("on Windows, the deletion of a Git directory outside the working tree closes its watcher alone and is reported once as a change", () => {
+  const { fake, errors, changes } = start(
+    WINDOWS_WORKTREE,
+    fakeWatch(),
+    path.win32,
+  );
+  const [workTree, gitDir, commonDir] = fake.watchers;
+  const deleted = "\\\\?\\C:\\Users\\user\\project\\.git\\worktrees\\feature";
+
+  gitDir?.emit("rename", deleted);
+  gitDir?.emit("rename", deleted);
+
+  expect(changes()).toBe(1);
+  expect(errors).toEqual([]);
+  expect(gitDir?.closed).toBe(true);
+  expect(workTree?.closed).toBe(false);
+  expect(commonDir?.closed).toBe(false);
+  workTree?.emit("change", "src\\main.ts");
+  expect(changes()).toBe(2);
 });

@@ -19,6 +19,7 @@ import {
   HIGHEST_RISK_CONFIRMATIONS,
   HIGHEST_RISK_FALLBACK_CONFIRMATION,
   REPOSITORY_PROVIDER_STATEMENT,
+  REPOSITORY_READ_STATEMENT,
   RISK_LABELS,
   SCOPE_TEXTS,
   SCREEN_STATEMENTS,
@@ -283,16 +284,21 @@ test("the proposed expiry of the shell is 24 hours, within the protocol's bounds
   );
 });
 
-test("the grant form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, and nowhere else", () => {
+test("the grant form says that repo.read with provider.use sends the repository's content to the provider wherever either is chosen, and that every other permission on a repository needs repo.read", () => {
   expect(grantStatements("repo.read")).toEqual([REPOSITORY_PROVIDER_STATEMENT]);
   expect(grantStatements("provider.use")).toEqual([
     REPOSITORY_PROVIDER_STATEMENT,
   ]);
   for (const capability of CAPABILITIES) {
     if (capability !== "repo.read" && capability !== "provider.use") {
-      expect(grantStatements(capability), capability).toEqual([]);
+      expect(grantStatements(capability), capability).toEqual([
+        REPOSITORY_READ_STATEMENT,
+      ]);
     }
   }
+  expect(textOf(REPOSITORY_READ_STATEMENT)).toBe(
+    "The agent uses this permission only in runs that start while it also has repo.read on the same repository.",
+  );
   expect(SCREEN_STATEMENTS).toContain(REPOSITORY_PROVIDER_STATEMENT);
 });
 
@@ -345,7 +351,8 @@ test("each capability says what it allows", () => {
     "repo.write": "Change the files of the repository.",
     "terminal.execute": "Run a shell that starts in the repository.",
     "git.commit": "Create commits in the repository.",
-    "git.push": "Push commits from the repository to its remotes.",
+    "git.push":
+      "Push the current branch to its upstream, with the Git access of the agent's device.",
     "provider.use":
       "Send requests to the AI provider of the connection, with the connection's credentials on the agent's device.",
   });

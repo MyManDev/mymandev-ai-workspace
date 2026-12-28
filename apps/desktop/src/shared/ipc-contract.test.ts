@@ -8,6 +8,15 @@ import {
   AGENT_LIMITS,
   AGENT_RUN_STATES,
   AgentActivityViewSchema,
+  ANSWER_DECISION_REFUSALS,
+  AnswerDecisionResultSchema,
+  DECISION_LIMITS,
+  DECISION_PROBLEMS,
+  DECISION_STATE_VIEWS,
+  DECISION_STATUSES,
+  DecisionsViewSchema,
+  SHELL_ACTIVITY_LIMITS,
+  ShellActivityViewSchema,
   API_ORIGIN_STATES,
   GRANT_CAPABILITY_REFUSALS,
   GRANT_LIMITS,
@@ -24,6 +33,8 @@ import {
   RunRequestOutcomeSchema,
   RunRequestResultSchema,
   RunRequestViewSchema,
+  RUN_STOP_REFUSALS,
+  RunStopResultSchema,
   RevokeGrantResultSchema,
   CHAT_LIMITS,
   CHAT_LOAD_OLDER_RESULTS,
@@ -65,6 +76,7 @@ import {
   DEVICE_LIST_LOAD_REFUSALS,
   DEVICE_LIST_PROBLEMS,
   DEVICE_LIST_STATUSES,
+  DEVICE_NOTES_PROBLEMS,
   DEVICE_PLATFORMS,
   DEVICE_STATES,
   AcceptInvitationResultSchema,
@@ -107,6 +119,8 @@ import {
   OWN_JOIN_REQUEST_STATUSES,
   OwnJoinRequestLoadResultSchema,
   OwnJoinRequestsViewSchema,
+  OWNERSHIP_NOTICE_LIMITS,
+  OwnershipNoticesViewSchema,
   LINK_REPOSITORY_REFUSALS,
   LinkRepositoryResultSchema,
   PROJECT_REPOSITORY_LIMITS,
@@ -123,6 +137,7 @@ import {
   PEOPLE_STATUSES,
   PeopleViewSchema,
   PERSON_ACTION_REFUSALS,
+  PERSON_PRESENCES,
   PERSON_ROLES,
   PersonActionResultSchema,
   PersonNameSchema,
@@ -210,6 +225,7 @@ test("the channel names and the contract cannot be changed at runtime", () => {
     AGENT_ACTIVITY_STATUSES,
     AGENT_ACTIVITY_PROBLEMS,
     AGENT_RUN_STATES,
+    SHELL_ACTIVITY_LIMITS,
     DEVICE_LIST_LIMITS,
     DEVICE_LIST_STATUSES,
     DEVICE_LIST_PROBLEMS,
@@ -234,6 +250,11 @@ test("the channel names and the contract cannot be changed at runtime", () => {
     CLAIM_STATUSES,
     CLAIM_LOAD_REFUSALS,
     CLAIM_MARK_SEEN_REFUSALS,
+    ANSWER_DECISION_REFUSALS,
+    DECISION_LIMITS,
+    DECISION_PROBLEMS,
+    DECISION_STATE_VIEWS,
+    DECISION_STATUSES,
   ]) {
     expect(Object.isFrozen(list)).toBe(true);
   }
@@ -338,7 +359,7 @@ const PROJECT_REPOSITORY_ACTION_CHANNELS: ReadonlySet<string> = new Set([
   INVOKE_CHANNELS.unlinkRepository,
 ]);
 
-test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the dismissal of new devices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, and the report of seen claims take no arguments and refuse any", () => {
+test("the invoke channels except unmount, unlock, the sign-in start, select, open, the creates, the copy of the workspace ID, the chat's send, retry, and discard, the answer of a decision, the dismissal of new devices, the dismissal of ownership notices, the revocation of a device, the people actions, the invitation actions, the join request actions, the own join request actions, the project repository actions, the grant actions, the provider connection actions, the run request, the run stop, the stop of a running command, and the report of seen claims take no arguments and refuse any", () => {
   const channels = Object.entries(INVOKE_CONTRACT).filter(
     ([channel]) =>
       channel !== INVOKE_CHANNELS.unmountRepository &&
@@ -352,7 +373,9 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.sendChatMessage &&
       channel !== INVOKE_CHANNELS.retryChatMessage &&
       channel !== INVOKE_CHANNELS.discardChatMessage &&
+      channel !== INVOKE_CHANNELS.answerDecision &&
       channel !== INVOKE_CHANNELS.dismissNewDevices &&
+      channel !== INVOKE_CHANNELS.dismissOwnershipNotices &&
       channel !== INVOKE_CHANNELS.revokeDevice &&
       channel !== INVOKE_CHANNELS.markClaimsSeen &&
       !PEOPLE_ACTION_CHANNELS.has(channel) &&
@@ -366,11 +389,14 @@ test("the invoke channels except unmount, unlock, the sign-in start, select, ope
       channel !== INVOKE_CHANNELS.saveProviderKey &&
       channel !== INVOKE_CHANNELS.setProviderModel &&
       channel !== INVOKE_CHANNELS.removeProviderKey &&
+      channel !== INVOKE_CHANNELS.checkProviderConnection &&
       channel !== INVOKE_CHANNELS.requestRun &&
       channel !== INVOKE_CHANNELS.takeRunRequestOutcome &&
-      channel !== INVOKE_CHANNELS.createAgent,
+      channel !== INVOKE_CHANNELS.stopRun &&
+      channel !== INVOKE_CHANNELS.createAgent &&
+      channel !== INVOKE_CHANNELS.stopShellCommand,
   );
-  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 51);
+  expect(channels).toHaveLength(Object.keys(INVOKE_CONTRACT).length - 56);
   for (const [, { args }] of channels) {
     expect(args.parse([])).toEqual([]);
     for (const value of [
@@ -714,6 +740,9 @@ test("an account status with every sign-in state, outcome, and key state is acce
       lostKeyWaitEnd: "2026-11-06T10:10:00.000Z",
     }),
     ...DEVICE_STATES.map((device) => accountStatus({ device })),
+    ...DEVICE_NOTES_PROBLEMS.map((deviceNotes) =>
+      accountStatus({ device: "unavailable", deviceNotes }),
+    ),
   ];
 
   for (const value of values) {
@@ -986,6 +1015,15 @@ test("an account status with a wrong value is refused", () => {
       null,
     ].map((lostKeyWaitEnd) =>
       accountStatus({ lostKeyWaitEnd: lostKeyWaitEnd as never }),
+    ),
+    // Why the device waits for its notes is a fixed code, never what they
+    // hold.
+    ...["corrupt", "", null, { removal: { deviceId: DEVICE_ID } }].map(
+      (deviceNotes) =>
+        accountStatus({
+          device: "unavailable",
+          deviceNotes: deviceNotes as never,
+        }),
     ),
   ]) {
     expect(AccountStatusSchema.safeParse(value).success).toBe(false);
@@ -1869,26 +1907,41 @@ test("the copy of the workspace ID answers ok, refused with a known reason, or f
   }
 });
 
-test("a switch that waits answers the count of waiting chat messages, from 1 to the most that can wait, and nothing else", () => {
+test("a switch that waits answers the count of waiting chat messages, from 1 to the most that can wait, and how many of them may be stored, and nothing else", () => {
   for (const count of [1, 7, MAX_WAITING_CHAT_MESSAGES]) {
-    expect(
-      WorkspaceActionResultSchema.parse({
-        outcome: "waiting",
-        count,
-        eventIds: [WORKSPACE_ID],
-      }),
-    ).toEqual({ outcome: "waiting", count });
+    for (const mayBeStoredCount of [0, count]) {
+      expect(
+        WorkspaceActionResultSchema.parse({
+          outcome: "waiting",
+          count,
+          mayBeStoredCount,
+          eventIds: [WORKSPACE_ID],
+        }),
+      ).toEqual({ outcome: "waiting", count, mayBeStoredCount });
+    }
   }
   expect(MAX_WAITING_CHAT_MESSAGES).toBe(CHAT_LIMITS.pending);
-  for (const count of [0, -1, 1.5, MAX_WAITING_CHAT_MESSAGES + 1, "3", null]) {
+  for (const wrong of [-1, 1.5, MAX_WAITING_CHAT_MESSAGES + 1, "3", null]) {
+    for (const counts of [
+      { count: wrong, mayBeStoredCount: 0 },
+      { count: 1, mayBeStoredCount: wrong },
+    ]) {
+      expect(
+        WorkspaceActionResultSchema.safeParse({ outcome: "waiting", ...counts })
+          .success,
+      ).toBe(false);
+    }
+  }
+  for (const counts of [
+    { count: 0, mayBeStoredCount: 0 },
+    { count: 1 },
+    { mayBeStoredCount: 0 },
+  ]) {
     expect(
-      WorkspaceActionResultSchema.safeParse({ outcome: "waiting", count })
+      WorkspaceActionResultSchema.safeParse({ outcome: "waiting", ...counts })
         .success,
     ).toBe(false);
   }
-  expect(
-    WorkspaceActionResultSchema.safeParse({ outcome: "waiting" }).success,
-  ).toBe(false);
 });
 
 const PERSON_ID = "0192f0a0-7b3c-7d4e-8f50-0000000000c1";
@@ -1905,6 +1958,7 @@ function personValue(overrides: Record<string, unknown> = {}) {
     login: "octocat",
     verifiedAt: VERIFIED_AT,
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -1962,6 +2016,12 @@ test("a people view with every status, problem, and role is accepted and frozen"
     maxUnclaimedMembers: 1,
   });
   expect(PeopleViewSchema.parse(offered)).toEqual(offered);
+  // Every presence (#29).
+  expect(PERSON_PRESENCES).toEqual(["online", "offline", "unknown"]);
+  const present = peopleValue({
+    people: PERSON_PRESENCES.map((presence) => personValue({ presence })),
+  });
+  expect(PeopleViewSchema.parse(present)).toEqual(present);
 });
 
 test("a people view drops unknown keys at every level, so no user ID crosses", () => {
@@ -2026,6 +2086,10 @@ test("a people view over the limits or with wrong values is refused", () => {
     peopleValue({ people: [personValue({ role: "guest" })] }),
     peopleValue({ people: [personValue({ claimed: "yes" })] }),
     peopleValue({ people: [personValue({ former: undefined })] }),
+    peopleValue({ people: [personValue({ presence: undefined })] }),
+    peopleValue({ people: [personValue({ presence: null })] }),
+    peopleValue({ people: [personValue({ presence: "away" })] }),
+    peopleValue({ people: [personValue({ presence: true })] }),
     peopleValue({ people: [personValue({ login: "" })] }),
     peopleValue({ people: [personValue({ login: "octo cat" })] }),
     peopleValue({ people: [personValue({ login: "a".repeat(40) })] }),
@@ -3180,6 +3244,158 @@ test("a run request takes exactly a project ID, an agent ID, a provider connecti
   expect(args.safeParse([request, request]).success).toBe(false);
 });
 
+// The commands of the shell tool that run on this device (#36).
+
+const RUNNING_AT = "2026-12-22T10:00:00.000Z";
+
+const runningCommand = (id: string, command = "npm test") => ({
+  id,
+  command,
+  commandTruncated: false,
+  startedAt: RUNNING_AT,
+});
+
+test("a shell activity view holds a handle, the command's text, whether it was cut, and the start time, frozen, and drops every other key, so no folder, process ID, or output crosses (#36)", () => {
+  const view = ShellActivityViewSchema.parse({
+    revision: 3,
+    commands: [
+      runningCommand("1"),
+      { ...runningCommand("12", "echo one"), commandTruncated: true },
+    ],
+    moreCommands: 2,
+  });
+  expect(view).toEqual({
+    revision: 3,
+    commands: [
+      runningCommand("1"),
+      { ...runningCommand("12", "echo one"), commandTruncated: true },
+    ],
+    moreCommands: 2,
+  });
+
+  const stripped = ShellActivityViewSchema.parse({
+    revision: 0,
+    commands: [
+      {
+        ...runningCommand("1"),
+        folder: "/home/someone/code/web",
+        pid: 4242,
+        stdout: "a secret",
+        agentId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192c1",
+      },
+    ],
+    moreCommands: 0,
+    runId: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1",
+  });
+  expect(Object.keys(stripped).sort()).toEqual([
+    "commands",
+    "moreCommands",
+    "revision",
+  ]);
+  expect(Object.keys(stripped.commands[0] ?? {}).sort()).toEqual([
+    "command",
+    "commandTruncated",
+    "id",
+    "startedAt",
+  ]);
+
+  // The text may be empty, which says that no truthful beginning of the
+  // command can be shown; the renderer then says so.
+  expect(
+    ShellActivityViewSchema.safeParse({
+      revision: 1,
+      commands: [{ ...runningCommand("1"), command: "" }],
+      moreCommands: 0,
+    }).success,
+  ).toBe(true);
+});
+
+test("a malformed shell activity view is refused: a handle that is not a whole number, a command over the limit, a bad time, more commands than the limit, and a negative count (#36)", () => {
+  const good = {
+    revision: 1,
+    commands: [runningCommand("1")],
+    moreCommands: 0,
+  };
+  expect(ShellActivityViewSchema.safeParse(good).success).toBe(true);
+  for (const broken of [
+    { ...good, revision: -1 },
+    { ...good, revision: 1.5 },
+    { ...good, moreCommands: -1 },
+    { ...good, commands: [{ ...runningCommand("1"), id: "0" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "01" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "1.0" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "-1" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: "" }] },
+    { ...good, commands: [{ ...runningCommand("1"), id: 1 }] },
+    {
+      ...good,
+      commands: [
+        {
+          ...runningCommand("1"),
+          command: "a".repeat(SHELL_ACTIVITY_LIMITS.command + 1),
+        },
+      ],
+    },
+    {
+      ...good,
+      commands: [{ ...runningCommand("1"), commandTruncated: "yes" }],
+    },
+    { ...good, commands: [{ ...runningCommand("1"), startedAt: "yesterday" }] },
+    { ...good, commands: [{ ...runningCommand("1"), startedAt: null }] },
+    {
+      ...good,
+      commands: Array.from(
+        { length: SHELL_ACTIVITY_LIMITS.commands + 1 },
+        (_, index) => runningCommand(String(index + 1)),
+      ),
+    },
+    { ...good, commands: {} },
+    { revision: 1, commands: [runningCommand("1")] },
+  ]) {
+    expect(ShellActivityViewSchema.safeParse(broken).success).toBe(false);
+  }
+  // The event carries the same view as the two reads.
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.shellActivityChanged]).toBe(
+    ShellActivityViewSchema,
+  );
+  for (const channel of [
+    INVOKE_CHANNELS.getShellActivity,
+    INVOKE_CHANNELS.subscribeShellActivity,
+  ] as const) {
+    expect(INVOKE_CONTRACT[channel].result).toBe(ShellActivityViewSchema);
+  }
+});
+
+test("the stop of a running command takes exactly one handle and answers a boolean (#36)", () => {
+  const { args, result } = INVOKE_CONTRACT[INVOKE_CHANNELS.stopShellCommand];
+  expect(args.parse(["12"])).toEqual(["12"]);
+  for (const value of [
+    [],
+    ["1", "2"],
+    [undefined],
+    [null],
+    [1],
+    [""],
+    ["0"],
+    ["007"],
+    ["-1"],
+    ["1.5"],
+    [" 1"],
+    ["1 "],
+    ["1e3"],
+    ["abc"],
+    ["9".repeat(33)],
+    [{ id: "1" }],
+    [["1"]],
+    "1",
+  ]) {
+    expect(args.safeParse(value).success).toBe(false);
+  }
+  expect(result.parse(true)).toBe(true);
+  expect(result.parse(false)).toBe(false);
+  expect(result.safeParse("true").success).toBe(false);
+});
+
 test("an agent creation takes exactly the project ID and a name of 1 to 64 characters, and nothing that names a device, an owner, or a provider (#294)", () => {
   const { args } = INVOKE_CONTRACT[INVOKE_CHANNELS.createAgent];
   expect(INVOKE_CHANNELS.createAgent).toBe("agents:create");
@@ -3364,6 +3580,58 @@ test("a kept run request outcome takes one project ID, and crosses without a run
   expect(RUN_REQUEST_LOCAL_REFUSALS.has("repository_not_linked")).toBe(true);
 });
 
+test("a stop of a run takes the run's ID alone, and answers ok or a fixed refusal without an ID (#35)", () => {
+  const { args, result } = INVOKE_CONTRACT[INVOKE_CHANNELS.stopRun];
+  expect(INVOKE_CHANNELS.stopRun).toBe("agents:stop-run");
+  expect(args.parse([RUN_ID])).toEqual([RUN_ID]);
+  for (const value of [
+    [],
+    [RUN_ID, RUN_ID],
+    [RUN_ID, "stopped_on_host"],
+    [RUN_ID, AGENT_PROJECT_ID],
+    [RUN_ID.toUpperCase()],
+    [{ runId: RUN_ID }],
+    ["run"],
+    [null],
+    [7],
+  ]) {
+    expect(args.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+  expect(RUN_STOP_REFUSALS).toEqual([
+    "unavailable",
+    "not_found",
+    "not_hosted_here",
+    "not_active",
+    "ending",
+  ]);
+  expect(Object.isFrozen(RUN_STOP_REFUSALS)).toBe(true);
+  expect(result).toBe(RunStopResultSchema);
+  expect(result.parse({ outcome: "ok" })).toEqual({ outcome: "ok" });
+  for (const reason of RUN_STOP_REFUSALS) {
+    expect(result.parse({ outcome: "refused", reason })).toEqual({
+      outcome: "refused",
+      reason,
+    });
+  }
+  // No ID crosses beside an answer.
+  expect(
+    result.parse({ outcome: "ok", runId: RUN_ID, hostDeviceId: RUN_ID }),
+  ).toEqual({ outcome: "ok" });
+  // A reason beside ok is dropped too.
+  expect(result.parse({ outcome: "ok", reason: "ending" })).toEqual({
+    outcome: "ok",
+  });
+  for (const value of [
+    { outcome: "refused", reason: "conflict" },
+    { outcome: "refused", reason: "stopped_on_host" },
+    { outcome: "refused" },
+    { outcome: "stopped" },
+    null,
+  ]) {
+    expect(result.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+});
+
 test("the provider connections cross with an ID, a kind, and a label only", () => {
   const connection = {
     id: GRANT_CONNECTION_ID,
@@ -3422,6 +3690,7 @@ function chatPending(overrides: Record<string, unknown> = {}) {
     eventId: CHAT_EVENT_ID,
     body: "Waiting",
     status: "waiting",
+    mayBeStored: false,
     ...overrides,
   };
 }
@@ -3437,6 +3706,7 @@ function chatViewValue(overrides: Record<string, unknown> = {}) {
     older: "available",
     pending: [chatPending()],
     morePending: 0,
+    mayBeStoredCount: 0,
     ...overrides,
   };
 }
@@ -3472,12 +3742,14 @@ test("a chat view with every status, problem, older state, and pending state is 
     moreMessages: 9,
     pending: [
       chatPending(),
-      chatPending({ status: "sending" }),
+      chatPending({ mayBeStored: true }),
+      chatPending({ status: "sending", mayBeStored: true }),
       ...CHAT_NOT_SENT_REASONS.map((reason) =>
         chatPending({ status: "not_sent", reason }),
       ),
     ],
     morePending: 3,
+    mayBeStoredCount: 4,
   });
   const parsed = ChatViewSchema.parse(value);
   expect(parsed).toEqual(value);
@@ -3547,6 +3819,8 @@ test("a chat view over the limits or with wrong values is refused", () => {
     chatViewValue({ moreMessages: undefined }),
     chatViewValue({ morePending: 0.5 }),
     chatViewValue({ morePending: undefined }),
+    chatViewValue({ mayBeStoredCount: -1 }),
+    chatViewValue({ mayBeStoredCount: undefined }),
     chatViewValue({ older: "more" }),
     chatViewValue({ older: undefined }),
     chatViewValue({ olderProblem: "busy" }),
@@ -3584,6 +3858,17 @@ test("a chat view over the limits or with wrong values is refused", () => {
       pending: [chatPending({ body: "x".repeat(CHAT_LIMITS.body + 1) })],
     }),
     chatViewValue({ pending: [chatPending({ status: "stored" })] }),
+    // Whether it may be stored is a flag of every state, never left out.
+    chatViewValue({ pending: [chatPending({ mayBeStored: undefined })] }),
+    chatViewValue({
+      pending: [
+        chatPending({
+          status: "not_sent",
+          reason: "conflict",
+          mayBeStored: undefined,
+        }),
+      ],
+    }),
     chatViewValue({ pending: [chatPending({ status: "not_sent" })] }),
     chatViewValue({
       pending: [chatPending({ status: "not_sent", reason: "too_large" })],
@@ -4901,6 +5186,102 @@ test("the report of seen claims takes a workspace ID and 1 to 1,000 member IDs, 
   ).toEqual({ outcome: "ok" });
 });
 
+// The notices of ownership transfers (#546).
+
+const TRANSFER_NOTICE = {
+  id: 1,
+  side: "former_owner",
+  workspaceName: "Beta",
+  transferredAt: "2026-11-09T09:00:00.000Z",
+  ownerName: "Grace",
+};
+
+test("the ownership notices' get and subscribe take no argument and answer the notices, which the event carries too", () => {
+  for (const channel of [
+    INVOKE_CHANNELS.getOwnershipNotices,
+    INVOKE_CHANNELS.subscribeOwnershipNotices,
+  ]) {
+    expect(INVOKE_CONTRACT[channel].args.parse([])).toEqual([]);
+    expect(INVOKE_CONTRACT[channel].args.safeParse([[1]]).success).toBe(false);
+    expect(INVOKE_CONTRACT[channel].result).toBe(OwnershipNoticesViewSchema);
+  }
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.ownershipNoticesChanged]).toBe(
+    OwnershipNoticesViewSchema,
+  );
+});
+
+test("an ownership notice holds names and never an ID of the protocol, and only the former owner's names the new owner", () => {
+  const gained = {
+    id: 2,
+    side: "new_owner",
+    workspaceName: "Alpha",
+    transferredAt: TRANSFER_NOTICE.transferredAt,
+  };
+  const parsed = OwnershipNoticesViewSchema.parse({
+    revision: 3,
+    notices: [
+      { ...TRANSFER_NOTICE, workspaceId: WORKSPACE_ID, userId: PERSON_USER_ID },
+      { ...gained, ownerName: "Ada", ownerMemberId: PERSON_ID },
+      { ...TRANSFER_NOTICE, ownerName: null },
+    ],
+  });
+  expect(parsed).toEqual({
+    revision: 3,
+    notices: [TRANSFER_NOTICE, gained, { ...TRANSFER_NOTICE, ownerName: null }],
+  });
+  expect(Object.isFrozen(parsed.notices)).toBe(true);
+});
+
+test("ownership notices beyond a limit or with wrong values are refused", () => {
+  const { notices, workspaceName, ownerName } = OWNERSHIP_NOTICE_LIMITS;
+  const accepts = (value: unknown) =>
+    OwnershipNoticesViewSchema.safeParse({ revision: 1, notices: value })
+      .success;
+  const full = Array.from({ length: notices }, () => TRANSFER_NOTICE);
+  expect(accepts(full)).toBe(true);
+  expect(accepts([...full, TRANSFER_NOTICE])).toBe(false);
+  for (const change of [
+    { id: 0 },
+    { id: "1" },
+    { side: "other" },
+    { workspaceName: "" },
+    { workspaceName: "x".repeat(workspaceName + 1) },
+    { ownerName: "" },
+    { ownerName: "x".repeat(ownerName + 1) },
+    { ownerName: undefined },
+    { transferredAt: "yesterday" },
+  ]) {
+    expect(
+      accepts([{ ...TRANSFER_NOTICE, ...change }]),
+      JSON.stringify(change).slice(0, 80),
+    ).toBe(false);
+  }
+});
+
+test("the dismissal of ownership notices takes one list of the shown notices' numbers and answers a boolean", () => {
+  const { args, result } =
+    INVOKE_CONTRACT[INVOKE_CHANNELS.dismissOwnershipNotices];
+  const most = Array.from(
+    { length: OWNERSHIP_NOTICE_LIMITS.notices },
+    (_, index) => index + 1,
+  );
+  expect(args.parse([most])).toEqual([most]);
+  for (const value of [
+    [],
+    [[]],
+    [[...most, 11]],
+    [[0]],
+    [[1.5]],
+    [["1"]],
+    [WORKSPACE_ID],
+    [[1], [2]],
+  ]) {
+    expect(args.safeParse(value).success, JSON.stringify(value)).toBe(false);
+  }
+  expect(result.parse(true)).toBe(true);
+  expect(result.safeParse("true").success).toBe(false);
+});
+
 // The claim marks of the other workspaces (#271).
 
 test("the claim marks' get and subscribe take no argument and answer the marks, which the event carries too", () => {
@@ -4970,4 +5351,249 @@ test("a claim marks view over the limit of the workspace list or with wrong valu
       JSON.stringify(value)?.slice(0, 80),
     ).toBe(false);
   }
+});
+
+/** One decision of the view, open and answerable here. */
+function decisionView(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "0192f0a0-7b3c-7d4e-8f50-000000004001",
+    state: "open",
+    question: "Which branch?\nSay its name.",
+    choices: ["main", "develop"],
+    createdAt: "2026-12-24T10:00:00.000Z",
+    expiresAt: "2026-12-25T10:00:00.000Z",
+    closedAt: null,
+    agentName: "Builder",
+    agentLabel: "Builder (2)",
+    agentOwnedByMe: true,
+    answererName: "Ada Lovelace",
+    answerableHere: true,
+    repositoryName: "website",
+    message: { authorName: "Ada Lovelace", text: "Build it.", cut: false },
+    answer: null,
+    ...overrides,
+  };
+}
+
+function decisionsView(overrides: Record<string, unknown> = {}) {
+  return {
+    status: "ready",
+    revision: 4,
+    workspaceId: "0192f0a0-7b3c-7d4e-8f50-0000000000a1",
+    projectId: "0192f0a0-7b3c-7d4e-8f50-0000000000e1",
+    openDecisions: [decisionView()],
+    moreOpenDecisions: 0,
+    closedDecisions: [
+      decisionView({
+        id: "0192f0a0-7b3c-7d4e-8f50-000000004002",
+        state: "answered",
+        closedAt: "2026-12-24T11:00:00.000Z",
+        answerableHere: false,
+        repositoryName: null,
+        message: null,
+        answer: {
+          authorName: "Ada Lovelace",
+          text: "main",
+          answeredAt: "2026-12-24T11:00:00.000Z",
+        },
+      }),
+    ],
+    moreClosedDecisions: 0,
+    waitingForMe: 1,
+    ...overrides,
+  };
+}
+
+test("a decision view is accepted in every status and state, with a problem only while unavailable", () => {
+  for (const status of ["no_project", "loading", "ready"]) {
+    expect(DecisionsViewSchema.parse(decisionsView({ status }))).toEqual(
+      decisionsView({ status }),
+    );
+  }
+  for (const problem of DECISION_PROBLEMS) {
+    const value = decisionsView({ status: "unavailable", problem });
+    expect(DecisionsViewSchema.parse(value)).toEqual(value);
+  }
+  for (const state of DECISION_STATE_VIEWS) {
+    const value = decisionsView({ openDecisions: [decisionView({ state })] });
+    expect(DecisionsViewSchema.parse(value)).toEqual(value);
+  }
+  expect(DECISION_STATUSES).toEqual([
+    "no_project",
+    "loading",
+    "ready",
+    "unavailable",
+  ]);
+  expect(
+    DecisionsViewSchema.safeParse(decisionsView({ status: "unavailable" }))
+      .success,
+  ).toBe(false);
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.decisionStateChanged]).toBe(
+    DecisionsViewSchema,
+  );
+});
+
+test("a decision view drops every key that names a run, an agent, a person, or a device", () => {
+  const parsed = DecisionsViewSchema.parse(
+    decisionsView({
+      deviceId: "secret",
+      openDecisions: [
+        decisionView({
+          runId: "secret",
+          agentId: "secret",
+          answererMemberId: "secret",
+          hostDeviceId: "secret",
+        }),
+      ],
+    }),
+  );
+  expect(JSON.stringify(parsed)).not.toContain("secret");
+});
+
+test("a decision view holds its texts, names, and lists up to their limits, and nothing over them", () => {
+  const astral = "\u{1f600}";
+  const person = astral.repeat(DECISION_LIMITS.personName);
+  const full = decisionView({
+    question: astral.repeat(DECISION_LIMITS.question),
+    choices: Array.from({ length: DECISION_LIMITS.choices }, () =>
+      astral.repeat(DECISION_LIMITS.choice),
+    ),
+    agentName: astral.repeat(DECISION_LIMITS.agentName),
+    agentLabel: astral.repeat(DECISION_LIMITS.agentLabel),
+    answererName: person,
+    repositoryName: astral.repeat(DECISION_LIMITS.repositoryName),
+    message: {
+      authorName: person,
+      text: astral.repeat(DECISION_LIMITS.messageText),
+      cut: true,
+    },
+    answer: {
+      authorName: person,
+      text: astral.repeat(DECISION_LIMITS.answer),
+      answeredAt: "2026-12-24T11:00:00.000Z",
+    },
+  });
+  expect(
+    DecisionsViewSchema.safeParse(decisionsView({ openDecisions: [full] }))
+      .success,
+  ).toBe(true);
+
+  const over = (limit: number) => "x".repeat(limit + 1);
+  for (const change of [
+    { question: "" },
+    { question: over(DECISION_LIMITS.question) },
+    { choices: [""] },
+    { choices: [over(DECISION_LIMITS.choice)] },
+    { choices: ["a", "b", "c", "d", "e"] },
+    { agentName: over(DECISION_LIMITS.agentName) },
+    { agentLabel: over(DECISION_LIMITS.agentLabel) },
+    { agentLabel: undefined },
+    { answererName: over(DECISION_LIMITS.personName) },
+    { repositoryName: over(DECISION_LIMITS.repositoryName) },
+    { repositoryName: undefined },
+    {
+      message: {
+        authorName: "Ada",
+        text: over(DECISION_LIMITS.messageText),
+        cut: true,
+      },
+    },
+    {
+      answer: {
+        authorName: "Ada",
+        text: over(DECISION_LIMITS.answer),
+        answeredAt: "2026-12-24T11:00:00.000Z",
+      },
+    },
+    { state: "withdrawn" },
+    { closedAt: "yesterday" },
+    { answerableHere: "yes" },
+  ]) {
+    expect(
+      DecisionsViewSchema.safeParse(
+        decisionsView({ openDecisions: [decisionView(change)] }),
+      ).success,
+      JSON.stringify(Object.keys(change)),
+    ).toBe(false);
+  }
+  const many = (count: number) =>
+    Array.from({ length: count }, () => decisionView());
+  expect(
+    DecisionsViewSchema.safeParse(
+      decisionsView({
+        openDecisions: many(DECISION_LIMITS.open),
+        closedDecisions: many(DECISION_LIMITS.closed),
+      }),
+    ).success,
+  ).toBe(true);
+  for (const change of [
+    { openDecisions: many(DECISION_LIMITS.open + 1) },
+    { closedDecisions: many(DECISION_LIMITS.closed + 1) },
+    { waitingForMe: -1 },
+    { moreOpenDecisions: 0.5 },
+    { moreClosedDecisions: undefined },
+  ]) {
+    expect(DecisionsViewSchema.safeParse(decisionsView(change)).success).toBe(
+      false,
+    );
+  }
+});
+
+test("an answer of a decision takes exactly the project ID, the decision ID, and a bounded text", () => {
+  const { args } = INVOKE_CONTRACT[INVOKE_CHANNELS.answerDecision];
+  const project = "0192f0a0-7b3c-7d4e-8f50-0000000000e1";
+  const decision = "0192f0a0-7b3c-7d4e-8f50-000000004001";
+  for (const text of ["Yes", "", "x".repeat(DECISION_LIMITS.answerText)]) {
+    expect(args.parse([project, decision, text])).toEqual([
+      project,
+      decision,
+      text,
+    ]);
+  }
+  for (const value of [
+    [],
+    [project],
+    [project, decision],
+    [project, decision, null],
+    [project, decision, "x".repeat(DECISION_LIMITS.answerText + 1)],
+    [project, decision, "Yes", "extra"],
+    [project.toUpperCase(), decision, "Yes"],
+    [project, "1", "Yes"],
+    [{ projectId: project, decisionId: decision, text: "Yes" }],
+  ]) {
+    expect(args.safeParse(value).success).toBe(false);
+  }
+  const refused = args.safeParse([project, "secret", "secret"]);
+  expect(JSON.stringify(refused.error?.issues)).not.toContain("secret");
+});
+
+test("the result of an answer is ok, unknown, or a fixed refusal with a retry time for a wait only", () => {
+  expect(AnswerDecisionResultSchema.parse({ outcome: "ok", id: "x" })).toEqual({
+    outcome: "ok",
+  });
+  expect(AnswerDecisionResultSchema.parse({ outcome: "unknown" })).toEqual({
+    outcome: "unknown",
+  });
+  for (const reason of ANSWER_DECISION_REFUSALS) {
+    const wait = reason === "too_soon" || reason === "rate_limited";
+    const value = {
+      outcome: "refused",
+      reason,
+      retryAfterMs: wait ? 1_000 : null,
+    };
+    expect(AnswerDecisionResultSchema.parse(value)).toEqual(value);
+    expect(
+      AnswerDecisionResultSchema.safeParse({
+        ...value,
+        retryAfterMs: wait ? null : 1_000,
+      }).success,
+    ).toBe(false);
+  }
+  expect(
+    AnswerDecisionResultSchema.safeParse({
+      outcome: "refused",
+      reason: "The run is finished.",
+      retryAfterMs: null,
+    }).success,
+  ).toBe(false);
 });

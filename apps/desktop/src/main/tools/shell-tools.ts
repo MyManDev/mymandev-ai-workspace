@@ -24,7 +24,8 @@
 //   the run's repository, immediately before the tool runs. The enforcement
 //   point writes one `shell_start_allowed` record for the allowed start,
 //   because that check's purpose is a start (`check`, not `recheck` and not
-//   `offer`), and refuses the start when the record cannot be written
+//   `offer`), with the ID of the call that the dispatcher made before the
+//   check, and refuses the start when the record cannot be written
 //   (`record_failed`, ADR 0015, P-70). The tool never calls the check
 //   itself and starts exactly one process per allowed call.
 //
@@ -36,9 +37,10 @@
 //   is for every other tool, so a permitted start can still be refused
 //   afterwards: by the input rules (a command of several lines on Windows),
 //   by the record of the action, by the folder rules (a folder that was
-//   swapped), or by a failed spawn. The `tool_call_allowed` line that
-//   follows carries the real result of the call, so the two records are read
-//   together: the start record alone never says that a process existed.
+//   swapped, or on Windows one on a network share), or by a failed spawn.
+//   The `tool_call_allowed` line that follows carries the real result of the
+//   call, so the two records are read together: the start record alone never
+//   says that a process existed.
 // - One `tool_action_started` record before the process starts, flushed to
 //   disk, holding the first `MAX_RECORDED_COMMAND_BYTES` (1 KiB) of the
 //   command's text and whether it was cut there. The tool declares the
@@ -61,11 +63,16 @@
 // and file number) that the link recorded, through its real path, exactly as
 // a read is held (`resolveRepositoryRoot` of `read-tools.ts`): a folder that
 // was swapped for a link or for another folder refuses the call
-// (`path_refused`, `changed`) and nothing starts. The command itself is free
-// to leave that folder; the check is of where it starts.
+// (`path_refused`, `changed`) and nothing starts. On Windows a folder on a
+// network share refuses it as well (`shell_failed`, `network_folder`):
+// `cmd.exe` cannot start in a folder whose real path begins with `\\`, so
+// the runner starts nothing there. That such a folder stays refused, with a
+// reason of its own, is a Project Manager decision of 2026-12-24. The
+// command itself is free to leave that folder; the check is of where it
+// starts.
 //
 // What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`,
-// defaults until the Project Manager decides):
+// defaults until the Project Manager decides, #450):
 //
 // - A wall clock of 10 minutes. At it the process tree is killed and the
 //   call is answered with `result: "timeout"`, the output the command wrote
@@ -82,7 +89,10 @@
 //   says which: `output_limit` for a command that this bound killed,
 //   `exited` for a command that ran to its end whose answer was cut to fit
 //   (200 KiB of control characters never reaches this bound and does not fit
-//   the answer bound, so both are true of one answer).
+//   the answer bound, so both are true of one answer). `truncated` is also
+//   true where the tool dropped an unfinished last line, which it does only
+//   in an answer that this bound cut, that a bound ended, or that has no
+//   exit code (`shell-answer.ts`).
 // - 256 KiB of the answer's own JSON text, which is the bound that the
 //   caller is given (security review of 2026-12-18, defect 1). The two
 //   bounds are the same number and are not the same bound: the JSON of 256
@@ -117,10 +127,10 @@
 // before they are JSON, so the person's directory layout never reaches the
 // provider and the output stays usable (`shell-answer.ts` says which
 // spellings are covered and why the replacement is the tool's and not the
-// dispatcher's). The dispatcher's `answer_has_path` rule is unchanged and
-// still holds for this tool as the backstop it is for every other, and so is
-// its `answer_too_large` ceiling of 1 MiB, which the answer bound above puts
-// out of reach.
+// dispatcher's). The dispatcher's `answer_has_path` rule still holds for
+// this tool, after the replacement, as the backstop it is for every other,
+// and so does its `answer_too_large` ceiling of 1 MiB, which the answer
+// bound above puts out of reach.
 //
 // Cancel. The run's signal aborts: the process tree is killed, not the
 // interpreter alone, and the call answers `aborted`. The device's own
@@ -135,12 +145,22 @@
 // which a program that the command left behind can hold open for as long as
 // it lives.
 //
+// What a person sees. The tool reports every command it is about to run to
+// the shell activity (`../shell-activity.ts`) and takes it out again when
+// the call is answered, whichever way it ended, so that the indicator shows
+// exactly the commands that run. The stop button of one command aborts that
+// command alone: the tool gives the runner a signal of its own for each
+// command, which follows the run's signal and which the stop aborts as well,
+// so the stop takes the runner's existing cancel path - the process tree is
+// killed - and the call is answered `aborted`, as every stopped command is.
+// The run is not cancelled by it and carries on; cancelling a run is #35.
+//
 // What this tool does not do: it starts no second process of its own, takes
 // no working folder, no environment, no argument list, and no input stream
-// from the agent, answers no process ID, and shows nothing to the person.
-// The visible indicator of a running command, and the IPC channel that
-// carries it, are a task of their own.
+// from the agent, and answers no process ID.
 import * as z from "zod";
+import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
+import type { ShellActivity, ShellCommandHandle } from "../shell-activity.ts";
 import type {
   ShellLimits,
   ShellOutcome,
@@ -159,13 +179,17 @@ import {
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/** The name of the shell tool (default until the Project Manager decides). */
+/**
+ * The name of the shell tool (default until the Project Manager
+ * decides, #450).
+ */
 export const SHELL_TOOL_NAMES = Object.freeze({
   runCommand: "run_command",
 } as const);
 
 /**
- * The bounds of the shell tool (defaults until the Project Manager decides):
+ * The bounds of the shell tool (defaults until the Project Manager
+ * decides, #450):
  *
  * - `timeoutMs`: the wall clock of one command, 10 minutes. The process tree
  *   is killed at it and the call is answered `timeout`.
@@ -224,11 +248,11 @@ const ABORTED = failed("aborted");
  * not the interpreter: a carriage return moves a reader's cursor back to the
  * start of the line, so a command whose text holds one is shown as another
  * command than the one that ran, wherever the records are read, which is the
- * same reason a Unicode format character refuses the call
- * (`recordableSubject`). `sh` would also take the return as part of the word
- * before it, so `cd src\r` names a folder that no one wrote. An escape
- * sequence is refused for the first of those reasons as well, as it is in a
- * commit message.
+ * same reason a character that a reader would not see is written escaped in
+ * the record (`recordableSubject`). `sh` would also take the return as part
+ * of the word before it, so `cd src\r` names a folder that no one wrote. An
+ * escape sequence is refused for the first of those reasons as well, as it
+ * is in a commit message.
  */
 function hasForbiddenControl(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
@@ -243,22 +267,36 @@ function hasForbiddenControl(text: string): boolean {
   return false;
 }
 
+/** One whitespace character. */
+const WHITESPACE = /^\s$/u;
+
 /**
  * Whether the text holds a character a reader can see: anything that is
- * neither whitespace nor a Unicode format character, as a commit message is
- * held to. A command of nothing but whitespace would start a process for
- * nothing, and one of nothing but zero-width characters could not be
- * recorded truthfully at all.
+ * neither whitespace nor a character that the record of the action writes
+ * escaped because a reader would not see it (`isInvisibleCharacter` of
+ * `tool-action-record.ts`: `\p{Cf}`, such as a zero-width character or a
+ * bidi override, `\p{DI}`, such as a variation selector or the Hangul
+ * filler U+3164, and the line and paragraph separators; Project Manager
+ * decision of 2026-12-23 on #36). A command of nothing but whitespace would
+ * start a process for nothing, and one of nothing but such characters would
+ * show a reader nothing of what it runs. The rule of a commit message
+ * (`git-tools.ts`) holds a message to the same set.
  */
 function hasVisibleCharacter(text: string): boolean {
-  return text.replace(/[\s\p{Cf}]/gu, "") !== "";
+  for (const character of text) {
+    if (!WHITESPACE.test(character) && !isInvisibleCharacter(character)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
- * The command of `run_command` (defaults until the Project Manager decides):
- * text of at most `maxCommandLength` UTF-16 code units that is well-formed
- * (no lone surrogate, which UTF-8 cannot hold and which the record of the
- * action refuses), holds at least one character a reader can see, and holds
+ * The command of `run_command` (defaults until the Project Manager
+ * decides, #450): text of at most `maxCommandLength` UTF-16 code units that is
+ * well-formed (no lone surrogate, which UTF-8 cannot hold and which the record
+ * of the action refuses), holds at least one character a reader can see
+ * (Project Manager decision of 2026-12-23, `hasVisibleCharacter`), and holds
  * no control character but the line feed and the tab. A command that these
  * rules refuse is an invalid input (`invalid_input`), as any other input
  * that does not parse, and nothing is recorded and nothing runs.
@@ -272,11 +310,19 @@ function hasVisibleCharacter(text: string): boolean {
  * recorded and nothing runs, and `sh`, which takes a script of many lines,
  * keeps them.
  *
- * A command that holds a Unicode format character (a zero-width character, a
- * bidi override) parses, and the record of the action then refuses it
- * (`record_failed`, `recordableSubject` of `tool-action-record.ts`), so
- * nothing runs either: a command that a reader of the records would read as
- * another command than the one that ran is never started.
+ * A command that holds a character that a reader would not see
+ * (`isInvisibleCharacter`: a zero-width character, a bidi override, a
+ * variation selector, a Hangul filler, a line separator) parses and runs as
+ * it is, and the record of the action holds its text with each such
+ * character written visibly and says so (`subjectEscaped`,
+ * `recordableSubject` of `tool-action-record.ts`; Project Manager decisions
+ * of 2026-12-14 and 2026-12-23). A reader of the records who honours
+ * `subjectEscaped`, and decodes an escaped subject and only an escaped one,
+ * reads the text that ran, up to the cut that `subjectTruncated` reports. A
+ * character that shows as blank but is not in that set, such as U+2800, is
+ * recorded as it is, and a reader may not see it. The indicator of running
+ * commands shows no escaped text: it says that such a command cannot be
+ * shown (`shell-activity.ts`).
  */
 function commandSchema(platform: NodeJS.Platform) {
   const oneLineOnly = platform === "win32";
@@ -312,6 +358,14 @@ export interface ShellToolOptions {
    */
   readonly maxAnswerBytes?: number;
   /**
+   * What a person is shown while a command runs (`createShellActivity`), and
+   * what the stop button of one command reaches. Without it a command runs
+   * exactly as before and nothing is shown; the entry point always wires it
+   * (`enforcement-wiring.test.ts`), and the tests that are about a command's
+   * bounds or its answer leave it out.
+   */
+  readonly activity?: Pick<ShellActivity, "start">;
+  /**
    * The platform whose interpreter will run the command, `process.platform`
    * by default. It decides one input rule: a command of several lines is
    * refused on Windows (`commandSchema`).
@@ -322,8 +376,10 @@ export interface ShellToolOptions {
 /**
  * The answer of a command that ran, whichever way it ended, ready to leave
  * the device: the repository's folder, in both the spellings that the tool
- * holds, replaced by the placeholder, and the answer cut to
- * `maxAnswerBytes` of its own JSON text (`shell-answer.ts`).
+ * holds, replaced by the placeholder, the unfinished last line of each text
+ * dropped where the answer says that the streams may have stopped in the
+ * middle of a write, and the answer cut to `maxAnswerBytes` of its own JSON
+ * text (`shell-answer.ts`).
  */
 function answerOf(
   outcome: Extract<ShellOutcome, { ok: true }>,
@@ -356,7 +412,7 @@ function answerOf(
  * after both.
  */
 export function createShellTools(options: ShellToolOptions): readonly Tool[] {
-  const { runner, files } = options;
+  const { runner, files, activity } = options;
   const limits = options.limits ?? SHELL_TOOL_RUN_LIMITS;
   const platform = options.platform ?? process.platform;
   const maxAnswerBytes =
@@ -375,17 +431,39 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
     if (context.signal.aborted) {
       return ABORTED;
     }
-    const outcome = await runner.run(
-      checked.root,
-      input.command,
-      limits,
-      context.signal,
-    );
+    // One signal for this command alone. It follows the run's signal, so
+    // every cancel of the run still kills the process tree in the same tick,
+    // and the stop button of this one command aborts it as well, which takes
+    // the runner's own cancel path and leaves every other command running.
+    const stopping = new AbortController();
+    const onRunAbort = () => {
+      stopping.abort();
+    };
+    context.signal.addEventListener("abort", onRunAbort, { once: true });
+    let shown: ShellCommandHandle | undefined;
+    let outcome: ShellOutcome;
+    try {
+      // Inside the `try`, so that a start that throws still has its
+      // listener removed from the run's signal by the `finally`.
+      shown = activity?.start(input.command, onRunAbort);
+      outcome = await runner.run(
+        checked.root,
+        input.command,
+        limits,
+        stopping.signal,
+      );
+    } finally {
+      // The command is no longer running, however it ended, so the indicator
+      // drops it and the listener is removed with it.
+      context.signal.removeEventListener("abort", onRunAbort);
+      shown?.end();
+    }
     if (outcome.ok) {
-      // Both folders: the one the resolution named, which the dispatcher's
-      // own rule knows, and its real path, which is the command's working
-      // folder and the path that `pwd` prints. They are different strings
-      // and either of them in an answer is the layout of the person's device.
+      // Both folders: the one the resolution named and its real path, which
+      // is the command's working folder and the path that `pwd` prints. They
+      // are different strings and either of them in an answer is the layout
+      // of the person's device; the dispatcher's rule knows both as well, but
+      // can only refuse the whole answer.
       return answerOf(
         outcome,
         [context.folder, checked.root],
@@ -398,6 +476,12 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
         return ABORTED;
       case "shell_unavailable":
         return shellFailed("shell_unavailable");
+      case "folder_not_on_drive":
+        // The runner was given the folder's real path, and a real path that
+        // is not on a drive is a folder on a network share. Every command
+        // there is refused the same way, so the agent is told why rather
+        // than that a start failed (Project Manager decision of 2026-12-24).
+        return shellFailed("network_folder");
       case "spawn":
         return shellFailed("failed");
     }

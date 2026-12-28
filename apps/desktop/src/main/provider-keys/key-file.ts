@@ -146,7 +146,12 @@ const FileSchema = z.strictObject({
     .regex(/^[A-Za-z0-9_-]*$/u),
 });
 
-const ModelIdSchema = z
+/**
+ * The shape of a model ID, for a payload and for the last key check of a
+ * connection (provider-connections/check-store.ts), which records the model
+ * that was checked and so reads a model by the same shape.
+ */
+export const ProviderModelIdSchema = z
   .string()
   .min(1)
   .max(MAX_MODEL_ID_LENGTH)
@@ -168,7 +173,7 @@ const PayloadSchema = z.discriminatedUnion("version", [
   z.strictObject({
     ...PayloadFields,
     version: z.literal(PROVIDER_KEY_PAYLOAD_VERSION),
-    model: ModelIdSchema.nullable(),
+    model: ProviderModelIdSchema.nullable(),
   }),
   z.strictObject({
     ...PayloadFields,

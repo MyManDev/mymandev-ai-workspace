@@ -4,6 +4,14 @@
 // (`file-recorder.ts`) writes. It lives with the format of the records, so
 // that the format does not depend on the tools; the dispatcher imports it
 // from here.
+//
+// Its field `callId` (Project Manager decisions of 2026-12-23 on #36) is the
+// ID that the dispatcher gives each call, which the `tool_action_started`
+// line of the same call carries as well (`tool-action-record.ts`), and so
+// does the `shell_start_allowed` line that the enforcement point writes for
+// an allowed `run_command` (`enforcement.ts`), so that a reader matches an
+// action and a shell start to their call. It joined format version 2 before
+// any release had written a line of version 2 (`file-recorder.ts`).
 import type {
   AgentId,
   Capability,
@@ -11,6 +19,7 @@ import type {
   RepositoryId,
   RunId,
 } from "@mymandev/protocol";
+import { holdsInvisibleCharacter } from "./tool-action-record.ts";
 
 /**
  * The form of a tool's name: lowercase letters, digits, and underscores,
@@ -18,6 +27,24 @@ import type {
  * tool names accept.
  */
 export const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * The form of a call's ID (`callId`), which the Project Manager's decision
+ * of 2026-12-23 on #36 gives every tool call: a UUID of version 4 and the
+ * variant of RFC 9562, in lower case, exactly as `crypto.randomUUID()`
+ * writes it, which is how the dispatcher makes one for every call that
+ * reaches the check, before the check. The enforcement point holds the ID
+ * that a check gets to this form before it writes it in the record of an
+ * allowed shell start. The recorder refuses any other text, an upper-case
+ * UUID and a UUID of another version included. It is the dispatcher's own
+ * random ID, never the tool-use ID of the AI provider, whose form varies by
+ * provider, which the provider controls, and which need not be unique. A
+ * reader compares two call IDs for equality only and reads nothing else
+ * into one: unlike the UUIDv7 IDs of the protocol beside it, it holds no
+ * time.
+ */
+export const TOOL_CALL_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 /**
  * The result code of a recorded call, a closed list: `ok` for an answer with
@@ -77,6 +104,19 @@ export type ToolCallRecordResult = (typeof TOOL_CALL_RECORD_RESULTS)[number];
  */
 export interface ToolCallRecord {
   readonly kind: "tool_call_allowed";
+  /**
+   * The call's ID (`TOOL_CALL_ID_PATTERN`), made by the dispatcher once for
+   * the call before the check, and so before anything of the call is
+   * recorded. The `tool_action_started` record of the same call holds the
+   * same ID, and so does the `shell_start_allowed` record of an allowed
+   * `run_command`, so a reader matches them by it, also for two calls of
+   * one tool in one run at once. Every line of this kind carries one, also
+   * a call that recorded no action: a tool without a subject, such as a
+   * read tool, an input that did not parse, a path that the lexical rules
+   * refused, and a `record_refused` line, whose ID then matches no action's
+   * line.
+   */
+  readonly callId: string;
   /** The tool's name (`TOOL_NAME_PATTERN`). */
   readonly tool: string;
   /** The capability that the tool needs, which the check allowed. */
@@ -98,19 +138,21 @@ export interface ToolCallRecord {
   readonly at: string;
 }
 
-/** A Unicode format character: bidi controls, zero-width ones, and the BOM. */
-const FORMAT_CHARACTER = /\p{Cf}/u;
-
 /**
  * Whether a path's text may be recorded: it is well-formed UTF-16 (no lone
- * surrogate, which UTF-8 cannot hold) and holds no Unicode format character
- * (`\p{Cf}`: a bidi override, a zero-width character, the BOM), which would
- * show a reader of the record another path than the one it holds. The read
- * tools' own path rules do not change: such a path is still read, and its
- * record holds a null path.
+ * surrogate, which UTF-8 cannot hold) and holds no character that a reader
+ * would not see (`isInvisibleCharacter` of `tool-action-record.ts`:
+ * `\p{Cf}`, such as a bidi override, a zero-width character, or the BOM,
+ * `\p{DI}`, such as a variation selector or a Hangul filler, and the line
+ * and paragraph separators U+2028 and U+2029), which would show a reader of
+ * the record another path than the one it holds. The set is the one that an
+ * action's subject escapes (Project Manager decision of 2026-12-23 on #36);
+ * a tool call's path is not escaped but recorded as null. The read tools'
+ * own path rules do not change: such a path is still read, and its record
+ * holds a null path.
  */
 export function isRecordablePathText(text: string): boolean {
-  return text.isWellFormed() && !FORMAT_CHARACTER.test(text);
+  return text.isWellFormed() && !holdsInvisibleCharacter(text);
 }
 
 /**

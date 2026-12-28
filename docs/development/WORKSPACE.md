@@ -4,8 +4,8 @@ This document describes the npm workspaces monorepo, the shared root tooling, an
 
 ## Requirements
 
-- Node.js `^24.15.0` (Node.js 24, version 24.15.0 or newer). `.nvmrc` records the major version for version managers.
-- npm `^11.12.1` (npm 11, version 11.12.1 or newer). Node.js 24.15.0 and newer ship a matching npm.
+- Node.js `^24.16.0` (Node.js 24, version 24.16.0 or newer). `.nvmrc` records the major version for version managers. Node.js 24.15.0 is not enough on Windows: its libuv can end the process at a TCP connection to `127.0.0.1` ([desktop tests](../../apps/desktop/docs/development-and-testing.md#nodejs-version-on-windows)).
+- npm `^11.12.1` (npm 11, version 11.12.1 or newer). Node.js 24.16.0 and newer ship a matching npm.
 - Git.
 
 The root `.npmrc` sets two options:
@@ -36,24 +36,26 @@ npm run check
 | `npm run lint`         | `eslint .`                                                  | Lint JavaScript and TypeScript files.                                         |
 | `npm run lint:fix`     | `eslint . --fix`                                            | Lint and apply automatic fixes.                                               |
 | `npm run typecheck`    | `tsc -p tsconfig.json`, then `typecheck` in every workspace | Type-check the root tooling files and every workspace.                        |
-| `npm test`             | `test` in every workspace                                   | Run the tests of every workspace.                                             |
+| `npm test`             | `node --test` in `scripts/`, then `test` in every workspace | Run the tests of the root scripts and of every workspace.                     |
 | `npm run check`        | `format:check`, `text:check`, `lint`, `typecheck`, `test`   | Run all five in order; stop at the first failure.                             |
 
 npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root scripts portable: chain commands with `&&`, quote arguments with double quotes, and do not use single quotes, `VAR=value` prefixes, `rm`, or `cp`.
 
-`npm run text:check` reads every file that Git tracks or would add, skips binary files, and reports format characters such as bidirectional controls and zero-width characters, control characters other than tab, line feed, and carriage return, the Unicode line and paragraph separators, and invalid UTF-8. These characters can make code look different from what runs, and Prettier, ESLint, and `tsc` do not report them. Write such a character as an escape (for example `\u202e`) in source code and tests. Only the files listed in `scripts/check-text.mjs` may start with a UTF-8 byte order mark. The script is linted, but not type-checked, because the root type check has no Node.js types.
+`npm run text:check` reads every file that Git tracks or would add, except the files that `.gitattributes` marks as binary, and reports format characters such as bidirectional controls and zero-width characters, control characters other than tab, line feed, and carriage return, the Unicode line and paragraph separators, and invalid UTF-8. These characters can make code look different from what runs, and Prettier, ESLint, and `tsc` do not report them. Write such a character as an escape (for example `\u202e`) in source code and tests. Only the files listed in `scripts/check-text.mjs` may start with a UTF-8 byte order mark. A new type of binary file needs a line in `.gitattributes`, or the check reads it as text. The script is linted, but not type-checked, because the root type check has no Node.js types.
 
 `npm run lint` lints the whole repository, including every workspace. Files inside a workspace that has its own `eslint.config.mjs` are linted with that config. Do not add workspace lint delegation to the root scripts; it would lint workspaces twice.
 
-`npm run typecheck` first checks the root tooling files (`tsconfig.json` includes the root-level `*.mjs` files) and then runs the `typecheck` script of every workspace; see [Root typecheck delegation](#root-typecheck-delegation). `npm test` runs the `test` script of every workspace; see [Root test delegation](#root-test-delegation).
+`npm run typecheck` first checks the root tooling files (`tsconfig.json` includes the root-level `*.mjs` files) and then runs the `typecheck` script of every workspace; see [Root typecheck delegation](#root-typecheck-delegation). `npm test` runs the tests in `scripts/` and then the `test` script of every workspace; see [Root test delegation](#root-test-delegation).
 
 ## Continuous integration
 
 `.github/workflows/check.yml` runs `npm ci` and `npm run check` on Linux, Windows, and macOS for every pull request and for every push to `develop` and `main`, and then builds the desktop application with `npm run build -w @mymandev/desktop`. It installs the latest Node.js release that matches `.nvmrc` and does not use a dependency cache. CI never downloads the Electron binary and never launches Electron ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). A pull request is ready for review only when all three jobs pass.
 
-`.github/workflows/database.yml` runs when a pull request or a push changes `apps/api`, `packages/database`, `packages/protocol`, or the lockfile. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
+`.github/workflows/database.yml` runs when a pull request, or a push to `develop` or `main`, changes `apps/api`, `packages/database`, `packages/protocol`, the lockfile, or the workflow itself. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
 
-The workflows also run for pull requests whose base is another task branch (stacked pull requests), and so does `.github/workflows/identity-guard.yml`. Changing the base branch of an open pull request does not start them again; push a commit, for example a merge of `origin/develop`, to get checks for the new base.
+The workflows also run for pull requests whose base is another task branch (stacked pull requests), and so does `.github/workflows/identity-guard.yml`. Changing the base branch of an open pull request does not start `check.yml` and `database.yml` again; push a commit, for example a merge of `origin/develop`, to get checks for the new base.
+
+`identity-guard.yml` also runs when the title, the description, or the base branch of a pull request is edited. It checks the title and the description that the pull request has at that moment, also when an old job runs again.
 
 A ruleset on `develop` requires the three `check` jobs and `identity-guard` to pass before a pull request is merged.
 
@@ -63,20 +65,20 @@ Dependabot opens pull requests against `develop` every Monday for the npm depend
 
 - Versions stay exact: an update replaces the pinned version.
 - A release waits before it is proposed, by what it changes: a patch 3 days, a minor 7, a major 14. A patch waits least because it is often the fix for a bad minor; a minor waits long enough for a bad release to be found and pulled, which in practice happens within days; a major waits longest, because that is where behaviour changes. GitHub Actions wait 14 days whatever the release changes: an action runs in the workflow with its credentials, and actions move slowly enough that waiting costs almost nothing. Security updates do not wait at all, because the cooldown applies to version updates only. Treat it as a cheap extra filter rather than the defence: the checks on three platforms, the version guards, and review are that. A release of a `0.x` package that breaks its callers counts as a minor and so waits the shorter time.
-- Minor and patch updates of packages that belong together arrive in one pull request: the shared tooling, the `@types` packages, Fastify, Drizzle, and zod (the same exact version in every workspace, [ADR 0003](../architecture/decisions/0003-zod-runtime-validation.md)). Major updates arrive one per pull request, except for two groups whose packages work only at matching versions, which also arrive together for a major update: `react` with `react-dom`, and the desktop build tools Vite, Vitest, `@vitejs/plugin-react`, and electron-vite ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)).
+- Minor and patch updates of packages that belong together arrive in one pull request: the shared tooling, the `@types` packages, Fastify, Drizzle, and zod (the same exact version in every workspace, [ADR 0003](../architecture/decisions/0003-zod-runtime-validation.md)). Major updates of npm packages arrive one per pull request, except for two groups whose packages work only at matching versions, which also arrive together for a major update: `react` with `react-dom`, and the desktop build tools Vite, Vitest, `@vitejs/plugin-react`, and electron-vite ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). The updates of all GitHub Actions arrive together in one pull request, major updates included.
 - `@types/node` gets no major updates; it follows the Node.js major version in `.nvmrc`.
 - `typescript` stays below 6.1 while typescript-eslint supports only that range. Remove the rule from `dependabot.yml` when a typescript-eslint release supports newer versions.
 - `@electric-sql/pglite` stays below 0.6. It embeds the PostgreSQL that the tests run against, and 0.6 moved that engine to PostgreSQL 19 while the database workflow runs PostgreSQL 18; a test engine of another major version than the server's is the drift that the version guard in `packages/database` refuses. Remove the rule from `dependabot.yml` when both engines move together (#409).
 - `@mymandev/*` packages are ignored. Workspaces are private and never come from the registry, and this keeps a public package with the same name from being proposed.
 
-Review a Dependabot pull request like any other: the checks must pass, read the release notes, and for a major update check the ADR of the dependency. Electron and `@anthropic-ai/sdk` are adopted only at 14 days old whatever the release changes ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md), Dependency policy); the cooldown cannot hold them that long on its own, because it takes no per-package period, so leave such a pull request open until the release is old enough. A security release waits no time under either rule. For updates of drizzle-kit, Electron, or the desktop build tools, also check the install-script inventory ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md), [ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). Never run `npm audit fix --force`.
+Review a Dependabot pull request like any other: the checks must pass, read the release notes, and for a major update check the ADR of the dependency. Electron, `@anthropic-ai/sdk`, and `openai` are adopted only at 14 days old whatever the release changes ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md), Dependency policy); the cooldown cannot hold them that long on its own, because it takes no per-package period, so leave such a pull request open until the release is old enough. A security release waits no time under either rule. For updates of drizzle-kit, Electron, or the desktop build tools, also check the install-script inventory ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md), [ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). Never run `npm audit fix --force`.
 
-`npm audit` reports moderate findings in development tools only; `npm audit --omit=dev` reports none. They are accepted until a release of the package that brings them allows the fix:
+`npm audit` reports findings in development tools only, moderate and, through electron-builder, high; `npm audit --omit=dev` reports none. They are accepted until a release of the package that brings them allows the fix:
 
 - GHSA-67mh-4wv8-2f99, an old esbuild through the deprecated `@esbuild-kit/*` dependencies of drizzle-kit ([ADR 0011](../architecture/decisions/0011-drizzle-sql-migrations.md)).
-- GHSA-g3hv-75wg-m249, minimatch below 11.0.1 through ESLint, `@eslint/config-array`, and typescript-eslint (#176). Only the lint run uses it, on the glob patterns of this repository's own configuration. The fix needs minimatch 11, which those packages do not allow yet; `npm audit fix` proposes downgrades of ESLint and typescript-eslint instead, which must not be applied.
+- The findings in `tar` 7 (high), and in `minimatch` 9 and 10 and `semver` 7.7 (moderate), through electron-builder, which makes the [Windows test package](../../apps/desktop/docs/development-and-testing.md#windows-test-package) (#17). They are about reading an archive or a pattern that an attacker wrote. electron-builder unpacks only its own tools with `tar`, and checks each against a fixed SHA-256 first. None of these packages is in the application.
 
-Dependabot branches start with `dependabot/`, an exception to the branch prefixes in `CLAUDE.md`, and its commits are made by the Dependabot bot, which the Identity Guard allows. Pull requests for security updates also need the repository setting "Dependabot security updates"; Dependabot alerts are already enabled.
+Dependabot branches start with `dependabot/`, an exception to the branch prefixes in `CLAUDE.md`, and its commits are made by the Dependabot bot, which the Identity Guard allows. Pull requests for security updates also need two repository settings, "Dependabot alerts" and "Dependabot security updates".
 
 ## Editor setup
 
@@ -105,6 +107,8 @@ docs/       project documentation
 ```
 
 The root `package.json` declares the workspace globs `apps/*` and `packages/*`. A directory becomes a workspace when it contains a `package.json`. The first workspace is `packages/protocol` (`@mymandev/protocol`); each further workspace is created by the task that needs it.
+
+[`apps/website`](../../apps/website/README.md) holds the pages of the website and is not a workspace. The pages are plain HTML and CSS, without a dependency or a build, so the folder has no `package.json` and no entry in the lockfile.
 
 The repository has a single `package-lock.json`, at the root. Shared tooling configuration also lives at the root:
 
@@ -196,7 +200,8 @@ Node-side workspaces use the built-in Node.js test runner, `node:test`; see [ADR
 - Tests use dependency injection instead of module mocks.
 - `node --test` exits with 0 when its pattern matches no file. When you add or remove tests, check the `tests` count in the summary.
 - A workspace `test` script runs once and exits. A bundled workspace, such as `apps/desktop`, may use Vitest in its own `devDependencies`, matched to its Vite version. With Vitest, use `"test": "vitest run"`: plain `vitest` starts watch mode in an interactive terminal and would block `npm run check`.
-- Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root.
+- The pages of the website are checked by `scripts/website.test.mjs`, because `apps/website` is not a workspace and has no `test` script.
+- Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root without a path: it would also run the Vitest files. The root `test` script names `scripts/*.test.mjs`.
 - Coverage (`--experimental-test-coverage`) is optional and not a gate.
 
 ## Adding a workspace
@@ -226,12 +231,12 @@ It could not exist earlier, because `npm run <script> --workspaces` fails with `
 
 ### Root test delegation
 
-The root `test` script runs the `test` script of every workspace, and `npm run check` runs the tests last:
+The root `test` script runs the tests of the root scripts (`scripts/*.test.mjs`) and then the `test` script of every workspace, and `npm run check` runs the tests last:
 
 ```json
 {
   "scripts": {
-    "test": "npm run test --workspaces --if-present",
+    "test": "node --test --test-timeout=120000 \"scripts/*.test.mjs\" && npm run test --workspaces --if-present",
     "check": "npm run format:check && npm run text:check && npm run lint && npm run typecheck && npm test"
   }
 }
@@ -282,10 +287,10 @@ The desktop application shell (issue #3) builds on this baseline; the toolchain 
 - Dependencies are installed from the repository root with `-w @mymandev/desktop` and recorded in the root `package-lock.json`.
 - Electron, React, electron-vite, Vite, the React plugin, Vitest, and their type packages are declared in `apps/desktop/package.json`. Shared tooling versions stay in the root `package.json`.
 - Every package that the bundles contain, including workspace packages, is a `devDependency`. electron-vite loads packages listed in `dependencies` from `node_modules` at runtime instead of bundling them into the main process and the preload script.
-- Scripts: `dev` (`install-electron`, then `electron-vite dev`), `build` (`electron-vite build`), `typecheck`, and `test` (`vitest run`).
+- Scripts: `dev` (`install-electron`, then `electron-vite dev`), `build` (`electron-vite build`), `package:windows` (`electron-vite build`, then the [Windows test package](../../apps/desktop/docs/development-and-testing.md#windows-test-package)), `typecheck`, and `test` (`vitest run`).
 - The root `typecheck` and `test` delegation already exists; do not change the root scripts.
 - The [TypeScript](#typescript) and [ESLint](#eslint) rules above apply. `apps/desktop/tsconfig.json` covers the main process, the preload script, the shared code, and the configuration files with the Node-side options. `apps/desktop/src/renderer/tsconfig.json` covers the renderer and its tests: `target` and `lib` at ES2024 with `dom`, `moduleResolution` `bundler`, `jsx` `react-jsx`, and `types: ["vite/client"]`. The desktop has no own `eslint.config.mjs`; the root config applies.
-- No Prettier configuration in `apps/desktop`. The build output goes to `apps/desktop/out/`, which the root `.gitignore` and the root ESLint ignores already cover. A further output directory is added to both, as described in [Adding a workspace](#adding-a-workspace).
+- No Prettier configuration in `apps/desktop`. The build output goes to `apps/desktop/out/`, and the Windows test package to `apps/desktop/dist/`; the root `.gitignore` and the root ESLint ignores already cover both. A further output directory is added to both, as described in [Adding a workspace](#adding-a-workspace).
 - Electron 42 and later have no install script; the Electron binary is downloaded on first use. A clean `npm ci` downloads nothing, and the type check, the tests, and the build need no binary.
 
 ## Planned workspaces

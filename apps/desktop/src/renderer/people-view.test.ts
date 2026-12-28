@@ -47,6 +47,7 @@ function person(
     login: "octocat",
     verifiedAt: VERIFIED_AT,
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -161,6 +162,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: { login: "ada-l", verifiedAt: VERIFIED_AT },
       note: null,
+      presence: null,
     },
     {
       memberId: ADMIN,
@@ -169,6 +171,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: { login: "grace-h", verifiedAt: VERIFIED_AT },
       note: null,
+      presence: null,
     },
     {
       memberId: MEMBER,
@@ -177,6 +180,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: true,
       github: { login: "octocat", verifiedAt: VERIFIED_AT },
       note: null,
+      presence: null,
     },
     {
       memberId: UNCLAIMED,
@@ -185,6 +189,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: null,
       note: "Not claimed yet",
+      presence: null,
     },
   ]);
   // A former member shows no role; one whose account's data was erased
@@ -197,6 +202,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: { login: "alan-t", verifiedAt: VERIFIED_AT },
       note: null,
+      presence: null,
     },
     {
       memberId: ERASED,
@@ -205,6 +211,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: null,
       note: "No GitHub login",
+      presence: null,
     },
     {
       memberId: NEVER_CLAIMED,
@@ -213,6 +220,7 @@ test("a ready state lists the active people and then the former members apart, i
       you: false,
       github: null,
       note: "Never claimed",
+      presence: null,
     },
   ]);
   expect(lists?.morePeople).toBe(0);
@@ -245,6 +253,63 @@ test("the active people are sorted owner, admins, claimed members, then unclaime
   ]);
   // The former members keep the main process's order.
   expect(lists?.former.map((row) => row.memberId)).toEqual([FORMER, ERASED]);
+});
+
+test("an active, claimed person shows online or offline, nobody shows a presence while it is unknown, and an unclaimed person and a former member never do (#29)", () => {
+  const presences = (presence: PersonView["presence"]) => {
+    const { lists } = describePeopleScreen(
+      known({ people: PEOPLE.map((entry) => ({ ...entry, presence })) }),
+    );
+    return Object.fromEntries(
+      [...(lists?.active ?? []), ...(lists?.former ?? [])].map((row) => [
+        row.memberId,
+        row.presence,
+      ]),
+    );
+  };
+  const nobody = {
+    [UNCLAIMED]: null,
+    [FORMER]: null,
+    [ERASED]: null,
+    [NEVER_CLAIMED]: null,
+  };
+
+  expect(presences("online")).toEqual({
+    [OWNER]: "online",
+    [ADMIN]: "online",
+    [MEMBER]: "online",
+    ...nobody,
+  });
+  expect(presences("offline")).toEqual({
+    [OWNER]: "offline",
+    [ADMIN]: "offline",
+    [MEMBER]: "offline",
+    ...nobody,
+  });
+  expect(presences("unknown")).toEqual({
+    [OWNER]: null,
+    [ADMIN]: null,
+    [MEMBER]: null,
+    ...nobody,
+  });
+  // Each person's own presence.
+  const { lists } = describePeopleScreen(
+    known({
+      people: PEOPLE.map((entry) =>
+        entry.memberId === ADMIN ? { ...entry, presence: "online" } : entry,
+      ),
+    }),
+  );
+  expect(lists?.active.map((row) => row.presence)).toEqual([
+    null,
+    "online",
+    null,
+    null,
+  ]);
+  expect([PEOPLE_MESSAGES.online, PEOPLE_MESSAGES.offline]).toEqual([
+    "Online",
+    "Offline",
+  ]);
 });
 
 test("only the account's own person is marked", () => {

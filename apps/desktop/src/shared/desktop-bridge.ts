@@ -4,9 +4,11 @@ import type {
   ApproveJoinRequestResult,
   AgentActivityView,
   AgentGrantsResult,
+  AnswerDecisionResult,
   ChatLoadOlderResultView,
   ChatSendResultView,
   ChatView,
+  CheckProviderConnectionResult,
   ClaimLoadResult,
   ClaimMarkSeenResult,
   ClaimMarksView,
@@ -18,6 +20,7 @@ import type {
   CreateJoinRequestResult,
   CreateProjectResult,
   CreateWorkspaceResult,
+  DecisionsView,
   DefinePersonResult,
   DeviceListLoadResult,
   DeviceListView,
@@ -36,6 +39,7 @@ import type {
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
+  OwnershipNoticesView,
   PeopleView,
   PersonActionResult,
   PreviewInvitationResult,
@@ -58,7 +62,9 @@ import type {
   RunRequestOutcome,
   RunRequestResult,
   RunRequestView,
+  RunStopResult,
   RuntimeStatus,
+  ShellActivityView,
   SignOutResult,
   StartSignInOptions,
   StartSignInResult,
@@ -116,12 +122,18 @@ export interface DesktopBridge {
   readonly claims: ClaimsBridge;
   /** Which other workspaces hold a claim that the account has not seen. */
   readonly claimMarks: ClaimMarksBridge;
+  /** The notices of ownership transfers, and dismissing them. */
+  readonly ownershipNotices: OwnershipNoticesBridge;
   /** The agent activity of the open project, and requesting a run. */
   readonly agents: AgentBridge;
+  /** The commands of the shell tool that run now, and stopping one. */
+  readonly shell: ShellBridge;
   /** The grants of the open project's agents, granting, and revoking. */
   readonly grants: GrantBridge;
   /** The chat of the open project. */
   readonly chat: ChatBridge;
+  /** The decisions of the open project, and answering one. */
+  readonly decisions: DecisionBridge;
   /** The account's devices, the registration lock, and new devices. */
   readonly devices: DeviceListBridge;
   /** This device's AI provider connections, never a credential. */
@@ -332,7 +344,7 @@ export interface WorkspaceBridge {
    * lowercase UUIDv7.
    *
    * While chat messages wait to be sent, nothing changes and it resolves to
-   * `waiting` with their count: the renderer asks the person, and repeats
+   * `waiting` with their counts: the renderer asks the person, and repeats
    * the switch with `{ discardWaiting: true }` to drop them. The bridge
    * passes on only that fixed option of its own, nothing else from the
    * renderer.
@@ -674,7 +686,8 @@ export interface OwnJoinRequestsBridge {
    * Asks the main process to load the own join requests, when the screen
    * opens and on the person's refresh. From then on the main process loads
    * them again on its own after a sign-in, a reconnect, a decision on one of
-   * them (`account.join_request_decided`), and an action. Resolves to
+   * them (`account.join_request_decided`), an action, and a preview or an
+   * accept of an invitation code that answers `already_member`. Resolves to
    * `refused` without a signed-in device, and with `too_soon` within a few
    * seconds of the last request. It passes nothing from the renderer on.
    */
@@ -787,6 +800,33 @@ export interface ClaimMarksBridge {
 }
 
 /**
+ * The notices of ownership transfers (#546): each names the workspace and
+ * says who the owner is now, for both people of the transfer, and stays
+ * until the person dismisses it. No ID of the protocol crosses.
+ */
+export interface OwnershipNoticesBridge {
+  /** The current notices. */
+  readonly getState: () => Promise<OwnershipNoticesView>;
+  /**
+   * Calls `listener` with the current notices and then after changes, at
+   * most once every 50 ms with the latest ones. A state older than the last
+   * one delivered is dropped. `onError` is called when the main process
+   * refuses the subscription. Returns a function that ends the
+   * subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: OwnershipNoticesView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Dismisses the notices that the renderer showed, by their IDs; a notice
+   * that arrived since stays. The bridge passes on only a new array of the
+   * numbers. Resolves to false when none of them was held.
+   */
+  readonly dismiss: (ids: readonly number[]) => Promise<boolean>;
+}
+
+/**
  * The agents and runs of the open project, which the main process holds.
  * The renderer reads them: an agent's owner comes as a display name, never
  * as a member ID, and nothing names a device. The newest runs come, with a
@@ -835,6 +875,17 @@ export interface AgentBridge {
     projectId: string,
   ) => Promise<RunRequestOutcome | null>;
   /**
+   * Stops a run that this device hosts and that is queued, running, or
+   * waiting here for its owner's answer (#35, third part; #42), by the
+   * run's ID, a string: the agent panel offers it for a run of an agent
+   * that the account owns, that this device hosts, and that is enabled
+   * (`grantableHere`). The main process decides from what it holds whether
+   * the run is this device's to stop, and answers `ok`, also for a second
+   * stop of the same run, or a fixed refusal. The run shows as `cancelled`
+   * once the server acknowledged the stop.
+   */
+  readonly stopRun: (runId: string) => Promise<RunStopResult>;
+  /**
    * Creates an agent in the open project (#294): the project that the
    * panel shows and the agent's name, two strings. The main process sends
    * it from this device, which becomes the agent's host device, as the
@@ -847,6 +898,46 @@ export interface AgentBridge {
     projectId: string,
     name: string,
   ) => Promise<CreateAgentResult>;
+}
+
+/**
+ * The commands of the shell tool that run on this device, and stopping one
+ * of them (#36). The renderer reads a handle, the command's text as the
+ * record of the action on the device keeps it, and a start time. No field
+ * other than the command's text holds a path of the device, and none names
+ * an agent, a run, or a process; the command's text is the agent's own text
+ * as recorded, cut to its first kibibyte, and can hold a path, a home
+ * folder, a token, or the content of a heredoc. The state is of the device,
+ * not of a project: it shows while any run of this device has a command
+ * running.
+ */
+export interface ShellBridge {
+  /** The commands that run now. */
+  readonly getState: () => Promise<ShellActivityView>;
+  /**
+   * Calls `listener` with the commands that run now and then after every
+   * start and every end. A state older than the last one delivered is
+   * dropped. `onError` is called when the main process refuses the
+   * subscription. Returns a function that ends the subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: ShellActivityView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Stops one running command after the person pressed its stop button, by
+   * the handle that the state carried, a string. The kill of the command's
+   * process tree is started and not awaited, and its tool call is answered
+   * the way every stopped command is; a command whose process has already
+   * exited is not killed and is answered as it ended. On Windows a program
+   * that the command left running after its own parent exited is not
+   * reached. The run carries on and may call the tool again, and no other
+   * command is touched. It answers false, and nothing happens, for the
+   * handle of a command that has ended, which is every press a moment too
+   * late and every second press of the same button: a handle is never given
+   * to a second command, so a late stop can never reach a later one.
+   */
+  readonly stopCommand: (id: string) => Promise<boolean>;
 }
 
 /**
@@ -900,9 +991,9 @@ export interface GrantBridge {
 /**
  * The chat of the open project, which the main process holds. The renderer
  * gets the newest messages that fit the view's limits, each author as a
- * display name, never as a member ID, and the person's messages that the
- * server has not stored yet, by their event IDs. It can send a message,
- * retry or discard one that waits, and load older messages.
+ * display name, never as a member ID, and the person's messages that are
+ * not known to be stored, by their event IDs. It can send a message, retry
+ * or discard one that waits, and load older messages.
  */
 export interface ChatBridge {
   /** The current chat state. */
@@ -949,6 +1040,48 @@ export interface ChatBridge {
    * the server asked to wait.
    */
   readonly loadOlder: () => Promise<ChatLoadOlderResultView>;
+}
+
+/**
+ * The decisions of the open project, which the main process holds (#43): the
+ * questions that agent runs ask, and their answers. The questions and the
+ * choices are an agent's text and the answers a person's: show them as plain
+ * text, never as markup or as links. People and agents come as names, never
+ * as IDs. Only the agent's owner answers, on the agent's host device; an
+ * answer gives no permission.
+ */
+export interface DecisionBridge {
+  /** The current decisions. */
+  readonly getState: () => Promise<DecisionsView>;
+  /**
+   * Calls `listener` with the current decisions and then after changes, at
+   * most once every 50 ms with the latest ones. A state older than the last
+   * one delivered is dropped. `onError` is called when the main process
+   * refuses the subscription. Returns a function that ends the
+   * subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: DecisionsView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Answers an open decision of the open project (`answerableHere`): the
+   * project that the screen shows, the decision's ID, and the text, three
+   * strings. To pick a choice, send its text. The main process applies the
+   * protocol's rules to the text as for a chat message: a carriage return
+   * becomes a line feed, and a blank text, one of more than 4,000 characters
+   * (code points; `too_long`), or a control, format, or invisible character
+   * is refused. A text of more than 16,000 characters is refused by the
+   * contract before that, and the call rejects. The first stored answer is
+   * final. The call can take a while, because the main process sends the
+   * same answer again when the server's reply is lost; `unknown` says that
+   * it may have been stored.
+   */
+  readonly answer: (
+    projectId: string,
+    decisionId: string,
+    text: string,
+  ) => Promise<AnswerDecisionResult>;
 }
 
 /**
@@ -1081,4 +1214,15 @@ export interface ProviderConnectionsBridge {
   readonly removeKey: (
     providerConnectionId: string,
   ) => Promise<RemoveProviderKeyResult>;
+  /**
+   * Checks the stored key of a connection of this device against its
+   * provider (#32): the main process sends one request with the key and the
+   * model that are stored here and answers the verdict, which becomes the
+   * connection's status. The bridge passes on the ID, a string, and
+   * nothing else; no key crosses in either direction, and the result never
+   * holds the provider's own text.
+   */
+  readonly check: (
+    providerConnectionId: string,
+  ) => Promise<CheckProviderConnectionResult>;
 }

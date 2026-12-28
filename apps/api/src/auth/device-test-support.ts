@@ -63,12 +63,17 @@ type AnyFunction = (...args: unknown[]) => unknown;
 
 /**
  * The base name of the source file that called the function whose stack
- * this is: the first frame outside this file, or `unknown`.
+ * this is: the first frame outside this file and outside the wrapper that
+ * notices lost commits, or `unknown`.
  */
 function callerFile(stack: string | undefined): string {
   for (const line of (stack ?? "").split("\n").slice(1)) {
     const file = /([^\\/\s(]+\.ts):\d+:\d+\)?$/.exec(line.trim())?.[1];
-    if (file !== undefined && file !== "device-test-support.ts") {
+    if (
+      file !== undefined &&
+      file !== "device-test-support.ts" &&
+      file !== "lost-commit.ts"
+    ) {
       return file;
     }
   }
@@ -105,7 +110,10 @@ export function failingCommits(target: Database) {
             if (failNext) {
               failNext = false;
               failed.push(startedIn);
-              throw new Error("the commit failed");
+              // The answer of a server that refused the COMMIT.
+              throw Object.assign(new Error("the commit failed"), {
+                code: "40001",
+              });
             }
             return result;
           },

@@ -12,6 +12,8 @@ import type {
   RemoveProviderConnectionResult,
 } from "../shared/ipc-contract.ts";
 import {
+  CHECK_PROVIDER_CONNECTION_REFUSALS,
+  PROVIDER_CHECK_VERDICT_VIEWS,
   PROVIDER_CONNECTION_LIST_PROBLEMS,
   PROVIDER_CONNECTION_STATUSES,
   PROVIDER_KEY_LIMITS,
@@ -25,10 +27,14 @@ import {
   CODEX_MODEL_VIEWS,
   SET_PROVIDER_MODEL_REFUSALS,
 } from "../shared/ipc-contract.ts";
+import type { AccountView } from "./account-view.ts";
 import {
+  CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES,
   CLAUDE_MODELS_OFFERED,
   CODEX_MODELS_OFFERED,
+  describeCheckProviderConnection,
   describeSetProviderModel,
+  PROVIDER_CHECK_VERDICT_MESSAGES,
   kindNeedsModel,
   modelsOffered,
   providerModelName,
@@ -63,6 +69,7 @@ import {
   type ProviderConnectionSectionView,
   type ProviderKindView,
 } from "./provider-connection-view.ts";
+import { runConnections } from "./run-request-view.ts";
 
 // The pure parts of the AI provider section of the Account screen (#32):
 // what it shows for each state, the label's checks before a registration,
@@ -70,6 +77,7 @@ import {
 
 const ID_1 = "0192f0a0-7b3c-7d4e-8f50-000000000101";
 const ID_2 = "0192f0a0-7b3c-7d4e-8f50-000000000102";
+const ID_3 = "0192f0a0-7b3c-7d4e-8f50-000000000103";
 const AT = "2026-11-24T09:00:00.000Z";
 
 function item(
@@ -84,6 +92,7 @@ function item(
     createdAt: AT,
     status: "credential_missing",
     model: null,
+    checkedAt: null,
     ...overrides,
   };
 }
@@ -123,9 +132,11 @@ test("the section's values match the protocol's", () => {
   ]);
   expect(CLAUDE_MODELS_OFFERED.map((model) => model.name)).toEqual([
     "Claude Fable 5.2",
+    "Claude Opus 5.6",
+    "Claude Sonnet 5.6",
+    "Claude Haiku 5.5",
     "Claude Opus 5.5",
     "Claude Sonnet 5.5",
-    "Claude Haiku 5.5",
   ]);
   expect(CODEX_MODELS_OFFERED.map((model) => model.id)).toEqual([
     ...CODEX_MODEL_VIEWS,
@@ -197,6 +208,8 @@ test("the section says what it knows, lists the connections with their status, a
       statusName: "No API key",
       statusText: PROVIDER_CONNECTION_STATUS_TEXTS.credential_missing.text,
       keyAction: "enter",
+      mayCheck: false,
+      checkedAt: null,
       keyMayExist: false,
       needsModel: true,
       model: null,
@@ -213,6 +226,8 @@ test("the section says what it knows, lists the connections with their status, a
       statusName: "No API key",
       statusText: PROVIDER_CONNECTION_STATUS_TEXTS.credential_missing.text,
       keyAction: "enter",
+      mayCheck: false,
+      checkedAt: null,
       keyMayExist: false,
       // A Codex connection needs a model as well now (#31).
       needsModel: true,
@@ -234,11 +249,12 @@ test("the section says what it knows, lists the connections with their status, a
     expect(model.rows?.[0]?.statusName).toBe("Unknown");
     expect(model.signedIn).toBe(true);
   }
-  // A stored key is "Ready" and is replaced, an unknown one may exist.
+  // A stored key that nothing asked the provider about is "Not checked"
+  // and is replaced, an unknown one may exist.
   const keyed = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready" }),
+        item(ID_1, "Work", { status: "not_checked" }),
         item(ID_2, "Home", { status: "unknown" }),
       ],
     }),
@@ -246,18 +262,63 @@ test("the section says what it knows, lists the connections with their status, a
   expect(
     keyed.rows?.map((row) => [row.statusName, row.keyAction, row.keyMayExist]),
   ).toEqual([
-    ["Ready", "replace", true],
+    ["Not checked", "replace", true],
     ["Unknown", "enter", true],
   ]);
-  // No status claims that the provider accepts the key: none is checked
-  // with it.
-  for (const texts of Object.values(PROVIDER_CONNECTION_STATUS_TEXTS)) {
-    expect(texts.name).not.toMatch(/working|connected|valid|accepted/iu);
+  // Only a status that a check decided says what the provider answered: a
+  // stored key on its own claims nothing about it.
+  for (const status of [
+    "credential_missing",
+    "model_missing",
+    "not_checked",
+    "unknown",
+  ] as const) {
+    const texts = PROVIDER_CONNECTION_STATUS_TEXTS[status];
+    expect(texts.name).not.toMatch(/working|valid|accepted/iu);
     expect(texts.text).not.toMatch(/\bworks\b|is valid|was accepted/iu);
   }
-  expect(PROVIDER_CONNECTION_STATUS_TEXTS.ready.text).toContain(
-    "Whether the provider accepts it",
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.not_checked.text).toContain(
+    "the provider has not been asked whether it accepts it",
   );
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).toContain(
+    "the provider accepted this key",
+  );
+  // The check's request is not billed, so `accepted` claims nothing of
+  // billing: it says that billing is checked when an agent runs, and it
+  // does not tell the person that nothing is left to do.
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).toContain(
+    "Billing is checked when an agent runs.",
+  );
+  expect(PROVIDER_CONNECTION_STATUS_TEXTS.accepted.text).not.toMatch(
+    /nothing to do/iu,
+  );
+});
+
+test("connections with the same label and provider are called what the run form calls them, with its numbers, and every other one keeps its label beside its provider, whatever the list's state", () => {
+  const connections = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work", { kind: "codex" }),
+    item(ID_3, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  for (const state of [
+    { connections },
+    { connections, status: "unavailable", problem: "failed" },
+  ] as const) {
+    const view = known(state);
+    const { rows } = describeProviderConnections(view);
+    expect(rows?.map(({ label, kindName }) => [label, kindName])).toEqual([
+      ["Work (Claude) (1)", null],
+      ["Work", "Codex"],
+      ["Work (Claude) (2)", null],
+    ]);
+    expect(
+      runConnections(view.kind === "known" ? view.state : undefined),
+    ).toEqual([
+      { id: ID_1, label: "Work (Claude) (1)" },
+      { id: ID_2, label: "Work (Codex)" },
+      { id: ID_3, label: "Work (Claude) (2)" },
+    ]);
+  }
 });
 
 test("a label is trimmed and checked as the protocol checks it, characters counted as code points", () => {
@@ -420,6 +481,10 @@ function fakeBridge() {
         calls.push(`removeKey ${id}`);
         return answer();
       },
+      check: (id: string) => {
+        calls.push(`check ${id}`);
+        return answer();
+      },
     },
   };
 }
@@ -565,6 +630,55 @@ test("the question ends when its connection leaves the list, and a sign-out drop
   await pending;
   await settle();
   expect(views.at(-1)).toMatchObject({ running: false, message: undefined });
+});
+
+test("a question ends when what its connection is called changes, so that a later confirmation sends nothing, and only the new label asks again", async () => {
+  const twins = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work"),
+    item(ID_3, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  const before = describeProviderConnections(known({ connections: twins }));
+  const after = describeProviderConnections(
+    known({ connections: twins.slice(1) }),
+  );
+  for (const ask of ["askRemove", "askRemoveKey"] as const) {
+    const fake = fakeBridge();
+    const views: ProviderConnectionActionsView[] = [];
+    const actions = createProviderConnectionActions(fake.bridge, (view) =>
+      views.push(view),
+    );
+    actions.follow(before);
+    actions[ask](before.rows![2]!);
+    expect(views.at(-1)?.question, ask).toMatchObject({
+      id: ID_3,
+      label: "Work (Claude) (3)",
+      kindName: null,
+    });
+    // A change that moves no number keeps the question.
+    actions.follow(
+      describeProviderConnections(
+        known({
+          connections: twins.map((twin) => ({ ...twin, status: "unknown" })),
+        }),
+      ),
+    );
+    expect(views.at(-1)?.question?.label, ask).toBe("Work (Claude) (3)");
+    // Without the oldest one, it is "(2)", which another one was before.
+    actions.follow(after);
+    expect(views.at(-1)?.question, ask).toBeUndefined();
+    await expect(actions.confirm()).resolves.toBe(false);
+    // A button of an earlier render asks nothing.
+    actions[ask](before.rows![2]!);
+    expect(views.at(-1)?.question, ask).toBeUndefined();
+    expect(fake.calls, ask).toEqual([]);
+    actions[ask](after.rows![1]!);
+    expect(views.at(-1)?.question?.label, ask).toBe("Work (Claude) (2)");
+    void actions.confirm();
+    expect(fake.calls, ask).toEqual([
+      `${ask === "askRemove" ? "remove" : "removeKey"} ${ID_3}`,
+    ]);
+  }
 });
 
 // ---- API keys (#33) ---------------------------------------------------------
@@ -781,7 +895,7 @@ test("removing a key asks first and sends the listed ID once; the focus stays", 
     views.push(view),
   );
   const model = describeProviderConnections(
-    known({ connections: [item(ID_1, "Work", { status: "ready" })] }),
+    known({ connections: [item(ID_1, "Work", { status: "not_checked" })] }),
   );
   actions.follow(model);
   actions.askRemoveKey(model.rows![0]!);
@@ -835,6 +949,33 @@ test("a sign-out or a connection that leaves the list closes the key form and dr
   expect(fake.calls).toEqual([]);
 });
 
+test("the key form and the model form keep what was entered when the number of their connection changes", () => {
+  const twins = [
+    item(ID_1, "Work"),
+    item(ID_2, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+  ];
+  const before = describeProviderConnections(known({ connections: twins }));
+  const after = describeProviderConnections(
+    known({ connections: twins.slice(1) }),
+  );
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fakeBridge().bridge, (view) =>
+    views.push(view),
+  );
+  actions.follow(before);
+  actions.askKey(before.rows![1]!);
+  actions.editKey(SENTINEL_KEY);
+  actions.follow(after);
+  expect(views.at(-1)?.keyFor?.id).toBe(ID_2);
+  expect(views.at(-1)?.draftKey).toBe(SENTINEL_KEY);
+  actions.follow(before);
+  actions.askModel(before.rows![1]!);
+  actions.editModel("claude-haiku-5-5");
+  actions.follow(after);
+  expect(views.at(-1)?.modelFor?.id).toBe(ID_2);
+  expect(views.at(-1)?.draftModel).toBe("claude-haiku-5-5");
+});
+
 test("opening the key form of another connection never carries over what was typed", () => {
   const fake = fakeBridge();
   const views: ProviderConnectionActionsView[] = [];
@@ -860,11 +1001,11 @@ test("opening the key form of another connection never carries over what was typ
 
 // ---- The model of a connection, of its own kind (#30, #31) ---------------
 
-test("a connection of each kind offers exactly its own four models, in order, and no model of the other kind", () => {
+test("a connection of each kind offers exactly its own models, in order, and no model of the other kind", () => {
   // The crux in the renderer: each kind's select is built from its own list.
   expect(modelsOffered("claude")).toBe(CLAUDE_MODELS_OFFERED);
   expect(modelsOffered("codex")).toBe(CODEX_MODELS_OFFERED);
-  expect(modelsOffered("claude")).toHaveLength(4);
+  expect(modelsOffered("claude")).toHaveLength(6);
   expect(modelsOffered("codex")).toHaveLength(4);
   for (const kind of ["claude", "codex"] as const) {
     expect(kindNeedsModel(kind)).toBe(true);
@@ -914,11 +1055,11 @@ test("a connection shows the model of its own kind, offers to change it once its
   const model = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
         item(ID_2, "Home", { status: "model_missing" }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "gpt-6.2-sol",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000104", "New", {}),
@@ -926,11 +1067,11 @@ test("a connection shows the model of its own kind, offers to change it once its
         // person is asked to choose one of its own.
         item("0192f0a0-7b3c-7d4e-8f50-000000000105", "Crossed", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "claude-opus-5-5",
         }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000106", "Crossed too", {
-          status: "ready",
+          status: "not_checked",
           model: "gpt-6.2-sol",
         }),
       ],
@@ -948,7 +1089,7 @@ test("a connection shows the model of its own kind, offers to change it once its
     ]),
   ).toEqual([
     [
-      "Ready",
+      "Not checked",
       "replace",
       true,
       true,
@@ -957,10 +1098,18 @@ test("a connection shows the model of its own kind, offers to change it once its
       "change",
     ],
     ["No model chosen", "replace", true, true, null, "None chosen", "choose"],
-    ["Ready", "replace", true, true, "gpt-6.2-sol", "GPT-6.2 Sol", "change"],
+    [
+      "Not checked",
+      "replace",
+      true,
+      true,
+      "gpt-6.2-sol",
+      "GPT-6.2 Sol",
+      "change",
+    ],
     ["No API key", "enter", false, true, null, "None chosen", null],
-    ["Ready", "replace", true, true, null, "None chosen", "change"],
-    ["Ready", "replace", true, true, null, "None chosen", "change"],
+    ["Not checked", "replace", true, true, null, "None chosen", "change"],
+    ["Not checked", "replace", true, true, null, "None chosen", "change"],
   ]);
   expect(PROVIDER_CONNECTION_STATUS_TEXTS.model_missing.text).toContain(
     "no model is chosen",
@@ -971,12 +1120,12 @@ test("a connection shows the model of its own kind, offers to change it once its
     known({
       connections: [
         item(ID_1, "Work", {
-          status: "ready",
+          status: "not_checked",
           model: "claude-unknown" as "claude-opus-5-5",
         }),
         item(ID_2, "Codex", {
           kind: "codex",
-          status: "ready",
+          status: "not_checked",
           model: "gpt-unknown" as "gpt-6.2-sol",
         }),
       ],
@@ -1050,7 +1199,7 @@ test("a Claude key is never sent without a model: the person chooses one, nothin
     known({
       connections: [
         item(ID_1, "Work"),
-        item(ID_2, "Home", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_2, "Home", { status: "not_checked", model: "claude-opus-5-5" }),
       ],
     }),
   );
@@ -1103,7 +1252,7 @@ test("the model form changes the model of a stored key without the key, once, an
   const model = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
         item(ID_2, "Home", { status: "model_missing" }),
         item("0192f0a0-7b3c-7d4e-8f50-000000000103", "Codex", {
           kind: "codex",
@@ -1185,7 +1334,7 @@ test("the model form closes when its connection leaves the list, loses its key, 
   const ready = describeProviderConnections(
     known({
       connections: [
-        item(ID_1, "Work", { status: "ready", model: "claude-opus-5-5" }),
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
       ],
     }),
   );
@@ -1212,4 +1361,490 @@ test("the model form closes when its connection leaves the list, loses its key, 
   );
   expect(views.at(-1)).toMatchObject({ modelFor: undefined, draftModel: "" });
   expect(fake.calls).toEqual([]);
+});
+
+test("the model form stays open with the chosen model while the status is unknown, and the model can be stored then", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const listed = (status: "not_checked" | "unknown" | "credential_missing") =>
+    describeProviderConnections(
+      known({
+        connections: [item(ID_1, "Work", { status, model: "claude-opus-5-5" })],
+      }),
+    );
+  const ready = listed("not_checked");
+  actions.follow(ready);
+  actions.askModel(ready.rows![0]!);
+  actions.editModel("claude-sonnet-5-5");
+  const open = views.at(-1);
+  expect(open).toMatchObject({
+    modelFor: { id: ID_1 },
+    draftModel: "claude-sonnet-5-5",
+  });
+
+  // The device goes offline, comes back, and goes offline again.
+  for (const next of [listed("unknown"), ready, listed("unknown")]) {
+    actions.follow(next);
+    expect(views.at(-1)).toEqual(open);
+  }
+  const saved = actions.saveModel();
+  expect(fake.calls).toEqual([`setModel ${ID_1} claude-sonnet-5-5`]);
+  fake.pending[0]?.resolve({ outcome: "ok" });
+  await saved;
+  expect(views.at(-1)?.modelFor).toBeUndefined();
+
+  // Without a stored key, the form ends, also after the status was unknown.
+  actions.follow(ready);
+  actions.askModel(ready.rows![0]!);
+  actions.follow(listed("unknown"));
+  actions.follow(listed("credential_missing"));
+  expect(views.at(-1)).toMatchObject({ modelFor: undefined, draftModel: "" });
+});
+
+test("the model form closes once its connection's key was removed while the status is unknown, and stays when the removal is refused or is another connection's", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const listed = (status: "not_checked" | "unknown") =>
+    describeProviderConnections(
+      known({
+        connections: [ID_1, ID_2].map((id) =>
+          item(id, "Work", { status, model: "claude-opus-5-5" }),
+        ),
+      }),
+    );
+  actions.follow(listed("not_checked"));
+  actions.askModel(listed("not_checked").rows![0]!);
+  const offline = listed("unknown");
+  actions.follow(offline);
+
+  const [own, other] = offline.rows!;
+  const removals = [
+    [own, { outcome: "refused", reason: "busy" }, ID_1],
+    [other, { outcome: "ok" }, ID_1],
+    // No state follows: the status stays unknown while the device is offline.
+    [own, { outcome: "ok" }, undefined],
+  ] as const;
+  for (const [index, [row, answer, open]] of removals.entries()) {
+    actions.askRemoveKey(row!);
+    const removed = actions.confirm();
+    fake.pending[index]?.resolve(answer);
+    await removed;
+    expect(views.at(-1)?.modelFor?.id).toBe(open);
+  }
+  expect(fake.calls).toEqual([ID_1, ID_2, ID_1].map((id) => `removeKey ${id}`));
+  expect(views.at(-1)).toMatchObject({
+    draftModel: "",
+    message: describeRemoveProviderKey({ outcome: "ok" }),
+  });
+});
+
+// ---- The check of a key against its provider (#32) -------------------------
+
+const CHECKED_AT = "2026-12-22T10:00:00.000Z";
+
+test("every status names what to do about it, and only a checked connection offers a check and shows when it was checked", () => {
+  // Every status of the contract has a text, and no two share a name.
+  const names = PROVIDER_CONNECTION_STATUSES.map(
+    (status) => PROVIDER_CONNECTION_STATUS_TEXTS[status].name,
+  );
+  expect(new Set(names).size).toBe(PROVIDER_CONNECTION_STATUSES.length);
+  for (const status of PROVIDER_CONNECTION_STATUSES) {
+    const texts = PROVIDER_CONNECTION_STATUS_TEXTS[status];
+    expect(texts.name, status).not.toBe("");
+    // An actionable sentence, and never a path, a key, or a provider's text.
+    expect(texts.text, status).toMatch(/\.$/u);
+    expect(texts.text, status).not.toMatch(/[/\\]|sk-ant|x-api-key|\b4\d\d\b/u);
+  }
+
+  // A check is offered only where there is something to send, and the time
+  // is shown only for a status that a check decided.
+  const model = describeProviderConnections(
+    known({
+      connections: PROVIDER_CONNECTION_STATUSES.map((status, index) =>
+        item(`0192f0a0-7b3c-7d4e-8f50-00000000020${String(index)}`, status, {
+          status,
+          model: "claude-opus-5-5",
+          checkedAt: CHECKED_AT,
+        }),
+      ),
+    }),
+  );
+  expect(
+    model.rows?.map((row) => [row.status, row.mayCheck, row.checkedAt]),
+  ).toEqual([
+    // No key to send, and no model to send it with.
+    ["credential_missing", false, null],
+    ["model_missing", false, null],
+    ["not_checked", true, null],
+    ["accepted", true, CHECKED_AT],
+    ["key_refused", true, CHECKED_AT],
+    ["billing_problem", true, CHECKED_AT],
+    ["model_refused", true, CHECKED_AT],
+    ["check_failed", true, CHECKED_AT],
+    // Nothing is claimed while the connection is unknown.
+    ["unknown", false, null],
+  ]);
+});
+
+test("the sentence after a check says what the provider answered, or why nothing was sent, and never a key or a provider's text", () => {
+  for (const verdict of PROVIDER_CHECK_VERDICT_VIEWS) {
+    const sentence = describeCheckProviderConnection({
+      outcome: "ok",
+      verdict,
+    });
+    expect(sentence, verdict).toBe(
+      `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES[verdict]}`,
+    );
+  }
+  for (const reason of CHECK_PROVIDER_CONNECTION_REFUSALS) {
+    const sentence = describeCheckProviderConnection({
+      outcome: "refused",
+      reason,
+      retryAfterMs: null,
+    });
+    expect(sentence, reason).toBe(
+      `The connection was not checked. ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES[reason]}`,
+    );
+  }
+  const every = [
+    ...Object.values(PROVIDER_CHECK_VERDICT_MESSAGES),
+    ...Object.values(CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES),
+  ];
+  for (const message of every) {
+    expect(message).toMatch(/\.$/u);
+    expect(message).not.toMatch(/[/\\]|sk-ant|x-api-key|\b4\d\d\b/u);
+  }
+});
+
+test("a check sends the listed connection's ID alone, once, and keeps the verdict's sentence", async () => {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const actions = createProviderConnectionActions(fake.bridge, (view) =>
+    views.push(view),
+  );
+  const model = describeProviderConnections(
+    known({
+      connections: [
+        item(ID_1, "Work", { status: "not_checked", model: "claude-opus-5-5" }),
+        item(ID_2, "Home", { status: "credential_missing" }),
+      ],
+    }),
+  );
+  actions.follow(model);
+
+  // A connection with nothing to send is not checked at all.
+  await actions.check(model.rows![1]!);
+  expect(fake.calls).toEqual([]);
+
+  const checking = actions.check(model.rows![0]!);
+  expect(fake.calls).toEqual([`check ${ID_1}`]);
+  expect(views.at(-1)?.running).toBe(true);
+  // A second check while one runs sends nothing.
+  await actions.check(model.rows![0]!);
+  expect(fake.calls).toHaveLength(1);
+  fake.pending[0]?.resolve({ outcome: "ok", verdict: "key_refused" });
+  await checking;
+  expect(views.at(-1)).toEqual({
+    ...IDLE_PROVIDER_CONNECTION_ACTIONS,
+    message: `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES.key_refused}`,
+  });
+
+  // A refusal says why, and a call that failed on its way says so.
+  const refused = actions.check(model.rows![0]!);
+  fake.pending[1]?.resolve({
+    outcome: "refused",
+    reason: "busy",
+    retryAfterMs: null,
+  });
+  await refused;
+  expect(views.at(-1)?.message).toBe(
+    `The connection was not checked. ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES.busy}`,
+  );
+  const broken = actions.check(model.rows![0]!);
+  fake.pending[2]?.reject(new Error("the bridge is gone"));
+  await broken;
+  expect(views.at(-1)?.message).toBe(
+    `${"The connection was not checked."} ${PROVIDER_CONNECTION_NOT_SENT}`,
+  );
+
+  // A connection that left the list is not checked.
+  actions.follow(describeProviderConnections(known({ connections: [] })));
+  await actions.check(model.rows![0]!);
+  expect(fake.calls).toHaveLength(3);
+});
+
+// ---- Leaving the Account screen while an action runs ------------------------
+
+const DEVICE = "0192f0a0-7b3c-7d4e-8f50-000000000201";
+const OTHER_DEVICE = "0192f0a0-7b3c-7d4e-8f50-000000000202";
+
+/** The account status that names `deviceId` as signed in, or none. */
+function account(deviceId: string | null): AccountView {
+  return {
+    kind: "known",
+    status: {
+      account:
+        deviceId === null
+          ? { kind: "hidden" }
+          : { kind: "signed_in", deviceId, login: "octo", displayName: "Octo" },
+    },
+  } as AccountView;
+}
+
+/** The connections of the section, with a stored key and a model each. */
+const KEYED = describeProviderConnections(
+  known({
+    connections: [
+      item(ID_1, "Work", { status: "accepted", model: "claude-haiku-5-5" }),
+      item(ID_2, "Home", { status: "not_checked", kind: "codex" }),
+    ],
+  }),
+);
+
+type Actions = ReturnType<typeof createProviderConnectionActions>;
+
+/** The section's actions on the Account screen, with a clock of the test. */
+function onTheScreen() {
+  const fake = fakeBridge();
+  const views: ProviderConnectionActionsView[] = [];
+  const clock = { now: 1_000_000 };
+  const actions = createProviderConnectionActions(
+    fake.bridge,
+    (view) => views.push(view),
+    () => clock.now,
+  );
+  actions.accountChanged(account(DEVICE));
+  actions.follow(KEYED, "known");
+  return { fake, actions, clock, last: () => views.at(-1) };
+}
+
+const FAILED = {
+  outcome: "refused",
+  reason: "failed",
+  retryAfterMs: null,
+} as const;
+
+/** Each action of the section, started, with the answer that refuses it. */
+const RUNNING_ACTIONS: readonly [
+  name: string,
+  start: (actions: Actions) => Promise<unknown>,
+  sentence: string,
+][] = [
+  [
+    "adding a connection",
+    (actions) => {
+      actions.editLabel("Work name");
+      return actions.register();
+    },
+    describeRegisterProviderConnection(FAILED),
+  ],
+  [
+    "removing a connection",
+    (actions) => {
+      actions.askRemove(KEYED.rows![0]!);
+      return actions.confirm();
+    },
+    describeRemoveProviderConnection(FAILED),
+  ],
+  [
+    "storing a key",
+    (actions) => {
+      actions.askKey(KEYED.rows![0]!);
+      actions.editKey(SENTINEL_KEY);
+      return actions.saveKey();
+    },
+    describeSaveProviderKey(FAILED),
+  ],
+  [
+    "storing a model",
+    (actions) => {
+      actions.askModel(KEYED.rows![0]!);
+      return actions.saveModel();
+    },
+    describeSetProviderModel(FAILED),
+  ],
+  [
+    "removing a key",
+    (actions) => {
+      actions.askRemoveKey(KEYED.rows![0]!);
+      return actions.confirm();
+    },
+    describeRemoveProviderKey(FAILED),
+  ],
+  [
+    "a check",
+    (actions) => actions.check(KEYED.rows![0]!),
+    describeCheckProviderConnection(FAILED),
+  ],
+];
+
+test("an action that still runs when the person leaves the Account screen lets nothing else start until its answer, and the section says how it ended when it is shown again, once", async () => {
+  for (const [name, start, sentence] of RUNNING_ACTIONS) {
+    // The person comes back before the answer: only the running state is left.
+    const back = onTheScreen();
+    const running = start(back.actions);
+    back.actions.screenLeft();
+    const left = { ...IDLE_PROVIDER_CONNECTION_ACTIONS, running: true };
+    expect(back.last(), name).toEqual(left);
+    back.actions.follow(KEYED, "known");
+    await back.actions.check(KEYED.rows![0]!);
+    expect(back.fake.calls, name).toHaveLength(1);
+    back.fake.pending[0]?.resolve(FAILED);
+    await running;
+    expect(back.last(), name).toEqual({
+      ...IDLE_PROVIDER_CONNECTION_ACTIONS,
+      message: sentence,
+    });
+
+    // The answer comes first: the sentence waits for the first state, or
+    // for the refused subscription, so that a screen reader announces it.
+    for (const first of ["known", "unavailable"] as const) {
+      const away = onTheScreen();
+      const answered = start(away.actions);
+      away.actions.screenLeft();
+      away.fake.pending[0]?.resolve(FAILED);
+      await answered;
+      expect(away.last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+      const show = (kind: "pending" | typeof first) =>
+        away.actions.follow(
+          kind === "known"
+            ? KEYED
+            : describeProviderConnections(
+                initialProviderConnectionSectionView(kind === "pending"),
+              ),
+          kind,
+        );
+      show("pending");
+      expect(away.last()?.message, name).toBeUndefined();
+      // Leaving again before the first state keeps the sentence waiting.
+      away.actions.screenLeft();
+      show("pending");
+      expect(away.last()?.message, name).toBeUndefined();
+      show(first);
+      expect(away.last()?.message, name).toBe(sentence);
+      away.actions.screenLeft();
+      expect(away.last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+      show(first);
+      expect(away.last()?.message, name).toBeUndefined();
+    }
+  }
+});
+
+test("an open question, an open form with what was typed, and a sentence that was shown end when the person leaves the Account screen", async () => {
+  const { actions, fake, last } = onTheScreen();
+  const typed: string[] = [];
+  actions.followKey((key) => typed.push(key));
+  actions.editKind("codex");
+  actions.editLabel("Work name");
+  actions.askKey(KEYED.rows![0]!);
+  actions.editKey(SENTINEL_KEY);
+  expect(typed).toEqual(["", SENTINEL_KEY]);
+  actions.screenLeft();
+  expect(last()).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+  expect(typed).toEqual(["", SENTINEL_KEY, ""]);
+
+  for (const ask of [actions.askRemove, actions.askRemoveKey]) {
+    actions.follow(KEYED, "known");
+    ask(KEYED.rows![0]!);
+    expect(last()?.question).toBeDefined();
+    actions.screenLeft();
+    expect(last()).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+    await expect(actions.confirm()).resolves.toBe(false);
+  }
+
+  actions.follow(KEYED, "known");
+  const checked = actions.check(KEYED.rows![0]!);
+  fake.pending[0]?.resolve(FAILED);
+  await checked;
+  expect(last()?.message).toBeDefined();
+  actions.screenLeft();
+  actions.follow(KEYED, "known");
+  expect(last()?.message).toBeUndefined();
+});
+
+test("the wait of a refusal that came while another screen was shown counts from the answer, and is never less than a second", async () => {
+  for (const [passed, wait] of [
+    [20_000, "40 seconds"],
+    [90_000, "1 second"],
+  ] as const) {
+    const { actions, fake, clock, last } = onTheScreen();
+    actions.editLabel("Work name");
+    const adding = actions.register();
+    actions.screenLeft();
+    fake.pending[0]?.resolve({
+      outcome: "refused",
+      reason: "too_soon",
+      retryAfterMs: 60_000,
+    });
+    await adding;
+    clock.now += passed;
+    actions.follow(KEYED, "known");
+    expect(last()?.message).toContain(`Try again in ${wait}.`);
+  }
+});
+
+test("a removal that was confirmed before the person left the Account screen moves no focus when they are back", async () => {
+  const { actions, fake, last } = onTheScreen();
+  actions.askRemove(KEYED.rows![0]!);
+  const removing = actions.confirm();
+  actions.screenLeft();
+  actions.follow(KEYED, "known");
+  fake.pending[0]?.resolve({ outcome: "ok" });
+  await expect(removing).resolves.toBe(false);
+  expect(last()?.message).toContain("The connection was removed");
+});
+
+test("a sign-out and another device end the answer of an action, before it comes and after it, while another screen is shown and as the section opens; the same device and an unknown account keep it", async () => {
+  const signedOut = describeProviderConnections(
+    known({ status: "signed_out", connections: [] }),
+  );
+  const endings: [string, (actions: Actions) => void][] = [
+    ["a sign-out", (actions) => actions.accountChanged(account(null))],
+    [
+      "another device",
+      (actions) => actions.accountChanged(account(OTHER_DEVICE)),
+    ],
+    [
+      "a sign-out and the same device again",
+      (actions) => {
+        actions.accountChanged(account(null));
+        actions.accountChanged(account(DEVICE));
+      },
+    ],
+    ["signed-out connections", (actions) => actions.follow(signedOut, "known")],
+  ];
+  for (const [name, end] of endings) {
+    for (const answered of [false, true]) {
+      const { actions, fake, last } = onTheScreen();
+      actions.editLabel("Work name");
+      const adding = actions.register();
+      actions.screenLeft();
+      if (answered) {
+        fake.pending[0]?.resolve(FAILED);
+        await adding;
+      }
+      end(actions);
+      // The action may still happen, so nothing else starts before its answer.
+      expect(last()?.running, name).toBe(!answered);
+      fake.pending[0]?.resolve(FAILED);
+      await adding;
+      actions.follow(KEYED, "known");
+      expect(last(), name).toEqual(IDLE_PROVIDER_CONNECTION_ACTIONS);
+    }
+  }
+  const kept = onTheScreen();
+  const adding = kept.actions.check(KEYED.rows![0]!);
+  kept.actions.screenLeft();
+  kept.actions.accountChanged({ kind: "unavailable" });
+  kept.actions.accountChanged(account(DEVICE));
+  kept.fake.pending[0]?.resolve(FAILED);
+  await adding;
+  kept.actions.follow(KEYED, "known");
+  expect(kept.last()?.message).toBe(describeCheckProviderConnection(FAILED));
 });

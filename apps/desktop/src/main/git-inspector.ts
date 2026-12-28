@@ -1,9 +1,10 @@
 // Reads a repository with read-only Git commands (ADR 0016): `rev-parse` to
-// locate it, `config --get-regexp` and `remote -v` to read its filter
-// drivers and remotes, and `status --porcelain=v2` for its branch and
-// changes. No command writes to the repository: `GIT_OPTIONAL_LOCKS=0` keeps
-// `git status` from refreshing the index, and no configured program runs
-// (git-process.ts, `filterOverrideArgs`).
+// locate it and to see that it is still there, `config --get-regexp` and
+// `remote -v` to read its filter drivers and remotes, and
+// `status --porcelain=v2` for its branch and changes. No command writes to
+// the repository: `GIT_OPTIONAL_LOCKS=0` keeps `git status` from refreshing
+// the index, and no configured program runs (git-process.ts,
+// `filterOverrideArgs`).
 import type { PlatformPath } from "node:path";
 import {
   REPOSITORY_LIMITS,
@@ -65,6 +66,17 @@ export const FILTER_DRIVER_ARGS = Object.freeze([
 ]);
 
 export const REMOTE_ARGS = Object.freeze(["remote", "-v"]);
+
+/**
+ * Prints "true" and an empty line in the top-level folder of a working tree,
+ * "true" and the way up to it in a folder below, and "false" in a bare
+ * repository.
+ */
+export const TOP_LEVEL_ARGS = Object.freeze([
+  "rev-parse",
+  "--is-inside-work-tree",
+  "--show-cdup",
+]);
 
 export interface GitInspector {
   /**
@@ -187,6 +199,12 @@ export function createGitInspector(
         case "git-unsupported":
           return refused(probe.failure);
         case "exit":
+          // Git ends with 128 when it refuses the folder. Any other code is
+          // no answer about the folder: Git itself stopped working, for
+          // example after an update whose license was not accepted yet.
+          if (probe.exitCode !== 128) {
+            return refused("git-unsupported");
+          }
           return refused(
             isUntrusted(probe.stderr) ? "untrusted" : "not-a-repository",
           );
@@ -253,10 +271,19 @@ export function createGitInspector(
     if (!(await isDirectory(cwd))) {
       return unavailable("missing");
     }
-    const [filters, remotes] = await Promise.all([
+    const [filters, remotes, topLevel] = await Promise.all([
       runner.run(cwd, FILTER_DRIVER_ARGS, GIT_LIMITS.query, signal),
       runner.run(cwd, REMOTE_ARGS, GIT_LIMITS.query, signal),
+      runner.run(cwd, TOP_LEVEL_ARGS, GIT_LIMITS.query, signal),
     ]);
+    if (!topLevel.ok) {
+      return unavailable(problemOf(topLevel));
+    }
+    // The folder lost its own `.git`, and Git answers for a repository
+    // around it.
+    if (topLevel.stdout.trim() !== "true") {
+      return unavailable("missing");
+    }
     // `git config --get-regexp` exits with 1 when nothing matches.
     let drivers: string[];
     if (filters.ok) {

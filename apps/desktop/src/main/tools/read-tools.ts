@@ -17,16 +17,16 @@
 // 3. The path is resolved to its real path, which must lie inside the
 //    folder's real path (`outside`) and be exactly the path under it
 //    (`alias`): a path through a symbolic link or a junction is refused,
-//    also one that stays inside, and so is a path in another case or with a
-//    short name, which the real path writes otherwise (defaults until the
-//    Project Manager decides).
+//    also one that stays inside (Project Manager decision of 2026-12-07),
+//    and so is a path in another case or with a short name, which the real path
+//    writes otherwise (defaults until the Project Manager decides, #450).
 // 4. Every folder from the repository's folder down to the path's parent is
 //    read with `lstat` and recorded with its change time: each must be a
 //    folder, not a link (`changed`), on the repository's device
 //    (`other_device`), and so must the file or folder itself: a mount of
 //    another file system (another device) inside the repository is refused.
 //    A bind mount from the same file system keeps its device and is not
-//    seen (README, "Mounts").
+//    seen (`apps/desktop/docs/tool-execution.md`, "Mounts").
 // 5. The change times of these folders, and of a folder to list, must be
 //    settled: older than the start of the call by more than the steps of
 //    the file system's clock (`READ_TOOL_SETTLING`). Otherwise the call
@@ -78,11 +78,16 @@
 // above the repository for exactly the open (`read_file` on Windows, macOS,
 // and Linux without `/proc`) or the listing (`list_directory` on every
 // system); and a mount placed on a folder for exactly one listing changes
-// no change time (`list_directory`). See the README ("TOCTOU") for these
-// cases and the assumptions about the file system and its clock.
+// no change time (`list_directory`). See
+// `apps/desktop/docs/tool-execution.md` ("TOCTOU") for these cases and the
+// assumptions about the file system and its clock.
 //
 // No answer holds an absolute path: an answer names the path that the tool
-// got and the names in a folder, never the folder of the repository.
+// got and the names in a folder, never the folder of the repository. A
+// file's content is the file's own text, which may hold the folder, as a
+// cache or a log does: the dispatcher refuses such an answer
+// (`answer_has_path`, `holdsFolder` of `tool-dispatcher.ts`), the folder in
+// any case and with any run of separators, also as its real path.
 //
 // The checks on the file system that do not read a file are exported for the
 // write tools (`write-tools.ts`, second slice of #36), which make the same
@@ -112,7 +117,7 @@ import {
 
 /**
  * The bounds of the read tools (defaults until the Project Manager
- * decides):
+ * decides, #450):
  *
  * - `maxFileBytes`: at most this many bytes of a file are read and
  *   answered; a longer file is read up to it and answered with
@@ -130,7 +135,7 @@ export const READ_TOOL_LIMITS = Object.freeze({
 
 /**
  * How the read tools wait for settled change times (defaults until the
- * Project Manager decides):
+ * Project Manager decides, #450):
  *
  * - `marginMs`: a folder's change time must be older than the start of the
  *   call by more than this, which is more than the steps of the clocks that
@@ -149,7 +154,10 @@ export const READ_TOOL_SETTLING = Object.freeze({
   attempts: 3,
 });
 
-/** The names of the read tools (defaults until the Project Manager decides). */
+/**
+ * The names of the read tools (defaults until the Project Manager
+ * decides, #450).
+ */
 export const READ_TOOL_NAMES = Object.freeze({
   listDirectory: "list_directory",
   readFile: "read_file",
@@ -906,7 +914,7 @@ export function createReadTools(options: ReadToolOptions): readonly Tool[] {
           truncated,
           binary: content === null,
           // Binary content is not answered (default until the Project
-          // Manager decides).
+          // Manager decides, #450).
           content,
         },
       };

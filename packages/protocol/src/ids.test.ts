@@ -4,6 +4,7 @@ import {
   AgentIdSchema,
   ConnectionIdSchema,
   CorrelationIdSchema,
+  DecisionIdSchema,
   DeviceIdSchema,
   EventIdSchema,
   InvitationIdSchema,
@@ -20,6 +21,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
   type AgentId,
+  type DecisionId,
   type DeviceId,
   type EventId,
   type InvitationId,
@@ -50,6 +52,7 @@ const ID_SCHEMAS = [
   JoinRequestIdSchema,
   ConnectionIdSchema,
   MessageIdSchema,
+  DecisionIdSchema,
 ];
 
 test("generated IDs are lowercase UUIDv7 and sort in creation order", () => {
@@ -123,4 +126,9 @@ test("ID kinds are not interchangeable (checked by tsc)", () => {
   // @ts-expect-error An EventId is not a MessageId.
   const messageId: MessageId = eventId;
   assert.equal(messageId, eventId);
+
+  // So have the request that stores a question and the stored decision.
+  // @ts-expect-error An EventId is not a DecisionId.
+  const decisionId: DecisionId = eventId;
+  assert.equal(decisionId, eventId);
 });

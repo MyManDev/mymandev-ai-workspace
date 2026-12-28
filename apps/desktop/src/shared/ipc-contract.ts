@@ -232,7 +232,8 @@ export const AccountSchema = z.discriminatedUnion("kind", [
     deviceId: z.uuid(),
     /**
      * The end of the device's sign-in, as the last GitHub sign-in that this
-     * installation saw answered it (D4 on #95). The Account screen asks the
+     * installation saw answered it (D4 on #95), or a later one that a
+     * connection to the server brought. The Account screen asks the
      * person to renew it from day 25 of the 30 days, 6 days before.
      */
     signInExpiresAt: SignInExpirySchema,
@@ -316,6 +317,7 @@ export const SIGN_IN_OUTCOME_CODES = Object.freeze([
   "replacement_pending",
   "system_protection_unavailable",
   "key_store_failed",
+  "key_file_held",
   "record_unreadable",
   "listener_unavailable",
   "no_answer",
@@ -420,7 +422,8 @@ export type ApiOriginState = (typeof API_ORIGIN_STATES)[number];
  * - `key_lost`: the device has no usable key on this installation; the next
  *   sign-in registers a new device that replaces it.
  * - `key_not_loaded`: the key waits for its passphrase.
- * - `unavailable`: the device record or the key store cannot be read.
+ * - `unavailable`: the device record or the key store cannot be read, or the
+ *   device waits for its notes (`deviceNotes` of the status).
  * - `removal_pending`: the person removed this device, and the API has not
  *   confirmed it yet.
  * - `removed`: the API confirmed the removal; the key is deleted.
@@ -443,6 +446,23 @@ export const DEVICE_STATES = Object.freeze([
   "revoked",
 ] as const);
 export type DeviceState = (typeof DEVICE_STATES)[number];
+
+/**
+ * Why a device that is `unavailable` waits for its notes, the small file
+ * beside the device record in which a removal of this device may wait:
+ *
+ * - `unreadable`: the notes cannot be read. A GitHub sign-in ends them.
+ * - `not_replaced`: the API accepted such a sign-in, but the file still holds
+ *   the earlier notes. The device goes on once it is replaced, which the main
+ *   process tries again on its own; if that does not happen before the
+ *   application quits, a removal in them can still remove the device at the
+ *   next start.
+ */
+export const DEVICE_NOTES_PROBLEMS = Object.freeze([
+  "unreadable",
+  "not_replaced",
+] as const);
+export type DeviceNotesProblem = (typeof DEVICE_NOTES_PROBLEMS)[number];
 
 /** What the renderer may know about the sign-in of this installation. */
 export const AccountStatusSchema = z.object({
@@ -477,6 +497,11 @@ export const AccountStatusSchema = z.object({
   apiOrigin: z.enum(API_ORIGIN_STATES),
   /** The state of the device in the device session. */
   device: z.enum(DEVICE_STATES),
+  /**
+   * With `unavailable`, when the device's notes are the reason and not its
+   * record or its key. Absent otherwise.
+   */
+  deviceNotes: z.enum(DEVICE_NOTES_PROBLEMS).optional(),
 });
 export type AccountStatus = z.infer<typeof AccountStatusSchema>;
 
@@ -628,6 +653,8 @@ const DeviceActionFailedSchema = z.object({
 /**
  * The result of a sign-out: `signed_out` when the API confirmed it,
  * `pending` when the device is signed out and the API learns it later.
+ * `failed` with the reason `failed` also means that the device is signed out
+ * but that this could not be saved: it holds only until the application quits.
  */
 export const SignOutResultSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("signed_out") }),
@@ -924,13 +951,15 @@ export type WorkspaceSwitchOptions = z.infer<
  * The result of selecting a workspace or opening a project: `ok`, `waiting`
  * when `count` chat messages wait to be sent and nothing changed, so that
  * the renderer can ask the person and repeat the switch with
- * `discardWaiting`, or `refused`.
+ * `discardWaiting`, or `refused`. The server may have stored
+ * `mayBeStoredCount` of the waiting messages already.
  */
 export const WorkspaceActionResultSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("ok") }),
   z.object({
     outcome: z.literal("waiting"),
     count: z.int().min(1).max(MAX_WAITING_CHAT_MESSAGES),
+    mayBeStoredCount: z.int().min(0).max(MAX_WAITING_CHAT_MESSAGES),
   }),
   z.object({
     outcome: z.literal("refused"),
@@ -1405,6 +1434,20 @@ export const PERSON_ROLES = Object.freeze([
 export type PersonRoleView = (typeof PERSON_ROLES)[number];
 
 /**
+ * A person's presence (#29): `online` or `offline`, the protocol's
+ * `PRESENCE_STATUSES`, while the selected workspace is subscribed, and
+ * `unknown` for everyone while it is not: before its first
+ * `workspace.subscribed`, and from a lost connection or another end of
+ * the subscription until the next one. A former member is never `online`.
+ */
+export const PERSON_PRESENCES = Object.freeze([
+  "online",
+  "offline",
+  "unknown",
+] as const);
+export type PersonPresenceView = (typeof PERSON_PRESENCES)[number];
+
+/**
  * A person of the selected workspace (ADR 0014, "People and roles"). Its
  * member ID crosses, because the actions of the people screen will name
  * it; the user ID of the account that claimed it never does.
@@ -1424,6 +1467,8 @@ export const PersonViewSchema = z.object({
   verifiedAt: TimestampSchema.nullable(),
   /** Whether the person was removed or left: a former member. */
   former: z.boolean(),
+  /** Whether the person is online (#29); see `PERSON_PRESENCES`. */
+  presence: z.enum(PERSON_PRESENCES),
 });
 export type PersonView = z.infer<typeof PersonViewSchema>;
 
@@ -1492,7 +1537,7 @@ const PeopleViewFields = {
  * `{ revision, status, problem?, workspaceId, workspaceName, ownMemberId,
  * people, morePeople, ownershipOffer, maxUnclaimedMembers }`, with a problem
  * only while `unavailable`. It holds member IDs, names, roles, logins,
- * times, and a count only: no user ID and nothing secret.
+ * times, presence codes, and a count only: no user ID and nothing secret.
  */
 export const PeopleViewSchema = z.discriminatedUnion("status", [
   z.object({
@@ -2590,6 +2635,79 @@ export const ClaimMarksViewSchema = z.object({
 });
 export type ClaimMarksView = z.infer<typeof ClaimMarksViewSchema>;
 
+// The notices of ownership transfers (#546).
+
+/**
+ * Limits of the ownership notices: how many show at once, the newest ones,
+ * and the lengths of the names in characters (code points), as the
+ * workspace list and the people have them. The main process sends no more
+ * and cuts a longer name.
+ */
+export const OWNERSHIP_NOTICE_LIMITS = Object.freeze({
+  notices: 10,
+  workspaceName: WORKSPACE_LIMITS.name,
+  ownerName: PEOPLE_LIMITS.displayName,
+});
+
+/** Names a notice in a dismissal; the main process counts them. */
+const OwnershipNoticeIdSchema = z.int().positive();
+
+const OwnershipNoticeFields = {
+  id: OwnershipNoticeIdSchema,
+  workspaceName: WorkspaceNameSchema,
+  transferredAt: TimestampSchema,
+};
+
+/**
+ * A transfer of a workspace's ownership, from the live
+ * `account.ownership_transferred` frame, until the person dismisses it: the
+ * account's own person is the owner now (`new_owner`), or was the owner and
+ * is an admin now (`former_owner`). `ownerName` is the new owner's display
+ * name, or null when the main process could not learn it.
+ */
+export const OwnershipNoticeSchema = z.discriminatedUnion("side", [
+  z.object({ side: z.literal("new_owner"), ...OwnershipNoticeFields }),
+  z.object({
+    side: z.literal("former_owner"),
+    ...OwnershipNoticeFields,
+    ownerName: z
+      .string()
+      .min(1)
+      .max(OWNERSHIP_NOTICE_LIMITS.ownerName)
+      .nullable(),
+  }),
+]);
+export type OwnershipNoticeView = z.infer<typeof OwnershipNoticeSchema>;
+
+/**
+ * What the renderer may know of the ownership transfers: the notices, at
+ * most one for each workspace. No ID of the protocol crosses. It is empty
+ * without a signed-in device.
+ */
+export const OwnershipNoticesViewSchema = z.object({
+  /**
+   * Grows with every change. A receiver keeps the state with the highest
+   * revision, like the runtime status.
+   */
+  revision: z.int().nonnegative(),
+  /** The oldest first. */
+  notices: z
+    .array(OwnershipNoticeSchema)
+    .max(OWNERSHIP_NOTICE_LIMITS.notices)
+    .readonly(),
+});
+export type OwnershipNoticesView = z.infer<typeof OwnershipNoticesViewSchema>;
+
+/**
+ * The notices that the renderer showed and the person dismissed. A notice
+ * that arrived after the last state that the renderer showed is not named,
+ * so it stays.
+ */
+export const DismissedOwnershipNoticesSchema = z
+  .array(OwnershipNoticeIdSchema)
+  .min(1)
+  .max(OWNERSHIP_NOTICE_LIMITS.notices);
+
 // The agent activity of the open project (#28).
 
 /**
@@ -2742,6 +2860,88 @@ export const AgentActivityViewSchema = z.discriminatedUnion("status", [
 ]);
 export type AgentActivityView = z.infer<typeof AgentActivityViewSchema>;
 
+// The commands of the shell tool that run on this device, and the stop of
+// one of them (#36, the Project Manager's decision: while a command runs
+// there is a visible indicator and a stop button).
+
+/**
+ * Limits of the shell activity message: the number of running commands that
+ * one view carries, and the length of a command's text in characters (code
+ * points; zod counts them like the protocol's `LIMITS`). The main process
+ * sends the commands that started first within the limit and counts the
+ * ones it leaves out (`moreCommands`). A command's text is cut by the rule
+ * that the record of the action uses, the first kibibyte of its UTF-8
+ * (`MAX_RECORDED_COMMAND_BYTES` of
+ * `src/main/permissions/tool-action-record.ts`), and a text of at most that
+ * many bytes holds at most that many code points, so this length bounds it.
+ * The shared contract does not import the main process's modules, so the
+ * main process's tests check that the two numbers match.
+ */
+export const SHELL_ACTIVITY_LIMITS = Object.freeze({
+  commands: 64,
+  command: 1024,
+});
+
+/**
+ * The handle of one running command: a whole number as text, counted up
+ * from one in the main process, which never uses a number twice while the
+ * application runs. It is how a stop names the command it was pressed for,
+ * and the reason a stop can never reach another one: a handle that the
+ * state no longer carries names a command that has ended, and no later
+ * command is ever given that handle again. It is not a protocol ID, is not
+ * stored, and never leaves the device.
+ */
+export const ShellCommandIdSchema = z
+  .string()
+  .max(32, { abort: true })
+  .regex(/^[1-9][0-9]*$/, "Expected a shell command ID");
+export type ShellCommandId = z.infer<typeof ShellCommandIdSchema>;
+
+/** A command of the shell tool that runs on this device now. */
+export const RunningCommandViewSchema = z.object({
+  id: ShellCommandIdSchema,
+  /**
+   * The command's text, cut by the rule of the action's record
+   * (`SHELL_ACTIVITY_LIMITS.command`). It is empty when no truthful
+   * beginning of it can be shown as it is: when the text holds a character
+   * that a reader would not see, which the record writes escaped while the
+   * command runs (Project Manager decision of 2026-12-23 on #36: the
+   * indicator does not show the escaped form), or when that rule refuses
+   * the text. The renderer then says that the command cannot be shown
+   * instead of showing something else, and the command can still be
+   * stopped.
+   */
+  command: z.string().max(SHELL_ACTIVITY_LIMITS.command),
+  /** Whether `command` is only the beginning of the text that runs. */
+  commandTruncated: z.boolean(),
+  /** When the main process started the command. */
+  startedAt: TimestampSchema,
+});
+export type RunningCommandView = z.infer<typeof RunningCommandViewSchema>;
+
+/**
+ * What the renderer may know of the commands of the shell tool that run on
+ * this device: `{ revision, commands, moreCommands }`. It holds a handle,
+ * a command's text, and a time only: no repository folder, no agent, no
+ * run, and nothing of a command's output, which is never shown here and
+ * never recorded on the device.
+ */
+export const ShellActivityViewSchema = z.object({
+  /**
+   * Grows by one with every start and every end. A receiver keeps the view
+   * with the highest revision, like the runtime status.
+   */
+  revision: z.int().nonnegative(),
+  /** The running commands, the one that started first in front. */
+  commands: z
+    .array(RunningCommandViewSchema)
+    .max(SHELL_ACTIVITY_LIMITS.commands)
+    .readonly(),
+  /** How many running commands `commands` leaves out. */
+  moreCommands: z.int().nonnegative(),
+});
+export type ShellActivityView = z.infer<typeof ShellActivityViewSchema>;
+
 // Granting and revoking an agent's capabilities (#342).
 
 /**
@@ -2767,20 +2967,25 @@ export const PROVIDER_KIND_VIEWS = Object.freeze(["claude", "codex"] as const);
 
 /**
  * The models that a person may choose for a Claude connection (#30, the
- * Project Manager's decisions of 2026-11-26 and 2026-11-27), a closed list
- * that the main process checks: Claude Fable 5.2, then the Opus, Sonnet,
- * and Haiku of the current Claude family, from the most capable to the
- * fastest, by their Claude API model IDs, in the order that the Account
- * screen offers them. There is no default; the person chooses one when
+ * Project Manager's decisions of 2026-11-26, 2026-11-27, and 2026-12-25), a
+ * closed list that the main process checks: Claude Fable 5.2, then the
+ * current Opus, Sonnet, and Haiku, from the most capable to the fastest,
+ * then the Opus and the Sonnet before them, by their Claude API model IDs,
+ * in the order that the Account screen offers them. The earlier two stay, so
+ * that a connection that uses one keeps its model, and because Claude Opus
+ * 5.6 does not serve an organization with zero data retention that has no
+ * approval for it. There is no default; the person chooses one when
  * they enter the connection's key, and the choice is kept on this device
  * next to the key. No other ID is accepted, also not a custom one. The
  * renderer keeps a copy with the models' names that its tests compare.
  */
 export const CLAUDE_MODEL_VIEWS = Object.freeze([
   "claude-fable-5-2",
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
+  "claude-haiku-5-5",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
-  "claude-haiku-5-5",
 ] as const);
 export type ClaudeModelView = (typeof CLAUDE_MODEL_VIEWS)[number];
 
@@ -3253,6 +3458,56 @@ export const RunRequestOutcomeSchema = z.discriminatedUnion("outcome", [
 ]);
 export type RunRequestOutcome = z.infer<typeof RunRequestOutcomeSchema>;
 
+// Stopping a run on its host device (#35, third part).
+
+/**
+ * Why a stop of a run on this device was refused; nothing changed. A run
+ * that the host run supervisor already holds is always one that this
+ * device took on: its stop looks at neither the open project, nor its
+ * agent's state, nor the agent activity.
+ *
+ * - `unavailable`: this device is not signed in or not connected, or, for
+ *   a run that the supervisor does not hold, the open project's agent
+ *   activity is not loaded and live.
+ * - `not_found`: the supervisor does not hold the run, and the open project
+ *   has no unfinished run with this ID, for example because it finished
+ *   meanwhile.
+ * - `not_hosted_here`: the supervisor does not hold the run, and its agent
+ *   is not one whose runs this device runs: another device hosts it, its
+ *   host is not known, the account does not own it, it is disabled, or, in
+ *   a development build, the development agent switch moves its runs.
+ * - `not_active`: the run is neither queued nor running on this device, nor
+ *   waiting here for its owner's answer: it waits for input that this
+ *   device does not hold, or it is running without this device running it,
+ *   as after a restart, which the next reload reports.
+ * - `ending`: the run's end is already due, on its way to the server, or
+ *   held until the next reload, for example because its executor finished.
+ */
+export const RUN_STOP_REFUSALS = Object.freeze([
+  "unavailable",
+  "not_found",
+  "not_hosted_here",
+  "not_active",
+  "ending",
+] as const);
+export type RunStopRefusal = (typeof RUN_STOP_REFUSALS)[number];
+
+/**
+ * The result of a stop of a run on this device (#35, third part): `ok`
+ * when the host run supervisor took it, also for a second stop of the same
+ * run, which changes nothing; the run shows as `cancelled` in the agent
+ * activity once the server acknowledged it. Otherwise `refused` with a
+ * fixed reason. No ID crosses.
+ */
+export const RunStopResultSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("ok") }),
+  z.object({
+    outcome: z.literal("refused"),
+    reason: z.enum(RUN_STOP_REFUSALS),
+  }),
+]);
+export type RunStopResult = z.infer<typeof RunStopResultSchema>;
+
 // Creating an agent from the agent panel (#294).
 
 /**
@@ -3431,21 +3686,26 @@ export const ChatMessageViewSchema = z.object({
 export type ChatMessageView = z.infer<typeof ChatMessageViewSchema>;
 
 /**
- * One of the person's messages that the server has not stored yet, by the
- * event ID that `retry` and `discard` take: `waiting` for the connection or
- * for its next try, `sending`, or `not_sent` with a reason.
+ * One of the person's messages that is not known to be stored, by the event
+ * ID that `retry` and `discard` take: `waiting` for the connection or for
+ * its next try, `sending`, or `not_sent` with a reason. `mayBeStored` says
+ * that the server may have stored it, and others may have read it, because
+ * it was sent and the answer has not come or was lost; discarding it does
+ * not take it back.
  */
 export const ChatPendingViewSchema = z.discriminatedUnion("status", [
   z.object({
     eventId: ProtocolIdSchema,
     body: ChatBodySchema,
     status: z.enum(["waiting", "sending"]),
+    mayBeStored: z.boolean(),
   }),
   z.object({
     eventId: ProtocolIdSchema,
     body: ChatBodySchema,
     status: z.literal("not_sent"),
     reason: z.enum(CHAT_NOT_SENT_REASONS),
+    mayBeStored: z.boolean(),
   }),
 ]);
 export type ChatPendingView = z.infer<typeof ChatPendingViewSchema>;
@@ -3486,15 +3746,20 @@ const ChatViewFields = {
   pending: z.array(ChatPendingViewSchema).max(CHAT_LIMITS.pending).readonly(),
   /** How many later waiting messages `pending` leaves out. */
   morePending: z.int().nonnegative(),
+  /**
+   * How many of all the waiting messages, those that `pending` leaves out
+   * included, the server may have stored (`mayBeStored`).
+   */
+  mayBeStoredCount: z.int().nonnegative(),
 };
 
 /**
  * What the renderer may know of the open project's chat: `{ revision,
  * status, problem?, workspaceId, projectId, messages, moreMessages, older,
- * olderProblem?, pending, morePending }`, with a problem only while
- * `unavailable`. It holds IDs, names, bodies, and times only: no member ID,
- * user ID, device ID, or anything secret. `pending.length + morePending` is
- * the number of messages that a switch would discard.
+ * olderProblem?, pending, morePending, mayBeStoredCount }`, with a problem
+ * only while `unavailable`. It holds IDs, names, bodies, and times only: no
+ * member ID, user ID, device ID, or anything secret. `pending.length +
+ * morePending` is the number of messages that a switch would discard.
  */
 export const ChatViewSchema = z.discriminatedUnion("status", [
   z.object({
@@ -3554,6 +3819,297 @@ export const CHAT_LOAD_OLDER_RESULTS = Object.freeze([
 ] as const);
 export const ChatLoadOlderResultSchema = z.enum(CHAT_LOAD_OLDER_RESULTS);
 export type ChatLoadOlderResultView = z.infer<typeof ChatLoadOlderResultSchema>;
+
+// The decisions of the open project (#43): the questions that agent runs ask,
+// and their answers.
+
+/**
+ * Limits of the decision messages:
+ *
+ * - `open` and `closed`: the number of open and of closed decisions in one
+ *   view, what the server holds and sends at most (the protocol's
+ *   `DECISION_COUNT_LIMITS.openPerProject` and `RECENT_CLOSED_DECISIONS`).
+ * - `question`, `choices`, `choice`, and `answer`: the protocol's
+ *   `LIMITS.decisionQuestion`, `DECISION_CHOICES.max`,
+ *   `LIMITS.decisionChoice`, and `LIMITS.decisionAnswer`, in characters
+ *   (code points).
+ * - `agentName`, `personName`, and `repositoryName`: the protocol's
+ *   `LIMITS.agentName`, `LIMITS.displayName`, and `LIMITS.name`.
+ * - `agentLabel`: an agent's name with the number of a repeated name.
+ * - `messageText`: how much of the message that started the run is shown.
+ * - `text`: the budget of a view's texts (questions, choices, messages, and
+ *   answers), in UTF-16 code units, as for the chat (`CHAT_LIMITS.text`).
+ *   The open decisions that this device may answer take from it first, then
+ *   the other open ones, then the closed ones; what does not fit is left
+ *   out and counted.
+ * - `answerText`: the length of the text that the renderer sends as an
+ *   answer. The main process prepares the answer with the protocol's rules
+ *   and answers `too_long` above `answer`; this limit only bounds the
+ *   message.
+ *
+ * The shared contract does not import the protocol package, so the main
+ * process's tests check that the values match.
+ */
+export const DECISION_LIMITS = Object.freeze({
+  open: 100,
+  closed: 50,
+  question: 2_000,
+  choices: 4,
+  choice: 200,
+  answer: 4_000,
+  agentName: 64,
+  agentLabel: 72,
+  personName: 64,
+  repositoryName: 100,
+  messageText: 1_000,
+  text: 500_000,
+  answerText: 16_000,
+});
+
+/**
+ * The states of the decision service: `no_project` while no project is open,
+ * `loading` until the open project's decisions loaded once, `ready`, and
+ * `unavailable` after a failed load, until a load succeeds.
+ */
+export const DECISION_STATUSES = Object.freeze([
+  "no_project",
+  "loading",
+  "ready",
+  "unavailable",
+] as const);
+export type DecisionStatusView = (typeof DECISION_STATUSES)[number];
+
+/** Why the decisions are `unavailable`: the failure of the last load. */
+export const DECISION_PROBLEMS = Object.freeze([
+  "not_signed_in",
+  "not_found",
+  "rate_limited",
+  "unavailable",
+  "failed",
+] as const);
+export type DecisionProblem = (typeof DECISION_PROBLEMS)[number];
+
+/**
+ * The states of a decision, like the protocol's `DECISION_STATES`: `open`,
+ * `answered`, `expired` (its time ended without an answer), and `ended` (its
+ * run finished first).
+ */
+export const DECISION_STATE_VIEWS = Object.freeze([
+  "open",
+  "answered",
+  "expired",
+  "ended",
+] as const);
+export type DecisionStateView = (typeof DECISION_STATE_VIEWS)[number];
+
+/**
+ * A decision of the open project. The question and the choices are an
+ * agent's text, and the message and the answer a person's: show them as
+ * plain text, never as markup or as links. People and the agent cross as
+ * the names that the main process resolved, never as IDs, and nothing names
+ * a device. The texts are bounded in length only, because the main process
+ * checked them with the protocol's rules before it held them.
+ */
+export const DecisionViewSchema = z.object({
+  id: ProtocolIdSchema,
+  state: z.enum(DECISION_STATE_VIEWS),
+  question: z.string().min(1).max(DECISION_LIMITS.question),
+  /**
+   * Empty, or the texts that the question offers. To pick one, send its
+   * text as the answer; any other text is an answer too.
+   */
+  choices: z
+    .array(z.string().min(1).max(DECISION_LIMITS.choice))
+    .max(DECISION_LIMITS.choices)
+    .readonly(),
+  createdAt: TimestampSchema,
+  /**
+   * When the server closes an open decision without an answer, by its own
+   * clock: a time to show. `state` alone says whether the decision is open,
+   * also when this device's clock is past the time.
+   */
+  expiresAt: TimestampSchema,
+  /** Null exactly while the decision is open. */
+  closedAt: TimestampSchema.nullable(),
+  agentName: z.string().min(1).max(DECISION_LIMITS.agentName),
+  /**
+   * What to call the agent: its name, with a number when another of the
+   * account's own agents in the project has the same one, as in the run form
+   * and in the agent panel. Another person's agent gets no number.
+   */
+  agentLabel: z.string().min(1).max(DECISION_LIMITS.agentLabel),
+  /** Whether the signed-in account's own person owns the agent. */
+  agentOwnedByMe: z.boolean(),
+  /** The one person who may answer: the agent's owner. */
+  answererName: z.string().min(1).max(DECISION_LIMITS.personName),
+  /**
+   * Whether this device may answer the decision now: it is open, the
+   * account owns the agent, and this device hosts it. While it is open and
+   * `agentOwnedByMe` holds without this, another device hosts the agent, or
+   * it is not known yet which one does. The main process checks it again
+   * for each answer, and the server decides.
+   */
+  answerableHere: z.boolean(),
+  /**
+   * The name of the run's repository. Null when the run has none, and also
+   * when this device does not know it, so null never says that the run
+   * works without a repository.
+   */
+  repositoryName: z
+    .string()
+    .min(1)
+    .max(DECISION_LIMITS.repositoryName)
+    .nullable(),
+  /**
+   * The chat message that started the run: its author's name and its text,
+   * of which `cut` says that only the beginning is here. Null when the
+   * chat that this device holds does not have it, for example because it is
+   * older than the loaded messages.
+   */
+  message: z
+    .object({
+      authorName: z.string().min(1).max(DECISION_LIMITS.personName),
+      text: z.string().min(1).max(DECISION_LIMITS.messageText),
+      cut: z.boolean(),
+    })
+    .nullable(),
+  /** Set exactly when the decision is `answered`. */
+  answer: z
+    .object({
+      authorName: z.string().min(1).max(DECISION_LIMITS.personName),
+      text: z.string().min(1).max(DECISION_LIMITS.answer),
+      answeredAt: TimestampSchema,
+    })
+    .nullable(),
+});
+export type DecisionView = z.infer<typeof DecisionViewSchema>;
+
+const DecisionsViewFields = {
+  /**
+   * Grows by one with every change, also when only a name changed. A
+   * receiver keeps the view with the highest revision, like the runtime
+   * status.
+   */
+  revision: z.int().nonnegative(),
+  /** The selected workspace while a project is open, else null. */
+  workspaceId: ProtocolIdSchema.nullable(),
+  projectId: ProtocolIdSchema.nullable(),
+  /** The open decisions, the most recently created first. */
+  openDecisions: z
+    .array(DecisionViewSchema)
+    .max(DECISION_LIMITS.open)
+    .readonly(),
+  /** How many open decisions `openDecisions` leaves out. */
+  moreOpenDecisions: z.int().nonnegative(),
+  /** The most recently closed decisions, the last closed first. */
+  closedDecisions: z
+    .array(DecisionViewSchema)
+    .max(DECISION_LIMITS.closed)
+    .readonly(),
+  /** How many held closed decisions `closedDecisions` leaves out. */
+  moreClosedDecisions: z.int().nonnegative(),
+  /**
+   * How many open decisions of the open project this device may answer
+   * (`answerableHere`), also those that `openDecisions` leaves out: the
+   * number for the project's navigation.
+   */
+  waitingForMe: z.int().nonnegative(),
+};
+
+/**
+ * What the renderer may know of the open project's decisions: `{ revision,
+ * status, problem?, workspaceId, projectId, openDecisions,
+ * moreOpenDecisions, closedDecisions, moreClosedDecisions, waitingForMe }`,
+ * with a problem only while `unavailable`; what was loaded before stays
+ * then. It holds the IDs of the workspace, the project, and the decisions,
+ * names, texts, and times: no run ID, agent ID, member ID, or device ID.
+ */
+export const DecisionsViewSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.enum(["no_project", "loading", "ready"]),
+    ...DecisionsViewFields,
+  }),
+  z.object({
+    status: z.literal("unavailable"),
+    problem: z.enum(DECISION_PROBLEMS),
+    ...DecisionsViewFields,
+  }),
+]);
+export type DecisionsView = z.infer<typeof DecisionsViewSchema>;
+
+/** The text that the renderer sends as the answer of a decision. */
+export const DecisionAnswerTextSchema = z
+  .string()
+  .max(DECISION_LIMITS.answerText);
+
+/**
+ * Why an answer was refused; it is not stored then. The first ones are the
+ * main process's own checks, and nothing was sent:
+ *
+ * - `invalid`: an ID is not one.
+ * - `blank`, `too_long`, `invalid_characters`: the text is one that the
+ *   protocol refuses, as for a chat message; `too_long` is above
+ *   `DECISION_LIMITS.answer` characters.
+ * - `not_open`: the project is not the open one.
+ * - `closed`: the decision is not open any more: answered, its time ended,
+ *   or its run finished, as the server reported it. This device's own clock
+ *   is no reason.
+ * - `not_owner`: the account does not own the agent.
+ * - `not_hosted_here`: this device does not host the agent, or it is not
+ *   known which device does.
+ * - `disabled`: the agent is disabled.
+ * - `busy`: an answer to the decision is on its way already, so that a
+ *   second press never sends a second answer.
+ *
+ * Then what the server or the connection to it answers:
+ *
+ * - `not_found`: the open project has no such decision, as this device
+ *   holds it or as the server says, or the account is no longer a member.
+ * - `forbidden`: the server found that the account does not own the agent
+ *   or that this device is not its host device.
+ * - `conflict`: the server found that the decision is not open any more,
+ *   that the agent is disabled, or that the project or its workspace is
+ *   archived. The list is read again.
+ * - `not_signed_in`, `unavailable`, `too_soon`, `rate_limited`, `failed`: as
+ *   for the other writes; `unavailable` also without a connection to the
+ *   server, because a run does not wait past a lost connection.
+ */
+export const ANSWER_DECISION_REFUSALS = Object.freeze([
+  "invalid",
+  "blank",
+  "too_long",
+  "invalid_characters",
+  "not_open",
+  "closed",
+  "not_owner",
+  "not_hosted_here",
+  "disabled",
+  "busy",
+  "not_found",
+  "forbidden",
+  "conflict",
+  "not_signed_in",
+  "unavailable",
+  "too_soon",
+  "rate_limited",
+  "failed",
+] as const);
+export type AnswerDecisionRefusal = (typeof ANSWER_DECISION_REFUSALS)[number];
+
+/**
+ * The result of answering a decision: `ok` when the server stored the
+ * answer, which the view then shows; `refused` with a reason, and
+ * `retryAfterMs` for `too_soon` and `rate_limited` only, null otherwise; or
+ * `unknown` when it is not known whether the server stored it, also after
+ * the main process sent the same answer again. The view shows it as
+ * answered if it was stored. No text of the server and no answer crosses.
+ */
+export const AnswerDecisionResultSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("ok") }),
+  createRefusedSchema(ANSWER_DECISION_REFUSALS),
+  CreateUnknownSchema,
+]);
+export type AnswerDecisionResult = z.infer<typeof AnswerDecisionResultSchema>;
 
 // The account's devices (#95, decisions D4 and D5b of 2026-11-06).
 
@@ -3863,33 +4419,61 @@ export const PROVIDER_CONNECTION_LIMITS = Object.freeze({
 
 /**
  * The status of one connection, which the main process computes from a
- * closed list (#33, the Project Manager's decisions of 2026-11-25; it
- * replaces the `registered` of #32):
+ * closed list (#33, the Project Manager's decisions of 2026-11-25; #32,
+ * the decision of 2026-12-22, which replaced the `ready` of #33 with what
+ * the provider answered; `registered` of #32 is long gone). It is made of
+ * two things: what the key file on this device holds, and what the
+ * provider answered the last time the person checked the key. Every case is
+ * one that the person acts on differently.
  *
- * - `ready`: the server lists the connection, and a provider key file
- *   exists on this device and decrypts for this device and this
- *   connection. It does not say that the provider accepts the key: no
- *   provider is called.
  * - `credential_missing`: the server lists the connection, and this device
  *   holds no usable key for it: no key file, or one that is damaged or
- *   bound to another device or connection.
+ *   bound to another device or connection. Enter a key.
  * - `model_missing` (#30, the Project Manager's decision of 2026-11-26;
  *   #31 for a Codex connection): a connection whose key is stored and
  *   decrypts here, but without a model of its own kind's list: a key
  *   stored before models were chosen, a model that this version no longer
  *   offers, or a model of the other kind. There is no default model; the
  *   person chooses one.
+ * - `not_checked`: a key is stored with the model it needs, and no check of
+ *   it against the provider applies: it was never checked, the key was
+ *   stored or removed since, or another model was chosen. Check it.
+ * - `accepted`: the provider answered the last check with this key and this
+ *   model: it accepts the key and offers it that model. The check does not
+ *   cover billing or spend limits, which the provider checks when an agent
+ *   runs. It is the only status that says that the provider accepts the
+ *   key, and it says it of the moment of that check, which `checkedAt`
+ *   names.
+ * - `key_refused`: the provider refused the key itself, or refuses to let
+ *   it do this. Replace the key, or let it use the API at the provider.
+ * - `billing_problem`: the provider took the key and refused the request
+ *   for the key's organization: a billing problem, a spend limit, or an
+ *   organization that the provider put on hold. Fix that at the provider;
+ *   another key would not help. A check answers it only when the provider
+ *   answers the check's own request with one of those codes, which is not
+ *   established for that request.
+ * - `model_refused`: the provider does not offer the chosen model to this
+ *   key. Choose another model, not another key.
+ * - `check_failed`: the last check could not be completed and says nothing
+ *   about the key: the provider could not be reached, timed out, asked to
+ *   wait, or was overloaded. Check again.
  * - `unknown`: this device is offline, the last read of the list failed,
- *   or the key could not be checked (not yet, or the system could not
+ *   or the key file could not be checked (not yet, or the system could not
  *   decrypt it), so the connection is shown as it was last read.
  *
- * A status check is the person acting on their own device: it is never a
- * `provider.use` action and needs no grant.
+ * Checking a key against the provider is the connection owner's own
+ * device-local setup action: it is never a `provider.use` action and needs
+ * no capability and no grant.
  */
 export const PROVIDER_CONNECTION_STATUSES = Object.freeze([
   "credential_missing",
   "model_missing",
-  "ready",
+  "not_checked",
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "check_failed",
   "unknown",
 ] as const);
 export type ProviderConnectionStatusView =
@@ -3941,6 +4525,12 @@ export const ProviderConnectionItemSchema = z.object({
   createdAt: TimestampSchema,
   status: z.enum(PROVIDER_CONNECTION_STATUSES),
   model: z.enum(PROVIDER_MODEL_VIEWS).nullable(),
+  /**
+   * When the check whose verdict the status reports answered (#32), or
+   * null whenever no check decided the status, so that no time is ever
+   * shown beside a verdict that no longer holds.
+   */
+  checkedAt: TimestampSchema.nullable(),
 });
 export type ProviderConnectionItemView = z.infer<
   typeof ProviderConnectionItemSchema
@@ -4201,6 +4791,76 @@ export const SetProviderModelResultSchema = z.discriminatedUnion("outcome", [
 ]);
 export type SetProviderModelResult = z.infer<
   typeof SetProviderModelResultSchema
+>;
+
+/**
+ * What a completed check of a connection's key against its provider found
+ * (#32, the Project Manager's decision of 2026-12-22), a closed list. Each
+ * verdict becomes the connection's status of the same meaning:
+ * `accepted`, `key_refused`, `billing_problem`, `model_refused`, and
+ * `failed` (the status `check_failed`). No verdict holds the provider's own
+ * text, a response body, or a key.
+ */
+export const PROVIDER_CHECK_VERDICT_VIEWS = Object.freeze([
+  "accepted",
+  "key_refused",
+  "billing_problem",
+  "model_refused",
+  "failed",
+] as const);
+export type ProviderCheckVerdictView =
+  (typeof PROVIDER_CHECK_VERDICT_VIEWS)[number];
+
+/**
+ * Why a check was refused, with nothing sent to the provider:
+ *
+ * - `invalid`: the ID is not one.
+ * - `not_signed_in`: no signed-in device, so no key can be opened.
+ * - `not_listed`: the connection is not in the list that the main process
+ *   holds, or the server confirmed its removal, also when that happened
+ *   while the provider answered.
+ * - `busy`: another check, another key action, or a registration or removal
+ *   of a connection is still running. One check runs at a time.
+ * - `unsupported`: this version has no adapter for the connection's kind,
+ *   so it can send nothing for it, as a queued run of such a kind has no
+ *   executor.
+ * - `credential_missing`, `model_missing`: as the statuses of the same
+ *   names; the check needs a key and the model it is used with.
+ * - `unreadable`: the key could not be read now, which may pass later.
+ * - `failed`: the check could not be made otherwise, for example because
+ *   it was ended by a close or a device change. Nothing was recorded.
+ */
+export const CHECK_PROVIDER_CONNECTION_REFUSALS = Object.freeze([
+  "invalid",
+  "not_signed_in",
+  "not_listed",
+  "busy",
+  "unsupported",
+  "credential_missing",
+  "model_missing",
+  "unreadable",
+  "failed",
+] as const);
+export type CheckProviderConnectionRefusal =
+  (typeof CHECK_PROVIDER_CONNECTION_REFUSALS)[number];
+
+/**
+ * The result of a check: `ok` with the verdict, or a fixed refusal without
+ * a wait. A check happens on this device, so its outcome is always known.
+ * Never a key, and never the provider's own text.
+ */
+export const CheckProviderConnectionResultSchema = z.discriminatedUnion(
+  "outcome",
+  [
+    z.object({
+      outcome: z.literal("ok"),
+      verdict: z.enum(PROVIDER_CHECK_VERDICT_VIEWS),
+    }),
+    createRefusedSchema(CHECK_PROVIDER_CONNECTION_REFUSALS),
+  ],
+);
+export type CheckProviderConnectionResult = z.infer<
+  typeof CheckProviderConnectionResultSchema
 >;
 
 /** The schemas of every invoke channel. */
@@ -4541,6 +5201,18 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: NoArgumentsSchema,
     result: ClaimMarksViewSchema,
   }),
+  [INVOKE_CHANNELS.getOwnershipNotices]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: OwnershipNoticesViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeOwnershipNotices]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: OwnershipNoticesViewSchema,
+  }),
+  [INVOKE_CHANNELS.dismissOwnershipNotices]: Object.freeze({
+    args: z.tuple([DismissedOwnershipNoticesSchema]),
+    result: z.boolean(),
+  }),
   [INVOKE_CHANNELS.getAgentState]: Object.freeze({
     args: NoArgumentsSchema,
     result: AgentActivityViewSchema,
@@ -4563,10 +5235,33 @@ export const INVOKE_CONTRACT = Object.freeze({
     /** Null when nothing is kept for it. */
     result: RunRequestOutcomeSchema.nullable(),
   }),
+  [INVOKE_CHANNELS.stopRun]: Object.freeze({
+    /** The run's ID, and nothing else. */
+    args: z.tuple([ProtocolIdSchema]),
+    result: RunStopResultSchema,
+  }),
   [INVOKE_CHANNELS.createAgent]: Object.freeze({
     /** The open project's ID and the new agent's name. */
     args: z.tuple([ProtocolIdSchema, NewAgentNameSchema]),
     result: CreateAgentResultSchema,
+  }),
+  [INVOKE_CHANNELS.getShellActivity]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: ShellActivityViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeShellActivity]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: ShellActivityViewSchema,
+  }),
+  [INVOKE_CHANNELS.stopShellCommand]: Object.freeze({
+    /** The handle of a command that the state carried. */
+    args: z.tuple([ShellCommandIdSchema]),
+    /**
+     * True when a command of that handle was running and its stop was sent:
+     * the kill of its process tree is started and not awaited, and none is
+     * made once its process has exited by itself. False for any other handle.
+     */
+    result: z.boolean(),
   }),
   [INVOKE_CHANNELS.getGrantState]: Object.freeze({
     args: NoArgumentsSchema,
@@ -4623,6 +5318,23 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: NoArgumentsSchema,
     result: ChatLoadOlderResultSchema,
   }),
+  [INVOKE_CHANNELS.getDecisionState]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: DecisionsViewSchema,
+  }),
+  [INVOKE_CHANNELS.subscribeDecisionState]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: DecisionsViewSchema,
+  }),
+  [INVOKE_CHANNELS.answerDecision]: Object.freeze({
+    /** The open project's ID, the decision's ID, and the answer's text. */
+    args: z.tuple([
+      ProtocolIdSchema,
+      ProtocolIdSchema,
+      DecisionAnswerTextSchema,
+    ]),
+    result: AnswerDecisionResultSchema,
+  }),
   [INVOKE_CHANNELS.getDeviceList]: Object.freeze({
     args: NoArgumentsSchema,
     result: DeviceListViewSchema,
@@ -4673,6 +5385,11 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: z.tuple([ProtocolIdSchema]),
     result: RemoveProviderConnectionResultSchema,
   }),
+  [INVOKE_CHANNELS.checkProviderConnection]: Object.freeze({
+    /** The connection's ID, and nothing else: no key and no model. */
+    args: z.tuple([ProtocolIdSchema]),
+    result: CheckProviderConnectionResultSchema,
+  }),
   [INVOKE_CHANNELS.saveProviderKey]: Object.freeze({
     /** A connection ID, a key, and a model or null, and no other key. */
     args: z.tuple([SaveProviderKeyViewSchema]),
@@ -4704,9 +5421,12 @@ export const EVENT_CONTRACT = Object.freeze({
   [EVENT_CHANNELS.ownJoinRequestStateChanged]: OwnJoinRequestsViewSchema,
   [EVENT_CHANNELS.claimStateChanged]: ClaimsViewSchema,
   [EVENT_CHANNELS.claimMarksChanged]: ClaimMarksViewSchema,
+  [EVENT_CHANNELS.ownershipNoticesChanged]: OwnershipNoticesViewSchema,
   [EVENT_CHANNELS.agentStateChanged]: AgentActivityViewSchema,
+  [EVENT_CHANNELS.shellActivityChanged]: ShellActivityViewSchema,
   [EVENT_CHANNELS.grantStateChanged]: GrantsViewSchema,
   [EVENT_CHANNELS.chatStateChanged]: ChatViewSchema,
+  [EVENT_CHANNELS.decisionStateChanged]: DecisionsViewSchema,
   [EVENT_CHANNELS.deviceListChanged]: DeviceListViewSchema,
   [EVENT_CHANNELS.providerConnectionsChanged]: ProviderConnectionListViewSchema,
 });

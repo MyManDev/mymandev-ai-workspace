@@ -27,7 +27,7 @@ The screen then says "You joined the workspace.", and offers "Open this workspac
 
 ## Ask to join with a workspace ID
 
-Not yet: the application does not show a workspace's ID, so members cannot read it there to pass it on.
+Every member of a workspace sees its ID on the "People" screen, after "Workspace ID:", and can copy it with "Copy". The ID is not a secret: someone who is not in the workspace can only ask to join with it, and the owner or an admin decides.
 
 1. Get the workspace's ID from a member of the workspace.
 2. Under "Ask to join with a workspace ID", paste it into "Workspace ID".

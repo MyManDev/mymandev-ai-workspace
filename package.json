@@ -4,7 +4,7 @@
   "license": "AGPL-3.0-only",
   "packageManager": "npm@11.12.1",
   "engines": {
-    "node": "^24.15.0",
+    "node": "^24.16.0",
     "npm": "^11.12.1"
   },
   "workspaces": [
@@ -18,7 +18,7 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present",
+    "test": "node --test --test-timeout=120000 \"scripts/*.test.mjs\" && npm run test --workspaces --if-present",
     "check": "npm run format:check && npm run text:check && npm run lint && npm run typecheck && npm test"
   },
   "devDependencies": {

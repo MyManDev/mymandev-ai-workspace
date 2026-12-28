@@ -21,9 +21,25 @@ function carriesQueryData(value: unknown): boolean {
 }
 
 /**
+ * Whether an error of Node.js names the other side of a connection: a failed
+ * connect, a name that did not resolve, or a certificate of another host.
+ */
+function namesServer(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    ("hostname" in value ||
+      "host" in value ||
+      ("syscall" in value && value.syscall === "connect"))
+  );
+}
+
+/**
  * Allowlist error serializer. An error that may carry SQL, query parameters or
  * row details (Drizzle and driver errors) is logged without message and stack,
- * because their message itself contains the parameter values.
+ * because their message itself contains the parameter values. So is an error
+ * that names the server of a connection, such as the database's host; its code
+ * tells what failed.
  */
 export function serializeError(
   error: unknown,
@@ -38,14 +54,19 @@ export function serializeError(
     return { type: typeof error, message: "", stack: "" };
   }
   const fields = error as Error & { code?: unknown; statusCode?: unknown };
-  const redact = carriesQueryData(error) || carriesQueryData(error.cause);
+  const redacted =
+    carriesQueryData(error) || carriesQueryData(error.cause)
+      ? "[redacted: may contain query data]"
+      : namesServer(error) || namesServer(error.cause)
+        ? "[redacted: may name a server]"
+        : undefined;
   return {
     type: error.name,
     code: typeof fields.code === "string" ? fields.code : undefined,
     statusCode:
       typeof fields.statusCode === "number" ? fields.statusCode : undefined,
-    message: redact ? "[redacted: may contain query data]" : error.message,
-    stack: redact ? "" : (error.stack ?? ""),
+    message: redacted ?? error.message,
+    stack: redacted === undefined ? (error.stack ?? "") : "",
     cause:
       error.cause === undefined || depth >= 2
         ? undefined

@@ -14,8 +14,8 @@
 //   `SHELL`: a variable of the environment would otherwise choose the
 //   program that runs the agent's text.
 // - The environment is the application's own, passed on unchanged (default
-//   until the Project Manager decides). A command needs the environment of
-//   the project's own tools - the `PATH` that a version manager set, the
+//   until the Project Manager decides, #450). A command needs the environment
+//   of the project's own tools - the `PATH` that a version manager set, the
 //   proxy variables of the person's network - and it runs as the person's
 //   own user in their own repository, so withholding variables would protect
 //   nothing that the command could not read from the person's files anyway.
@@ -63,7 +63,9 @@
 // bounds and answer (`tools/shell-tools.ts`), and anything that shows a
 // person that a command runs, which is a task of its own.
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
+import { isLocalDrivePath } from "./local-drive-path.ts";
 
 /** How a command ended, as the runner saw it. */
 export const SHELL_COMMAND_ENDS = Object.freeze([
@@ -80,6 +82,15 @@ export type ShellCommandEnd = (typeof SHELL_COMMAND_ENDS)[number];
 export type ShellFailure =
   /** The system's interpreter is not where it must be. */
   | "shell_unavailable"
+  /**
+   * On Windows, the folder is not the full path of a folder on a drive
+   * (`isLocalDrivePath`): `cmd.exe` cannot start in a folder whose path
+   * begins with two separators, so nothing was spawned (`run` of
+   * `createShellRunner`). The real path of a folder on a network share is
+   * such a path, `\\server\share\...`, also when the person reaches the
+   * folder through a drive letter that is mapped to the share.
+   */
+  | "folder_not_on_drive"
   /** The process could not be started. */
   | "spawn"
   /** The run's signal aborted, or local execution was stopped. */
@@ -204,8 +215,9 @@ export type ScheduleTimer = (
 
 export interface ShellRunner {
   /**
-   * Runs `command` in the folder `cwd`. Never rejects: every failure is an
-   * outcome.
+   * Runs `command` in the folder `cwd` and in no other: on Windows, a folder
+   * that `cmd.exe` cannot start in is a failure (`folder_not_on_drive`).
+   * Never rejects: every failure is an outcome.
    */
   run(
     cwd: string,
@@ -215,7 +227,9 @@ export interface ShellRunner {
   ): Promise<ShellOutcome>;
   /**
    * Kills the process tree of every command that runs now, and answers each
-   * of their calls `aborted`. The entry point wires it to the account
+   * of their calls `aborted`; a command whose process has exited and whose
+   * call is still waiting on its output is answered as it ended, with no
+   * kill (`RunningCommand`). The entry point wires it to the account
    * service's `stopLocalExecution`, which a revoked device triggers
    * (ADR 0014).
    */
@@ -236,7 +250,8 @@ export interface ShellRunner {
    * runner's own right. The run supervisor's close aborts every execution
    * and the kill goes out in the same tick, so nothing is left behind
    * today; this is the backstop for a day when the runner has a caller that
-   * is not a run.
+   * is not a run. The quit then waits for the kills that Windows still
+   * carries out (`endOfRunningKills`).
    */
   close(): void;
 }
@@ -248,6 +263,8 @@ export interface ShellRunnerOptions {
   readonly environment: Readonly<Record<string, string | undefined>>;
   /** `process.platform` by default. */
   readonly platform?: NodeJS.Platform;
+  /** Whether there is a file at a path; `existsSync` by default. */
+  readonly fileExists?: (file: string) => boolean;
   /** `setTimeout` by default. */
   readonly scheduleTimer?: ScheduleTimer;
 }
@@ -260,41 +277,22 @@ export interface ShellProgram {
 }
 
 /**
- * Whether the value names a folder of a local drive, by its own full path:
- * the rule of `deviceKeyFolder` (`device-key/key-folder.ts`), which refuses
- * a root shorter than three characters, with the network roots refused as
- * well.
- *
- * - `\evil` and `C:` are absolute to `path.win32` and still depend on the
- *   current drive or the current folder, so `\evil\System32\cmd.exe` would
- *   resolve against whatever drive the process sits on.
- * - `\\server\share` and `\\?\UNC\server\share` would fetch the interpreter,
- *   and `taskkill.exe` with it, from a network share: a program off this
- *   machine would run the agent's text. `path.win32.parse` answers the whole
- *   `\\server\share` as the root of such a path, so the length test alone
- *   does not refuse it (the security review of 2026-12-18 read it as doing
- *   so); the refusal of a root that begins with a separator is what does.
- */
-function localSystemFolder(value: string): boolean {
-  if (!path.win32.isAbsolute(value)) {
-    return false;
-  }
-  const root = path.win32.parse(value).root;
-  return root.length >= 3 && !root.startsWith("\\") && !root.startsWith("/");
-}
-
-/**
  * Where Windows keeps `cmd.exe`, as `SYSTEMROOT` says, or the usual folder.
- * A value that is not the full path of a folder on a local drive is ignored,
- * so that no variable of the environment can choose the program that runs
- * the agent's text, which is this module's stated invariant.
+ * A value that is not the full path of a folder on a local drive
+ * (`isLocalDrivePath`) is ignored, so that no variable of the environment can
+ * choose the program that runs the agent's text, which is this module's
+ * stated invariant. `\evil` and `C:` would resolve against whatever drive or
+ * folder the process sits on, and `\\server\share` or
+ * `\\?\UNC\server\share` would fetch the interpreter, and `taskkill.exe`
+ * with it, from a network share: a program off this machine would run the
+ * agent's text.
  */
 function systemFolder(
   environment: Readonly<Record<string, string | undefined>>,
 ): string {
   for (const name of ["SYSTEMROOT", "WINDIR"]) {
     const value = environment[name];
-    if (value !== undefined && value !== "" && localSystemFolder(value)) {
+    if (value !== undefined && value !== "" && isLocalDrivePath(value)) {
       return value;
     }
   }
@@ -360,7 +358,11 @@ function failed(failure: ShellFailure): ShellOutcome {
 
 /** A command that the runner has started and that has not answered yet. */
 interface RunningCommand {
-  /** Kills the tree and answers the call `aborted`. */
+  /**
+   * Kills the tree and answers the call `aborted`, unless the process has
+   * exited already: then it does nothing, and the call is answered as the
+   * command ended.
+   */
   readonly stop: () => void;
 }
 
@@ -373,6 +375,7 @@ interface RunningCommand {
  */
 export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
   const platform = options.platform ?? process.platform;
+  const fileExists = options.fileExists ?? existsSync;
   const scheduleTimer =
     options.scheduleTimer ??
     ((callback: () => void, delayMs: number) => {
@@ -387,12 +390,27 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         resolve(failed("aborted"));
         return;
       }
+      // `cmd.exe` takes no working folder that begins with two separators: it
+      // warns on standard error and runs the command in the Windows folder
+      // instead, which nobody checked or allowed. The folder is a real path,
+      // so one on a network share has this form also when the person reaches
+      // it through a drive letter that is mapped to the share.
+      if (platform === "win32" && !isLocalDrivePath(cwd)) {
+        resolve(failed("folder_not_on_drive"));
+        return;
+      }
       const program = shellProgram(platform, options.environment, command);
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let taken = 0;
       let truncated = false;
       let settled = false;
+      /**
+       * Whether the process itself has exited, as `onExit` or `onClose` said.
+       * Kept as its own flag, not inferred from the timers, because a stop
+       * reads it (`entry.stop`).
+       */
+      let exited = false;
       /** The bound that killed the tree, while the close is awaited. */
       let killedBy: ShellCommandEnd | undefined;
       let cancelTimeout: () => void = () => undefined;
@@ -445,7 +463,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
        * the call open.
        */
       const killAtBound = (end: ShellCommandEnd) => {
-        if (settled || killedBy !== undefined) {
+        if (settled || exited || killedBy !== undefined) {
           return;
         }
         killedBy = end;
@@ -457,7 +475,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
       };
       const entry: RunningCommand = {
         stop: () => {
-          if (settled) {
+          // Once the process has exited, a stop - the person's, the run's
+          // cancellation, or `stopAll` - neither kills nor changes the answer:
+          // the call is answered as the command ended, by the drain, the close,
+          // or the grace that is already running. Killing then would name a
+          // process ID that the system may have reaped and handed to another
+          // process (on Windows `taskkill /t /f` would take that process's
+          // tree), and answering `aborted` would throw away the output of a
+          // command that ran to its end, which the model might then run again.
+          if (settled || exited) {
             return;
           }
           killTree();
@@ -481,6 +507,13 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
           taken += left;
         }
         truncated = true;
+        // Output that passes the bound while the exit's drain runs is cut
+        // all the same, but nothing is killed: the process has exited, and
+        // its process ID may already name another process. The command ran
+        // to its end, so it answers as one whose output was cut.
+        if (exited) {
+          return;
+        }
         killAtBound("output_limit");
       };
 
@@ -513,7 +546,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         take(stderr, chunk);
       });
       child.onError((error) => {
-        settle(failed(error.code === "ENOENT" ? "shell_unavailable" : "spawn"));
+        // The system gives the same error for a folder that no process can
+        // start in: one that is gone, or whose path is too long for Windows.
+        settle(
+          failed(
+            error.code === "ENOENT" && !fileExists(program.file)
+              ? "shell_unavailable"
+              : "spawn",
+          ),
+        );
       });
       /** The answer of a process that is over, by itself or at a bound. */
       const answerEnd = (exitCode: number | null) => {
@@ -526,19 +567,24 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         answer(killedBy, null);
       };
       child.onExit((exitCode) => {
+        exited = true;
         if (settled) {
           return;
         }
-        // The process is gone, so no bound can be reached any more; what is
-        // left is to read the output it wrote before it went
-        // (`SHELL_EXIT_DRAIN_MS`). A close inside the window answers first.
+        // The process is gone, so its wall clock stops and nothing is killed
+        // any more; what is left is to read the output it wrote before it
+        // went (`SHELL_EXIT_DRAIN_MS`), which the output bound still cuts.
+        // A close inside the window answers first.
         cancelTimeout();
         cancelDrain();
         cancelDrain = scheduleTimer(() => {
           answerEnd(exitCode);
         }, SHELL_EXIT_DRAIN_MS);
       });
-      child.onClose(answerEnd);
+      child.onClose((exitCode) => {
+        exited = true;
+        answerEnd(exitCode);
+      });
       // The abort listener above is added right after the start, which is
       // synchronous: no abort can fall between the two, so none is missed
       // (a listener added to a signal that already aborted is never called).
@@ -556,6 +602,22 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
   return Object.freeze({ run, stopAll, close: stopAll });
 }
 
+/** The kills of process trees that the system still carries out. */
+const runningKills = new Set<Promise<void>>();
+
+/**
+ * Settles when every kill of a process tree that runs now has ended, whether
+ * it worked or not; never rejects. Undefined when none runs, so that the quit
+ * (`stopRuntimeOnQuit`) then waits for nothing. Windows ends `taskkill` with
+ * the application that started it, and what it had not reached yet would go
+ * on. Every kill of this process counts, whichever runner asked for it.
+ */
+export function endOfRunningKills(): Promise<void> | undefined {
+  return runningKills.size === 0
+    ? undefined
+    : Promise.all(runningKills).then(() => undefined);
+}
+
 /**
  * Kills the whole process tree of a process ID. On Windows `taskkill /t /f`
  * walks the parent links that the system keeps at that moment and kills what
@@ -564,12 +626,15 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
  * ID names the process group that `detached` gave the child, so every child
  * it started, and every child of those, is killed with it. A process that is
  * already gone, and a `taskkill` that fails, change nothing: the call that
- * started the process is answered either way.
+ * started the process is answered either way. The result settles when the kill
+ * has ended, and never rejects: on Windows `taskkill` runs on after the call,
+ * and elsewhere the kill is over with it. The process itself must still run
+ * when `taskkill` starts, or nothing below it is found.
  */
 export function createSystemKillProcessTree(
   platform: NodeJS.Platform = process.platform,
   environment: Readonly<Record<string, string | undefined>> = process.env,
-): KillProcessTree {
+): (pid: number) => Promise<void> {
   if (platform === "win32") {
     const taskkill = path.win32.join(
       systemFolder(environment),
@@ -577,16 +642,22 @@ export function createSystemKillProcessTree(
       "taskkill.exe",
     );
     return (pid) => {
-      try {
-        execFile(
-          taskkill,
-          ["/pid", String(pid), "/t", "/f"],
-          { windowsHide: true },
-          () => undefined,
-        );
-      } catch {
-        // Nothing more to do: the call is answered without the kill.
-      }
+      const kill = new Promise<void>((resolve) => {
+        try {
+          execFile(
+            taskkill,
+            ["/pid", String(pid), "/t", "/f"],
+            { windowsHide: true },
+            () => resolve(),
+          );
+        } catch {
+          // Nothing more to do: the call is answered without the kill.
+          resolve();
+        }
+      });
+      runningKills.add(kill);
+      void kill.then(() => runningKills.delete(kill));
+      return kill;
     };
   }
   return (pid) => {
@@ -601,6 +672,7 @@ export function createSystemKillProcessTree(
         // Already gone.
       }
     }
+    return Promise.resolve();
   };
 }
 
@@ -622,6 +694,12 @@ export function createSystemShellRunner(
         detached: spawnOptions.detached,
         windowsVerbatimArguments: spawnOptions.windowsVerbatimArguments,
       });
+      // An `error` that nothing listens to ends the application, and the
+      // streams fail, too, when Windows cannot start a process in its folder.
+      // The process itself says how the command ended.
+      for (const stream of [child.stdout, child.stderr]) {
+        stream?.on("error", () => undefined);
+      }
       const chunks =
         (listener: (chunk: Buffer) => void) => (chunk: Buffer | string) => {
           listener(typeof chunk === "string" ? Buffer.from(chunk) : chunk);

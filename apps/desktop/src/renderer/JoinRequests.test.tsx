@@ -2,7 +2,12 @@
 // screen use no hooks except the dialogs' boxes, so the tests render the
 // markup and also call the components as functions, walk the returned
 // elements, and invoke their event handlers. No DOM is used.
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import {
+  isValidElement,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { renderToString } from "react-dom/server";
 import { expect, test } from "vitest";
 import type {
@@ -42,7 +47,12 @@ import {
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
 import type { PeopleActionHandlers } from "./PeopleActions.tsx";
-import { PeopleScreen, PeopleScreenContent } from "./PeopleScreen.tsx";
+import {
+  PeopleScreen,
+  PeopleScreenContent,
+  useHeldPeople,
+  useHeldPeopleActions,
+} from "./PeopleScreen.tsx";
 import {
   IDLE_PEOPLE_ACTIONS,
   offerTimeFormat,
@@ -94,6 +104,7 @@ function person(
     login: "octocat",
     verifiedAt: "2026-11-06T22:30:00.000Z",
     former: false,
+    presence: "unknown",
     ...overrides,
   };
 }
@@ -179,6 +190,11 @@ interface HostProps {
   readonly onClick?: (event: { readonly currentTarget: unknown }) => void;
   readonly onChange?: (event: {
     readonly currentTarget: { readonly value: string };
+  }) => void;
+  readonly onKeyDown?: (event: {
+    readonly key: string;
+    readonly repeat: boolean;
+    readonly preventDefault: () => void;
   }) => void;
   readonly onSubmit?: (event: { readonly preventDefault: () => void }) => void;
   readonly onCancel?: (event: { readonly preventDefault: () => void }) => void;
@@ -439,6 +455,31 @@ test("each button starts its own action with the shown workspace and gets the bu
   ]);
 });
 
+test("one held press of Enter on the button that pauses new requests or accepts them again acts once, although the button stays and then offers the opposite", () => {
+  for (const pausedAt of [null, PAUSED_AT]) {
+    const [button] = elementsOf(
+      screen({ joinRequests: listed({ pausedAt }) }),
+    ).filter(
+      (element) =>
+        element.type === "button" &&
+        element.props["aria-describedby"] === "join-requests-pause-line",
+    );
+    const heldBack = (repeat: boolean): boolean => {
+      let prevented = false;
+      button?.props.onKeyDown?.({
+        key: "Enter",
+        repeat,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+    expect(heldBack(false)).toBe(false);
+    expect(heldBack(true)).toBe(true);
+  }
+});
+
 test("while an action of any kind runs, every control of all three kinds stays focusable and does nothing", () => {
   const running: Props[] = [
     { joinRequestActions: { ...IDLE_JOIN_REQUEST_ACTIONS, running: true } },
@@ -538,14 +579,14 @@ test("the questions of deny, deny all, block, and unblock are dialogs with the n
   expect(
     renderToString(question(dialogOf({ kind: "deny", ...ON_REQUEST })).content),
   ).toBe(
-    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-name join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny this request?</h2><p class="people-dialog-name" id="join-request-dialog-name"><span dir="auto">Katherine</span> <span class="person-login" translate="no">kjohnson</span></p><p id="join-request-dialog-text">The request ends. The account can ask to join this workspace again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Deny</button></div></form></dialog>',
+    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-name join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny this request?</h2><p class="people-dialog-name" id="join-request-dialog-name"><span dir="auto">Katherine</span> <span class="person-login" translate="no">kjohnson</span></p><p id="join-request-dialog-text">The request ends. The account can ask to join this workspace again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action button-danger">Deny</button></div></form></dialog>',
   );
   expect(
     renderToString(
       question(dialogOf({ kind: "denyAll", workspaceId: WORKSPACE })).content,
     ),
   ).toBe(
-    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny all pending requests?</h2><p id="join-request-dialog-text">Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action">Deny all</button></div></form></dialog>',
+    '<dialog class="people-dialog" aria-labelledby="join-request-dialog-title" aria-describedby="join-request-dialog-text"><form><h2 id="join-request-dialog-title">Deny all pending requests?</h2><p id="join-request-dialog-text">Every pending request of this workspace ends, also one that arrived after this list was shown. The accounts can ask to join again later.</p><div class="people-dialog-actions"><button type="button" class="panel-action">Cancel</button><button type="submit" class="panel-action button-danger">Deny all</button></div></form></dialog>',
   );
   expect(
     renderToString(
@@ -967,15 +1008,35 @@ test("the screen has the join request actions only with the three bridges that t
       resume: call,
     } satisfies JoinRequestActionsBridge,
   };
+  /** The screen with the actions that the shell holds for it. */
+  function Screen({
+    peopleActions,
+    invitationActions,
+    joinRequestActions,
+    ...screen
+  }: Omit<ComponentProps<typeof PeopleScreen>, "heldActions"> & {
+    readonly peopleActions: PeopleActionsBridge | undefined;
+    readonly invitationActions?: InvitationActionsBridge | undefined;
+    readonly joinRequestActions?: JoinRequestActionsBridge | undefined;
+  }) {
+    const { invitations, joinRequests } = screen;
+    const held = useHeldPeopleActions(
+      useHeldPeople(peopleActions),
+      { invitations, invitationActions, joinRequests, joinRequestActions },
+      true,
+      { kind: "unavailable" },
+    );
+    return <PeopleScreen {...screen} heldActions={held} />;
+  }
   // With the handlers, the paragraph of the actions' sentence is there; the
   // part itself follows the people, which a server render does not load.
   const paragraph =
     '<p class="people-status" id="join-request-action-message" role="status"></p>';
-  const html = renderToString(<PeopleScreen {...bridges} />);
+  const html = renderToString(<Screen {...bridges} />);
   expect(html).toContain(paragraph);
   expect(html).not.toContain("people-action-message");
   expect(
-    renderToString(<PeopleScreen {...bridges} peopleActions={peopleActions} />),
+    renderToString(<Screen {...bridges} peopleActions={peopleActions} />),
   ).toContain(paragraph);
   for (const name of [
     "invitationActions",
@@ -983,7 +1044,7 @@ test("the screen has the join request actions only with the three bridges that t
     "joinRequestActions",
   ] as const) {
     const without = renderToString(
-      <PeopleScreen {...bridges} {...{ [name]: undefined }} />,
+      <Screen {...bridges} {...{ [name]: undefined }} />,
     );
     expect(without, name).not.toContain("join-request-action-message");
   }

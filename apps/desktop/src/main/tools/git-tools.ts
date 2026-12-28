@@ -24,16 +24,37 @@
 //   without it Git invents `user@host` from the machine wherever the host
 //   name carries a domain, which `git var` then answers instead of failing,
 //   and the commit would land under an identity that the repository never
-//   configured.
+//   configured. The read, write, and Git tools of an agent cannot change
+//   the identity: `.git` is refused for reading and for writing at every
+//   depth, and these tools set none. A terminal command can, under
+//   `terminal.execute` (`shell-tools.ts`), as it can change any file that
+//   the person can, with `git config user.name` for example, and a commit
+//   then uses whatever identity the configuration names at that moment.
 // - Hooks are off, because a hook runs code, which would need
 //   `terminal.execute`. Both switches are used, and they are not equivalent:
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
 //   `pre-push` for a push, and nothing else, so `prepare-commit-msg` and
 //   `post-commit` would still run; `core.hooksPath` pointed at a folder that
-//   does not exist turns off every hook, whatever its name. The folder is
-//   `<repository>/.git/<NO_HOOKS_FOLDER>`, which no tool can create: `.git`
-//   is refused for reading and for writing at every depth, and an agent that
-//   could create it has `terminal.execute` already.
+//   does not exist turns off every hook, whatever its name. `core.hooksPath`
+//   is passed to every command that writes the index or a ref (`hooksOff`),
+//   because Git runs `post-index-change` whenever it writes the index and
+//   `reference-transaction` whenever it changes a ref: a diff of the working
+//   tree, the `git add --intent-to-add` and the `git reset` of a commit as
+//   well as the commit itself, and the push; a staged diff, which writes no
+//   index, gets it as well. `--no-verify` is passed to the commit and the
+//   push, the two commands that take it. The folder is
+//   `<repository>/.git/<NO_HOOKS_FOLDER>`, which the read, write, and Git
+//   tools of an agent cannot create: `.git` is refused for reading and for
+//   writing at every depth. A terminal command can, under
+//   `terminal.execute`, so an agent that creates it holds that capability
+//   already, and a hook placed there would then run in a later command of
+//   these tools, such as the `prepare-commit-msg` or `post-commit` of a
+//   commit, which needs `git.commit` alone. Neither switch reaches the
+//   receiving side of a push to a remote that is a local path or a
+//   `file://` URL: Git starts `git-receive-pack` for that repository on this
+//   machine without the push's `-c` options, so its `pre-receive`, `update`,
+//   `post-receive`, `post-update`, and `reference-transaction` hooks run
+//   here, and whether such a push is refused is open (Project Manager, #450).
 // - A push goes only to the branch's configured upstream, with the person's
 //   existing Git credentials, never a force, and no credential is stored.
 //   The remote and the ref come from `branch.<name>.remote` and
@@ -41,6 +62,19 @@
 //   `--force-with-lease`, `--delete`, `--all`, `--mirror`, and `--tags` are
 //   never passed. Nothing reads, writes, or stores a credential, and no
 //   credential helper is added or removed: Git finds the person's own.
+// - A push's record names the remote and the ref that it pushes to (Project
+//   Manager decision of 2026-12-23 on #36). The push reads the remote's name
+//   and the ref once, before its action is recorded (`preparePush`), the
+//   dispatcher writes both into the action's record (`destination`), and the
+//   push then names exactly those to Git (`runPush`), reading no
+//   configuration value again itself. Git resolves the remote's URL or URLs
+//   when it pushes, from the configuration at that moment, so the record
+//   does not tell a remote that kept its name and was pointed elsewhere: a
+//   change of a remote's URL settings, by a terminal command for example, is
+//   shown only by that command's own record (`ToolActionDestination`). A
+//   remote or a ref that the rules of `git-push-destination.ts` refuse is no
+//   upstream, so a destination is never recorded cut or escaped. The URL is
+//   read only to see that it is set, and is never answered or recorded.
 //
 // The Project Manager's decision of 2026-12-16: a commit that names paths
 // may name a path that Git does not track yet, so that an agent holding
@@ -86,11 +120,12 @@
 //   repository, and a status would list its paths or a commit would land in
 //   it.
 // - Never through a shell, and never with agent text in an option. Every
-//   command is an argument array (`execFile` with `shell: false`,
-//   `git-process.ts`), a path argument comes after `--` and passed
-//   `parseRepositoryPath` first, `--literal-pathspecs` turns off pathspec
-//   magic, and a message reaches Git as the value of `-m`, so a message that
-//   begins with a dash is a message and not an option.
+//   command is an argument array (`spawn` with `shell: false`, through
+//   `git-exec.ts` for the runner of `git-process.ts`), a path argument comes
+//   after `--` and passed `parseRepositoryPath` first, `--literal-pathspecs`
+//   turns off pathspec magic, and a message reaches Git as the value of
+//   `-m`, so a message that begins with a dash is a message and not an
+//   option.
 // - With the hardened environment of `git-process.ts`: a fixed executable
 //   path, a minimal environment with no `GIT_` variable from the
 //   application's own environment, `GIT_TERMINAL_PROMPT=0`, no pager, the C
@@ -100,29 +135,47 @@
 //   `buildGitPushEnvironment`: the protocol policy `user` with `ext` still
 //   refused, which is the only difference.
 // - With every configured program that a command would otherwise run turned
-//   off: the file system monitor (`git-process.ts`), the filter drivers of
-//   the repository (`filterOverrideArgs`, as the inspection does), for every
-//   command of every tool, the commit included, because `git commit --only`
-//   re-stages the working-tree content and runs a driver's `clean` or
-//   `process` program for it, and `.gitattributes`, which chooses the
-//   driver, is a file an agent may write; an external diff driver
-//   (`--no-ext-diff`) and a textconv filter (`--no-textconv`), submodules
-//   (`--ignore-submodules=all`, so no second Git runs with another
-//   repository's configuration), and the hooks.
+//   off: the file system monitor (`git-process.ts`), for every command; the
+//   filter drivers of the repository (`filterOverrideArgs`, as the
+//   inspection does), for every command that reads the working tree, which
+//   is the status, the diff, and every command of a commit that writes the
+//   index: the commit itself, because `git commit --only` re-stages the
+//   working-tree content and runs a driver's `clean` or `process` program
+//   for it, and the intent-to-add before it and the reset that puts the
+//   index back after it, because whenever Git writes the index, whatever its
+//   version, it reads again each tracked file whose timestamp is not older
+//   than the index (a racily clean entry) and runs a `clean` program for it,
+//   and a reset of Git 2.36 or later also refreshes the index first, which
+//   does the same for a tracked file whose timestamp changed;
+//   `.gitattributes`, which chooses the driver, is a file an agent may
+//   write. An external diff driver (`--no-ext-diff`) and a textconv filter
+//   (`--no-textconv`), for the diff, the one command that writes a patch;
+//   submodules (`--ignore-submodules=all`, so no second Git runs with
+//   another repository's configuration); and the hooks. The other commands
+//   (`rev-parse`, `config`, `var`, `ls-files --cached`, and `symbolic-ref`)
+//   read no file of the working tree and run none of these.
 // - A push is the one command that trusts the repository's configuration.
 //   It needs a transport, so the programs that Git starts for it are the
 //   ones that repository's configuration names: `core.sshCommand` or
-//   `remote.<remote>.sshCommand` as the transport, `core.askpass` and
-//   `credential.helper` for a credential, and `remote.<remote>.pushurl` or
-//   `url.<base>.pushInsteadOf` as the destination, which may be a
-//   configuration that came with a clone rather than one the person wrote.
+//   `remote.<remote>.sshCommand` as the transport, `core.gitProxy` for a
+//   `git://` URL, `core.askpass` and `credential.helper` for a credential,
+//   and `remote.<remote>.pushurl` or `url.<base>.pushInsteadOf` as the
+//   destination, which may be a configuration that came with a clone rather
+//   than one the person wrote; a destination that is a local path or a
+//   `file://` URL also runs `remote.<remote>.receivepack` (by default
+//   `git-receive-pack`) and the receiving repository's hooks on this machine.
 //   The three read commands trust none of it: they allow no transport at
-//   all. An agent cannot write `.git/config`, so none of it is reachable by
-//   an agent today. PENDING DECISION (Project Manager, raised by the
-//   security review): whether a push is refused when the repository-local
-//   scope sets any of those keys, at the cost of refusing a per-repository
-//   deploy key, which is a common and legitimate setup. Nothing is changed
-//   until that is decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
+//   all. The read, write, and Git tools of an agent cannot write
+//   `.git/config`: the path rules and the write deny list refuse `.git` at
+//   every depth, and these tools write no configuration value. A terminal
+//   command can, under `terminal.execute` (`shell-tools.ts`), as it can
+//   change any file that the person can, so a program named there can come
+//   from an agent's terminal command, as it can from a clone.
+//   PENDING DECISION (Project Manager, #450, raised by the security review):
+//   whether a push is refused when the repository-local scope sets any of
+//   those keys, at the cost of refusing a per-repository deploy key, which
+//   is a common and legitimate setup. Nothing is changed until that is
+//   decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
 //
 // What an answer holds: plain JSON data with no absolute path and no
 // credential. Git's own text is never passed on. The one place where bytes
@@ -164,7 +217,9 @@ import {
   type PorcelainStatus,
   type StatusEntry,
 } from "../git-status.ts";
+import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
+import { isBranchRef, isPushDestination } from "./git-push-destination.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
   isMissing,
@@ -177,11 +232,15 @@ import { isDeniedWritePath } from "./write-deny-list.ts";
 import {
   defineTool,
   type Tool,
+  type ToolPrepared,
   type ToolRunContext,
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/** The names of the Git tools (defaults until the Project Manager decides). */
+/**
+ * The names of the Git tools (defaults until the Project Manager
+ * decides, #450).
+ */
 export const GIT_TOOL_NAMES = Object.freeze({
   status: "git_status",
   diff: "git_diff",
@@ -191,15 +250,18 @@ export const GIT_TOOL_NAMES = Object.freeze({
 
 /**
  * The folder that `core.hooksPath` points at while a Git tool runs: a name
- * under the repository's `.git` folder that nothing creates, so Git finds no
- * hook of any name. `.git` is refused for reading and for writing at every
- * depth, so no tool of an agent can create it, and a `.git` that is a file,
- * as a linked worktree has, makes the path unreachable as well.
+ * under the repository's `.git` folder that the desktop never creates, so
+ * Git finds no hook of any name. `.git` is refused for reading and for
+ * writing at every depth, so the read, write, and Git tools of an agent
+ * cannot create it, although a terminal command can, under
+ * `terminal.execute` (see the header); a `.git` that is a file, as a linked
+ * worktree has, makes the path unreachable as well.
  */
 export const NO_HOOKS_FOLDER = "mymandev-tools-no-hooks";
 
 /**
- * The bounds of the Git tools (defaults until the Project Manager decides):
+ * The bounds of the Git tools (defaults until the Project Manager
+ * decides, #450):
  *
  * - `maxChanges`: at most this many changed paths are answered by
  *   `git_status`; more is answered with `truncated: true`. The counts of the
@@ -226,7 +288,7 @@ export const GIT_TOOL_LIMITS = Object.freeze({
 
 /**
  * What one Git command of a tool may take (defaults until the Project
- * Manager decides). A command that runs longer is killed (`timeout`), and
+ * Manager decides, #450). A command that runs longer is killed (`timeout`), and
  * one that writes more output is killed as well (`answer_too_large`). A push
  * reaches a remote over the network, so it gets the longest time; every
  * other command is local.
@@ -284,7 +346,7 @@ function hasRejectedRef(stdout: string): boolean {
 }
 
 /** The code that a failed Git command answers. */
-function outcomeFailure(outcome: GitFailureOutcome): Failure {
+export function outcomeFailure(outcome: GitFailureOutcome): Failure {
   switch (outcome.failure) {
     case "git-missing":
     case "git-unsupported":
@@ -333,41 +395,18 @@ function shown(text: string): string {
 /** A commit ID as Git writes it: 40 or 64 lowercase hexadecimal digits. */
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-/** A remote's name, as a push may name it on the command line. */
-const REMOTE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
-
 /**
- * A full ref under `refs/heads/`, which is the only kind a push of these
- * tools names: as `branch.<name>.merge` holds it, and as the push builds it
- * from the current branch. A ref outside `refs/heads/` is not a branch, so
- * `refs/tags/v1`, which would move a tag, is no upstream here.
+ * What a push resolved before its action is recorded (`preparePush`): the
+ * destination, which the record holds, and what the push runs with besides
+ * it. Frozen, so that the push reads the destination that was recorded.
  */
-const BRANCH_REF = /^refs\/heads\/[A-Za-z0-9@._\-/]{1,230}$/;
-
-/**
- * Whether the text is a full ref of a branch that Git would also accept.
- * `BRANCH_REF` holds the shape; the spellings below are the ones Git
- * refuses late, in the transport or in the remote, where this push would
- * already have run: a `..` anywhere, a component that begins or ends with a
- * dot, one that ends with `.lock`, an `@{` sequence, a component that is
- * the single character `@`, and an empty component (`//` or a trailing
- * slash).
- */
-function isBranchRef(ref: string): boolean {
-  if (!BRANCH_REF.test(ref) || ref.includes("..") || ref.includes("@{")) {
-    return false;
-  }
-  return ref
-    .slice("refs/heads/".length)
-    .split("/")
-    .every(
-      (part) =>
-        part !== "" &&
-        part !== "@" &&
-        !part.startsWith(".") &&
-        !part.endsWith(".") &&
-        !part.endsWith(".lock"),
-    );
+interface PushPrepared extends ToolPrepared {
+  /** The repository's checked folder (`resolveGitFolder`). */
+  readonly root: string;
+  /** The branch that `HEAD` is on. */
+  readonly branch: string;
+  /** The branch's own ref, which the push names for the local side. */
+  readonly localRef: string;
 }
 
 /**
@@ -401,19 +440,36 @@ function hasForbiddenControl(text: string): boolean {
  */
 const REORDERING_CHARACTERS = /[\u202a-\u202e\u2066-\u2069\u200e\u200f]/u;
 
+/** One whitespace character. */
+const WHITESPACE = /^\s$/u;
+
 /**
  * Whether the text holds a character a reader can see: anything that is
- * neither whitespace nor a Unicode format character. `trim()` alone does
- * not say this, because U+200B and the other zero-width characters are not
- * whitespace, so a message of nothing but them would pass it.
+ * neither whitespace nor a character that the record of an action writes
+ * escaped because a reader would not see it (`isInvisibleCharacter` of
+ * `tool-action-record.ts`: `\p{Cf}`, such as a zero-width character,
+ * `\p{DI}`, such as a variation selector or the Hangul filler U+3164, and
+ * the line and paragraph separators), the set that the command of the
+ * shell tool is held to as well (`shell-tools.ts`; Project Manager decision
+ * of 2026-12-23 on #36). `trim()` alone does not say this, because U+200B
+ * and the other zero-width characters are not whitespace, so a message of
+ * nothing but them would pass it. A message is never recorded, so this rule
+ * protects the readers of `git log` alone. Such a character beside one a
+ * reader can see is text and stays: the U+FE0F of an emoji, a zero-width
+ * joiner, the U+200C of a Persian word.
  */
 function hasVisibleCharacter(text: string): boolean {
-  return text.replace(/[\s\p{Cf}]/gu, "") !== "";
+  for (const character of text) {
+    if (!WHITESPACE.test(character) && !isInvisibleCharacter(character)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
- * A commit message (defaults until the Project Manager decides): text of at
- * most `maxMessageLength` UTF-16 code units that is well-formed (no lone
+ * A commit message (defaults until the Project Manager decides, #450): text
+ * of at most `maxMessageLength` UTF-16 code units that is well-formed (no lone
  * surrogate, which UTF-8 cannot hold), holds no control character but the
  * line feed, holds no character that reorders text
  * (`REORDERING_CHARACTERS`), and holds at least one character a reader can
@@ -464,7 +520,7 @@ const StatusInputSchema = z.strictObject({});
  * index, which is what an agent has just written; `staged: true` shows the
  * changes of the index against `HEAD`, which is what a commit without paths
  * would commit; `path` narrows both to one path of the repository (defaults
- * until the Project Manager decides).
+ * until the Project Manager decides, #450).
  */
 const DiffInputSchema = z.strictObject({
   path: z.string().optional(),
@@ -551,45 +607,57 @@ function namable(value: string): boolean {
   return parseRepositoryPath(value).ok;
 }
 
+/** The checked folder of `resolveGitFolder`, or why there is none. */
+export type GitFolder =
+  { readonly root: string; readonly dev: bigint } | Failure;
+
+/**
+ * The repository's folder for one call, held to the identity that the link
+ * recorded, the device that its files lie on, and Git's own view: the
+ * folder must be the top level of the working tree that Git finds when it
+ * starts there. The Git tools and the file list of a run's context
+ * (`tracked-files.ts`) both run Git only in a folder that passed it.
+ *
+ * The identity check reads the folder alone, so a `.git` that disappears
+ * between the check and the command would leave Git to discover an
+ * ancestor folder's repository instead, and a status would list that
+ * repository's paths, or a commit would land in it. `rev-parse
+ * --show-cdup` writes what Git walked up from `cwd` to reach the top
+ * level: nothing when the folder is the top level itself, and a relative
+ * path when Git found a repository above it, which is refused
+ * (`not_a_repository`), as a folder that is no repository at all is.
+ */
+export async function resolveGitFolder(
+  runner: GitRunner,
+  files: GitToolFileSystem,
+  context: ToolRunContext,
+): Promise<GitFolder> {
+  const checked = await resolveRepositoryRoot(files, context);
+  if (!("root" in checked)) {
+    return checked;
+  }
+  const cdup = await runner.run(
+    checked.root,
+    ["rev-parse", "--show-cdup"],
+    GIT_TOOL_GIT_LIMITS.query,
+    context.signal,
+  );
+  if (!cdup.ok) {
+    return outcomeFailure(cdup);
+  }
+  if (cdup.stdout.trim() !== "") {
+    return gitFailed("not_a_repository");
+  }
+  return { root: checked.root, dev: checked.dev };
+}
+
 export function createGitTools(options: GitToolOptions): readonly Tool[] {
   const { runner, pushRunner, files } = options;
   const pathApi = options.pathApi ?? path;
 
-  /**
-   * The repository's folder for this call, held to the identity that the
-   * link recorded, the device that its files lie on, and Git's own view: the
-   * folder must be the top level of the working tree that Git finds when it
-   * starts there.
-   *
-   * The identity check reads the folder alone, so a `.git` that disappears
-   * between the check and the command would leave Git to discover an
-   * ancestor folder's repository instead, and a status would list that
-   * repository's paths, or a commit would land in it. `rev-parse
-   * --show-cdup` writes what Git walked up from `cwd` to reach the top
-   * level: nothing when the folder is the top level itself, and a relative
-   * path when Git found a repository above it, which is refused
-   * (`not_a_repository`), as a folder that is no repository at all is.
-   */
-  async function repositoryFolder(
-    context: ToolRunContext,
-  ): Promise<{ readonly root: string; readonly dev: bigint } | Failure> {
-    const checked = await resolveRepositoryRoot(files, context);
-    if (!("root" in checked)) {
-      return checked;
-    }
-    const cdup = await git(
-      checked.root,
-      ["rev-parse", "--show-cdup"],
-      GIT_TOOL_GIT_LIMITS.query,
-      context,
-    );
-    if (!cdup.ok) {
-      return outcomeFailure(cdup);
-    }
-    if (cdup.stdout.trim() !== "") {
-      return gitFailed("not_a_repository");
-    }
-    return { root: checked.root, dev: checked.dev };
+  /** The repository's folder for this call (`resolveGitFolder`). */
+  function repositoryFolder(context: ToolRunContext): Promise<GitFolder> {
+    return resolveGitFolder(runner, files, context);
   }
 
   /** Runs one command of the read runner in the repository's folder. */
@@ -635,6 +703,29 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     return overrides === undefined
       ? gitFailed("failed")
       : { ok: true, args: overrides };
+  }
+
+  /**
+   * The option that turns every hook off for one command: `core.hooksPath`
+   * pointed at `NO_HOOKS_FOLDER`, where Git finds no hook of any name. Every
+   * command of these tools that writes the index or a ref is passed it,
+   * because Git runs `post-index-change` whenever it writes the index and
+   * `reference-transaction` whenever it changes a ref: both commands of a
+   * diff of the working tree, which write the index when they find a file
+   * whose timestamp changed while its content did not
+   * (`diff.autoRefreshIndex`), the `git add --intent-to-add` of a commit,
+   * the commit, the `git reset` that puts the index back after a commit that
+   * was not made, and the push, which updates the remote-tracking ref. A
+   * staged diff writes no index and is passed it all the same, which changes
+   * nothing for it. The status writes no index (`GIT_OPTIONAL_LOCKS=0` of
+   * `git-process.ts`), and the other commands (`rev-parse`, `config`, `var`,
+   * `ls-files --cached`, `symbolic-ref`) write neither.
+   */
+  function hooksOff(root: string): readonly string[] {
+    return [
+      "-c",
+      `core.hooksPath=${pathApi.join(root, ".git", NO_HOOKS_FOLDER)}`,
+    ];
   }
 
   /** Reads the porcelain status of the repository. */
@@ -894,10 +985,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return overrides;
     }
     const selection = staged ? ["--staged"] : [];
+    // Both commands run with the hooks off: a diff of the working tree writes
+    // the index when it finds a file whose timestamp changed while its
+    // content did not, and Git runs `post-index-change` for that. A staged
+    // diff writes no index, and the option changes nothing for it.
     const names = await git(
       folder.root,
       [
         "--literal-pathspecs",
+        ...hooksOff(folder.root),
         ...overrides.args,
         "diff",
         "--name-only",
@@ -926,6 +1022,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         folder.root,
         [
           "--literal-pathspecs",
+          ...hooksOff(folder.root),
           ...overrides.args,
           "diff",
           ...DIFF_ARGS,
@@ -971,14 +1068,6 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     "-c",
     "user.useConfigOnly=true",
   ]);
-
-  /** The options that turn every hook off for one command. */
-  function hooksOff(root: string): readonly string[] {
-    return [
-      "-c",
-      `core.hooksPath=${pathApi.join(root, ".git", NO_HOOKS_FOLDER)}`,
-    ];
-  }
 
   /**
    * Whether a named path that Git does not track yet may go into a commit,
@@ -1123,9 +1212,22 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * (`tracksUnderName`), so a pathspec of it reaches that one entry, where a
    * pathspec that named a folder would reach every entry under it. An unborn
    * `HEAD` is no special case, since Git takes the empty tree for it. It runs
-   * with a signal of its own, so that the index is put back even when the run
-   * aborted while the commit ran, and nothing is answered from it: what the
-   * call answers is the commit's own refusal.
+   * with a signal of its own, so that an abort of the run while the commit
+   * ran does not keep it from running, and nothing is answered from it: what
+   * the call answers is the commit's own refusal. It fails where the commit
+   * was stopped while Git held `index.lock`, and the entries then stay: a
+   * killed Git cannot remove the lock, and a reset that starts before the
+   * kill has ended meets the lock of the commit that still runs.
+   *
+   * It runs with the hooks and the filter drivers off, as the intent-to-add
+   * and the commit do, with the filter options that the commit read
+   * (`overrides`): Git runs `post-index-change` when it writes the index,
+   * and whenever it writes the index, whatever its version, it reads again
+   * each tracked file whose timestamp is not older than the index (a racily
+   * clean entry) and runs a filter driver's `clean` program for it, with or
+   * without a refresh, which `-q` skipped before Git 2.36. Git 2.36 and
+   * later also refresh the index first, which reads a tracked file whose
+   * timestamp changed and runs the program for it as well.
    *
    * It runs no command for an empty list of paths, which is the one form of
    * this command that would not be harmless: `reset` with no pathspec sets
@@ -1136,6 +1238,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   async function putIndexBack(
     root: string,
     fresh: readonly RepositoryPath[],
+    overrides: readonly string[],
     context: ToolRunContext,
   ): Promise<void> {
     if (fresh.length === 0) {
@@ -1145,6 +1248,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       root,
       [
         "--literal-pathspecs",
+        ...hooksOff(root),
+        ...overrides,
         "reset",
         "-q",
         "HEAD",
@@ -1191,7 +1296,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // identity Git would really write, which `git var` answers from
     // `author.*` and `committer.*` as well as `user.*`, and which it refuses
     // to answer at all when it would have to invent one from the machine's
-    // user and host name. The agent never sets one.
+    // user and host name. These tools never set one; a terminal command can,
+    // under `terminal.execute`.
     const identity = await identityIsSet(root, context);
     if (identity !== null) {
       return identity;
@@ -1278,8 +1384,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // The write deny list over a new file, before anything is read. A
       // commit may still carry a change of a tracked
       // `.github/workflows/ci.yml`, which is in the repository already and
-      // which no tool of an agent could have written; it never adds a file
-      // of the deny list to the repository.
+      // which the read, write, and Git tools of an agent cannot write,
+      // although a terminal command can, under `terminal.execute`; a commit
+      // of named paths never adds a file of the deny list to the repository.
       for (const target of fresh) {
         if (isDeniedWritePath(target.segments)) {
           return failed("path_denied");
@@ -1310,8 +1417,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // `git commit --only` re-stages the working-tree content of the named
     // paths, which runs a filter driver's `clean` or `process` program, and
     // `.gitattributes`, which chooses the driver, is a file an agent may
-    // write. Every command of these tools turns the drivers off, this one
-    // included.
+    // write. Every command of these tools that reads the working tree turns
+    // the drivers off, this one included, and so do the intent-to-add before
+    // it and the reset that puts the index back after it, with these same
+    // options.
     const overrides = await filterOverrides(root, context);
     if (!overrides.ok) {
       return overrides;
@@ -1331,17 +1440,26 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // it names exactly the new files that this call named and no other path,
     // and the entries are taken out again when no commit was made
     // (`putIndexBack`). After a refusal nothing of the index was written at
-    // all; after a failure nothing staged and nothing tracked is left changed.
+    // all; after a failure nothing staged and nothing tracked is left changed,
+    // unless `putIndexBack` itself fails, as it does where the commit was
+    // stopped while Git held `index.lock`: a killed Git leaves the lock
+    // behind, and the reset fails at that same lock.
     // Git writes an entry of one name only, with the one exception that
     // `tracksUnderName` refuses before this: a name that tracked paths lie
     // under, whose entries Git replaces with the file's. What the commit
     // covers is still decided by `--only` with the same paths, so a change
     // that another window stages or writes in that instant cannot reach it.
+    // It runs with the hooks and the filter drivers off, as the commit does:
+    // Git runs `post-index-change` when it writes the index, and whenever it
+    // writes the index it reads again each tracked file whose timestamp is
+    // not older than the index (a racily clean entry) and runs a filter
+    // driver's `clean` program for it.
     if (fresh.length > 0) {
       const added = await git(
         root,
         [
           "--literal-pathspecs",
+          ...hooksOff(root),
           ...overrides.args,
           "add",
           "--intent-to-add",
@@ -1354,7 +1472,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       if (!added.ok) {
         // Git writes the index before it refuses an ignored path, so an entry
         // of this call can be there even now.
-        await putIndexBack(root, fresh, context);
+        await putIndexBack(root, fresh, overrides.args, context);
         return outcomeFailure(added);
       }
     }
@@ -1401,11 +1519,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // here; the index is put back all the same, because that asks `HEAD`
       // itself and is right whether or not the commit landed. What the call
       // answers is this failure.
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
       return after;
     }
     if (after === null || (!outcome.ok && after === before)) {
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
       return outcome.ok ? gitFailed("failed") : outcomeFailure(outcome);
     }
     const id = after;
@@ -1416,7 +1534,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // put back to what `HEAD` holds either way, which leaves nothing staged
     // for the named paths in both states.
     if (!outcome.ok) {
-      await putIndexBack(root, fresh, context);
+      await putIndexBack(root, fresh, overrides.args, context);
     }
     const branch = await currentBranch(root, context);
     if (typeof branch === "object" && branch !== null) {
@@ -1455,10 +1573,25 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     return name === "" ? null : name;
   }
 
-  async function push(
+  /**
+   * What a push reads before its action is recorded, and every refusal that
+   * comes before anything is pushed (#36, Project Manager decision of
+   * 2026-12-23: the record of a push holds its destination): the
+   * repository's checked folder, the branch that `HEAD` is on, and the
+   * destination that the branch's upstream configuration names, once the
+   * remote is found configured and the branch is not behind it. The
+   * dispatcher records the destination, and the push then runs with a
+   * frozen copy of this object (`runPush`), reading no configuration value
+   * again: the record names the remote and the ref that the push names to
+   * Git, which resolves the remote's URL or URLs itself when it pushes. A
+   * refusal here leaves only the call's record, which holds the refusal, as
+   * any refusal before an action's record does: nothing was about to be
+   * pushed.
+   */
+  async function preparePush(
     _input: unknown,
     context: ToolRunContext,
-  ): Promise<ToolRunOutcome> {
+  ): Promise<PushPrepared | Failure> {
     const folder = await repositoryFolder(context);
     if (!("root" in folder)) {
       return folder;
@@ -1492,9 +1625,12 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (remote === null || merge === null) {
       return gitFailed("no_upstream");
     }
-    if (!REMOTE_NAME.test(remote) || !isBranchRef(merge)) {
+    if (!isPushDestination(remote, merge)) {
       // A remote named like an option, or a ref that is not a branch ref:
       // the push does not run rather than guess what Git would make of it.
+      // The same rules bound what the record holds, so a destination that
+      // passes them is recorded whole and as it is, and one that does not
+      // is never recorded in part (`git-push-destination.ts`).
       return gitFailed("no_upstream");
     }
     // The name must be a remote that the repository configures, so that a
@@ -1525,7 +1661,31 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (context.signal.aborted) {
       return ABORTED;
     }
+    return Object.freeze({
+      ok: true,
+      destination: Object.freeze({ remote, ref: merge }),
+      root,
+      branch,
+      localRef,
+    } as const);
+  }
 
+  /**
+   * Pushes the branch to the remote and the ref that `preparePush` resolved
+   * and the dispatcher recorded, and names no other: no configuration value
+   * is read again here, so a change of the branch's upstream after the
+   * record changes neither. Git resolves the remote's URL or URLs when it
+   * pushes, which the record does not hold (`ToolActionDestination`).
+   */
+  async function runPush(
+    _input: unknown,
+    context: ToolRunContext,
+    prepared: PushPrepared,
+  ): Promise<ToolRunOutcome> {
+    if (context.signal.aborted) {
+      return ABORTED;
+    }
+    const { root, branch, localRef, destination } = prepared;
     const outcome = await pushRunner.run(
       root,
       [
@@ -1538,8 +1698,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         "--no-signed",
         "--no-follow-tags",
         "--recurse-submodules=no",
-        remote,
-        `${localRef}:${merge}`,
+        destination.remote,
+        `${localRef}:${destination.ref}`,
       ],
       GIT_TOOL_GIT_LIMITS.push,
       context.signal,
@@ -1568,8 +1728,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       ok: true,
       result: {
         branch: shown(branch),
-        remote: shown(remote),
-        ref: shown(merge),
+        remote: shown(destination.remote),
+        ref: shown(destination.ref),
         result: upToDate ? "up_to_date" : "pushed",
       },
     };
@@ -1615,7 +1775,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // A push covers whatever the commits hold, so its subject is the whole
       // repository.
       recordSubject: { kind: "path", of: () => "." },
-      run: push,
+      // The remote and the ref that the push names are resolved before the
+      // action is recorded, and the record holds them (Project Manager
+      // decision of 2026-12-23).
+      prepare: preparePush,
+      run: runPush,
     }),
   ]);
 }

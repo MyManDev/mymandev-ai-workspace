@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProjectRepositoriesBridge } from "../shared/desktop-bridge.ts";
+import { keepHeldEnter } from "./held-enter.ts";
 import {
   decideFocusAfterLeave,
   rememberRunningButton,
@@ -63,12 +64,13 @@ export interface ProjectRepositoriesContentProps {
  * tab stop, a hint, one status paragraph that is always rendered, so that a
  * screen reader announces a new text, and with the bridge a second one for
  * the sentence of the last action. Each repository shows its name, as text
- * that a person entered, with `dir="auto"` and never translated, and while
- * this device's links are `ready`, where it is linked. Each offers the
- * actions of `repositoryActions`, each described by the repository's name,
- * and while the list is `ready`, a form below them registers a repository.
- * While an action runs, every action's button stays focusable and does
- * nothing (`aria-disabled`), and the field is read-only.
+ * that a person entered, with `dir="auto"` and never translated, with a
+ * number when it repeats (`RepositoryRow.label`), and while this device's
+ * links are `ready`, where it is linked. Each offers the actions of
+ * `repositoryActions`, each described by that name, and while the list is
+ * `ready`, a form below them registers a repository. While an action runs,
+ * every action's button stays focusable and does nothing
+ * (`aria-disabled`), and the field is read-only.
  */
 export function ProjectRepositoriesContent({
   model,
@@ -160,7 +162,7 @@ function RepositoryItem({
   return (
     <li className="repository">
       <h4 className="repository-name" id={nameId} dir="auto" translate="no">
-        {row.name}
+        {row.label}
       </h4>
       {row.link === null ? null : <LinkLine link={row.link} />}
       {handlers === undefined || offered.length === 0 ? null : (
@@ -342,16 +344,16 @@ export function focusCheckedFolder(
 /**
  * The dialog for a question, without state. The element stays in the page
  * while no question is open, empty and closed, so that closing it can
- * return the focus. The repository's name is text with `dir="auto"`, never
- * translated, and describes the dialog before the sentence. A link offers
- * the folders that can be chosen as radio buttons, each with its name and
- * its path from the mount list, and says that the main process asks again
- * in a dialog of its own; without a folder to choose, it says why and
- * offers only "Cancel". Its problem shows in an alert inside the dialog,
- * because the page behind it is inert. "Cancel" comes first, so that it
- * takes the focus in a removal's question; in a link's question
- * `focusCheckedFolder` moves the focus to the checked folder once the
- * dialog is open.
+ * return the focus. The repository's name, with its number as in the list,
+ * is text with `dir="auto"`, never translated, and describes the dialog
+ * before the sentence. A link offers the folders that can be chosen as
+ * radio buttons, each with its name and its path from the mount list, and
+ * says that the main process asks again in a dialog of its own; without a
+ * folder to choose, it says why and offers only "Cancel". Its problem shows
+ * in an alert inside the dialog, because the page behind it is inert.
+ * "Cancel" comes first, so that it takes the focus in a removal's question;
+ * in a link's question `focusCheckedFolder` moves the focus to the checked
+ * folder once the dialog is open.
  */
 export function ProjectRepositoryDialogContent({
   dialog,
@@ -383,6 +385,7 @@ export function ProjectRepositoryDialogContent({
       onClose={onCancel}
     >
       <form
+        onKeyDown={keepHeldEnter}
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
@@ -397,7 +400,7 @@ export function ProjectRepositoryDialogContent({
           dir="auto"
           translate="no"
         >
-          {dialog.request.name}
+          {dialog.request.label}
         </p>
         <p id="project-repository-dialog-text">
           {link === undefined ? messages.removeText : messages.linkText}
@@ -451,7 +454,14 @@ export function ProjectRepositoryDialogContent({
             {PROJECT_REPOSITORY_MESSAGES.cancel}
           </button>
           {confirmable ? (
-            <button type="submit" className="panel-action">
+            <button
+              type="submit"
+              className={
+                link === undefined
+                  ? "panel-action button-danger"
+                  : "panel-action"
+              }
+            >
               {link === undefined
                 ? messages.removeConfirm
                 : messages.linkConfirm}

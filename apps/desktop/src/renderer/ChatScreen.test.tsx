@@ -3,7 +3,7 @@
 // returned elements and invoke their event handlers.
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type {
   AgentActivityView,
   ChatPendingView,
@@ -11,8 +11,13 @@ import type {
   ProjectRepositoriesView,
   ProviderConnectionListView,
 } from "../shared/ipc-contract.ts";
+import type { ChatBridge } from "../shared/desktop-bridge.ts";
 import {
+  ChatScreen,
   ChatScreenContent,
+  focusAfterNewMessages,
+  focusAfterOlderMessages,
+  focusAfterWaitingMessage,
   type ChatRunProps,
   type ChatScreenActions,
   type ChatScreenContentProps,
@@ -26,7 +31,9 @@ import {
 } from "./run-request-view.ts";
 import {
   CHAT_MESSAGES,
+  chatTimeFormats,
   CHAT_PROBLEM_MESSAGES,
+  createChatDrafts,
   EMPTY_COMPOSER,
   formatChatTime,
   LOAD_OLDER_MESSAGES,
@@ -73,12 +80,19 @@ const READY: ChatView = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 const PENDING: readonly ChatPendingView[] = [
-  { eventId: WAITING, body: "First", status: "waiting" },
-  { eventId: SENDING, body: "Second", status: "sending" },
-  { eventId: NOT_SENT, body: "Third", status: "not_sent", reason: "conflict" },
+  { eventId: WAITING, body: "First", status: "waiting", mayBeStored: false },
+  { eventId: SENDING, body: "Second", status: "sending", mayBeStored: true },
+  {
+    eventId: NOT_SENT,
+    body: "Third",
+    status: "not_sent",
+    reason: "conflict",
+    mayBeStored: false,
+  },
 ];
 
 const EMPTY: Partial<ChatView> = {
@@ -87,6 +101,7 @@ const EMPTY: Partial<ChatView> = {
   older: "none",
   pending: [],
   morePending: 0,
+  mayBeStoredCount: 0,
 };
 
 function known(overrides: Partial<ChatView> = {}): ChatScreenView {
@@ -112,11 +127,20 @@ function props(
   return {
     view: known(),
     projectId: PROJECT,
-    composer: EMPTY_COMPOSER,
+    connected: false,
+    withComposer: (show) => show(EMPTY_COMPOSER),
     olderNotice: undefined,
     actions: recorder().actions,
     ...overrides,
   };
+}
+
+/** The end of the chat, whose "New messages" calls `showNewest`. */
+function endProps(
+  newMessages: boolean,
+  showNewest: () => void = () => undefined,
+): NonNullable<ChatScreenContentProps["end"]> {
+  return { section: { current: null }, newMessages, showNewest };
 }
 
 function render(overrides: Partial<ChatScreenContentProps> = {}): string {
@@ -182,7 +206,7 @@ function status(text: string): string {
 }
 
 const DISABLED_COMPOSER =
-  '<form class="composer" aria-label="New message">' +
+  '<form class="composer" id="composer" tabindex="-1" aria-label="New message">' +
   '<label class="composer-label" for="composer-text">Message</label>' +
   '<textarea id="composer-text" class="composer-text" rows="3" dir="auto" disabled="" aria-describedby="composer-hint composer-status"></textarea>' +
   `<p class="composer-hint" id="composer-hint">${CHAT_MESSAGES.composerDisabled}</p>` +
@@ -219,7 +243,7 @@ test("each state without anything to list shows its text in the status paragraph
 
   for (const [overrides, text] of cases) {
     expect(render(overrides)).toBe(
-      '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title">Chat</h2>' +
+      '<section class="chat" aria-labelledby="chat-title"><h2 id="chat-title" tabindex="-1">Chat</h2>' +
         status(text) +
         DISABLED_COMPOSER +
         "</section>",
@@ -264,17 +288,99 @@ test("each message shows its author's name and kind, its time, and its body as t
 
   expect(html).toContain('<ol class="message-list" aria-label="Messages">');
   expect(html).toContain(
-    '<li class="message" data-author-kind="member"><p class="message-meta">' +
+    '<li class="message" data-author-kind="member"><span class="avatar" data-kind="member" aria-hidden="true">A</span><p class="message-meta">' +
       '<span class="message-author" dir="auto">Ada</span>' +
       '<span class="message-kind">Person</span>' +
-      `<time class="message-time" dateTime="${CREATED_AT}">${formatChatTime(CREATED_AT)}</time>` +
+      `<time class="message-time" dateTime="${CREATED_AT}" title="${formatChatTime(CREATED_AT, chatTimeFormats().full)}">${formatChatTime(CREATED_AT, chatTimeFormats().time)}</time>` +
       '</p><p class="message-body" id="message-body-0192f2a0-7c3e-7a1b-8c4d-5e6f708192d1" dir="auto">Hello</p></li>',
   );
   expect(html).toContain(
-    '<li class="message" data-author-kind="agent"><p class="message-meta"><span class="message-author" dir="auto">Unknown agent</span><span class="message-kind">Agent</span>',
+    '<li class="message" data-author-kind="agent"><span class="avatar" data-kind="agent" aria-hidden="true">UA</span><p class="message-meta"><span class="message-author" dir="auto">Unknown agent</span><span class="message-kind">Agent</span>',
   );
   // The oldest first, in the main process's order.
   expect(html.indexOf("Hello")).toBeLessThan(html.indexOf("Done."));
+});
+
+test("an agent's message shows its format, and a person's message with the same text, sent or waiting, shows as it was typed", () => {
+  const body = "**Done** in `a.ts`:\n- [b](c)";
+  const [person, agent] = READY.messages;
+  const html = render({
+    view: known({
+      messages: [
+        { ...person!, body },
+        { ...agent!, body },
+      ],
+      pending: [
+        { eventId: WAITING, body, status: "waiting", mayBeStored: false },
+      ],
+    }),
+  });
+
+  expect(html).toContain(
+    `<p class="message-body" id="message-body-${person!.id}" dir="auto">${body}</p>`,
+  );
+  expect(html).toContain(
+    `<p class="message-body" id="pending-body-${WAITING}" dir="auto">${body}</p>`,
+  );
+  // The ID stays on the element around the whole body.
+  expect(html).toContain(
+    `<div class="message-body message-markdown" id="message-body-${agent!.id}">` +
+      '<p dir="auto"><strong>Done</strong> in <code dir="ltr">a.ts</code>:</p>' +
+      '<ul><li dir="auto"><div>b (c)</div></li></ul></div></li>',
+  );
+});
+
+test("each day stands once, as an item of the list above its first message", () => {
+  const first = READY.messages[0]!;
+  const html = render({
+    view: known({
+      messages: [
+        first,
+        { ...first, id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e1", seq: 11 },
+        {
+          ...first,
+          id: "0192f2a0-7c3e-7a1b-8c4d-5e6f708192e2",
+          seq: 12,
+          createdAt: new Date(
+            Date.parse(first.createdAt) + 48 * 60 * 60 * 1000,
+          ).toISOString(),
+        },
+      ],
+    }),
+  });
+
+  const items = [...html.matchAll(/<li class="(message(?:-day)?)"/g)];
+  expect(items.map(([, name]) => name)).toEqual([
+    "message-day",
+    "message",
+    "message",
+    "message-day",
+    "message",
+  ]);
+});
+
+test("the times follow the system's time zone, also when it changes while the application is open", () => {
+  try {
+    for (const timeZone of ["Asia/Tokyo", "America/New_York"]) {
+      vi.stubEnv("TZ", timeZone);
+      // Another day in Tokyo than in New York.
+      const createdAt = "2026-11-06T20:00:00.000Z";
+      const created = new Date(createdAt);
+      const system = (options: Intl.DateTimeFormatOptions) =>
+        new Intl.DateTimeFormat(undefined, options).format(created);
+      const html = render({
+        view: known({ messages: [{ ...READY.messages[0]!, createdAt }] }),
+      });
+      expect(html).toContain(
+        `dateTime="${createdAt}" title="${system({ dateStyle: "medium", timeStyle: "short" })}">${system({ timeStyle: "short" })}</time>`,
+      );
+      expect(html).toContain(
+        `<li class="message-day" dir="auto">${system({ dateStyle: "full" })}</li>`,
+      );
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("markup in a name or a body is text, and a body keeps its line breaks", () => {
@@ -300,7 +406,7 @@ test("waiting messages show their state, why they were not sent, and Retry and D
   const html = render({ view: known({ pending: PENDING }) });
 
   expect(html).toContain(
-    '<h3 class="pending-heading" id="pending-heading">Messages waiting to be sent</h3><ol class="pending-list" aria-labelledby="pending-heading">',
+    '<h3 class="pending-heading" id="pending-heading" tabindex="-1">Messages waiting to be sent</h3><ol class="pending-list" aria-labelledby="pending-heading">',
   );
   expect(html).toContain(
     `<li class="pending" data-status="waiting"><p class="message-body" id="pending-body-${WAITING}" dir="auto">First</p>` +
@@ -320,6 +426,37 @@ test("waiting messages show their state, why they were not sent, and Retry and D
   // The waiting messages come after the stored ones, in the order written.
   expect(html.indexOf("Done.")).toBeLessThan(html.indexOf("First"));
   expect(html.indexOf("First")).toBeLessThan(html.indexOf("Third"));
+});
+
+test("a waiting message that may have been sent already says so, and can still be discarded", () => {
+  const html = render({
+    view: known({
+      pending: [
+        {
+          eventId: WAITING,
+          body: "First",
+          status: "waiting",
+          mayBeStored: true,
+        },
+      ],
+      mayBeStoredCount: 1,
+    }),
+  });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting for the connection, may have been sent already</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
+});
+
+test("while the device is connected, a waiting message does not claim to wait for the connection, and can still be discarded", () => {
+  const html = render({ view: known({ pending: PENDING }), connected: true });
+
+  expect(html).toContain(
+    '<p class="pending-status">Waiting to be sent</p>' +
+      `<div class="pending-actions"><button type="button" class="pending-action" aria-describedby="pending-body-${WAITING}">Discard</button></div></li>`,
+  );
+  expect(html).not.toContain("Waiting for the connection");
 });
 
 test("Retry and Discard act on their own message only", () => {
@@ -375,14 +512,181 @@ test("Load older messages is offered while available, does nothing while loading
     '<button type="button" class="chat-load-older" aria-disabled="true">Loading older messages…</button>',
   );
   expect(render({ view: known({ older: "none" }) })).toContain(
-    '<div class="chat-older"><p class="chat-note">This is the start of the chat.</p>',
+    '<div class="chat-older"><p class="chat-note" id="chat-older-note" tabindex="-1">This is the start of the chat.</p>',
   );
   expect(render({ view: known({ older: "not_shown" }) })).toContain(
-    '<p class="chat-note">Older messages are not shown.</p>',
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">Older messages are not shown.</p>',
   );
   expect(
-    render({ view: known({ older: "not_shown", moreMessages: 1 }) }),
-  ).toContain('<p class="chat-note">1 older message is not shown.</p>');
+    render({
+      view: known({
+        older: "not_shown",
+        moreMessages: 1,
+        messages: READY.messages.map((message) => ({
+          ...message,
+          seq: message.seq + 40,
+        })),
+      }),
+    }),
+  ).toContain(
+    '<p class="chat-note" id="chat-older-note" tabindex="-1">40 older messages are not shown.</p>',
+  );
+});
+
+test("Retry, Discard, Load older messages, and New messages report their focus, and so do the heading and the note that take it once they left", () => {
+  const reports: string[] = [];
+  const handlers = (part: string) => ({
+    onFocus: () => reports.push(`${part} focus`),
+    onBlur: () => reports.push(`${part} blur`),
+  });
+  /** What reports to each part, by its text, in the order of the page. */
+  const reporters = (overrides: Partial<ChatView>, newMessages = false) => {
+    const keepFocus = {
+      pending: handlers("pending"),
+      older: handlers("older"),
+      newest: handlers("newest"),
+    } as unknown as NonNullable<ChatScreenContentProps["keepFocus"]>;
+    return elements({
+      view: known(overrides),
+      end: endProps(newMessages),
+      keepFocus,
+    }).flatMap((element) => {
+      const { onFocus, onBlur } = element.props as {
+        onFocus?: () => void;
+        onBlur?: () => void;
+      };
+      if (onFocus === undefined) {
+        return [];
+      }
+      reports.length = 0;
+      onFocus();
+      onBlur?.();
+      return [[textOf(element.props.children), ...reports]];
+    });
+  };
+  const waiting = ["pending focus", "pending blur"];
+  const older = ["older focus", "older blur"];
+  expect(reporters({ pending: PENDING, older: "available" })).toEqual([
+    [CHAT_MESSAGES.loadOlder, ...older],
+    [CHAT_MESSAGES.pendingHeading, ...waiting],
+    ["Discard", ...waiting],
+    ["Retry", ...waiting],
+    ["Discard", ...waiting],
+  ]);
+  expect(reporters({ older: "loading" })).toEqual([
+    [CHAT_MESSAGES.loadingOlder, ...older],
+  ]);
+  expect(reporters({ older: "none" })).toEqual([
+    [CHAT_MESSAGES.startOfChat, ...older],
+  ]);
+  expect(reporters({ older: "none" }, true)).toEqual([
+    [CHAT_MESSAGES.startOfChat, ...older],
+    [CHAT_MESSAGES.newMessages, "newest focus", "newest blur"],
+  ]);
+});
+
+test("once Retry or Discard has left, the focus goes to the waiting messages' heading, or without one to the composer's form, not into its text; once Load older messages has left, to the note in its place, or without one to the chat's title; once New messages has left, to the composer's form", () => {
+  const page = (...ids: string[]) => ({
+    getElementById: (id: string) =>
+      ids.includes(id) ? ({ id } as HTMLElement) : null,
+  });
+  const always = ["chat-title", "composer"];
+  const all = [...always, "pending-heading", "chat-older-note"];
+  expect(focusAfterWaitingMessage(page(...all))?.id).toBe("pending-heading");
+  expect(focusAfterWaitingMessage(page(...always))?.id).toBe("composer");
+  expect(focusAfterOlderMessages(page(...all))?.id).toBe("chat-older-note");
+  expect(focusAfterOlderMessages(page(...always))?.id).toBe("chat-title");
+  expect(focusAfterNewMessages(page(...all))?.id).toBe("composer");
+
+  // The page has them under these IDs, and each can take the focus.
+  const focusable = (view: ChatScreenView) =>
+    [...render({ view }).matchAll(/ id="([^"]*)" tabindex="-1"/g)].map(
+      ([, id]) => id,
+    );
+  expect(focusable(known({ pending: PENDING, older: "none" })).sort()).toEqual(
+    [...all].sort(),
+  );
+  expect(focusable({ kind: "pending" }).sort()).toEqual([...always].sort());
+});
+
+// The hook's wiring, which needs a DOM to run. AgentPanel.test.tsx checks
+// what `useFocusAfterStop` does with it.
+
+const SOURCES = import.meta.glob<string>("./ChatScreen.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("the screen decides about the focus with every new state of the chat", () => {
+  const code = (SOURCES["./ChatScreen.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "pending: useFocusAfterLeave(screen.view, focusAfterWaitingMessage),",
+    "older: useFocusAfterLeave(screen.view, focusAfterOlderMessages),",
+    "newest: useFocusAfterLeave(end.newMessages, focusAfterNewMessages),",
+  ]) {
+    expect(code).toContain(part);
+  }
+});
+
+test("the screen reads the page before a new state of the chat is rendered, and tells the scroll in layout effects what the page shows", () => {
+  const code = (SOURCES["./ChatScreen.tsx"] ?? "").replace(/\s+/g, " ");
+  for (const part of [
+    "beforeChange(); setView(next);",
+    "useLayoutEffect( () => scroll.changed(describeChatScreen(view, projectId).lists), [scroll, view, projectId], );",
+    "useLayoutEffect(() => scroll.composerChanged(composer), [scroll, composer]);",
+    "const formShown = formMessageId != null && describeChatScreen(view, projectId).lists?.messages.some( ({ id }) => id === formMessageId, ) === true;",
+    "useLayoutEffect(() => scroll.formChanged(formShown), [scroll, formShown]);",
+    "sizes.observe(document.body);",
+    "sizes.observe(section.current);",
+    'window.addEventListener("resize", scroll.resized);',
+    "const stop = followScreenScroll(document, scroll.scrolled);",
+    "scroller: () => screenScroller(document),",
+    "scrollTo: (top) => scrollScreen(document, top),",
+  ]) {
+    expect(code).toContain(part);
+  }
+  // `scrollScreen` scrolls, without an animation, and nothing else does.
+  expect(code).not.toMatch(/behavior:|window\.scroll/);
+});
+
+test("only the composer's form and the scroll follow the composer, so that a key in it, or in a dialog of the shell, renders no message again", () => {
+  const code = SOURCES["./ChatScreen.tsx"] ?? "";
+  // The parts between the declarations at the top level of the module.
+  const parts = code.split(/^(?=(?:export )?(?:function|const|interface) )/m);
+  const names = (pattern: RegExp) =>
+    parts
+      .filter((part) => pattern.test(part))
+      .map((part) => /(?:function|const|interface) (\w+)/.exec(part)?.[1]);
+
+  expect(names(/useSyncExternalStore\(|drafts\.subscribe/)).toEqual([
+    "useKeptComposer",
+  ]);
+  expect(names(/(?<!function )useKeptComposer\(/)).toEqual([
+    "KeptComposer",
+    "ChatScrollFollower",
+  ]);
+  expect(names(/<Timeline\b/)).toEqual(["ChatScreenContent"]);
+  expect(names(/<ChatScreenContent\b/)).toEqual(["ChatScreen"]);
+  // The shell renders again with each key in one of its dialogs.
+  expect(code).toContain("export const ChatScreen = memo(");
+});
+
+test("New messages shows only while there are some, goes to them, and is announced by no live region", () => {
+  const button =
+    '<button type="button" class="composer-newest">New messages</button>';
+  expect(render({ end: endProps(false) })).toBe(render());
+  expect(render()).not.toContain(CHAT_MESSAGES.newMessages);
+
+  const html = render({ end: endProps(true) });
+  expect(html).toContain(`aria-label="New message">${button}`);
+  expect(html.replace(button, "")).toBe(render());
+
+  const showNewest = vi.fn();
+  elements({ end: endProps(true, showNewest) })
+    .find((element) => element.props.className === "composer-newest")
+    ?.props.onClick?.();
+  expect(showNewest).toHaveBeenCalledOnce();
 });
 
 test("why the last older page did not load and the answer to Load older messages share one status paragraph", () => {
@@ -469,19 +773,59 @@ test("the form's submit sends instead of reloading the page, and a disabled comp
   expect(calls).toEqual(["send"]);
 });
 
+test("a chat screen that opens shows the text and the sentence kept for its project, and no other project's", () => {
+  const drafts = createChatDrafts();
+  drafts.setComposer(PROJECT, {
+    text: "A text for this project",
+    sending: false,
+    notice: SEND_REFUSAL_MESSAGES.too_many_pending,
+  });
+  const notCalled = () => Promise.reject(new Error("not called"));
+  const chat: ChatBridge = {
+    getState: notCalled,
+    subscribeState: () => () => undefined,
+    send: notCalled,
+    retry: notCalled,
+    discard: notCalled,
+    loadOlder: notCalled,
+  };
+  const screen = (projectId: string) =>
+    renderToString(
+      <ChatScreen
+        chat={chat}
+        projectId={projectId}
+        connected={false}
+        drafts={drafts}
+      />,
+    );
+
+  const html = screen(PROJECT);
+  expect(html).toContain(">A text for this project</textarea>");
+  expect(html).toContain(
+    `<p class="composer-status" id="composer-status" role="status">${SEND_REFUSAL_MESSAGES.too_many_pending}</p>`,
+  );
+  const other = screen(OTHER_PROJECT);
+  expect(other).toContain("></textarea>");
+  expect(other).not.toContain(SEND_REFUSAL_MESSAGES.too_many_pending);
+});
+
 test("the composer shows its text, is read-only while a send waits, and shows a refusal as a fixed text", () => {
   expect(
-    render({ composer: { text: "Draft", sending: true, notice: undefined } }),
+    render({
+      withComposer: (show) =>
+        show({ text: "Draft", sending: true, notice: undefined }),
+    }),
   ).toContain(
     '<textarea id="composer-text" class="composer-text" rows="3" dir="auto" readOnly="" aria-describedby="composer-hint composer-status">Draft</textarea>',
   );
   expect(
     render({
-      composer: {
-        text: " ",
-        sending: false,
-        notice: SEND_REFUSAL_MESSAGES.blank,
-      },
+      withComposer: (show) =>
+        show({
+          text: " ",
+          sending: false,
+          notice: SEND_REFUSAL_MESSAGES.blank,
+        }),
     }),
   ).toContain(
     '<p class="composer-status" id="composer-status" role="status">Write a message first.</p>',
@@ -544,8 +888,9 @@ const RUN_CONNECTIONS: ProviderConnectionListView = {
       kind: "claude",
       label: "Work laptop",
       createdAt: CREATED_AT,
-      status: "ready",
+      status: "accepted",
       model: "claude-sonnet-5-5",
+      checkedAt: CREATED_AT,
     },
   ],
 };
@@ -565,7 +910,7 @@ const RUN_REPOSITORIES: ProjectRepositoriesView = {
       repositoryId: RUN_REPOSITORY,
       name: "web",
       linked: true,
-      mountId: null,
+      mountId: "5f0c7b1e-7d0a-4b5e-9a34-0f2d6c1b8a11",
       removable: true,
     },
     {
@@ -578,9 +923,9 @@ const RUN_REPOSITORIES: ProjectRepositoriesView = {
   ],
 };
 
-/** A text as react-dom/server writes it, with its apostrophes escaped. */
+/** A text as react-dom/server writes it, with its quotation marks escaped. */
 function escaped(text: string): string {
-  return text.replaceAll("'", "&#x27;");
+  return text.replaceAll("'", "&#x27;").replaceAll('"', "&quot;");
 }
 
 /** A run request controller that records every call as "name argument". */
@@ -627,6 +972,8 @@ const CONFIRMING: RunRequestState = {
   agentId: RUN_AGENT,
   connectionId: RUN_CONNECTION,
   repositoryChoice: RUN_REPOSITORY,
+  confirmedAgentLabel: "Builder",
+  confirmedConnectionLabel: "Work laptop (Claude)",
   confirmedRepositoryLabel: "web",
   step: "confirm",
 };
@@ -634,7 +981,7 @@ const CONFIRMING: RunRequestState = {
 test("only the person's own messages offer Run with agent, described by their body, and only with the agent bridge and the open project", () => {
   const html = render({ run: runProps() });
   expect(html).toContain(
-    `<button type="button" class="message-action" aria-describedby="message-body-${OWN_MESSAGE}" aria-expanded="false">${RUN_REQUEST_MESSAGES.open}</button>`,
+    `<button type="button" class="button-quiet message-action" aria-describedby="message-body-${OWN_MESSAGE}" aria-expanded="false">${RUN_REQUEST_MESSAGES.open}</button>`,
   );
   // The agent's message offers nothing.
   expect(html.split(RUN_REQUEST_MESSAGES.open)).toHaveLength(2);
@@ -690,7 +1037,7 @@ test("the open form labels the agent and the connection, offers the runnable age
     `<option value="${RUN_CONNECTION}" selected="">Work laptop (Claude)</option>`,
   );
   expect(html).toContain(
-    `<p class="run-note" id="${form}-note">${RUN_REQUEST_MESSAGES.note}</p>`,
+    `<p class="run-note" id="${form}-note">${escaped(RUN_REQUEST_MESSAGES.note)}</p>`,
   );
   expect(html).toContain(
     `<button type="submit">${RUN_REQUEST_MESSAGES.continue}</button>`,
@@ -770,6 +1117,45 @@ test("repositories that cannot be read say so in place of the hint, and Continue
   }
 });
 
+test("a linked repository whose folder is not in this device's list stays in the form, and the form and the confirmation are described by the sentence that says how to use it", () => {
+  const form = `run-form-${OWN_MESSAGE}`;
+  const repositories: ProjectRepositoriesView = {
+    ...RUN_REPOSITORIES,
+    repositories: RUN_REPOSITORIES.repositories.map((repository) => ({
+      ...repository,
+      mountId: null,
+    })),
+  };
+  const open = render({ run: { ...runProps(OPEN), repositories } });
+  expect(open).toContain(
+    `<select id="${form}-repository" aria-describedby="${form}-repository-hint ${form}-repository-not-mounted"><option value="${NO_REPOSITORY}" selected="">${RUN_REQUEST_MESSAGES.noRepository}</option><option value="${RUN_REPOSITORY}">web</option></select>`,
+  );
+  expect(open).toContain(
+    `<p class="run-hint" id="${form}-repository-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoriesNotMounted)}</p>`,
+  );
+  const chosen = render({
+    run: {
+      ...runProps({ ...OPEN, repositoryChoice: RUN_REPOSITORY }),
+      repositories,
+    },
+  });
+  expect(chosen).toContain(
+    `aria-describedby="${form}-repository-hint ${form}-repository-not-mounted ${form}-repository-files"`,
+  );
+  expect(chosen).toContain(
+    `<p class="run-hint" id="${form}-repository-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoryNotMounted)}</p>`,
+  );
+  const confirmation = render({
+    run: { ...runProps(CONFIRMING), repositories },
+  });
+  expect(confirmation).toContain(
+    `aria-describedby="${form}-confirm-text ${form}-confirm-summary ${form}-confirm-not-mounted ${form}-confirm-files ${form}-note message-body-${OWN_MESSAGE}"`,
+  );
+  expect(confirmation).toContain(
+    `<dd dir="auto">web</dd></dl><p class="run-hint" id="${form}-confirm-not-mounted">${escaped(RUN_REQUEST_MESSAGES.repositoryNotMounted)}</p>`,
+  );
+});
+
 test("choosing a repository passes its value to the controller (#362)", () => {
   const { calls, actions } = runRecorder();
   const select = elements({ run: runProps(OPEN, actions) }).find(
@@ -843,13 +1229,87 @@ test("the confirmation names the agent and the connection, with Cancel first, an
   expect(calls).toEqual(["cancel confirm", `confirm ${RUN_AGENT}`]);
 });
 
+test("the form never takes the focus on its own: its first control gets the hook's reference, and its box reports the focus in it", () => {
+  const box = {
+    isConnected: true,
+    ownerDocument: { hasFocus: () => true },
+  };
+  const noConnection = { ...RUN_CONNECTIONS, connections: [] };
+  const cases: [string, RunRequestState, ProviderConnectionListView, string][] =
+    [
+      ["select", OPEN, RUN_CONNECTIONS, ""],
+      ["button", OPEN, noConnection, RUN_REQUEST_MESSAGES.cancel],
+      ["button", CONFIRMING, RUN_CONNECTIONS, RUN_REQUEST_MESSAGES.cancel],
+    ];
+  for (const [type, state, connections, text] of cases) {
+    const first = () => undefined;
+    const noted: unknown[] = [];
+    const run: ChatRunProps = {
+      ...runProps(state),
+      connections,
+      focus: {
+        trigger: null,
+        notice: null,
+        first,
+        noted: (element) => noted.push(element),
+      },
+    };
+    expect(render({ run })).not.toMatch(/\sautofocus/i);
+    const all = elements({ run });
+    const controls = all.filter(
+      (element) => (element.props as { ref?: unknown }).ref === first,
+    );
+    expect(controls.map((control) => control.type)).toEqual([type]);
+    if (type === "button") {
+      expect(textOf(controls)).toBe(text);
+    } else {
+      expect((controls[0]?.props as { id?: string }).id).toBe(
+        `run-form-${OWN_MESSAGE}-agent`,
+      );
+    }
+    const form = all.find((element) =>
+      element.props.className?.startsWith("run-form"),
+    )?.props as {
+      onFocus?: (event: unknown) => void;
+      onBlur?: (event: unknown) => void;
+    };
+    form.onFocus?.({ currentTarget: box });
+    form.onBlur?.({ currentTarget: box });
+    expect(noted).toEqual([box, undefined]);
+  }
+});
+
+// The hook's wiring, which needs a DOM to run.
+
+const CHAT_SOURCES = import.meta.glob<string>("./ChatScreen.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("the hook moves the focus to the form with the person's own step and hands on an answer's sentence, and follows the form after every render", () => {
+  const code = (CHAT_SOURCES["./ChatScreen.tsx"] ?? "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ");
+  for (const part of [
+    'useEffect(() => { if (state.focus === "form") { formFocus.move(); } else if',
+    'else if (state.focus === "notice") { formFocus.answered(notice.current, document.activeElement, document.body); }',
+    "useEffect(() => { formFocus.changed(document.activeElement, document.body); });",
+    // A form that left the page forgets the focus once it is in another place.
+    'document.addEventListener("focusin", focusMoved);',
+    "first: formFocus.first, noted: formFocus.noted,",
+  ]) {
+    expect(code).toContain(part);
+  }
+});
+
 test("while a request waits, its buttons are disabled and say so", () => {
   const html = render({ run: runProps({ ...CONFIRMING, sending: true }) });
   expect(html).toContain(
     `<p class="run-sending">${RUN_REQUEST_MESSAGES.sending}</p>`,
   );
   expect(html).toContain(
-    `<button type="button" disabled="">${RUN_REQUEST_MESSAGES.confirm}</button>`,
+    `<button type="button" class="button-primary" disabled="">${RUN_REQUEST_MESSAGES.confirm}</button>`,
   );
   expect(html).toContain(
     `aria-expanded="true" aria-controls="run-form-${OWN_MESSAGE}" disabled="">`,
@@ -860,7 +1320,9 @@ test("Run with agent opens its message's form, and on an open form closes it; th
   const { calls, actions } = runRecorder();
   const open = (state: RunRequestState) =>
     elements({ run: runProps(state, actions) })
-      .find((element) => element.props.className === "message-action")
+      .find(
+        (element) => element.props.className === "button-quiet message-action",
+      )
       ?.props.onClick?.();
   open(IDLE_RUN_REQUEST);
   open(OPEN);
@@ -874,7 +1336,7 @@ test("Run with agent opens its message's form, and on an open form closes it; th
     }),
   });
   expect(html).toContain(
-    `<p class="run-request-status" role="status" tabindex="-1">${RUN_REQUEST_MESSAGES.requested}</p>`,
+    `<p class="run-request-status" role="status" tabindex="-1">${escaped(RUN_REQUEST_MESSAGES.requested)}</p>`,
   );
 });
 

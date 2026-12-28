@@ -17,6 +17,7 @@ import type {
 import type {
   DeviceActionFailure,
   DeviceListActionFailure,
+  DeviceNotesProblem,
   DeviceState,
   OtherDeviceRevocation,
 } from "../shared/ipc-contract.ts";
@@ -55,6 +56,13 @@ export function signedOutOf(state: DeviceSessionState): boolean {
     state.kind === "signed_out" ||
     ("signedOut" in state && state.signedOut === true)
   );
+}
+
+/** Why the device waits for its notes, or null when they are not the reason. */
+export function deviceNotesOf(
+  state: DeviceSessionState,
+): DeviceNotesProblem | null {
+  return (state.kind === "unavailable" ? state.notes : undefined) ?? null;
 }
 
 /** The API's codes that the screens explain on their own. */
@@ -119,7 +127,7 @@ export const REMOVE_DEVICE_CONFIRMATION = Object.freeze({
   noLink: true,
   title: "Remove this device",
   detail:
-    "The device is removed from the account, and its device key is deleted on this computer once the server confirms. While offline, the removal waits. Sign in with GitHub again to add this computer as a new device.",
+    "The device is removed from the account, and its device key is deleted on this computer once the server confirms. The agents on this computer are then disabled for good, their unfinished runs are cancelled, and its AI provider connections and their API keys are gone. While offline, the removal waits. Sign in with GitHub again to add this computer as a new device, without them.",
 } as const);
 
 /** The message of the confirmation, with the login of the account. */

@@ -25,7 +25,7 @@ export type DeviceKeyErrorCode = (typeof DEVICE_KEY_ERROR_CODES)[number];
 
 const MESSAGES: Readonly<Record<DeviceKeyErrorCode, string>> = Object.freeze({
   local_data_folder_missing:
-    "LOCALAPPDATA is not set to an absolute folder, so the device key has no local data folder.",
+    "LOCALAPPDATA is not set to a folder on a local drive, so the device key has no local data folder.",
   system_protection_unavailable: "The system cannot protect the device key.",
   system_protection_available:
     "The system protects the device key, so it is stored neither with a passphrase nor unprotected.",

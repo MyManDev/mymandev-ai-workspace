@@ -6,7 +6,7 @@ This project coordinates developers, repositories, AI agents, permissions, tasks
 
 ## User guide
 
-The [user guide](docs/user/README.md) explains how to use the desktop application: signing in, devices, workspaces, people, invitations, and join requests.
+The [user guide](docs/user/README.md) explains how to use the desktop application: signing in, devices, workspaces, people, invitations, join requests, chat, agents, repositories, and permissions.
 
 ## Branches
 
@@ -16,7 +16,7 @@ The [user guide](docs/user/README.md) explains how to use the desktop applicatio
 
 ## Development
 
-Requirements: Node.js 24 (24.15.0 or newer) and npm 11 (11.12.1 or newer).
+Requirements: Node.js 24 (24.16.0 or newer) and npm 11 (11.12.1 or newer).
 
 ```sh
 npm ci

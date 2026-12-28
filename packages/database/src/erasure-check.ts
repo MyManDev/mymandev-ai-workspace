@@ -28,7 +28,12 @@ import type { OperatorNotification } from "./erasure-notifications.ts";
 //   cancelled, whose agent the account owns or which the account requested;
 // - `join_request_withdrawn`: the account's request in the workspace,
 //   withdrawn; and of the named approvers, the ones that are still an
-//   active owner or admin of the workspace (`joinRequestApprovers`).
+//   active owner or admin of the workspace (`joinRequestApprovers`);
+// - `member_erased`: a person of the account in the workspace, active or
+//   former, or a join request of the account there that is blocked and not
+//   unblocked, and the workspace, not archived: the condition with which
+//   `eraseAccount` selects the workspaces. The account's names are gone
+//   there, whenever the person left, so there is nothing else to check.
 //
 // The times, the previous state, and the reason of a notification are not
 // checked, and nothing tells a first delivery from a repeat: a role that
@@ -38,7 +43,11 @@ import type { OperatorNotification } from "./erasure-notifications.ts";
 // erasure, such as a person removed earlier, passes too, and can be
 // replayed as a stale event about that account. A role that can connect can
 // forge nothing about an account that is not erased, or about an item of
-// another account.
+// another account. A `member_erased` that is sent again makes the open
+// desktops of the workspace read it once more, which changes nothing for
+// them. For events that come close together, a desktop reads the people, the
+// projects, and the agents once; an owner's or admin's desktop can read the
+// claims and the join requests again for each.
 //
 // The notifications of an operator's account disable (#350,
 // `src/disable-notifications.ts`) travel on the same channel and are checked
@@ -120,6 +129,8 @@ function statementOf(notification: OperatorNotification): SQL {
       return sql`select ${erased(userId)} and exists (select 1 from agent_runs r join projects p on p.id = r.project_id join agents a on a.id = r.agent_id where r.id = ${notification.runId}::uuid and r.agent_id = ${notification.agentId}::uuid and r.project_id = ${notification.projectId}::uuid and p.workspace_id = ${notification.workspaceId}::uuid and r.state = 'cancelled' and (a.owner_user_id = ${userId}::uuid or r.requested_by_user_id = ${userId}::uuid)) as confirmed`;
     case "join_request_withdrawn":
       return sql`select ${erased(userId)} and exists (select 1 from workspace_join_requests j where j.id = ${notification.joinRequestId}::uuid and j.workspace_id = ${notification.workspaceId}::uuid and j.requester_user_id = ${userId}::uuid and j.decision = 'withdrawn') as confirmed, array(select m.id::text from workspace_members m where m.id = any(${sql.param(notification.approvers)}::uuid[]) and m.workspace_id = ${notification.workspaceId}::uuid and m.removed_at is null and m.role in ('owner', 'admin') order by m.id) as ids`;
+    case "member_erased":
+      return sql`select ${erased(userId)} and exists (select 1 from workspaces w where w.id = ${notification.workspaceId}::uuid and w.archived_at is null) and (exists (select 1 from workspace_members m where m.workspace_id = ${notification.workspaceId}::uuid and m.user_id = ${userId}::uuid) or exists (select 1 from workspace_join_requests j where j.workspace_id = ${notification.workspaceId}::uuid and j.requester_user_id = ${userId}::uuid and j.decision = 'blocked' and j.unblocked_at is null)) as confirmed`;
     case "account_disabled":
       return sql`select ${disabled(userId)} as confirmed, array(select d.id::text from devices d where d.user_id = ${userId}::uuid and d.revoked_at is null order by d.id) as ids`;
     case "disable_grant_revoked":

@@ -863,6 +863,7 @@ async function liveService(account = fakeAccount()) {
   const workspaceAccount = {
     status: () => SIGNED_IN,
     onStatusChange: () => () => undefined,
+    onReadsResumed: () => () => undefined,
     readWorkspaceData,
   } as unknown as WorkspaceAccount;
   const connection = {
@@ -918,6 +919,7 @@ async function liveService(account = fakeAccount()) {
     view: () =>
       peopleView(
         service.state(),
+        0,
         service.people(),
         service.ownMemberId(WORKSPACE),
         {

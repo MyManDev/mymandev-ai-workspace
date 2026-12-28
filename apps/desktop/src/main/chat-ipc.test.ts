@@ -115,7 +115,12 @@ function copy(
   body: string,
   status: "waiting" | "sending" = "waiting",
 ): ChatPendingCopy {
-  return Object.freeze({ eventId: eventId as EventId, body, status });
+  return Object.freeze({
+    eventId: eventId as EventId,
+    body,
+    status,
+    mayBeStored: status === "sending",
+  });
 }
 
 function notSent(
@@ -128,6 +133,7 @@ function notSent(
     body,
     status: "not_sent",
     reason,
+    mayBeStored: false,
   });
 }
 
@@ -612,16 +618,28 @@ test("the view holds the authors' names, an unknown person's and an agent's incl
     moreMessages: 0,
     older: "none",
     pending: [
-      { eventId: EVENT_1, body: "Waiting", status: "waiting" },
-      { eventId: EVENT_2, body: "Sending", status: "sending" },
+      {
+        eventId: EVENT_1,
+        body: "Waiting",
+        status: "waiting",
+        mayBeStored: false,
+      },
+      {
+        eventId: EVENT_2,
+        body: "Sending",
+        status: "sending",
+        mayBeStored: true,
+      },
       {
         eventId: EVENT_3,
         body: "Refused",
         status: "not_sent",
         reason: "rate_limited",
+        mayBeStored: false,
       },
     ],
     morePending: 0,
+    mayBeStoredCount: 1,
   });
 });
 
@@ -672,6 +690,7 @@ test("no member ID, agent ID, user ID, device ID, or other key of the service cr
       expect(text).not.toContain(hidden);
     }
     expect(Object.keys(view).sort()).toEqual([
+      "mayBeStoredCount",
       "messages",
       "moreMessages",
       "morePending",
@@ -696,6 +715,7 @@ test("no member ID, agent ID, user ID, device ID, or other key of the service cr
     expect(Object.keys(view.pending[0] ?? {}).sort()).toEqual([
       "body",
       "eventId",
+      "mayBeStored",
       "status",
     ]);
   }
@@ -900,6 +920,29 @@ test("waiting messages beyond the budget or the count are left out from the end 
   const capped = getState();
   expect(capped.pending).toHaveLength(CHAT_LIMITS.pending);
   expect(capped.morePending).toBe(2);
+});
+
+test("the view says which waiting messages the server may have stored, and counts them among those that it leaves out too", () => {
+  const last = MAX_PENDING_CHAT_MESSAGES - 1;
+  const pending = Array.from({ length: MAX_PENDING_CHAT_MESSAGES }, (_, i) => ({
+    ...(i === 0
+      ? notSent(EVENT_3, "Refused", "rate_limited")
+      : copy(id(0x4000 + i), "p".repeat(16_000))),
+    mayBeStored: [0, 3, last].includes(i),
+  }));
+  const fake = fakeServices(chatState({ pending: Object.freeze(pending) }));
+  const { getState } = register(fake);
+
+  const view = getState();
+  expect(
+    view.pending.flatMap((item, i) => (item.mayBeStored ? [i] : [])),
+  ).toEqual([0, 3]);
+  // The last one is left out of the list, and still counted.
+  expect(view.morePending).toBeGreaterThan(0);
+  expect(view.mayBeStoredCount).toBe(3);
+
+  fake.setState(chatState({ pending: Object.freeze([]) }));
+  expect(getState().mayBeStoredCount).toBe(0);
 });
 
 test("while the waiting messages alone exceed the budget, the held messages keep half of it, so the newest held message and the older page still show", () => {

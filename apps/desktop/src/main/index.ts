@@ -35,12 +35,14 @@ import {
   createDevAgentSwitch,
   devAgentSwitchSettings,
 } from "./agents/dev-switch.ts";
+import { createAnthropicClientFactory } from "./agents/claude-client.ts";
 import {
-  claudeFetchFrom,
-  createAnthropicClientFactory,
+  providerFetchFrom,
   providerSessionFetch,
-} from "./agents/claude-client.ts";
+} from "./agents/provider-request.ts";
 import { createClaudeExecutor } from "./agents/claude-executor.ts";
+import { createOpenAIClientFactory } from "./agents/codex-client.ts";
+import { createCodexExecutor } from "./agents/codex-executor.ts";
 import { createRunAnswerPoster } from "./agents/run-answer.ts";
 import { createRunContextBuilder } from "./agents/run-context.ts";
 import { createRunExecutorRegistry } from "./agents/run-executor.ts";
@@ -54,7 +56,7 @@ import {
   createAppProtocolHandler,
 } from "./app-protocol.ts";
 import { registerChatIpc } from "./chat-ipc.ts";
-import { createChatService } from "./chat/service.ts";
+import { countWaitingMessages, createChatService } from "./chat/service.ts";
 import { registerClaimIpc } from "./claim-ipc.ts";
 import { registerClaimMarksIpc } from "./claim-marks-ipc.ts";
 import { createClaimMarkService } from "./claims/marks.ts";
@@ -68,6 +70,8 @@ import {
 import { registerConnectionIpc } from "./connection-ipc.ts";
 import { registerCreationIpc } from "./creation-ipc.ts";
 import { claimDataFolder } from "./data-folder.ts";
+import { registerDecisionIpc } from "./decision-ipc.ts";
+import { createDecisionService } from "./decisions/service.ts";
 import { registerDeviceIpc } from "./device-ipc.ts";
 import { createDeviceListService } from "./devices/service.ts";
 import {
@@ -84,6 +88,7 @@ import { registerJoinRequestIpc } from "./join-request-ipc.ts";
 import { createJoinRequestService } from "./join-requests/service.ts";
 import { registerOwnJoinRequestActionsIpc } from "./own-join-request-actions-ipc.ts";
 import { registerOwnJoinRequestIpc } from "./own-join-request-ipc.ts";
+import { registerOwnershipNoticeIpc } from "./ownership-notice-ipc.ts";
 import { createOwnJoinRequestService } from "./own-join-requests/service.ts";
 import { registerPeopleActionsIpc } from "./people-actions-ipc.ts";
 import { registerPeopleIpc } from "./people-ipc.ts";
@@ -94,12 +99,20 @@ import { createGrantStore, signedInDevice } from "./permissions/grant-store.ts";
 import { createSystemEnforcementRecorder } from "./permissions/file-recorder-system.ts";
 import { registerProviderConnectionIpc } from "./provider-connection-ipc.ts";
 import { registerRunRequestIpc } from "./run-request-ipc.ts";
+import { registerRunStopIpc } from "./run-stop-ipc.ts";
 import {
   createAgentCreation,
   registerAgentCreationIpc,
 } from "./agent-creation-ipc.ts";
+import { createClaudeKeyCheck } from "./provider-connections/claude-check.ts";
+import { createCodexKeyCheck } from "./provider-connections/codex-check.ts";
+import { createProviderKeyCheckRegistry } from "./provider-connections/key-check.ts";
 import { createProviderConnectionService } from "./provider-connections/service.ts";
-import { createClaudeCredentialLoader } from "./provider-keys/credential.ts";
+import { createSystemProviderCheckStore } from "./provider-connections/system.ts";
+import {
+  createClaudeCredentialLoader,
+  createCodexCredentialLoader,
+} from "./provider-keys/credential.ts";
 import { createSystemProviderKeyStore } from "./provider-keys/system.ts";
 import { registerProjectRepositoryIpc } from "./project-repository-ipc.ts";
 import { registerRepositoryIpc } from "./repository-ipc.ts";
@@ -123,7 +136,9 @@ import {
 } from "./repository-system.ts";
 import { createLocalRuntime } from "./runtime.ts";
 import { stopRuntimeOnQuit } from "./runtime-lifecycle.ts";
-import { createSystemShellRunner } from "./shell-process.ts";
+import { createShellActivity } from "./shell-activity.ts";
+import { registerShellActivityIpc } from "./shell-activity-ipc.ts";
+import { createSystemShellRunner, endOfRunningKills } from "./shell-process.ts";
 import { createGitTools } from "./tools/git-tools.ts";
 import {
   createReadTools,
@@ -135,19 +150,21 @@ import {
   createToolDispatcher,
   createToolRegistry,
 } from "./tools/tool-dispatcher.ts";
+import { createTrackedFilesLister } from "./tools/tracked-files.ts";
 import {
   createSystemWriteToolFileSystem,
   createWriteTools,
 } from "./tools/write-tools.ts";
 import { createMainWindowOptions } from "./window.ts";
 import { createWorkspaceService } from "./workspace/service.ts";
+import { createOwnershipNoticeService } from "./workspace/ownership-notices.ts";
 import { registerWorkspaceIdIpc } from "./workspace-id-ipc.ts";
 import {
   askBeforeClosingWithWaitingMessages,
   CLOSE_WITH_WAITING_CONFIRMATION,
   closeProjectWithPage,
   closeWithWaitingConfirmed,
-  closeWithWaitingMessage,
+  closeWithWaitingTexts,
   followQuitRequests,
   registerWorkspaceIpc,
 } from "./workspace-ipc.ts";
@@ -176,8 +193,10 @@ function start(): void {
   let mainWindow: BrowserWindow | undefined;
 
   // The local runtime starts when the application is ready and stops before
-  // it quits. The handlers are registered before the first window loads, so
-  // that the renderer's first call finds them.
+  // it quits. The quit also waits until the commands of Git and of the shell
+  // that it kills have ended (`endOfRunningKills`). The handlers are
+  // registered before the first window loads, so that the renderer's first
+  // call finds them.
   const runtime = createLocalRuntime({
     onError: (message, error) => console.error(message, error),
   });
@@ -185,23 +204,23 @@ function start(): void {
     console.info(`The local runtime is ${status.state}.`);
   });
   registerRuntimeIpc(ipcMain, rendererUrl, runtime);
-  stopRuntimeOnQuit(app, runtime);
+  stopRuntimeOnQuit(app, runtime, { endOfKills: endOfRunningKills });
 
   // Every service and IPC registration below that ends at quit is added to
   // this list right after it is created, and closes with the list's one
   // `will-quit` listener in the reverse order (close-on-quit.ts): an IPC
   // registration before its service, and a service before the services that
   // it uses. The listener comes after the runtime's, which holds back the
-  // first quit until the runtime has stopped; the list closes in that first
-  // `will-quit`, once. A close that throws is reported with fixed text, and
-  // the rest still close.
+  // first quit until the runtime has stopped and the commands that this list
+  // kills have ended; the list closes in that first `will-quit`, once. A close
+  // that throws is reported with fixed text, and the rest still close.
   const closables = closeOnQuit(app, (message, error) =>
     console.error(message, error),
   );
 
   // Mounted repositories: read with Git and watched, never written. The
   // folder comes from the dialog of the main process, never from the
-  // renderer. Watchers stop and Git commands are cancelled at quit.
+  // renderer. Watchers stop and Git commands in them are cancelled at quit.
   const repositories = createSystemRepositoryService((message, error) =>
     console.error(message, error),
   );
@@ -215,6 +234,11 @@ function start(): void {
         ? await dialog.showOpenDialog(options)
         : await dialog.showOpenDialog(mainWindow, options),
     );
+  });
+  // A folder that was replaced at its path may give its watcher no event, so
+  // the mounted folders are checked when the person comes back to a window.
+  app.on("browser-window-focus", () => {
+    void repositories.checkFolders();
   });
   closables.add(repositories);
 
@@ -237,6 +261,23 @@ function start(): void {
   // (`shell-process.ts`).
   const shellRunner = createSystemShellRunner();
   closables.add(shellRunner);
+
+  // What a person sees while one of those commands runs (#36, the Project
+  // Manager's decision: while a command runs there is a visible indicator
+  // and a stop button). The state is its own service, not the runner's: the
+  // runner owns the child processes, this owns what may be shown of them and
+  // what the stop button reaches. The shell tool reports each command to it
+  // and takes it out again when the call is answered, and the stop of one
+  // command aborts that command alone, which kills its process tree through
+  // the runner's own cancel path and leaves the run and every other command
+  // alone. It is registered here, before the first window loads, so that the
+  // renderer's first call finds its handler.
+  const shellActivity = createShellActivity({ now: () => new Date() });
+  closables.add(shellActivity);
+  const shellActivityIpc = registerShellActivityIpc(ipcMain, rendererUrl, {
+    activity: shellActivity,
+  });
+  closables.add(shellActivityIpc);
 
   // The account: the device key, the sign-in, and the device session (ADR
   // 0014). This instance holds the single-instance lock, so no other
@@ -323,13 +364,14 @@ function start(): void {
       );
     },
     // ADR 0014: a revoked device stops local execution. The local runtime
-    // is a placeholder that executes nothing yet (runtime.ts), so there is
+    // is a placeholder that executes nothing (runtime.ts), so there is
     // nothing to stop; stopping it would only leave it stopped with no way
     // back after the next sign-in. What does execute is the shell of an
     // agent's run (#36, third slice): every command that runs now is killed
     // here, with the whole process tree it started, and its tool call is
-    // answered as aborted. Agent execution stops its own work here when it
-    // has some.
+    // answered as aborted. The host run supervisor aborts its runs itself,
+    // when the account status names no signed-in device or the connection
+    // closes.
     stopLocalExecution: () => shellRunner.stopAll(),
     providerKeys,
     onError: (message, error) =>
@@ -338,6 +380,7 @@ function start(): void {
         : console.error(message, error),
   });
   registerAccountIpc(ipcMain, rendererUrl, account);
+  closables.add(account);
 
   // The connection to the cloud API (#26): one WebSocket in the main process
   // while the account reports a signed-in device with a loaded key. The
@@ -405,6 +448,21 @@ function start(): void {
   });
   closables.add(agents);
 
+  // The questions that agent runs ask, and their answers (#43): the open
+  // project's decisions, read over HTTP and kept current through their own
+  // resync gate, a person's answer, and `runQuestions`, with which the host
+  // run supervisor below asks and waits. It is created before the
+  // supervisor, so that it closes after it. The logs are fixed text with a
+  // failure code at most, never a name, an ID, a question, or an answer.
+  const decisions = createDecisionService({
+    account,
+    connection,
+    workspaces,
+    agents,
+    log: (message) => console.info(message),
+  });
+  closables.add(decisions);
+
   // The grant store of the permission enforcement point (#55): the last
   // answer of `GET /grant-records`, usable only while the selected
   // workspace's connection is live and the records were read again since its
@@ -426,8 +484,8 @@ function start(): void {
   // The record of a shell start is flushed to disk before the check allows
   // it; when a record cannot be written, the check denies the start
   // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept
-  // (defaults until the Project Manager decides). The recorder touches the
-  // disk at the first record only, and it closes, flushing its file, after
+  // (defaults until the Project Manager decides, #450). The recorder touches
+  // the disk at the first record only, and it closes, flushing its file, after
   // every service that checks, and only once the microtasks of the quit
   // have drained (`closeAfterDrain`): the tool call or the context walk that
   // the run supervisor's close aborted writes its record two microtask
@@ -497,21 +555,80 @@ function start(): void {
   });
   closables.add(grantIpc);
 
+  // The one `fetch` of every request to an AI provider (#30, #31): the
+  // `fetch` of an in-memory Electron session of their own
+  // (`PROVIDER_SESSION_PARTITION`, taken from Electron at the first request,
+  // once the application is ready), never the default session's, so that no
+  // cookie, cache, or HTTP authentication of the default session goes with
+  // them. It is Chromium's network stack, which follows the system's proxy
+  // settings, as the device session's requests do; `providerFetchFrom`
+  // adapts its type, which takes no `URL`. It is built once and shared by
+  // the client factory of each provider adapter below, so that there is one
+  // session and one way to the providers.
+  const providerFetch = providerFetchFrom(
+    providerSessionFetch((partition) => session.fromPartition(partition)),
+  );
+
+  // The one client factory of the Claude adapter (#30), which holds no key
+  // itself: it builds a client for the key of one run, or for the key of
+  // one check of the Account screen (#32), with every option of the SDK set
+  // in code, over the shared `fetch` above. The client forces on every
+  // request that no redirect is followed and that neither credentials nor a
+  // cache are used (`PROVIDER_REQUEST_OPTIONS`). There is one such factory
+  // per provider, so there is one way to each provider and no second one to
+  // harden.
+  const claudeClients = createAnthropicClientFactory({
+    fetch: providerFetch,
+  });
+
+  // The one client factory of the Codex adapter (#31), built as the Claude
+  // one is, over the same shared `fetch`: a client for the key of one run,
+  // or for the key of one check of the Account screen (#32), every option
+  // of the SDK set in code, and `PROVIDER_REQUEST_OPTIONS` on every request.
+  const codexClients = createOpenAIClientFactory({
+    fetch: providerFetch,
+  });
+
+  // Checking a connection's key against its provider (#32, the Project
+  // Manager's decision of 2026-12-22), one adapter for each kind: a kind
+  // without one here answers `unsupported` and sends nothing. The Claude
+  // and the Codex adapters each read the connection's credential with
+  // their kind's loader below and send the cheapest request that proves
+  // that the provider accepts the key. It is the connection owner's own
+  // device-local setup action, not a `provider.use` action, so it asks the
+  // enforcement point nothing; it is a request to the provider all the
+  // same, so it goes through the client factory of its kind above like a
+  // run's requests.
+  const checkProviderKey = createProviderKeyCheckRegistry({
+    claude: createClaudeKeyCheck({
+      credentials: (id) => claudeCredentials(id),
+      client: claudeClients,
+    }),
+    codex: createCodexKeyCheck({
+      credentials: (id) => codexCredentials(id),
+      client: codexClients,
+    }),
+  });
+
   // This device's AI provider connections (#32): the list that the server
   // holds for this device, a status for each from a closed list, and
   // registering and removing one, one write at a time. Only metadata
   // reaches the server. Each connection's API key (#33) is entered on the
   // Account screen once and stored by the provider key store above; no
-  // channel sends it back, and its status says whether it decrypts here
-  // (`ready`) or is missing. A removal that the server confirmed deletes the
-  // key file. A removal tells the grant store, because the server revokes
-  // the connection's `provider.use` grants. The logs are fixed text, never
-  // a label, an ID, or a key.
+  // channel sends it back. Its status says what this device knows of the
+  // key file and what the provider answered the last time the person
+  // checked it; the verdicts are kept in the data folder, so that a status
+  // still says something after a restart. A removal that the server
+  // confirmed deletes the key file. A removal tells the grant store,
+  // because the server revokes the connection's `provider.use` grants. The
+  // logs are fixed text, never a label, an ID, or a key.
   const providerConnections = createProviderConnectionService({
     account,
     connection,
     grants: grantStore,
     keys: providerKeys,
+    check: checkProviderKey,
+    checks: createSystemProviderCheckStore(),
     log: (message) => console.info(message),
   });
   closables.add(providerConnections);
@@ -595,54 +712,86 @@ function start(): void {
   // The tools of a run (#36: the read tools `list_directory` and
   // `read_file`, the five write tools, the four Git tools, wired into
   // the one registry on 2026-12-15, `edit_file` added to it on 2026-12-16,
-  // and the shell tool `run_command` on 2026-12-17) and the context of a run (#34), for the
-  // Claude executor below. They read the repository's folder through the
-  // file system functions of `node:fs`, the write tools through the one
-  // that can also write, resolve a repository to its folder through the
-  // repository links above for each call, and record to the enforcement
-  // point's own recorder with the wall clock: every allowed tool call, the
-  // action of a write or a commit before it is taken, and every walk of a
-  // context's file list (#37, #366). The Git tools get two runners of the
-  // same `git`: the one of every other command of the desktop, whose
-  // environment allows no protocol at all, and the one of the push alone,
-  // which allows a transport (`createSystemGitPushRunner`). The shell tool
-  // gets the one shell runner created above, which the account service's
-  // `stopLocalExecution` stops. They hold nothing that closes.
+  // and the shell tool `run_command` on 2026-12-17) and the context of a
+  // run (#34), for the Claude and the Codex executor below. They read the
+  // repository's folder through the file system functions of `node:fs`, the
+  // write tools through the one that can also write, resolve a repository to
+  // its folder through the repository links above for each call, and record to
+  // the enforcement point's own recorder with the wall clock: every allowed
+  // tool call, the action of a write or a commit before it is taken, and
+  // every walk of a context's file list (#37, #366). The Git tools get two
+  // runners of the same `git`: the one of every other command of the
+  // desktop, whose environment allows no protocol at all, and the one of the
+  // push alone, which allows a transport (`createSystemGitPushRunner`). The
+  // file list of a context asks Git with the first of the two, and walks the
+  // folder only where Git cannot be asked: there is no Git repository, or
+  // Git cannot be started in the folder. The shell tool gets the one shell
+  // runner created above, which the account service's `stopLocalExecution`
+  // stops, and the one shell activity, which shows the person the commands
+  // that run and carries the stop of one of them. They hold nothing that
+  // closes.
   // `enforcement-wiring.test.ts` guards this wiring.
   const readToolFiles = createSystemReadToolFileSystem();
   const writeToolFiles = createSystemWriteToolFileSystem();
+  const gitRunner = createSystemGitRunner();
   const toolDispatcher = createToolDispatcher({
     registry: createToolRegistry([
       ...createReadTools({ files: readToolFiles }),
       ...createWriteTools({ files: writeToolFiles }),
       ...createGitTools({
-        runner: createSystemGitRunner(),
+        runner: gitRunner,
         pushRunner: createSystemGitPushRunner(),
         files: readToolFiles,
       }),
-      ...createShellTools({ runner: shellRunner, files: readToolFiles }),
+      ...createShellTools({
+        runner: shellRunner,
+        files: readToolFiles,
+        activity: shellActivity,
+      }),
     ]),
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
+    realpath: (folder) => readToolFiles.realpath(folder),
     recorder: enforcementRecorder,
     now: () => new Date(),
   });
   const runContextBuilder = createRunContextBuilder({
     account,
     resolveFolder: (id) => projectRepositories.resolveFolder(id),
-    listFiles: createRepositoryWalkLister({ files: readToolFiles }),
+    listFiles: createTrackedFilesLister({
+      runner: gitRunner,
+      files: readToolFiles,
+      fallback: createRepositoryWalkLister({ files: readToolFiles }),
+    }),
     recorder: enforcementRecorder,
     now: () => new Date(),
   });
 
   // The API key and the model of a Claude connection for a run (#30, second
-  // slice), read from the provider key store at the run's start, only for a
-  // connection that the provider connection service lists now as a Claude
-  // connection, and only for the device signed in now. Nothing caches the
-  // key.
+  // slice), read from the provider key store at the run's start and again
+  // after each question to the agent's owner (#42), only for a connection
+  // that the provider connection service lists now as a Claude connection,
+  // and only for the device signed in now. A run that starts before that
+  // service read its first list waits for it. Nothing caches the key. The
+  // key check above reads the same loader, through a call that is
+  // made when the person presses the button and never while this starts,
+  // because the check needs the service that needs the loader.
   const claudeCredentials = createClaudeCredentialLoader({
     keys: providerKeys,
     deviceId: () => signedInDevice(account.status()),
     connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
+  });
+
+  // The API key and the model of a Codex connection for a run (#31), read
+  // the same way, only for a connection that the provider connection
+  // service lists now as a Codex connection (`not_codex` otherwise). The
+  // Codex key check above reads it as the Claude one reads its own loader,
+  // through a call that is made only when the person presses the button.
+  const codexCredentials = createCodexCredentialLoader({
+    keys: providerKeys,
+    deviceId: () => signedInDevice(account.status()),
+    connectionKind: (id) => providerConnections.connectionKind(id),
+    listKnown: () => providerConnections.listKnown(),
   });
 
   // The executor of the runs of a Claude connection (#30): it builds the
@@ -654,37 +803,40 @@ function start(): void {
   // `check`. Which tools a request offers is decided the same way: before
   // each request the executor asks that `check` once for each of
   // `repo.write`, `git.commit`, and `git.push`, and offers the tools of a
-  // capability only while it is granted (decided on 2026-12-15). The SDK's requests go through the `fetch` of an in-memory
-  // Electron session of their own (`PROVIDER_SESSION_PARTITION`, taken from
-  // Electron at the first request, once the application is ready), never
-  // the default session's, so that no cookie, cache, or HTTP
-  // authentication of the default session goes with them. It is Chromium's
-  // network stack, which follows the system's proxy settings, as the device
-  // session's requests do; `claudeFetchFrom` adapts its type, which takes no
-  // `URL`. The client forces on every request that no redirect is followed
-  // and that neither credentials nor a cache are used
-  // (`PROVIDER_REQUEST_OPTIONS`).
+  // capability only while it is granted (decided on 2026-12-15). Its
+  // requests go through the one hardened client factory above, which the
+  // key check of the Account screen uses too.
+  const runAnswerPoster = createRunAnswerPoster(account);
   const claudeExecutor = createClaudeExecutor({
     context: runContextBuilder,
     dispatcher: toolDispatcher,
     credentials: claudeCredentials,
-    client: createAnthropicClientFactory({
-      fetch: claudeFetchFrom(
-        providerSessionFetch((partition) => session.fromPartition(partition)),
-      ),
-    }),
-    postAnswer: createRunAnswerPoster(account),
+    client: claudeClients,
+    postAnswer: runAnswerPoster,
+  });
+
+  // The executor of the runs of a Codex connection (#31): the same context
+  // builder, the same tool dispatcher with its records, the same checks of
+  // `provider.use` and `repo.read`, the same tools by the same rule, and
+  // the same answer poster as the Claude executor, over the Codex client
+  // factory above. Every request sends `store: false`.
+  const codexExecutor = createCodexExecutor({
+    context: runContextBuilder,
+    dispatcher: toolDispatcher,
+    credentials: codexCredentials,
+    client: codexClients,
+    postAnswer: runAnswerPoster,
   });
 
   // The host run supervisor (#35, second part): it picks up the open
   // project's runs whose agent this device hosts and runs them with the
   // executor of their provider kind. Production registers the Claude
-  // executor (#30); a queued run of this device whose provider kind has no
-  // executor (Codex, until #31) fails with `no_executor`, and one whose
+  // executor (#30) and the Codex executor (#31); a queued run of this device
+  // whose provider kind has no executor fails with `no_executor`, and one whose
   // provider connection is not this device's with
-  // `provider_connection_missing` (default 5 of 2026-11-24, default until
-  // the Project Manager decides), a seeded run without one stays queued, and
-  // the runs that a restart, a crash, or a lost connection interrupted are
+  // `provider_connection_missing` (default 5 of 2026-11-24, accepted by
+  // the Project Manager on 2026-11-25), a seeded run without one stays queued,
+  // and the runs that a restart, a crash, or a lost connection interrupted are
   // reported `failed`. An executor checks each action with the enforcement
   // point, and every change of the grants re-checks the held actions. Before
   // each `queued -> running`, the run's agent must hold `provider.use` on the
@@ -698,7 +850,10 @@ function start(): void {
   // microtasks, after the other services closed in the same loop. Only the
   // enforcement recorder waits for that (`closeAfterDrain`), so that the
   // record of a tool call or a context walk that the abort ended is still
-  // written.
+  // written. A run asks its agent's owner a question with the decision
+  // service's `runQuestions` (#42), created above, and waits for the answer
+  // in `awaiting_input`, at most `DECISION_LIFETIME_MS` and one minute from
+  // the reply that stored the question.
   // `enforcement-wiring.test.ts` guards this wiring. It never touches the
   // runs of the development switch's agent. The logs are fixed text with a
   // code at most, never an ID.
@@ -707,14 +862,22 @@ function start(): void {
     connection,
     agents,
     grants: grantStore,
-    executors: createRunExecutorRegistry({ claude: claudeExecutor }),
+    executors: createRunExecutorRegistry({
+      claude: claudeExecutor,
+      codex: codexExecutor,
+    }),
     enforcement,
     beforeStart: createProviderUseStartCheck(enforcement),
+    questions: decisions.runQuestions,
     reservedAgentIds:
       devAgentSettings === null ? [] : [devAgentSettings.agentId],
     log: (message) => console.info(message),
   });
   closables.add(runSupervisor);
+  // Stopping a run on this device from the agent panel (#35, third part):
+  // one strict channel with the run ID alone. The supervisor decides from
+  // what it holds whether the run is this device's to stop.
+  registerRunStopIpc(ipcMain, rendererUrl, { supervisor: runSupervisor });
 
   // The open project's chat (#27): its history, read over HTTP, its
   // `chat.message.created` events, and the person's messages, sent with the
@@ -739,8 +902,9 @@ function start(): void {
   // Creating a workspace and a project (#95, D7) has one strict channel
   // each, and each sends one write of the allowlist with the account
   // service, once. A new workspace joins the list at once and is selected
-  // through the chat service's switch, which never drops waiting messages;
-  // a new project comes with its workspace event.
+  // through the chat service's switch, which never drops waiting messages,
+  // and an uncertain create loads the list again; a new project comes with
+  // its workspace event.
   registerCreationIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
@@ -787,17 +951,6 @@ function start(): void {
     workspaces,
   });
   closables.add(invitationIpc);
-  // The invitation actions (#95, D1 and D2) have one strict channel each,
-  // and each is sent once. The code of a new invitation goes to the
-  // renderer once, in the answer of the create, and a pasted code goes on
-  // in the body of a preview or an accept only: the main process never
-  // keeps, logs, or publishes either. An accept loads the workspace list
-  // again.
-  registerInvitationActionsIpc(ipcMain, rendererUrl, {
-    account,
-    workspaces,
-    invitations,
-  });
 
   // The selected workspace's join requests (#95, D3), for its owner and
   // admins only: the pending requests and the blocks in force, read over
@@ -831,9 +984,11 @@ function start(): void {
   // them: each with the ID of the workspace that it asks to join, the
   // requested name, its times, and how it ended, read over HTTP once the
   // screen asked and again after a sign-in, a reconnect,
-  // `account.join_request_decided`, and an action. A pending request becomes
-  // `expired` at its expiry and stays. They reach the renderer at most once
-  // every 50 ms. The logs are fixed text with a failure code at most.
+  // `account.join_request_decided`, an action, and a preview or an accept of
+  // an invitation code that answers `already_member`. A pending request
+  // becomes `expired` at its expiry and stays. They reach the renderer at
+  // most once every 50 ms. The logs are fixed text with a failure code at
+  // most.
   const ownJoinRequests = createOwnJoinRequestService({
     account,
     connection,
@@ -846,9 +1001,25 @@ function start(): void {
   closables.add(ownJoinRequestIpc);
   // The requester's actions (#95, D1) have one strict channel each, and
   // each is sent once. A create takes the account's display name when the
-  // screen gives none. Both load the own join requests again.
+  // screen gives none. Both load the own join requests again, and a create
+  // that answers that the account is a member already the workspace list.
   registerOwnJoinRequestActionsIpc(ipcMain, rendererUrl, {
     account,
+    ownJoinRequests,
+    workspaces,
+  });
+
+  // The invitation actions (#95, D1 and D2) have one strict channel each,
+  // and each is sent once. The code of a new invitation goes to the
+  // renderer once, in the answer of the create, and a pasted code goes on
+  // in the body of a preview or an accept only: the main process never
+  // keeps, logs, or publishes either. An accept loads the workspace list
+  // again, as does an answer that the account is a member already, which
+  // loads the own join requests again too.
+  registerInvitationActionsIpc(ipcMain, rendererUrl, {
+    account,
+    workspaces,
+    invitations,
     ownJoinRequests,
   });
 
@@ -890,6 +1061,24 @@ function start(): void {
   });
   closables.add(claimMarksIpc);
 
+  // The notices of ownership transfers (#546): both people of a transfer
+  // see who owns the workspace now, until they dismiss it. The former
+  // owner's notice names the new owner, whose name is read once when the
+  // workspace is not the selected one. Names reach the renderer, never an
+  // ID, at most once every 50 ms. The logs are fixed text with a failure
+  // code at most.
+  const ownershipNotices = createOwnershipNoticeService({
+    account,
+    connection,
+    workspaces,
+    log: (message) => console.info(message),
+  });
+  closables.add(ownershipNotices);
+  const ownershipNoticeIpc = registerOwnershipNoticeIpc(ipcMain, rendererUrl, {
+    notices: ownershipNotices,
+  });
+  closables.add(ownershipNoticeIpc);
+
   // The chat reaches the renderer with the authors' names resolved in the
   // main process, within the view's limits and text budget, at most one
   // publish every 50 ms. Its waiting publish is cancelled at quit.
@@ -899,6 +1088,21 @@ function start(): void {
     agents,
   });
   closables.add(chatIpc);
+
+  // The open project's decisions reach the renderer with the names, the
+  // repository, and the message that the other services hold, and one strict
+  // channel answers a decision (#43): only the agent's owner, on the agent's
+  // host device, which the service checks before anything is sent. Its
+  // waiting publish is cancelled at quit.
+  const decisionIpc = registerDecisionIpc(ipcMain, rendererUrl, {
+    decisions,
+    agents,
+    workspaces,
+    chat,
+    repositories: projectRepositories,
+    account,
+  });
+  closables.add(decisionIpc);
 
   // Requesting a run from the project chat (#35): one strict channel, and
   // one write of the allowlist, sent once and never again on its own. Only
@@ -961,13 +1165,13 @@ function start(): void {
     // a native dialog (the Project Manager's decision of 2026-11-06 on #27).
     askBeforeClosingWithWaitingMessages(
       window,
-      () => chat.state().pending.length,
-      async (count) =>
+      () => countWaitingMessages(chat.state().pending),
+      async (waiting) =>
         closeWithWaitingConfirmed(
           await dialog.showMessageBox(window, {
             ...CLOSE_WITH_WAITING_CONFIRMATION,
             buttons: [...CLOSE_WITH_WAITING_CONFIRMATION.buttons],
-            message: closeWithWaitingMessage(count),
+            ...closeWithWaitingTexts(waiting),
           }),
         ),
       quits,
@@ -1029,7 +1233,7 @@ function start(): void {
       // The key is loaded before anything uses it; the device session then
       // refreshes, which retries a pending removal or sign-out report.
       void account.initialize();
-      followSystemResume(connection);
+      followSystemResume(account, connection);
       showMainWindow();
       app.on("activate", showMainWindow);
     })

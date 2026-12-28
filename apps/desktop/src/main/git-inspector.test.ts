@@ -8,6 +8,7 @@ import {
   GIT_LIMITS,
   REMOTE_ARGS,
   STATUS_ARGS,
+  TOP_LEVEL_ARGS,
   type RepositoryLocation,
 } from "./git-inspector.ts";
 import {
@@ -50,6 +51,9 @@ const failure = (
   stdout: "",
   stderr: "",
 });
+
+/** What Git prints for `TOP_LEVEL_ARGS` in a top-level folder. */
+const AT_TOP_LEVEL = Object.freeze({ "rev-parse": ok("true\n\n") });
 
 /** A runner that answers by the Git subcommand after the -c options. */
 function fakeRunner(answers: Record<string, GitOutcome | GitOutcome[]>) {
@@ -259,6 +263,33 @@ test("with the runner and a fake execFile, a folder that is not a repository is 
   ]);
 });
 
+test("a Git that does not work, from the start or since its version was read, is what a mount is refused for, not the folder", async () => {
+  for (const versionWorks of [false, true]) {
+    for (const code of [1, 69]) {
+      const runner = createGitRunner({
+        execFile: (_file, args, _options, callback) => {
+          if (versionWorks && args.at(-1) === "version") {
+            callback(null, "git version 2.55.0\n", "");
+            return;
+          }
+          callback(
+            Object.assign(new Error("Command failed"), { code }),
+            "",
+            "a note about Git\n",
+          );
+        },
+        environment: { GIT_OPTIONAL_LOCKS: "0" },
+        locateGit: async () => "/usr/bin/git",
+      });
+
+      expect(await inspectorWith(runner).locate("/home/user/project")).toEqual({
+        kind: "refused",
+        reason: "git-unsupported",
+      });
+    }
+  }
+});
+
 const STATUS_OUTPUT = [
   `# branch.oid ${OID}`,
   "# branch.head main",
@@ -271,6 +302,7 @@ const STATUS_OUTPUT = [
 
 test("inspect reads the filters, the remotes, and the status, with every filter turned off", async () => {
   const { runner, calls } = fakeRunner({
+    ...AT_TOP_LEVEL,
     config: ok("filter.lfs.clean\0filter.lfs.process\0"),
     remote: ok(
       "origin\thttps://user:token@example.com/project.git (fetch)\norigin\thttps://user:token@example.com/project.git (push)\n",
@@ -300,6 +332,7 @@ test("inspect reads the filters, the remotes, and the status, with every filter 
   expect(calls.map(({ args }) => args)).toEqual([
     FILTER_DRIVER_ARGS,
     REMOTE_ARGS,
+    TOP_LEVEL_ARGS,
     [
       "-c",
       "filter.lfs.clean=",
@@ -312,7 +345,7 @@ test("inspect reads the filters, the remotes, and the status, with every filter 
       ...STATUS_ARGS,
     ],
   ]);
-  expect(calls[2]?.limits).toBe(GIT_LIMITS.status);
+  expect(calls[3]?.limits).toBe(GIT_LIMITS.status);
   expect(STATUS_ARGS).toEqual([
     "status",
     "--porcelain=v2",
@@ -326,13 +359,14 @@ test("inspect reads the filters, the remotes, and the status, with every filter 
     const subcommand = args.filter(
       (arg, index) => arg !== "-c" && args[index - 1] !== "-c",
     )[0];
-    expect(["config", "remote", "status"]).toContain(subcommand);
+    expect(["config", "remote", "rev-parse", "status"]).toContain(subcommand);
   }
   expect(FILTER_DRIVER_ARGS).toContain("--get-regexp");
 });
 
 test("without filter drivers, git config exits with 1 and the status has no overrides", async () => {
   const { runner, calls } = fakeRunner({
+    ...AT_TOP_LEVEL,
     config: exit(1),
     remote: ok(""),
     status: ok(STATUS_OUTPUT),
@@ -341,7 +375,7 @@ test("without filter drivers, git config exits with 1 and the status has no over
   const result = await inspectorWith(runner).inspect(LOCATION);
 
   expect(result).toMatchObject({ kind: "ready", remotes: [] });
-  expect(calls[2]?.args).toEqual(STATUS_ARGS);
+  expect(calls[3]?.args).toEqual(STATUS_ARGS);
 });
 
 test("a folder that is gone is missing, without running Git", async () => {
@@ -353,8 +387,26 @@ test("a folder that is gone is missing, without running Git", async () => {
   expect(calls).toEqual([]);
 });
 
+test("a folder that is no longer a top-level folder is missing, and the status of the repository around it is not read", async () => {
+  // Inside a working tree, and inside a bare repository.
+  for (const answer of ["true\n../\n", "false\n"]) {
+    const { runner, calls } = fakeRunner({
+      "rev-parse": ok(answer),
+      config: exit(1),
+      remote: ok("origin\thttps://example.com/outer.git (fetch)\n"),
+    });
+
+    expect(await inspectorWith(runner).inspect(LOCATION)).toEqual({
+      kind: "unavailable",
+      problem: "missing",
+    });
+    expect(calls.map(({ args }) => args[0])).not.toContain("status");
+  }
+});
+
 test("a filter driver that cannot be turned off stops before the status runs", async () => {
   const { runner, calls } = fakeRunner({
+    ...AT_TOP_LEVEL,
     config: ok("filter.a=b.clean\0"),
     remote: ok(""),
   });
@@ -376,6 +428,10 @@ test("failures of Git become problems", async () => {
     ],
     [{ config: exit(1), remote: failure("timeout") }, "timeout"],
     [
+      { "rev-parse": failure("timeout"), config: exit(1), remote: ok("") },
+      "timeout",
+    ],
+    [
       {
         config: exit(1),
         remote: ok(""),
@@ -396,7 +452,7 @@ test("failures of Git become problems", async () => {
     [{ config: exit(1), remote: ok(""), status: ok("1 ZZ\0") }, "failed"],
   ];
   for (const [answers, problem] of cases) {
-    const { runner } = fakeRunner(answers);
+    const { runner } = fakeRunner({ ...AT_TOP_LEVEL, ...answers });
 
     expect(await inspectorWith(runner).inspect(LOCATION)).toEqual({
       kind: "unavailable",
@@ -413,6 +469,7 @@ test("names and URLs from the repository are made safe to show and fit the contr
     (_, index) => `r${index}\thttps://example.com/${index}.git (fetch)`,
   );
   const { runner } = fakeRunner({
+    ...AT_TOP_LEVEL,
     config: exit(1),
     remote: ok(
       [

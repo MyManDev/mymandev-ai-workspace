@@ -281,10 +281,11 @@ export interface DeviceKeyStoreOptions {
   readonly scryptCost?: ScryptCost;
   /**
    * Receives an error that does not stop the operation: a failed rewrite
-   * after `shouldReEncrypt`, after which the old file is kept, or a failed
+   * after `shouldReEncrypt`, after which the old file is kept, a failed
    * write of the protection record by `load` or `confirmReplacement`, after
-   * which the record stays as it was until the next `load`. The error holds
-   * no secret. An error that it throws is ignored.
+   * which the record stays as it was until the next `load`, or a temporary
+   * file that `load` could not delete. The error holds no secret. An error
+   * that it throws is ignored.
    */
   readonly onError?: (message: string, error: unknown) => void;
 }
@@ -645,7 +646,20 @@ export function createDeviceKeyStore(
     if (loaded !== null) {
       return view(loaded);
     }
-    await removeTemporaryFiles();
+    try {
+      await removeTemporaryFiles();
+    } catch (error) {
+      // The leftover of a stopped write says nothing about the key. The next
+      // `load` or `delete` tries again.
+      try {
+        onError(
+          "The temporary files of the device key could not be deleted.",
+          error,
+        );
+      } catch {
+        // An error of the receiver does not stop the load either.
+      }
+    }
     let current = await readKeyFile(currentPath);
     let previous = await readKeyFile(previousPath);
     // Before anything is moved or decrypted.

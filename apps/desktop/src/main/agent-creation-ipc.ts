@@ -49,8 +49,8 @@ import {
   workspaceActionMayHaveSent,
 } from "./api-actions.ts";
 import type { AgentActivityService } from "./agents/service.ts";
+import { pausedDevice, signedInDevice } from "./held-device.ts";
 import { createInvokeHandler, type IpcRegistry } from "./ipc.ts";
-import { signedInDevice } from "./permissions/grant-store.ts";
 import type { WorkspaceService } from "./workspace/service.ts";
 
 /**
@@ -153,7 +153,8 @@ function isOwnAnswer(
     agent.ownerMemberId === sent.ownMemberId &&
     // A server between #325 and #344 (#342) sends no host device; any
     // other device is another request's agent. Remove the exception once
-    // no server of that range can answer (see the README).
+    // no server of that range can answer (see
+    // `apps/desktop/docs/projects-and-chat.md#creating-an-agent`).
     (agent.hostDeviceId === undefined ||
       agent.hostDeviceId === (sent.deviceId as DeviceId))
   );
@@ -197,9 +198,12 @@ export function createAgentCreation(
     if (creating) {
       return refused("busy");
     }
-    const deviceId = signedInDevice(account.status());
+    const status = account.status();
+    const deviceId = signedInDevice(status);
     if (deviceId === null) {
-      return refused("not_signed_in");
+      return refused(
+        pausedDevice(status) === null ? "not_signed_in" : "unavailable",
+      );
     }
     creating = true;
     let answer: WorkspaceActionResult<

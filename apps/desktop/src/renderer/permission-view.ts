@@ -70,7 +70,8 @@ export const CAPABILITY_MEANINGS: Readonly<
   "repo.write": "Change the files of the repository.",
   "terminal.execute": "Run a shell that starts in the repository.",
   "git.commit": "Create commits in the repository.",
-  "git.push": "Push commits from the repository to its remotes.",
+  "git.push":
+    "Push the current branch to its upstream, with the Git access of the agent's device.",
   "provider.use":
     "Send requests to the AI provider of the connection, with the connection's credentials on the agent's device.",
 });
@@ -192,16 +193,31 @@ export const REPOSITORY_PROVIDER_STATEMENT: Statement = Object.freeze([
 ]);
 
 /**
+ * That every other capability on a repository needs `repo.read` there: a run
+ * gets the tools of a repository only when its context holds the repository,
+ * and that is decided once, by `repo.read`, when the run starts. It speaks of
+ * the start, because a `repo.read` that comes during a run brings no tools,
+ * and one that ends then takes away the other tools only with the run
+ * itself. A statement for the person, not a check.
+ */
+export const REPOSITORY_READ_STATEMENT: Statement = Object.freeze([
+  "The agent uses this permission only in runs that start while it also has ",
+  { capability: "repo.read" },
+  " on the same repository.",
+]);
+
+/**
  * The statements that the grant form shows with `capability`, beyond what
  * it allows and what a shell can do: `REPOSITORY_PROVIDER_STATEMENT` for
- * `repo.read` and `provider.use`.
+ * `repo.read` and `provider.use`, and `REPOSITORY_READ_STATEMENT` for the
+ * others, which are all granted on a repository.
  */
 export function grantStatements(
   capability: PermissionCapability,
 ): readonly Statement[] {
   return capability === "repo.read" || capability === "provider.use"
     ? [REPOSITORY_PROVIDER_STATEMENT]
-    : [];
+    : [REPOSITORY_READ_STATEMENT];
 }
 
 /**

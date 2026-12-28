@@ -7,8 +7,11 @@ import type {
   AgentView,
   CreateAgentRefusal,
   CreateAgentResult,
+  RunStopRefusal,
+  RunStopResult,
 } from "../shared/ipc-contract.ts";
-import { describeWait } from "./wait-text.ts";
+import { ownAgentLabels } from "./repeated-names.ts";
+import { afterWait, describeWait } from "./wait-text.ts";
 
 /** What the agent panel knows about the open project's agent activity. */
 export type AgentPanelView =
@@ -47,8 +50,11 @@ export const AGENT_MESSAGES = Object.freeze({
     "Agents appear once this device is signed in and the project is open.",
   loading: "Loading the agents.",
   noAgents: "No agents yet.",
-  noUnfinishedRuns: "No runs in progress.",
   noFinishedRuns: "No finished runs yet.",
+  /** The state of an agent without a run in progress. */
+  noRun: "No run",
+  /** The same while older runs in progress are not listed: one may be its own. */
+  noRunShown: "No run shown",
   /** The name of a run's agent that the agent list does not hold. */
   unknownAgent: "Unknown agent",
 });
@@ -84,11 +90,13 @@ export const RUN_STATE_LABELS: Readonly<Record<AgentRunStateView, string>> =
 /**
  * The texts of the codes that the server writes as the reason of a run that
  * it cancels itself (the protocol's `RUN_CANCEL_REASONS`): the person who
- * owns the agent or asked for the run was removed from the workspace, the
- * device that hosts the agent was removed, or the agent was disabled (#294).
+ * owns the agent or asked for the run left the workspace or was removed from
+ * it, the device that hosts the agent was removed, or the agent was disabled
+ * (#294).
  */
 export const RUN_CANCEL_MESSAGES = Object.freeze({
-  member_removed: "Cancelled because a person was removed from the workspace.",
+  member_removed:
+    "Cancelled because a person left the workspace or was removed from it.",
   device_revoked: "Cancelled because the agent's device was removed.",
   agent_disabled: "Cancelled because the agent was disabled.",
 });
@@ -99,13 +107,15 @@ const AI_PROVIDERS = "on the Account screen under AI providers";
 
 /**
  * The texts of the codes that the agent's host device writes as the reason
- * of a run that it ends as `failed` or `cancelled`: the host run
- * supervisor's own codes (`HOST_RUN_REASONS`), the codes of a run context
- * that could not be built (`RUN_CONTEXT_FAILURES`), and the codes of the
- * provider executors, of the credential of their connection, of the
- * provider's answers, and of posting the answer to the chat. Only codes
- * that end a run are here: a refusal that goes back to the AI during a
- * run, such as `tool_call_limit`, is never a run's reason. Each says what
+ * of a run that it ends as `failed` or `cancelled`, or of a run that waits
+ * for its owner's answer: the host run supervisor's own codes
+ * (`HOST_RUN_REASONS`), the codes of a run context that could not be built
+ * (`RUN_CONTEXT_FAILURES`), and the codes of the provider executors, of the
+ * credential of their connection, of the provider's answers, and of
+ * posting the answer to the chat. Only codes that end a run are here, and
+ * the supervisor's `waiting_for_answer` of a run that waits (#42): a
+ * refusal that goes back to the AI during a run, such as
+ * `tool_call_limit`, is never a run's reason. Each says what
  * happened and what a person can do. Every member of the workspace reads
  * them, so each one names the device that hosts the agent as "the agent's
  * device". The renderer cannot import the main process's lists, so the
@@ -125,13 +135,28 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Stopped because a permission that the run relied on was revoked or expired. Grant it again on the Permissions screen, then ask again.",
     signed_out:
       "Stopped because the agent's device signed out. Sign in again on that device, then ask again.",
+    // Most often because another workspace was selected on that device: it
+    // can check the grants of the selected workspace only (#606).
     grant_check_unavailable:
-      "Failed because the agent's device could not check the agent's permissions. Restart the app on that device, then ask again.",
+      "Failed because the agent's device could not check the agent's permissions, for example because another workspace was selected there during the run. Ask again, and keep this workspace selected on that device while the run works. If it keeps failing, restart the app there.",
     // The supervisor's check before the start (D13): the agent was never
     // allowed to start this run. `provider_use_refused` below is the
     // check before each request of a run that did start.
     provider_use_denied:
       "Failed before the run started because the agent may not use this AI provider connection. Grant it the use of the connection on the Permissions screen, then ask again.",
+    // The agent's owner stopped the run on the agent's device (#35, third
+    // part).
+    stopped_on_host:
+      "Stopped on the agent's device by the agent's owner. Ask again to start a new run.",
+    // The run waits for its owner's answer (#42). It has not ended, so the
+    // text says what happens while it waits. It is short, because each
+    // waiting run shows it in the narrow side panel; the Decisions screen
+    // says that only the device that hosts the agent takes the answer.
+    waiting_for_answer:
+      "The agent asked a question. Its owner can answer it on the Decisions screen within 24 hours.",
+    // No answer came in time (#42).
+    no_answer:
+      "Failed because the agent's owner did not answer its question within 24 hours. Ask again to start a new run.",
     executor_failed:
       "Failed on the agent's device for an unexpected reason. Ask again; if it keeps failing, restart the app on that device.",
     // The run context.
@@ -153,6 +178,8 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Failed because the AI provider connection is not one of the agent's device. Ask again with a connection of that device.",
     not_claude:
       "Failed because the AI provider connection is not a Claude connection. Ask again with a Claude connection.",
+    not_codex:
+      "Failed because the AI provider connection is not a Codex connection. Ask again with a Codex connection.",
     credential_missing: `Failed because no API key is saved for the AI provider connection. Add an API key ${AI_PROVIDERS} on the agent's device, then ask again.`,
     model_missing: `Failed because no model is chosen for the AI provider connection. Choose a model ${AI_PROVIDERS} on the agent's device, then ask again.`,
     unreadable: `Failed because the agent's device could not read the saved API key. Save the key again ${AI_PROVIDERS} on that device, then ask again.`,
@@ -164,9 +191,10 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
       "Failed because the run has no AI provider connection. Ask again and choose a connection.",
     // The executor's check before each request: the run did start, and
     // the permission went away or changed while it was working, unlike
-    // `provider_use_denied` above.
+    // `provider_use_denied` above. A run that had not made its first check
+    // when another workspace was selected on the device ends so too (#606).
     provider_use_refused:
-      "Stopped during the run because the agent's permission to use this AI provider connection was revoked, expired, or changed. Grant it the use of the connection again on the Permissions screen, then ask again.",
+      "Stopped during the run because the agent's permission to use this AI provider connection was revoked, expired, or changed, or because another workspace was selected on the agent's device. Grant it the use of the connection again on the Permissions screen if it is missing or expired there, then ask again.",
     repository_revoked:
       "Stopped because the agent's permission to read the repository was revoked during the run. Grant it again on the Permissions screen if the agent should read it, then ask again.",
     turn_limit:
@@ -202,7 +230,7 @@ export const RUN_HOST_MESSAGES: Readonly<Record<string, string>> =
     provider_unreachable:
       "Failed because the agent's device could not reach the AI provider. Check that device's internet connection, then ask again.",
     provider_request_invalid:
-      "Failed because the AI provider refused the request, for example because it was too long for the model. Ask a narrower question, or choose another model.",
+      "Failed because the AI provider refused the request, for example because it was too long for the model or a spending limit set with the provider was reached. Ask a narrower question, choose another model, or check that limit.",
     provider_failed:
       "Failed because of an error at the AI provider. Ask again later.",
     // Posting the answer to the chat.
@@ -236,17 +264,49 @@ export type RunReason =
 /** A run as the panel shows it, with its agent's name. */
 export interface RunRow {
   readonly id: string;
+  /** The agent's label (`AgentRow.label`), or a fixed name. */
   readonly agentName: string;
   readonly state: AgentRunStateView;
   readonly stateLabel: string;
   readonly reason: RunReason | null;
   readonly createdAt: string;
   readonly finishedAt: string | null;
+  /**
+   * Whether the panel offers to stop the run on this device (#35, third
+   * part): it is queued, running, or waiting for input, and its agent is one
+   * that the account owns, that this device hosts, and that is enabled
+   * (`grantableHere`).
+   * The main process decides the stop itself.
+   */
+  readonly stoppable: boolean;
+}
+
+/** What an agent's row says of the agent's runs in progress. */
+export interface AgentRunStatus {
+  /** The state that its dot repeats, or null without a listed run. */
+  readonly state: AgentRunStateView | null;
+  readonly label: string;
+}
+
+/** An agent as the panel shows it. */
+export interface AgentRow {
+  readonly id: string;
+  /** The name itself, for the agent's mark. */
+  readonly name: string;
+  /**
+   * What the panel calls it: its name, with a number when another of the
+   * account's own agents has the same one (`ownAgentLabels`).
+   */
+  readonly label: string;
+  readonly ownerName: string;
+  readonly disabledAt: string | null;
+  /** Null for a disabled agent, whose row says since when it is disabled. */
+  readonly runStatus: AgentRunStatus | null;
 }
 
 /** What the panel lists, in the order of the main process. */
 export interface AgentPanelLists {
-  readonly agents: readonly AgentView[];
+  readonly agents: readonly AgentRow[];
   readonly unfinishedRuns: readonly RunRow[];
   /** How many older unfinished runs are not listed. */
   readonly moreUnfinishedRuns: number;
@@ -265,9 +325,16 @@ function isRunCancelCode(reason: string): reason is RunCancelCode {
 }
 
 /**
- * The reason of a run: a known cancellation code of a cancelled run, and a
- * known code of the host device of a failed or cancelled run, as its own
- * text; any other reason as the text it is, or null without one.
+ * The host device's code of a run that waits for its owner's answer (#42),
+ * the one code of `RUN_HOST_MESSAGES` that a run that has not ended shows.
+ */
+const WAITING_FOR_ANSWER = "waiting_for_answer";
+
+/**
+ * The reason of a run: a known cancellation code of a cancelled run, a
+ * known code of the host device of a failed or cancelled run, and
+ * `waiting_for_answer` of a run that waits for input, as its own text; any
+ * other reason as the text it is, or null without one.
  */
 export function describeRunReason(run: AgentRunView): RunReason | null {
   if (run.reason === null) {
@@ -281,8 +348,9 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
     };
   }
   if (
-    (run.state === "failed" || run.state === "cancelled") &&
-    Object.hasOwn(RUN_HOST_MESSAGES, run.reason)
+    ((run.state === "failed" || run.state === "cancelled") &&
+      Object.hasOwn(RUN_HOST_MESSAGES, run.reason)) ||
+    (run.state === "awaiting_input" && run.reason === WAITING_FOR_ANSWER)
   ) {
     return {
       kind: "host_code",
@@ -295,28 +363,87 @@ export function describeRunReason(run: AgentRunView): RunReason | null {
 
 function runRows(
   runs: readonly AgentRunView[],
-  agentNames: ReadonlyMap<string, string>,
+  agents: ReadonlyMap<string, AgentView>,
+  labels: ReadonlyMap<string, string>,
 ): RunRow[] {
-  return runs.map((run) => ({
-    id: run.id,
-    agentName: agentNames.get(run.agentId) ?? AGENT_MESSAGES.unknownAgent,
-    state: run.state,
-    stateLabel: RUN_STATE_LABELS[run.state],
-    reason: describeRunReason(run),
-    createdAt: run.createdAt,
-    finishedAt: run.finishedAt,
-  }));
+  return runs.map((run) => {
+    const agent = agents.get(run.agentId);
+    return {
+      id: run.id,
+      agentName:
+        labels.get(run.agentId) ?? agent?.name ?? AGENT_MESSAGES.unknownAgent,
+      state: run.state,
+      stateLabel: RUN_STATE_LABELS[run.state],
+      reason: describeRunReason(run),
+      createdAt: run.createdAt,
+      finishedAt: run.finishedAt,
+      stoppable:
+        (run.state === "queued" ||
+          run.state === "running" ||
+          run.state === "awaiting_input") &&
+        agent?.grantableHere === true,
+    };
+  });
+}
+
+/**
+ * The states of a run in progress, the one that matters most to a person
+ * first: a run that waits for input goes on only once somebody answers, a
+ * running one works and needs nobody, and a queued one did nothing yet.
+ */
+const RUN_STATES_BY_ATTENTION: readonly AgentRunStateView[] = [
+  "awaiting_input",
+  "running",
+  "queued",
+];
+
+/**
+ * What the row of the agent `agentId` says of its runs in progress: of
+ * several runs, the state that matters most. It speaks of the listed runs
+ * only. While older ones are not listed, an agent without a listed run may
+ * still have one, so its text says no more than that none is shown.
+ */
+export function describeAgentRuns(
+  agentId: string,
+  {
+    unfinishedRuns,
+    moreUnfinishedRuns,
+  }: Pick<AgentActivityView, "unfinishedRuns" | "moreUnfinishedRuns">,
+): AgentRunStatus {
+  const state = RUN_STATES_BY_ATTENTION.find((candidate) =>
+    unfinishedRuns.some(
+      (run) => run.agentId === agentId && run.state === candidate,
+    ),
+  );
+  if (state !== undefined) {
+    return { state, label: RUN_STATE_LABELS[state] };
+  }
+  return {
+    state: null,
+    label:
+      moreUnfinishedRuns === 0
+        ? AGENT_MESSAGES.noRun
+        : AGENT_MESSAGES.noRunShown,
+  };
 }
 
 function listsOf(state: AgentActivityView): AgentPanelLists {
-  const agentNames = new Map(
-    state.agents.map((agent) => [agent.id, agent.name] as const),
+  const agents = new Map(
+    state.agents.map((agent) => [agent.id, agent] as const),
   );
+  const labels = ownAgentLabels(state.agents);
   return {
-    agents: state.agents,
-    unfinishedRuns: runRows(state.unfinishedRuns, agentNames),
+    agents: state.agents.map(({ id, name, ownerName, disabledAt }) => ({
+      id,
+      name,
+      label: labels.get(id) ?? name,
+      ownerName,
+      disabledAt,
+      runStatus: disabledAt === null ? describeAgentRuns(id, state) : null,
+    })),
+    unfinishedRuns: runRows(state.unfinishedRuns, agents, labels),
     moreUnfinishedRuns: state.moreUnfinishedRuns,
-    finishedRuns: runRows(state.finishedRuns, agentNames),
+    finishedRuns: runRows(state.finishedRuns, agents, labels),
   };
 }
 
@@ -420,6 +547,209 @@ export function formatAgentTime(
   return Number.isNaN(date.getTime()) ? timestamp : format.format(date);
 }
 
+// Stopping a run on this device (#35, third part).
+
+/** The fixed texts of stopping a run on this device. */
+export const RUN_STOP_MESSAGES = Object.freeze({
+  stop: "Stop run",
+  stopping: "Stopping the run.",
+  done: "The run is being stopped. It shows as cancelled once the server confirms it.",
+  notDone: "The run could not be stopped.",
+  /** After a call that failed on its way; nothing was stopped. */
+  notSent: "The run could not be stopped. It was not sent. Try again.",
+});
+
+/** Why a stop was refused, after "The run could not be stopped." */
+export const RUN_STOP_REFUSAL_MESSAGES: Readonly<
+  Record<RunStopRefusal, string>
+> = Object.freeze({
+  unavailable:
+    "This device is not connected or not signed in, or the agents are still loading. Try again once the runs show.",
+  not_found: "It is no longer in progress.",
+  not_hosted_here:
+    "This device does not run this agent's runs, so it cannot stop them.",
+  not_active:
+    "It is not queued, running, or waiting for input on this device. A run that this device stopped running, for example after a restart, shows as failed once the agents reload.",
+  ending: "It is already ending on this device.",
+});
+
+/** The sentence after a result of a stop. */
+export function describeRunStopResult(result: RunStopResult): string {
+  return result.outcome === "ok"
+    ? RUN_STOP_MESSAGES.done
+    : `${RUN_STOP_MESSAGES.notDone} ${RUN_STOP_REFUSAL_MESSAGES[result.reason]}`;
+}
+
+/**
+ * The stops of one project's runs: the runs whose stop waits for its
+ * answer, and the sentence while one waits or after the last answer, with
+ * the run that it is about and the runs in progress that the panel listed
+ * last (`runStopsAfter`).
+ */
+export interface RunStopView {
+  readonly projectId: string;
+  readonly pending: ReadonlySet<string>;
+  readonly sentence: string;
+  /** The run that the sentence is about; null without a sentence. */
+  readonly sentenceRunId: string | null;
+  /**
+   * The IDs of the project's runs in progress in the last agent activity
+   * that listed them, in its order; null before the first one.
+   */
+  readonly runsInProgress: readonly string[] | null;
+}
+
+export function idleRunStop(projectId: string): RunStopView {
+  return {
+    projectId,
+    pending: new Set(),
+    sentence: "",
+    sentenceRunId: null,
+    runsInProgress: null,
+  };
+}
+
+/** A change of the stops of one project, applied to the view as it is then. */
+export type RunStopChange = (current: RunStopView) => RunStopView;
+
+/**
+ * Starts the stop of `runId` in `view`, unless one of it waits, in which
+ * case nothing is sent and both are null. Otherwise the call is made once,
+ * and never again on its own: `begin` marks the run pending with the
+ * sentence that says so, and `answer` settles with the change after the
+ * answer, which takes the run off the pending ones and shows the answer's
+ * sentence. Both sentences are about `runId` and end with it
+ * (`runStopsAfter`). Each applies to the view as it is then, and changes
+ * nothing in a view of another project.
+ */
+export function startRunStop(
+  agents: Pick<AgentBridge, "stopRun">,
+  view: RunStopView,
+  runId: string,
+): {
+  readonly begin: RunStopChange | null;
+  readonly answer: Promise<RunStopChange> | null;
+} {
+  if (view.pending.has(runId)) {
+    return { begin: null, answer: null };
+  }
+  const { projectId } = view;
+  const change =
+    (pendingAfter: boolean, sentence: string): RunStopChange =>
+    (current) => {
+      if (current.projectId !== projectId) {
+        return current;
+      }
+      const pending = new Set(current.pending);
+      if (pendingAfter) {
+        pending.add(runId);
+      } else {
+        pending.delete(runId);
+      }
+      return { ...current, pending, sentence, sentenceRunId: runId };
+    };
+  const answer = agents.stopRun(runId).then(
+    (result) => change(false, describeRunStopResult(result)),
+    () => change(false, RUN_STOP_MESSAGES.notSent),
+  );
+  return { begin: change(true, RUN_STOP_MESSAGES.stopping), answer };
+}
+
+/**
+ * The stops of the projects that the panel showed, by project ID, so that
+ * one project's pending stops and sentence never show on another project.
+ */
+export type RunStops = ReadonlyMap<string, RunStopView>;
+
+export const NO_RUN_STOPS: RunStops = new Map();
+
+/** The stops of `projectId`, or none. */
+export function runStopOf(stops: RunStops, projectId: string): RunStopView {
+  return stops.get(projectId) ?? idleRunStop(projectId);
+}
+
+function withRunStop(stops: RunStops, view: RunStopView): RunStops {
+  return new Map(stops).set(view.projectId, view);
+}
+
+function sameRuns(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+/**
+ * The stops after the agent activity `view`, through which the panel
+ * passes every new one (#560). Once the runs in progress that the panel
+ * lists for the activity's project change, a sentence whose run is not
+ * among them any more ends: that run was stopped, finished, or left the
+ * list, and the sentence would otherwise stand under the runs that remain
+ * or start later. So an answer that comes after its run had already left
+ * them, such as "It is no longer in progress.", shows until they change
+ * next, or until the next stop replaces it. The pending stops stay as they
+ * are, and an activity that lists no runs, such as one that loads, changes
+ * nothing. Returns `stops` itself while the runs stay the same.
+ */
+export function runStopsAfter(stops: RunStops, view: AgentPanelView): RunStops {
+  if (view.kind !== "known" || view.state.projectId === null) {
+    return stops;
+  }
+  const { projectId } = view.state;
+  const { lists } = describeAgentPanel(view, projectId);
+  if (lists === null) {
+    return stops;
+  }
+  const runs = lists.unfinishedRuns.map((run) => run.id);
+  const current = runStopOf(stops, projectId);
+  if (
+    current.runsInProgress !== null &&
+    sameRuns(current.runsInProgress, runs)
+  ) {
+    return stops;
+  }
+  const ended =
+    current.sentenceRunId !== null && !runs.includes(current.sentenceRunId);
+  return withRunStop(
+    stops,
+    ended
+      ? { ...current, runsInProgress: runs, sentence: "", sentenceRunId: null }
+      : { ...current, runsInProgress: runs },
+  );
+}
+
+/** What the stop of the panel's runs shows, and what it does. */
+export interface RunStopControls {
+  readonly view: RunStopView;
+  readonly onStop: (runId: string) => void;
+}
+
+/**
+ * The stop controls of `projectId` over the stops of every project, which
+ * `update` changes (React's state setter in `AgentPanel`). An answer
+ * changes the stops of the project that it was sent for, also while
+ * another project is shown.
+ */
+export function runStopControls(
+  agents: Pick<AgentBridge, "stopRun">,
+  projectId: string,
+  stops: RunStops,
+  update: (change: (current: RunStops) => RunStops) => void,
+): RunStopControls {
+  const view = runStopOf(stops, projectId);
+  return {
+    view,
+    onStop: (runId: string) => {
+      const { begin, answer } = startRunStop(agents, view, runId);
+      const apply = (change: RunStopChange) =>
+        update((current) =>
+          withRunStop(current, change(runStopOf(current, projectId))),
+        );
+      if (begin !== null) {
+        apply(begin);
+      }
+      void answer?.then(apply);
+    },
+  };
+}
+
 // Creating an agent from the panel (#294).
 
 /**
@@ -441,8 +771,10 @@ export const MAX_ENABLED_AGENTS_PER_PROJECT = 20;
 export const MAX_AGENTS_PER_PROJECT = 500;
 export const MAX_NEW_AGENTS_PER_DAY = 20;
 
-/** The fixed texts of the form that creates an agent. */
+/** The fixed texts of the dialog that creates an agent. */
 export const AGENT_CREATE_MESSAGES = Object.freeze({
+  /** The button after the agents, which opens the dialog. */
+  newAgent: "New agent",
   title: "Create an agent",
   /**
    * What creating an agent does (#294): this device becomes its host
@@ -453,6 +785,7 @@ export const AGENT_CREATE_MESSAGES = Object.freeze({
   hint: "The agent runs on this device, and you own it. Everyone in the workspace sees it. You choose one of this device's AI provider connections each time you ask it for a run in the chat.",
   nameLabel: "Name",
   create: "Create agent",
+  cancel: "Cancel",
   nameMissing: "Enter a name.",
   nameTooLong: `A name has at most ${String(MAX_AGENT_NAME_LENGTH)} characters.`,
   creating: "Creating the agent.",
@@ -551,29 +884,53 @@ export function agentNamePrompt(name: string): string | undefined {
 }
 
 /**
- * The form that creates an agent, for one project: the field's text, why
- * the last name was not sent, whether a creation waits for its answer, the
- * sentence after the last answer, and whether that answer created an
- * agent, which offers the Permissions screen.
+ * The form that creates an agent, for one project: whether its dialog is
+ * open, the field's text, why the last name was not sent, whether a
+ * creation waits for its answer, the sentence after the last answer, and
+ * whether that answer created an agent, which offers the Permissions
+ * screen.
  */
 export interface AgentCreateView {
   readonly projectId: string;
+  readonly open: boolean;
   readonly draft: string;
   readonly problem: string | undefined;
   readonly running: boolean;
   readonly sentence: string;
   readonly created: boolean;
+  /**
+   * The last answer and its time by the renderer's clock, while it is a
+   * refusal that says how long to wait (`agentCreateShown`); undefined
+   * otherwise.
+   */
+  readonly refusedWait:
+    { readonly result: CreateAgentResult; readonly at: number } | undefined;
 }
 
 export function idleAgentCreate(projectId: string): AgentCreateView {
   return {
     projectId,
+    open: false,
     draft: "",
     problem: undefined,
     running: false,
     sentence: "",
     created: false,
+    refusedWait: undefined,
   };
+}
+
+/** The form with its dialog open, unless a creation waits for its answer. */
+export function openAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.running ? view : { ...view, open: true };
+}
+
+/**
+ * The form with its dialog closed without a creation: the name stays for
+ * the next time, and its problem goes.
+ */
+export function closeAgentCreate(view: AgentCreateView): AgentCreateView {
+  return view.open ? { ...view, open: false, problem: undefined } : view;
 }
 
 /** The form after the person typed `text`: the old problem goes. */
@@ -586,13 +943,14 @@ export function editAgentDraft(
 
 /**
  * Starts creating the agent of the form's draft, unless one is running.
- * `next` is the form at once: with the name's problem and nothing sent, or
- * running. `answer`, when something is sent, settles with a function that
- * gives the form after the answer, applied to the form as it is then; for a
- * form of another project it changes nothing. A created agent's name leaves
- * the field only while the field still holds that name, so that a name
- * typed meanwhile stays. The call is made once, and never again on its own;
- * a rejected call says that nothing was sent.
+ * `next` is the form at once: with the name's problem, its dialog as it is,
+ * and nothing sent, or running, with its dialog closed. `answer`, when
+ * something is sent, settles with a function that gives the form after the
+ * answer, applied to the form as it is then; for a form of another project
+ * it changes nothing. A created agent's name leaves the field only while the
+ * field still holds that name. This is only a safeguard, because the dialog
+ * is closed while a creation runs. The call is made once, and never again on
+ * its own; a rejected call says that nothing was sent.
  */
 export function startAgentCreate(
   agents: Pick<AgentBridge, "createAgent">,
@@ -613,7 +971,11 @@ export function startAgentCreate(
   }
   const { projectId } = view;
   const settle =
-    (sentence: string, created: boolean) =>
+    (
+      sentence: string,
+      created: boolean,
+      refusedWait?: AgentCreateView["refusedWait"],
+    ) =>
     (current: AgentCreateView): AgentCreateView =>
       current.projectId !== projectId
         ? current
@@ -622,9 +984,10 @@ export function startAgentCreate(
             running: false,
             sentence,
             created,
-            // A created agent's name leaves the field, unless the person
-            // typed another one meanwhile; any other answer keeps it, so
-            // that the person can correct it or try again.
+            refusedWait,
+            // A created agent's name leaves the field, unless the field
+            // holds another one; any other answer keeps it, so that the
+            // person can correct it or try again.
             draft:
               created && agentNameToSend(current.draft) === name
                 ? ""
@@ -632,16 +995,24 @@ export function startAgentCreate(
           };
   const answer = agents.createAgent(projectId, name).then(
     (result) =>
-      settle(describeAgentCreateResult(result), result.outcome === "ok"),
+      settle(
+        describeAgentCreateResult(result),
+        result.outcome === "ok",
+        result.outcome === "refused" && result.retryAfterMs !== null
+          ? { result, at: Date.now() }
+          : undefined,
+      ),
     () => settle(AGENT_CREATE_MESSAGES.notSent, false),
   );
   return {
     next: {
       ...view,
+      open: false,
       problem: undefined,
       running: true,
       sentence: AGENT_CREATE_MESSAGES.creating,
       created: false,
+      refusedWait: undefined,
     },
     answer,
   };
@@ -672,9 +1043,47 @@ function withAgentCreate(
   return new Map(forms).set(view.projectId, view);
 }
 
+/**
+ * The forms as the panel begins to show the one of `projectId` at `now`:
+ * the wait that a refusal names counts from its answer. A wait that is over
+ * is the shortest one.
+ */
+export function agentCreateShown(
+  forms: AgentCreateForms,
+  projectId: string,
+  now: number,
+): AgentCreateForms {
+  const view = forms.get(projectId);
+  if (view?.refusedWait === undefined) {
+    return forms;
+  }
+  const { result, at } = view.refusedWait;
+  return withAgentCreate(forms, {
+    ...view,
+    sentence: describeAgentCreateResult(afterWait(result, now - at)),
+  });
+}
+
+/**
+ * The forms after the panel left `projectId`: its dialog does not open by
+ * itself when the panel shows the project again.
+ */
+export function agentCreateLeft(
+  forms: AgentCreateForms,
+  projectId: string,
+): AgentCreateForms {
+  const view = agentCreateOf(forms, projectId);
+  const left = closeAgentCreate(view);
+  return left === view ? forms : withAgentCreate(forms, left);
+}
+
 /** What the form that creates an agent shows, and what it does. */
 export interface AgentCreateControls {
   readonly view: AgentCreateView;
+  /** Opens the dialog. */
+  readonly onOpen: () => void;
+  /** Closes the dialog without a creation; the name stays. */
+  readonly onCancel: () => void;
   readonly onDraft: (text: string) => void;
   readonly onCreate: () => void;
   /**
@@ -686,9 +1095,10 @@ export interface AgentCreateControls {
 
 /**
  * The controls of the form of `projectId` over the forms of every project,
- * which `update` changes (React's state setter in `AgentPanel`). Typing
- * changes the shown project's form only, and an answer changes the form of
- * the project that it was sent for, also while another project is shown.
+ * which `update` changes (`useHeldAgentCreateForms`). Typing changes the
+ * shown project's form only, and an answer changes the form of the project
+ * that it was sent for, also while another project or another screen is
+ * shown.
  */
 export function agentCreateControls(
   agents: Pick<AgentBridge, "createAgent">,
@@ -700,6 +1110,14 @@ export function agentCreateControls(
   const view = agentCreateOf(forms, projectId);
   return {
     view,
+    onOpen: () =>
+      update((current) =>
+        withAgentCreate(
+          current,
+          openAgentCreate(agentCreateOf(current, projectId)),
+        ),
+      ),
+    onCancel: () => update((current) => agentCreateLeft(current, projectId)),
     onDraft: (text: string) =>
       update((current) =>
         withAgentCreate(

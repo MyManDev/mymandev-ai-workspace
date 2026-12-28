@@ -183,7 +183,7 @@ test("with Electron's listener order, the runtime holds back the first quit, the
         return runtime.stop();
       },
     },
-    defer,
+    { defer },
   );
   const closables = closeOnQuit(host, () => undefined);
   const names = Array.from({ length: 30 }, (_, index) => `closable ${index}`);
@@ -282,7 +282,6 @@ const ENTRY = withoutComments(mainSource("./index.ts"));
  */
 const NOT_ADDED: Readonly<Record<string, string>> = {
   runtime: "stopRuntimeOnQuit stops it and holds back the first quit",
-  account: "the account service has no close",
   providerKeys:
     "the provider key store holds no file, timer, or listener open and has no close",
   enforcement: "the enforcement point keeps nothing and has no close",
@@ -290,14 +289,28 @@ const NOT_ADDED: Readonly<Record<string, string>> = {
     "the read tools' file system opens a file or folder only for one call and has no close",
   writeToolFiles:
     "the write tools' file system opens or creates a file only for one call and has no close",
+  gitRunner:
+    "the Git runner starts a process only for one call, which has a time limit, and has no close",
   toolDispatcher:
     "the tool dispatcher keeps nothing between calls and has no close",
   runContextBuilder:
     "the run context builder keeps nothing between builds and has no close",
+  claudeClients:
+    "the client factory holds nothing: each client it builds lives for one run or one key check",
+  checkProviderKey:
+    "the key check is a function that sends one request for one call; the service it serves closes",
   claudeCredentials:
     "the credential loader is a function that reads a key for one call",
   claudeExecutor:
     "the Claude executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
+  codexClients:
+    "the client factory holds nothing: each client it builds lives for one run or one key check",
+  codexCredentials:
+    "the credential loader is a function that reads a key for one call",
+  runAnswerPoster:
+    "the answer poster is a function that posts one answer for one call",
+  codexExecutor:
+    "the Codex executor keeps nothing between runs and has no close; the supervisor, which closes, aborts its runs",
   guardSession: "a function that guards a session",
 };
 
@@ -335,7 +348,7 @@ test("the entry point registers no will-quit listener of its own and adds every 
   expect(ENTRY.match(/\bstopRuntimeOnQuit\(/g)).toHaveLength(1);
   expect(ENTRY.match(/\bcloseOnQuit\(/g)).toHaveLength(1);
   expect(ENTRY).toMatch(
-    /stopRuntimeOnQuit\(app, runtime\);\s*const closables = closeOnQuit\(app, \(message, error\) =>\s*console\.error\(message, error\),?\s*\);/,
+    /stopRuntimeOnQuit\(app, runtime, \{ endOfKills: endOfRunningKills \}\);\s*const closables = closeOnQuit\(app, \(message, error\) =>\s*console\.error\(message, error\),?\s*\);/,
   );
 
   const created = [
@@ -358,11 +371,6 @@ test("the entry point registers no will-quit listener of its own and adds every 
   }
   // Each reason holds.
   expect(ENTRY).toMatch(/const runtime = createLocalRuntime\(/);
-  const accountService = /export interface AccountService \{[\s\S]*?\n\}/.exec(
-    mainSource("./account.ts"),
-  );
-  expect(accountService?.[0]).toMatch(/readonly status:/);
-  expect(accountService?.[0]).not.toMatch(/^\s*(?:readonly )?close\b/m);
   const enforcementPoint =
     /export interface PermissionEnforcement \{[\s\S]*?\n\}/.exec(
       mainSource("./permissions/enforcement.ts"),
@@ -383,6 +391,7 @@ test("the entry point registers no will-quit listener of its own and adds every 
   ).toBe("(session: GuardedSession) => void");
   for (const [file, name, member] of [
     ["./tools/read-tools.ts", "ReadToolFileSystem", "readdir"],
+    ["./git-process.ts", "GitRunner", "run"],
     ["./tools/tool-dispatcher.ts", "ToolDispatcher", "call"],
     ["./agents/run-context.ts", "RunContextBuilder", "build"],
     ["./agents/run-executor.ts", "RunExecutor", "start"],
@@ -402,6 +411,22 @@ test("the entry point registers no will-quit listener of its own and adds every 
   expect(mainSource("./provider-keys/credential.ts")).toMatch(
     /export type LoadClaudeCredential = \(\n {2}providerConnectionId: string,\n\) => Promise<ClaudeCredentialResult>;/,
   );
+  expect(
+    declaredReturnType(
+      mainSource("./provider-keys/credential.ts"),
+      "createCodexCredentialLoader",
+    ),
+  ).toBe("LoadCodexCredential");
+  expect(mainSource("./provider-keys/credential.ts")).toMatch(
+    /export type LoadCodexCredential = \(\n {2}providerConnectionId: string,\n\) => Promise<CodexCredentialResult>;/,
+  );
+  // The answer poster is a function, with nothing to close.
+  expect(
+    declaredReturnType(
+      mainSource("./agents/run-answer.ts"),
+      "createRunAnswerPoster",
+    ),
+  ).toBe("RunAnswerPoster");
 
   // A creation or registration whose result is not kept returns nothing to
   // close. This covers every `create…(` or `register…(` call that is not a

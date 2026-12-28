@@ -1,6 +1,8 @@
 import { pairingCode, SIGN_IN_CODE_PATTERN } from "@mymandev/protocol";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { runInNewContext } from "node:vm";
 import { buildApp } from "../app.ts";
 import { loadConfig } from "../config.ts";
 import { randomToken, s256 } from "./attempts.ts";
@@ -52,6 +54,51 @@ async function flowApp(t: TestContext, options: FlowOptions = {}) {
   });
   t.after(() => app.close());
   return { app, github };
+}
+
+/** The cookie that a browser holding `cookie` sends after this answer. */
+function cookieAfter(
+  cookie: string,
+  answer: Awaited<ReturnType<typeof callback>>,
+): string | null {
+  const header = answer.headers["set-cookie"];
+  if (header === undefined) {
+    return cookie;
+  }
+  const [pair = "", ...attributes] = String(header).split("; ");
+  return attributes.includes("Max-Age=0") ? null : pair;
+}
+
+/** The scripts of a page, in their order. */
+function scriptsOf(html: string): string[] {
+  return Array.from(
+    html.matchAll(/<script>(.*?)<\/script>/gsu),
+    ([, script]) => script ?? "",
+  );
+}
+
+/**
+ * Opens a page in a window that has events and nothing else, and runs its
+ * scripts there. `submit` tells whether the browser sends a form then;
+ * `shown` is the page's `pageshow`, `persisted` when the browser brings the
+ * page back as the person left it.
+ */
+function openedPage(html: string) {
+  const window = new EventTarget();
+  for (const script of scriptsOf(html)) {
+    runInNewContext(script, {
+      addEventListener: window.addEventListener.bind(window),
+    });
+  }
+  return {
+    submit: () =>
+      window.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      ),
+    shown: (persisted: boolean) => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted }));
+    },
+  };
 }
 
 function pathsOf(requests: readonly { method: string; url: string }[]) {
@@ -265,6 +312,54 @@ test("a full sign-in: callback, confirmation page, Continue, and a code posted t
   assert.equal(github.requests.length, 3);
 });
 
+test("a double click on the confirmation page sends one form, and the page can send again after the browser brought it back", async (t) => {
+  const { app } = await flowApp(t);
+  const attempt = await startAttempt(app);
+  const { body } = await callback(app, attempt, {
+    code: "c",
+    state: attempt.apiState,
+  });
+  const page = openedPage(body);
+  assert.equal(page.submit(), true, "the first click");
+  assert.equal(page.submit(), false, "the second click");
+  // The page's own `pageshow` may follow a click on a page that still loads.
+  page.shown(false);
+  assert.equal(page.submit(), false, "a click after the page has loaded");
+  page.shown(true);
+  assert.equal(page.submit(), true, "the first click after the way back");
+  assert.equal(page.submit(), false, "the second click after the way back");
+});
+
+test("each page of the sign-in runs only its own fixed script, which the Content Security Policy allows by its hash", async (t) => {
+  const { app } = await flowApp(t);
+  const flow = async (login: string) => {
+    const attempt = await startAttempt(app, { login });
+    const page = await callback(app, attempt, {
+      code: `code-of-${login}`,
+      state: attempt.apiState,
+    });
+    return { page, done: await confirm(app, attempt, "continue") };
+  };
+  const one = await flow("octocat");
+  const two = await flow("hubot");
+  for (const [label, response, other] of [
+    ["the confirmation", one.page, two.page],
+    ["the return to the desktop", one.done, two.done],
+  ] as const) {
+    const scripts = scriptsOf(response.body);
+    assert.equal(scripts.length, 1, label);
+    const [script = ""] = scripts;
+    // The same text for every sign-in, so it holds nothing of the request.
+    assert.deepEqual(scriptsOf(other.body), scripts, label);
+    const hash = createHash("sha256").update(script, "utf8").digest("base64");
+    const scriptSource = String(response.headers["content-security-policy"])
+      .split("; ")
+      .find((directive) => directive.startsWith("script-src "));
+    assert.equal(scriptSource, `script-src 'sha256-${hash}'`, label);
+  }
+  assert.notDeepEqual(scriptsOf(one.page.body), scriptsOf(one.done.body));
+});
+
 test("a callback that names an attempt without its cookie ends it, so a replayed GitHub code is never exchanged", async (t) => {
   // The phishing scenario of ADR 0014 ("Threats"): an attacker starts an
   // attempt, the victim's browser brings GitHub's code back without the
@@ -348,6 +443,7 @@ test("GitHub's error and a declined consent reach the listener as error and stat
       error: expected,
       state: attempt.desktopState,
     });
+    assert.equal(cookieAfter(attempt.cookie, response), null);
   }
   assert.equal(github.requests.length, 0);
 });
@@ -391,6 +487,77 @@ test("GitHub's rate limit answers sign_in_unavailable with Retry-After", async (
     listenerForm(response.body)?.fields.error,
     "sign_in_unavailable",
   );
+});
+
+test("a newer sign-in in the same browser still works after an earlier one failed at GitHub, and the earlier one is over", async (t) => {
+  const failures: [label: string, failure: Partial<FakeGitHubScenario>][] = [
+    ["GitHub does not answer the exchange", { exchange: "network_error" }],
+    ["GitHub's rate limit", { exchange: "rate_limited" }],
+    ["the account cannot be read", { user: "fail" }],
+    [
+      "the login is not supported",
+      {
+        user: {
+          id: 7,
+          login: "has.dot",
+          name: null,
+          created_at: "2020-01-01T00:00:00Z",
+        },
+      },
+    ],
+  ];
+  for (const [label, failure] of failures) {
+    const { app, github } = await flowApp(t);
+    const working = { ...github.scenario };
+    const asked = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    Object.assign(github.scenario, failure, {
+      hold: () => {
+        asked.resolve();
+        return released.promise;
+      },
+    });
+    const earlier = await startAttempt(app);
+    const failing = callback(app, earlier, {
+      code: "c",
+      state: earlier.apiState,
+    });
+    await asked.promise;
+    // The newer sign-in replaces the browser's cookie while GitHub is slow.
+    const newer = await startAttempt(app);
+    released.resolve();
+    const failed = await failing;
+    const ended = listenerForm(failed.body)?.fields;
+    assert.equal(ended?.state, earlier.desktopState, label);
+    assert.equal(typeof ended?.error, "string", label);
+
+    Object.assign(github.scenario, working);
+    const cookie = cookieAfter(newer.cookie, failed);
+    const page = await callback(
+      app,
+      newer,
+      { code: "c", state: newer.apiState },
+      cookie,
+    );
+    assert.equal(page.statusCode, 200, label);
+    const done = await confirm(app, newer, "continue", { cookie });
+    assert.match(
+      listenerForm(done.body)?.fields.code ?? "",
+      SIGN_IN_CODE_PATTERN,
+      label,
+    );
+
+    // The earlier attempt stays over, also for a request with its cookie.
+    const requests = github.requests.length;
+    const again = { code: "c", state: earlier.apiState };
+    assert.equal((await callback(app, earlier, again)).statusCode, 400, label);
+    assert.equal(
+      (await confirm(app, earlier, "continue")).statusCode,
+      400,
+      label,
+    );
+    assert.equal(github.requests.length, requests, label);
+  }
 });
 
 test("Cancel tells the listener access_denied, and the attempt is gone", async (t) => {
