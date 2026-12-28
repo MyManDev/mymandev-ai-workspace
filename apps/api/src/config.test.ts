@@ -22,6 +22,7 @@ test("defaults apply when no variable is set", () => {
   assert.deepEqual(loadConfig({}), {
     nodeEnv: "development",
     host: "127.0.0.1",
+    trustedProxy: null,
     port: 3000,
     logLevel: "info",
     bodyLimitBytes: 65_536,
@@ -36,6 +37,7 @@ test("known variables are read, empty strings count as unset, other variables ar
   const config = loadConfig({
     NODE_ENV: "production",
     API_HOST: "::1",
+    API_TRUSTED_PROXY: "::1",
     API_PORT: "8080",
     API_LOG_LEVEL: "warn",
     API_BODY_LIMIT_BYTES: "1024",
@@ -53,6 +55,7 @@ test("known variables are read, empty strings count as unset, other variables ar
   assert.deepEqual(plain, {
     nodeEnv: "production",
     host: "::1",
+    trustedProxy: "::1",
     port: 8080,
     logLevel: "warn",
     bodyLimitBytes: 1024,
@@ -82,6 +85,7 @@ test("known variables are read, empty strings count as unset, other variables ar
   const empty = loadConfig({
     NODE_ENV: "",
     API_HOST: "",
+    API_TRUSTED_PROXY: "",
     API_PORT: "",
     API_LOG_LEVEL: "",
     API_BODY_LIMIT_BYTES: "",
@@ -121,6 +125,37 @@ test("numbers must be plain decimal integers in range, and enums must be known",
     issuesFor({ API_LOG_LEVEL: "loud" }).join("\n"),
     /^API_LOG_LEVEL: /u,
   );
+});
+
+test("API_TRUSTED_PROXY is one loopback address, the same as API_HOST", () => {
+  // Never every address, a range, a name, or a number of hops.
+  for (const value of [
+    "true",
+    "1",
+    "loopback",
+    "localhost",
+    "127.0.0.0/8",
+    "0.0.0.0/0",
+    "10.0.0.1",
+    "127.0.0.1,10.0.0.1",
+  ]) {
+    assert.match(
+      issuesFor({ API_TRUSTED_PROXY: value }).join("\n"),
+      /^API_TRUSTED_PROXY: /u,
+    );
+  }
+  assert.equal(
+    loadConfig({ API_TRUSTED_PROXY: "127.0.0.1" }).trustedProxy,
+    "127.0.0.1",
+  );
+  for (const [host, proxy] of [
+    ["127.0.0.1", "::1"],
+    ["::1", "127.0.0.1"],
+  ] as const) {
+    assert.deepEqual(issuesFor({ API_HOST: host, API_TRUSTED_PROXY: proxy }), [
+      "API_TRUSTED_PROXY: must be the same address as API_HOST",
+    ]);
+  }
 });
 
 test("API_HOST is a loopback address, not a name, and API_ALLOWED_ORIGINS accepts only exact http and https origins", () => {
@@ -174,6 +209,7 @@ test("errors name every invalid variable and never contain a value", () => {
   const env = {
     NODE_ENV: secret,
     API_HOST: secret,
+    API_TRUSTED_PROXY: secret,
     API_PORT: secret,
     API_LOG_LEVEL: secret,
     API_BODY_LIMIT_BYTES: secret,

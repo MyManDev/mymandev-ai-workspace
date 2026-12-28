@@ -34,7 +34,7 @@ export type GitHubSignInOptions = Readonly<{
 /** The attempt cookie lives as long as the attempt (ADR 0014, "Lifetimes"). */
 const ATTEMPT_COOKIE_SECONDS = 600;
 
-/** Per remote address, while the API is reached directly (P-63). */
+/** Per client address, also behind `API_TRUSTED_PROXY` (P-63). */
 const ROUTE_LIMIT = { max: 30, timeWindow: 10 * 60_000 };
 
 /** GitHub allows 2,000 token requests per hour per app; warn before that. */

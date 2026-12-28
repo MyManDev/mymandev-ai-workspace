@@ -50,6 +50,109 @@ test("/health returns exactly the status and the version", async (t) => {
   assert.deepEqual(response.json(), { status: "ok", version: "1.2.3" });
 });
 
+test("the limits count the client that the trusted proxy names, and nobody else can name one", async (t) => {
+  /** Whether each request in turn is over a limit of one per address. */
+  const limited = async (
+    env: Record<string, string>,
+    requests: ReadonlyArray<readonly [from: string, forwardedFor: string]>,
+    logged: string[] = [],
+  ) => {
+    const app = await appFor(t, {
+      config: loadConfig({ NODE_ENV: "test", ...env }),
+      logger: {
+        stream: {
+          write: (line) => {
+            const entry = JSON.parse(line) as {
+              msg?: string;
+              req?: { remoteAddress: string };
+            };
+            if (entry.msg === "incoming request" && entry.req !== undefined) {
+              logged.push(entry.req.remoteAddress);
+            }
+          },
+        },
+      },
+    });
+    app.get(
+      "/once",
+      { config: { rateLimit: { max: 1, timeWindow: "1 minute" } } },
+      () => "ok",
+    );
+    const answers: boolean[] = [];
+    for (const [from, forwardedFor] of requests) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/once",
+        remoteAddress: from,
+        headers: { "x-forwarded-for": forwardedFor },
+      });
+      assert.ok([200, 429].includes(response.statusCode));
+      answers.push(response.statusCode === 429);
+    }
+    return answers;
+  };
+  const proxied = { API_TRUSTED_PROXY: "127.0.0.1" };
+
+  const logged: string[] = [];
+  assert.deepEqual(
+    await limited(
+      proxied,
+      [
+        ["127.0.0.1", "203.0.113.1"],
+        ["127.0.0.1", "203.0.113.2"],
+        ["127.0.0.1", "203.0.113.1"],
+        // What a client wrote before the proxy's own entry does not count.
+        ["127.0.0.1", "198.51.100.7, 203.0.113.2"],
+        // An IPv6 client still counts by its /64.
+        ["127.0.0.1", "2001:db8:1:2::1"],
+        ["127.0.0.1", "2001:db8:1:2::2"],
+      ],
+      logged,
+    ),
+    [false, false, true, true, false, true],
+  );
+  // The log names the client that the limits count.
+  assert.deepEqual(logged, [
+    "203.0.113.1",
+    "203.0.113.2",
+    "203.0.113.1",
+    "203.0.113.2",
+    "2001:db8:1:2::1",
+    "2001:db8:1:2::2",
+  ]);
+  // The same with the other loopback address.
+  assert.deepEqual(
+    await limited({ API_HOST: "::1", API_TRUSTED_PROXY: "::1" }, [
+      ["::1", "203.0.113.1"],
+      ["::1", "203.0.113.2"],
+      ["::1", "203.0.113.1"],
+      ["127.0.0.1", "203.0.113.3"],
+      ["127.0.0.1", "203.0.113.4"],
+    ]),
+    [false, false, true, false, true],
+  );
+  // Another machine names nobody, also one of the local network, and neither
+  // does another loopback address.
+  for (const from of ["203.0.113.9", "10.0.0.1", "127.0.0.2", "::1"]) {
+    assert.deepEqual(
+      await limited(proxied, [
+        [from, "203.0.113.1"],
+        [from, "203.0.113.2"],
+      ]),
+      [false, true],
+      from,
+    );
+  }
+  // Without a trusted proxy, the header is not read.
+  assert.deepEqual(
+    await limited({}, [
+      ["127.0.0.1", "203.0.113.1"],
+      ["127.0.0.1", "203.0.113.2"],
+    ]),
+    [false, true],
+  );
+});
+
 test("an unknown route gets a generic 404 that echoes neither method nor path", async (t) => {
   const app = await appFor(t);
   const response = await app.inject({
