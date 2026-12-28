@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import electronChecksums from "electron/checksums.json" with { type: "json" };
 import { Packager, WinPackager } from "electron-builder";
 import { afterEach, expect, test, vi } from "vitest";
 import { PRODUCT_NAME } from "../src/shared/product.ts";
+import { addLicenseNotices } from "./license-notices.ts";
 import {
   windowsPackageConfiguration,
   windowsPackageOptions,
@@ -25,6 +27,45 @@ async function windowsPackager(): Promise<WinPackager> {
   await packager.validateConfig();
   return new WinPackager(packager);
 }
+
+test("the configuration is exactly this, so a change of the shared part cannot change the Windows package unseen", () => {
+  expect(windowsPackageConfiguration()).toStrictEqual({
+    appId: "com.mymandev.desktop",
+    productName: PRODUCT_NAME,
+    extraMetadata: {
+      name: "mymandev-ai-workspace",
+      author: { name: "MyManDev" },
+    },
+    directories: { output: "dist" },
+    files: ["out/**", "package.json"],
+    asar: true,
+    afterPack: addLicenseNotices,
+    electronFuses: {
+      runAsNode: false,
+      enableNodeOptionsEnvironmentVariable: false,
+      enableNodeCliInspectArguments: false,
+      onlyLoadAppFromAsar: true,
+      enableEmbeddedAsarIntegrityValidation: true,
+    },
+    npmRebuild: false,
+    electronDownload: { checksums: electronChecksums },
+    publish: null,
+    cscLink: "",
+    win: {
+      target: [{ target: "nsis", arch: ["x64"] }],
+      signExecutable: false,
+    },
+    nsis: {
+      artifactName: "${name}-setup-${version}-${arch}-unsigned.${ext}",
+      oneClick: true,
+      perMachine: false,
+      allowElevation: false,
+      deleteAppDataOnUninstall: false,
+      packElevateHelper: false,
+      differentialPackage: false,
+    },
+  });
+});
 
 test("the package has the application's ID, product name, and version, its own company, and a name without a scope", async () => {
   const { appInfo } = await windowsPackager();

@@ -76,7 +76,10 @@ export const BLOCKED_PROTOCOLS = Object.freeze([
  * daemon), and a repository's own configuration can set it: an empty value
  * turns it off on every Git version, where Git before 2.36 would take
  * "false" for the name of a program. Git for Windows 2.33 to 2.35 started
- * its file system monitor with `core.useBuiltinFSMonitor` instead. The
+ * its file system monitor with `core.useBuiltinFSMonitor` instead.
+ * `core.unsetEnvVars` names variables that Git for Windows takes out of its
+ * environment before it starts a program, which could be the ones that hold
+ * these options and `GIT_ALLOW_PROTOCOL`: an empty value takes none out. The
  * protocol settings repeat `GIT_ALLOW_PROTOCOL` as configuration, which Git
  * passes on to the Git processes it starts, so no transport is allowed even
  * where the environment variable did not arrive.
@@ -87,6 +90,8 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
   "core.fsmonitor=",
   "-c",
   "core.useBuiltinFSMonitor=false",
+  "-c",
+  "core.unsetEnvVars=",
   "-c",
   "protocol.allow=never",
   ...BLOCKED_PROTOCOLS.flatMap((name) => [
@@ -104,6 +109,8 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * which allows the transports a person may use, with `ext` still refused: an
  * `ext::` URL names a command for Git to run, which would be
  * `terminal.execute` under another name. The file system monitor stays off.
+ * `core.unsetEnvVars` is not set here: the push tool refuses a repository
+ * that sets it (below), and the person's own keeps working.
  * `buildGitPushEnvironment` must be used with these, because
  * `GIT_ALLOW_PROTOCOL` overrides every protocol setting of the
  * configuration.

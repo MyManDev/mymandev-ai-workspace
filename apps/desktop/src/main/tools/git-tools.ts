@@ -31,21 +31,25 @@
 //   the person can, with `git config user.name` for example, and a commit
 //   then uses whatever identity the configuration names at that moment.
 // - Hooks are off, because a hook runs code, which would need
-//   `terminal.execute`. Both switches are used, and they are not equivalent:
+//   `terminal.execute`. Three switches are used, and none covers another:
 //   `--no-verify` turns off `pre-commit` and `commit-msg` for a commit and
 //   `pre-push` for a push, and nothing else, so `prepare-commit-msg` and
 //   `post-commit` would still run; `core.hooksPath` pointed at a folder that
-//   does not exist leaves Git no hook file of any name. `core.hooksPath` is
-//   passed to every command that writes the index or a ref (`hooksOff`),
+//   does not exist leaves Git no hook file of any name; and
+//   `hook.<name>.enabled=false` turns off each hook that the configuration
+//   defines, which Git 2.54 and later run without a file (`git-hooks.ts`).
+//   One that cannot be turned off this way stops the command
+//   (`failed`). `core.hooksPath` and `hook.<name>.enabled` are passed to
+//   every command that writes the index or a ref (`hooksOff`),
 //   because Git runs `post-index-change` whenever it writes the index and
 //   `reference-transaction` whenever it changes a ref: a diff of the working
 //   tree, the `git add --intent-to-add` and the `git reset` of a commit as
 //   well as the commit itself, and the push; a staged diff, which writes no
-//   index, gets it as well. `--no-verify` is passed to the commit and the
+//   index, gets them as well. `--no-verify` is passed to the commit and the
 //   push, the two commands that take it. The folder is a name under the
 //   repository's `.git` that ends in a new random UUID for every command
 //   (`NO_HOOKS_FOLDER`), so neither a folder that the repository came with
-//   nor one that an earlier command made can hold hooks there. Neither
+//   nor one that an earlier command made can hold hooks there. No
 //   switch reaches the receiving side of a push to a remote that is a local
 //   path or a `file://` URL: Git starts `git-receive-pack` for that
 //   repository on this machine without the push's `-c` options, so its
@@ -131,7 +135,9 @@
 //   allow no transport at all. A push is the one command that needs one, so
 //   it runs on a second runner built with `GIT_PUSH_GLOBAL_ARGS` and
 //   `buildGitPushEnvironment`: the protocol policy `user` with `ext` still
-//   refused, which is the only difference.
+//   refused, and `core.unsetEnvVars` not cleared, because a repository that
+//   sets it is refused a push and the person's own is used. Nothing else
+//   differs.
 // - Without the maintenance that Git starts by itself after a commit
 //   (`NO_AUTO_MAINTENANCE`), and with the configured programs that a command
 //   would otherwise run turned off: the file system monitor
@@ -166,7 +172,7 @@
 //   configuration came with the folder, was written by the person, or was
 //   written by a terminal command; a deploy key that one repository sets
 //   through `core.sshCommand` is refused with it. The check is the last thing
-//   before the push (`ownSettingsRefusal`). `remote.<remote>.url` is the
+//   before the push (`checkSettings`). `remote.<remote>.url` is the
 //   destination itself and is taken as the repository names it: where it is a
 //   local path or a `file://` URL, `git-receive-pack` and the receiving
 //   repository's hooks run on this machine (above). The three read commands
@@ -215,6 +221,7 @@ import {
 } from "../git-status.ts";
 import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
+import { FILTER_AND_HOOK_ARGS, hookOverrideArgs } from "./git-hooks.ts";
 import { isBranchRef, isPushDestination } from "./git-push-destination.ts";
 import {
   LOCAL_SETTINGS_ARGS,
@@ -687,45 +694,48 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
-   * The `-c` options that turn off every filter driver of the repository for
-   * one command, as the inspection builds them: `git status` and `git diff`
-   * run a driver's program when they compare a file with the index, and a
-   * repository's own configuration can name any program there.
+   * The `-c` options that turn off the configured programs that `query`
+   * lists, for one command. With `FILTER_DRIVER_ARGS`, every filter driver,
+   * as the inspection builds the options: `git status` and `git diff` run a
+   * driver's program when they compare a file with the index, and a
+   * repository's own configuration can name any program there. With
+   * `FILTER_AND_HOOK_ARGS`, every hook that the configuration defines as
+   * well, for the commands that `hooksOff` names.
    */
-  async function filterOverrides(
+  async function programOverrides(
     cwd: string,
+    query: readonly string[],
     context: ToolRunContext,
   ): Promise<
     { readonly ok: true; readonly args: readonly string[] } | Failure
   > {
-    const outcome = await git(
-      cwd,
-      FILTER_DRIVER_ARGS,
-      GIT_TOOL_GIT_LIMITS.query,
-      context,
-    );
-    let drivers: string[];
+    const outcome = await git(cwd, query, GIT_TOOL_GIT_LIMITS.query, context);
+    let names: string;
     if (outcome.ok) {
-      drivers = parseFilterDrivers(outcome.stdout);
+      names = outcome.stdout;
     } else if (outcome.failure === "exit" && outcome.exitCode === 1) {
       // `git config --get-regexp` exits with 1 when nothing matches.
-      drivers = [];
+      names = "";
     } else {
       return outcomeFailure(outcome);
     }
-    const overrides = filterOverrideArgs(drivers);
-    // A driver whose name cannot be written as a `-c` option, or too many of
-    // them: the command would run a program, so it does not run.
-    return overrides === undefined
+    const filters = filterOverrideArgs(parseFilterDrivers(names));
+    const hooks = hookOverrideArgs(names);
+    // A driver or a hook whose name cannot be written as a `-c` option, too
+    // many of them, or names that are too long: the command would run a
+    // program, so it does not run.
+    return filters === undefined || hooks === undefined
       ? gitFailed("failed")
-      : { ok: true, args: overrides };
+      : { ok: true, args: [...filters, ...hooks] };
   }
 
   /**
-   * The option that turns every hook off for one command: `core.hooksPath`
-   * pointed at a folder that is not there (`NO_HOOKS_FOLDER`), under a name
-   * of its own for each command, so Git finds no hook file there. Every
-   * command of these tools that writes the index or a ref is passed it,
+   * The option that leaves Git no hook file for one command:
+   * `core.hooksPath` pointed at a folder that is not there
+   * (`NO_HOOKS_FOLDER`), under a name of its own for each command. It does
+   * not reach a hook that the configuration defines, so every command that
+   * is passed it is also passed the options of `hookOverrideArgs`. Every
+   * command of these tools that writes the index or a ref is passed both,
    * because Git runs `post-index-change` whenever it writes the index and
    * `reference-transaction` whenever it changes a ref: both commands of a
    * diff of the working tree, which write the index when they find a file
@@ -733,10 +743,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * (`diff.autoRefreshIndex`), the `git add --intent-to-add` of a commit,
    * the commit, the `git reset` that puts the index back after a commit that
    * was not made, and the push, which updates the remote-tracking ref. A
-   * staged diff writes no index and is passed it all the same, which changes
-   * nothing for it. The status writes no index (`GIT_OPTIONAL_LOCKS=0` of
-   * `git-process.ts`), and the other commands (`rev-parse`, `config`, `var`,
-   * `ls-files --cached`, `symbolic-ref`) write neither.
+   * staged diff writes no index and is passed them all the same, which
+   * changes nothing for it. The status writes no index
+   * (`GIT_OPTIONAL_LOCKS=0` of `git-process.ts`), and the other commands
+   * (`rev-parse`, `config`, `var`, `ls-files --cached`, `symbolic-ref`)
+   * write neither.
    */
   function hooksOff(root: string): readonly string[] {
     return [
@@ -750,7 +761,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     cwd: string,
     context: ToolRunContext,
   ): Promise<PorcelainStatus | Failure> {
-    const overrides = await filterOverrides(cwd, context);
+    const overrides = await programOverrides(cwd, FILTER_DRIVER_ARGS, context);
     if (!overrides.ok) {
       return overrides;
     }
@@ -997,7 +1008,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return folder;
     }
     const staged = input.staged === true;
-    const overrides = await filterOverrides(folder.root, context);
+    const overrides = await programOverrides(
+      folder.root,
+      FILTER_AND_HOOK_ARGS,
+      context,
+    );
     if (!overrides.ok) {
       return overrides;
     }
@@ -1005,7 +1020,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // Both commands run with the hooks off: a diff of the working tree writes
     // the index when it finds a file whose timestamp changed while its
     // content did not, and Git runs `post-index-change` for that. A staged
-    // diff writes no index, and the option changes nothing for it.
+    // diff writes no index, and the options change nothing for it.
     const names = await git(
       folder.root,
       [
@@ -1237,7 +1252,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * kill has ended meets the lock of the commit that still runs.
    *
    * It runs with the hooks and the filter drivers off, as the intent-to-add
-   * and the commit do, with the filter options that the commit read
+   * and the commit do, with the options that the commit read
    * (`overrides`): Git runs `post-index-change` when it writes the index,
    * and whenever it writes the index, whatever its version, it reads again
    * each tracked file whose timestamp is not older than the index (a racily
@@ -1438,7 +1453,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // the drivers off, this one included, and so do the intent-to-add before
     // it and the reset that puts the index back after it, with these same
     // options.
-    const overrides = await filterOverrides(root, context);
+    const overrides = await programOverrides(
+      root,
+      FILTER_AND_HOOK_ARGS,
+      context,
+    );
     if (!overrides.ok) {
       return overrides;
     }
@@ -1504,8 +1523,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         ...overrides.args,
         "commit",
         // `--no-verify` alone leaves `prepare-commit-msg` and `post-commit`
-        // running; `core.hooksPath` above leaves no hook file. Both are
-        // passed, because neither covers the other.
+        // running; `core.hooksPath` above leaves no hook file, and the
+        // overrides turn off the hooks of the configuration. All are passed,
+        // because none covers another.
         "--no-verify",
         "--no-gpg-sign",
         // Nothing is read from what a commit writes: the new ID is read with
@@ -1689,19 +1709,22 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
-   * Null when the repository's own configuration holds none of the settings
-   * that refuse a push to `remote` (`git-push-settings.ts`), and a refusal
-   * otherwise (`repository_config`; Project Manager decision of 2026-12-28,
-   * #450). One query, and a second one only for a Git before 2.26, which does
-   * not know the first. A query that fails in any other way, and an answer
-   * that cannot be read, refuse the push too. Neither the setting nor its
-   * value is answered.
+   * The `-c` options that turn off every hook that the configuration defines
+   * (`hookOverrideArgs`), when the repository's own configuration holds none
+   * of the settings that refuse a push to `remote` (`git-push-settings.ts`),
+   * and a refusal otherwise (`repository_config`; Project Manager decision of
+   * 2026-12-28, #450). Both are read from the same answer. One query, and a
+   * second one only for a Git before 2.26, which does not know the first. A
+   * query that fails in any other way, and an answer that cannot be read,
+   * refuse the push too. Neither the setting nor its value is answered.
    */
-  async function ownSettingsRefusal(
+  async function checkSettings(
     cwd: string,
     remote: string,
     context: ToolRunContext,
-  ): Promise<Failure | null> {
+  ): Promise<
+    { readonly ok: true; readonly args: readonly string[] } | Failure
+  > {
     let steers = scopedSettingsSteerPush;
     let outcome = await git(
       cwd,
@@ -1726,8 +1749,12 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return outcomeFailure(outcome);
     }
     switch (steers(outcome.stdout, remote)) {
-      case false:
-        return null;
+      case false: {
+        const hooks = hookOverrideArgs(outcome.stdout);
+        return hooks === undefined
+          ? gitFailed("failed")
+          : { ok: true, args: hooks };
+      }
       case true:
         return gitFailed("repository_config");
       case null:
@@ -1743,7 +1770,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * record does not hold (`ToolActionDestination`).
    *
    * Right before the push, the repository's own configuration is checked
-   * (`ownSettingsRefusal`). The check comes after the action's record, so the
+   * (`checkSettings`). The check comes after the action's record, so the
    * record of the call holds its refusal.
    */
   async function runPush(
@@ -1755,14 +1782,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return ABORTED;
     }
     const { root, branch, localRef, destination } = prepared;
-    const refusal = await ownSettingsRefusal(root, destination.remote, context);
-    if (refusal !== null) {
-      return refusal;
+    const hooks = await checkSettings(root, destination.remote, context);
+    if (!hooks.ok) {
+      return hooks;
     }
     const outcome = await pushRunner.run(
       root,
       [
         ...hooksOff(root),
+        ...hooks.args,
         "push",
         // Machine-readable output, so that a rejection is read from a flag
         // and not from Git's text.

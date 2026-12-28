@@ -1854,6 +1854,106 @@ test(
 );
 
 test(
+  "no hook that the configuration defines runs for a diff, a commit that is made or not, and a push, although plain commands run them",
+  { timeout: TIMEOUT },
+  async (context) => {
+    const { base, home } = await layout();
+    const person = path.join(home, ".gitconfig");
+    // A maintenance that a setup commit started could still change a ref
+    // later and run the hooks below.
+    const quiet = "[maintenance]\n\tauto = false\n";
+    await writeFile(person, quiet);
+    const { repo, remote } = await withUpstream(base, home);
+    const tools = toolsFor(home);
+    const readme = path.join(repo, "README.md");
+    const marker = path.join(repo, ".git", "configured-ran");
+    // The receiving side of the push runs these too, in a folder without
+    // `.git`, where they leave no marker: this test is about the push itself.
+    const hook = (name: string, events: readonly string[]) =>
+      `[hook "${name}"]\n\tcommand = "echo ran 2>/dev/null >.git/configured-ran || :"\n` +
+      events.map((event) => `\tevent = ${event}\n`).join("");
+    const events = [
+      "pre-commit",
+      "prepare-commit-msg",
+      "commit-msg",
+      "post-commit",
+      "post-index-change",
+      "reference-transaction",
+      "pre-push",
+    ];
+    const config = path.join(repo, ".git", "config");
+    const own = await readFile(config, "utf8");
+    await writeFile(person, quiet + hook("Person's own.lint", events));
+
+    // The control first, which also says whether Git runs such hooks here.
+    await retime(readme, 1_000_000_000);
+    git(repo, home, "diff");
+    if (!existsSync(marker)) {
+      context.skip("Git runs no hook of the configuration here (before 2.54)");
+    }
+    await rm(marker);
+
+    // The hooks of the person's configuration and of the repository's.
+    await writeFile(config, own + hook("repository", events));
+    await retime(readme, 1_000_001_000);
+    expect(await run(tools, "git_diff", repo)).toMatchObject({ ok: true });
+    await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+    const fresh = { message: "feat: fresh", paths: ["fresh.txt"] };
+    // Not made: Git refuses a partial commit during a merge, after the
+    // intent-to-add, and the reset puts the index back.
+    const merge = path.join(repo, ".git", "MERGE_HEAD");
+    await writeFile(merge, `${head(repo, home)}\n`);
+    expect(await run(tools, "git_commit", repo, fresh)).toMatchObject({
+      reason: "failed",
+    });
+    await rm(merge);
+    expect(await run(tools, "git_commit", repo, fresh)).toMatchObject({
+      ok: true,
+    });
+    expect(existsSync(marker)).toBe(false);
+
+    // The repository's own hook refuses a push, the person's does not.
+    expect(await run(tools, "git_push", repo)).toEqual(STEERED);
+    await writeFile(config, own);
+    expect(await run(tools, "git_push", repo)).toMatchObject({ ok: true });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
+    expect(existsSync(marker)).toBe(false);
+
+    // The control of the push: a plain one runs a hook for the ref that it
+    // changes here.
+    git(repo, home, "update-ref", "-d", "refs/remotes/origin/main");
+    await rm(marker, { force: true });
+    git(repo, home, "push", "--quiet", "--no-verify", "origin", "main");
+    expect(existsSync(marker)).toBe(true);
+  },
+);
+
+test(
+  "a hook of the configuration whose name cannot be given to Git stops a diff",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const person = path.join(home, ".gitconfig");
+    // The second name is a byte that is no UTF-8, and the option for the third
+    // one does not fit where Git for Windows keeps it.
+    for (const [name, answer] of [
+      ["a=b", { reason: "failed" }],
+      ["\xff", { reason: "failed" }],
+      ["'".repeat(8200), { reason: "failed" }],
+      ["a-b", { ok: true }],
+    ] as const) {
+      await writeFile(person, `[hook "${name}"]\n\tcommand = :\n`, "latin1");
+      expect(
+        await run(tools, "git_diff", repo),
+        name.slice(0, 9),
+      ).toMatchObject(answer);
+    }
+  },
+);
+
+test(
   "a Git tool refuses a folder whose own repository is gone while a folder above it is one",
   { timeout: TIMEOUT },
   async () => {

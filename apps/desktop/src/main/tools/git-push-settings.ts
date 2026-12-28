@@ -40,6 +40,13 @@
  *   names, which Git knows since 2.54.
  * - `core.unsetEnvVars`: on Windows, takes variables away from the programs
  *   that Git starts, and with them the settings that the push is run with.
+ * - `trace2.normalTarget`, `trace2.perfTarget`, `trace2.eventTarget`: files
+ *   to write. Git reads them from the person's and the system's
+ *   configuration alone, but Git Credential Manager, which a push can start,
+ *   reads them from the repository's as well and writes to those paths.
+ * - `push.pushOption`: a text that the push sends to the server, which can
+ *   act on it. It refuses the push rather than being cleared, because
+ *   `-c push.pushOption=` would drop the person's own options too.
  * - `url.<base>.insteadOf`, `url.<base>.pushInsteadOf`: another
  *   destination.
  * - `http.proxy`, `http.<url>.proxy`, `remote.<name>.proxy`,
@@ -72,6 +79,10 @@ export const PUSH_STEERING_SETTINGS = Object.freeze([
   "gc.recentobjectshook",
   "hook.command",
   "hook.event",
+  "trace2.normaltarget",
+  "trace2.perftarget",
+  "trace2.eventtarget",
+  "push.pushoption",
   "http.proxy",
   "http.curloptresolve",
   "remote.receivepack",

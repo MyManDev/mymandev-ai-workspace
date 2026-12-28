@@ -10,6 +10,7 @@ import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import type { ToolActionRecord } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
+import { FILTER_AND_HOOK_ARGS, MAX_CONFIGURED_HOOKS } from "./git-hooks.ts";
 import {
   LOCAL_SETTINGS_ARGS,
   PLAIN_CREDENTIAL_SETTINGS,
@@ -1362,6 +1363,104 @@ test("every command that turns the hooks off names a folder of its own, so none 
   }
 });
 
+// Git 2.54 and later run hooks that the configuration defines, which
+// `core.hooksPath` does not turn off.
+
+/** The settings of three hooks of a configuration, as Git lists them. */
+const HOOK_NAMES = Object.freeze([
+  "hook.Lint.command",
+  "hook.Lint.event",
+  "hook.a b.c.event",
+  "hook..command",
+  // No hook of a name of its own.
+  "hook.jobs",
+  "hooks.other.command",
+]);
+/** The settings that turn those hooks off. */
+const CONFIGURED_OFF = Object.freeze([
+  "hook.Lint.enabled=false",
+  "hook.a b.c.enabled=false",
+  "hook..enabled=false",
+]);
+
+test("every command that is passed `core.hooksPath` turns off each hook of the configuration by its name as well", async () => {
+  const hooksOffIn = (calls: readonly GitCall[]) =>
+    calls
+      .map(commandOf)
+      .filter(({ settings }) => settings.includes(HOOKS_OFF))
+      .map(({ name, settings }) => [
+        name,
+        settings.filter((setting) => setting.startsWith("hook.")),
+      ]);
+  const listed = ok(HOOK_NAMES.map((name) => `${name}\0`).join(""));
+
+  const commit = setup({ "/repo/fresh.ts": statOf() });
+  commit.read.answer("--get-regexp", listed);
+  readyToCommit(commit, ["? fresh.ts"]);
+  commit.read.answer("commit", exited(1, "fatal: something"));
+  await call(commit, "git_commit", { message: "feat: x", paths: ["fresh.ts"] });
+  expect(hooksOffIn(commit.read.calls)).toEqual([
+    ["add", CONFIGURED_OFF],
+    ["commit", CONFIGURED_OFF],
+    ["reset", CONFIGURED_OFF],
+  ]);
+
+  const diff = setup({ "/repo/a.ts": statOf() });
+  diff.read.answer("--get-regexp", listed);
+  diff.read.answer("--name-only", ok("a.ts\0"));
+  expect(await call(diff, "git_diff")).toMatchObject({ ok: true });
+  expect(hooksOffIn(diff.read.calls)).toEqual([
+    ["diff", CONFIGURED_OFF],
+    ["diff", CONFIGURED_OFF],
+  ]);
+  expect(diff.read.call("--get-regexp").args).toEqual(FILTER_AND_HOOK_ARGS);
+
+  // A push takes the names from the check of the settings, and so also the
+  // hooks of the person's own configuration, which do not refuse it.
+  const { harness, outcome } = await pushWith(
+    scoped(...HOOK_NAMES.map((name) => ["global", name] as const)),
+  );
+  expect(outcome).toMatchObject({ ok: true });
+  expect(hooksOffIn(harness.push.calls)).toEqual([["push", CONFIGURED_OFF]]);
+});
+
+test("a hook of the configuration that cannot be turned off stops the diff, the commit, and the push, and not the status", async () => {
+  const many = Array.from(
+    { length: MAX_CONFIGURED_HOOKS + 1 },
+    (_value, index) => `hook.h${String(index)}.event`,
+  );
+  const failure = { ok: false, code: "git_failed", reason: "failed" };
+  for (const names of [
+    ["hook.a=b.event"],
+    ["hook.a\ufffd.event"],
+    many,
+    // Git writes each `'` as four characters, so the option is too long.
+    [`hook.${"'".repeat(3100)}.event`],
+  ]) {
+    const harness = setup();
+    harness.read.answer("--get-regexp", ({ args }) =>
+      args.includes("^filter\\.")
+        ? exited(1)
+        : ok(names.map((name) => `${name}\0`).join("")),
+    );
+    readyToCommit(harness);
+    expect(await call(harness, "git_status")).toMatchObject({ ok: true });
+    expect(await call(harness, "git_diff")).toEqual(failure);
+    expect(await call(harness, "git_commit", { message: "feat: x" })).toEqual(
+      failure,
+    );
+    const ran = harness.read.calls.map((one) => commandOf(one).name);
+    expect(ran).not.toContain("diff");
+    expect(ran).not.toContain("commit");
+
+    const pushed = await pushWith(
+      scoped(...names.map((name) => ["global", name] as const)),
+    );
+    expect(pushed.outcome).toEqual(failure);
+    expect(pushed.harness.push.calls).toEqual([]);
+  }
+});
+
 test("a commit of what is staged that was not made runs no reset", async () => {
   // `reset` with no pathspec would set the whole index back to HEAD, so the
   // command runs only where this call wrote an entry. A commit that names no
@@ -2695,6 +2794,10 @@ const STEERING_NAMES = Object.freeze([
   "gc.recentobjectshook",
   "hook.Lint.command",
   "hook.Lint.event",
+  "trace2.normaltarget",
+  "trace2.perftarget",
+  "trace2.eventtarget",
+  "push.pushoption",
   "http.proxy",
   "http.https://example.invalid/.proxy",
   "http.curloptresolve",
@@ -2730,6 +2833,8 @@ const PLAIN_NAMES = Object.freeze([
   "remotes.origin.all",
   "branch.main.remote",
   "branch.main.merge",
+  "trace2.eventbrief",
+  "push.default",
   "http.sslverify",
   "http.extraheader",
   "credential.username",
