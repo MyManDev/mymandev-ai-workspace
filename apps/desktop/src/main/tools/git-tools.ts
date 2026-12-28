@@ -239,7 +239,11 @@ import {
   type ReadToolFileSystem,
   type ToolFileStat,
 } from "./read-tools.ts";
-import { parseRepositoryPath, type RepositoryPath } from "./repository-path.ts";
+import {
+  MAX_REPOSITORY_PATH_LENGTH,
+  parseRepositoryPath,
+  type RepositoryPath,
+} from "./repository-path.ts";
 import { isDeniedWritePath } from "./write-deny-list.ts";
 import {
   defineTool,
@@ -326,6 +330,21 @@ export const GIT_TOOL_GIT_LIMITS: Readonly<
 });
 
 type Failure = Extract<ToolRunOutcome, { ok: false }>;
+
+/**
+ * The names of the folders above a path, the nearest first. A name that is
+ * longer than a tool takes is left out: Git answers paths of any length, and
+ * all the names above one of them could be a large part of the memory.
+ */
+function* namesAbove(path: string): Generator<string> {
+  for (
+    let end = path.lastIndexOf("/", MAX_REPOSITORY_PATH_LENGTH);
+    end > 0;
+    end = path.lastIndexOf("/", end - 1)
+  ) {
+    yield path.slice(0, end);
+  }
+}
 
 function failed(code: Failure["code"], reason?: Failure["reason"]): Failure {
   return Object.freeze(
@@ -998,6 +1017,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * Everything left out this way is counted in `omitted`; a path that the
    * bound of the pathspec cut away is not a refusal and says `truncated`
    * instead.
+   *
+   * Git takes a path of the pathspec as everything below it as well. Where a
+   * file and a folder of one name both changed, one replacing the other, the
+   * name `conf` would bring the content of `conf/.env` with it. So a path is
+   * left out too when anything below it was, for the same reason as that.
    */
   async function diffablePaths(
     root: string,
@@ -1010,6 +1034,14 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }> {
     const paths: string[] = [];
     const seen = new Map<string, Failure | null>();
+    /** Every name above a path that was refused, and above one cut away. */
+    const aboveRefused = new Set<string>();
+    const aboveCut = new Set<string>();
+    const addNamesAbove = (names: Set<string>, candidate: string): void => {
+      for (const name of namesAbove(candidate)) {
+        names.add(name);
+      }
+    };
     let omitted = 0;
     let truncated = false;
     let bytes = 0;
@@ -1017,10 +1049,12 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       const parsed = parseRepositoryPath(candidate);
       if (!parsed.ok) {
         omitted += 1;
+        addNamesAbove(aboveRefused, candidate);
         continue;
       }
       if ((await linkedFolderRefusal(root, dev, parsed.path, seen)) !== null) {
         omitted += 1;
+        addNamesAbove(aboveRefused, candidate);
         continue;
       }
       let stat: ToolFileStat | null;
@@ -1036,6 +1070,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         (stat.kind !== "file" || stat.nlink !== 1n || stat.dev !== dev)
       ) {
         omitted += 1;
+        addNamesAbove(aboveRefused, candidate);
         continue;
       }
       const size = Buffer.byteLength(candidate, "utf8") + 1;
@@ -1044,12 +1079,18 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         bytes + size > GIT_TOOL_LIMITS.maxPathspecBytes
       ) {
         truncated = true;
+        addNamesAbove(aboveCut, candidate);
         continue;
       }
       bytes += size;
       paths.push(parsed.path.text);
     }
-    return { paths, omitted, truncated };
+    const kept = paths.filter((name) => !aboveRefused.has(name));
+    return {
+      paths: kept.filter((name) => !aboveCut.has(name)),
+      omitted: omitted + paths.length - kept.length,
+      truncated,
+    };
   }
 
   /** The options of a diff that turn off every program it could run. */
@@ -1096,7 +1137,9 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     // Both commands run with the hooks off: a diff of the working tree writes
     // the index when it finds a file whose timestamp changed while its
     // content did not, and Git runs `post-index-change` for that. A staged
-    // diff writes no index, and the options change nothing for it.
+    // diff writes no index, and the options change nothing for it. Without
+    // `--no-renames`, Git would name a renamed file by its new name alone, and
+    // the old one would reach the patch without a check.
     const names = await git(
       folder.root,
       [
@@ -1105,6 +1148,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         ...overrides.args,
         "diff",
         "--name-only",
+        "--no-renames",
         "-z",
         ...DIFF_ARGS,
         ...selection,
@@ -1119,7 +1163,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     if (context.signal.aborted) {
       return ABORTED;
     }
-    const candidates = names.stdout.split("\0").filter((name) => name !== "");
+    // Git names a conflicted path more than once.
+    const candidates = [...new Set(names.stdout.split("\0"))].filter(
+      (name) => name !== "",
+    );
     const allowed = await diffablePaths(folder.root, folder.dev, candidates);
     if (context.signal.aborted) {
       return ABORTED;

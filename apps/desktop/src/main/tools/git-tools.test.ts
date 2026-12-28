@@ -844,6 +844,63 @@ test("git_diff leaves out a secret path, a hard link, a file on another device, 
   ]);
 });
 
+test("git_diff leaves out a path when something below it is left out, since Git takes a path as everything below it", async () => {
+  for (const [names, paths, omitted] of [
+    // One of the two replaced the other, so both are changes.
+    ["conf\0conf/.env\0conf/x\0b.ts\0", ["conf/x", "b.ts"], 2],
+    ["a\0a/b\0a/b/.env\0a/bc\0", ["a/bc"], 3],
+    ["conf\0conf/linked.ts\0", [], 2],
+    ["conf\0conf/x\0config/.env\0", ["conf", "conf/x"], 1],
+    // A conflicted path is listed twice.
+    ["b.ts\0b.ts\0.env\0.env\0", ["b.ts"], 1],
+  ] as const) {
+    const harness = setup({ "/repo/conf/linked.ts": statOf({ nlink: 2n }) });
+    harness.read.answer("--name-only", ok(names));
+    expect(await call(harness, "git_diff", { staged: true })).toMatchObject({
+      ok: true,
+      result: { files: paths.length, omitted },
+    });
+    const [first, second] = harness.read.calls.filter((one) =>
+      one.args.includes("--no-ext-diff"),
+    ) as GitCall[];
+    expect(first?.args).toContain("--no-renames");
+    expect(second?.args.slice(second.args.indexOf("--") + 1) ?? []).toEqual(
+      paths,
+    );
+  }
+});
+
+test("git_diff leaves out a path above a refused name that is longer than a tool takes", async () => {
+  // Each of these names has thousands of folders, and `a` is above them all.
+  const names = Array.from(
+    { length: 60 },
+    (_, index) => `a/${String(index)}${"/b".repeat(8000)}/.env`,
+  );
+  const harness = setup();
+  harness.read.answer("--name-only", ok(["a", ...names, ""].join("\0")));
+  expect(await call(harness, "git_diff", { staged: true })).toMatchObject({
+    ok: true,
+    result: { files: 0, omitted: names.length + 1 },
+  });
+});
+
+test("git_diff leaves out a path when the bound of the pathspec cut something below it away", async () => {
+  const many = Array.from(
+    { length: GIT_TOOL_LIMITS.maxDiffPaths - 1 },
+    (_, index) => `f${String(index)}`,
+  );
+  const harness = setup();
+  harness.read.answer(
+    "--name-only",
+    ok([...many, "conf", "conf/x", ""].join("\0")),
+  );
+  expect(await call(harness, "git_diff", { staged: true })).toMatchObject({
+    ok: true,
+    result: { files: many.length, omitted: 0, truncated: true },
+  });
+  expect((harness.read.calls.at(-1) as GitCall).args).not.toContain("conf");
+});
+
 /** The stats of a file at `/repo/dir/sub/a.ts`, one folder of which is this. */
 function behind(folder: ToolFileStat | Error, at = "/repo/dir") {
   return {
@@ -949,6 +1006,24 @@ test("a diff and a commit hold every folder above a tracked path to its real pat
         : { ok: false, code: "path_refused", reason: "alias" },
     );
   }
+});
+
+test("a diff takes a folder that the file system names in the other Unicode form", async () => {
+  const composed = String.fromCodePoint(0xe9);
+  const folder = `/repo/${composed}`;
+  const harness = setup(
+    {
+      [folder]: statOf({ kind: "directory" }),
+      [`${folder}/a.ts`]: statOf(),
+    },
+    IDENTITY,
+    { [folder]: folder.normalize("NFD") },
+  );
+  harness.read.answer("--name-only", ok(`${composed}/a.ts\0`));
+  expect(await call(harness, "git_diff")).toMatchObject({
+    ok: true,
+    result: { files: 1, omitted: 0 },
+  });
 });
 
 test("git_diff answers nothing to show without running a patch command", async () => {

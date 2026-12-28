@@ -1837,6 +1837,63 @@ test(
   },
 );
 
+test(
+  "a staged diff shows no secret file of a folder that a file of its name replaced, or the reverse",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const conf = path.join(repo, "conf");
+    const secret = "TOKEN=hunter2\n".repeat(20);
+    const asFolder = async (): Promise<void> => {
+      await mkdir(conf);
+      await writeFile(path.join(conf, ".env"), secret);
+      git(repo, home, "add", "--all");
+    };
+    const asFile = async (): Promise<void> => {
+      await rm(conf, { recursive: true });
+      await writeFile(conf, "a file\n");
+      git(repo, home, "add", "--all");
+    };
+    const expectNoSecret = async (): Promise<void> => {
+      // The control: Git's own diff of the name shows the content.
+      expect(git(repo, home, "diff", "--staged", "--", "conf")).toContain(
+        "hunter2",
+      );
+      for (const input of [{ staged: true }, { staged: true, path: "conf" }]) {
+        const shown = await run(tools, "git_diff", repo, input);
+        expect(shown).toMatchObject({ ok: true, result: { omitted: 2 } });
+        expect(JSON.stringify(shown)).not.toContain("hunter2");
+      }
+    };
+
+    await asFolder();
+    git(repo, home, "commit", "--quiet", "-m", "chore: folder");
+    await asFile();
+    await expectNoSecret();
+
+    // The secret file was renamed, so that a list of the changes with
+    // renames names its new name alone. That file is an ordinary one.
+    await writeFile(path.join(repo, "notes.txt"), `${secret}more\n`);
+    git(repo, home, "add", "--all");
+    expect(git(repo, home, "diff", "--staged", "--name-only")).not.toContain(
+      "conf/.env",
+    );
+    const renamed = await run(tools, "git_diff", repo, { staged: true });
+    expect(renamed).toMatchObject({ ok: true, result: { omitted: 2 } });
+    expect(JSON.stringify(renamed)).not.toContain("conf/.env");
+    git(repo, home, "rm", "--quiet", "--force", "notes.txt");
+
+    // The reverse: the file is committed, and the folder is staged and gone.
+    git(repo, home, "commit", "--quiet", "-m", "chore: file");
+    await rm(conf);
+    await asFolder();
+    await rm(conf, { recursive: true });
+    await expectNoSecret();
+  },
+);
+
 /**
  * A file's path as the shell that runs a hook or a filter driver takes it on
  * every platform: with forward slashes, which it reads on Windows as well.
