@@ -121,12 +121,13 @@ const FOLDER_STAT = statOf({ kind: "directory", ino: 11n });
 
 /**
  * A file system in which the repository's folder has the recorded identity
- * and every named path has the stat it is given; an unnamed path is missing.
+ * and every named path has the stat, or the error, that it is given; an
+ * unnamed path is missing.
  * `reals` gives the real path of a path that is reached through a link or by
  * another spelling of a name; every other path is its own real path.
  */
 function filesDouble(
-  stats: Readonly<Record<string, ToolFileStat>> = {},
+  stats: Readonly<Record<string, ToolFileStat | Error>> = {},
   reals: Readonly<Record<string, string>> = {},
 ) {
   const files: GitToolFileSystem = Object.freeze({
@@ -141,7 +142,9 @@ function filesDouble(
         error.code = "ENOENT";
         return Promise.reject(error);
       }
-      return Promise.resolve(stat);
+      return stat instanceof Error
+        ? Promise.reject(stat)
+        : Promise.resolve(stat);
     },
   });
   return files;
@@ -155,7 +158,7 @@ interface Harness {
 }
 
 function setup(
-  stats: Readonly<Record<string, ToolFileStat>> = {},
+  stats: Readonly<Record<string, ToolFileStat | Error>> = {},
   identity: FileIdentity = IDENTITY,
   reals: Readonly<Record<string, string>> = {},
   newUuid: (() => string) | null = () => "uuid",
@@ -236,6 +239,25 @@ function filterConfigured(harness: Harness): void {
     "--get-regexp",
     ok("filter.zz.clean\0filter.zz.smudge\0"),
   );
+  filtersNamed(harness, {});
+}
+
+/**
+ * Answers which driver the attribute `filter` names for a path, and
+ * `unspecified`, as Git does, for a path that is not listed.
+ */
+function filtersNamed(
+  harness: Harness,
+  drivers: Readonly<Record<string, string>>,
+): void {
+  harness.read.answer("check-attr", ({ args }) =>
+    ok(
+      args
+        .slice(args.indexOf("--") + 1)
+        .map((name) => `${name}\0filter\0${drivers[name] ?? "unspecified"}\0`)
+        .join(""),
+    ),
+  );
 }
 
 /**
@@ -300,6 +322,7 @@ test("the Git refusal codes are a closed list", () => {
     "no_identity",
     "nothing_staged",
     "not_tracked",
+    "filtered_path",
     "detached_head",
     "no_upstream",
     "behind_upstream",
@@ -898,7 +921,10 @@ test("git_commit refuses a repository without the identity Git would use, and ne
 const IDENT = "Repository Tester <repository-tester@example.invalid> 1 +0000\n";
 
 /** Answers an identity and a status with one staged path. */
-function readyToCommit(harness: Harness, records = [changed("M.", "a.ts")]) {
+function readyToCommit(
+  harness: Harness,
+  records: readonly string[] = [changed("M.", "a.ts")],
+) {
   harness.read.answer("var", ok(IDENT));
   harness.read.answer("--get", ok("set\0"));
   harness.read.answer("status", ok(porcelain(records)));
@@ -2203,6 +2229,7 @@ test("git_commit turns the filter drivers of the repository off, as every other 
     "--get-regexp",
     ok("filter.zz.clean\0filter.zz.smudge\0"),
   );
+  filtersNamed(harness, {});
   expect(
     await call(harness, "git_commit", { message: "fix: a", paths: ["a.ts"] }),
   ).toMatchObject({ ok: true });
@@ -2215,6 +2242,129 @@ test("git_commit turns the filter drivers of the repository off, as every other 
     "filter.zz.required=false",
   ]) {
     expect(before).toContain(setting);
+  }
+});
+
+test("git_commit refuses a named path that a configured filter driver stores in another form, before anything is written", async () => {
+  // The drivers are off, so the commit would store the file as it lies in
+  // the working tree: for git-crypt, the secret in the clear.
+  for (const [records, paths] of [
+    [
+      [changed(".M", "a.ts"), changed(".M", "b.ts")],
+      ["a.ts", "b.ts"],
+    ],
+    [["? b.ts"], ["b.ts"]],
+    [[changed("M.", "b.ts")], ["b.ts"]],
+    // Taken out of the index only, and ignored: the file still lies there.
+    [[changed("D.", "b.ts")], ["b.ts"]],
+  ] as const) {
+    const harness = setup({
+      "/repo/a.ts": statOf(),
+      "/repo/b.ts": statOf(),
+    });
+    readyToCommit(harness, records);
+    harness.read.answer("--get-regexp", ok("filter.zz.clean\0"));
+    filtersNamed(harness, { "b.ts": "zz" });
+    expect(await call(harness, "git_commit", { message: "m", paths })).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason: "filtered_path",
+    });
+    const ran = harness.read.calls.map((one) => commandOf(one).name);
+    expect(ran).toContain("check-attr");
+    for (const writes of ["add", "commit", "reset"]) {
+      expect(ran).not.toContain(writes);
+    }
+  }
+});
+
+test("git_commit asks for the attribute of a path that the file system does not let it read", async () => {
+  const denied = Object.assign(new Error("denied"), { code: "EACCES" });
+  const harness = setup({ "/repo/a.ts": denied });
+  readyToCommit(harness, [changed(".M", "a.ts")]);
+  harness.read.answer("--get-regexp", ok("filter.zz.clean\0"));
+  filtersNamed(harness, { "a.ts": "zz" });
+  expect(
+    await call(harness, "git_commit", { message: "m", paths: ["a.ts"] }),
+  ).toEqual({ ok: false, code: "git_failed", reason: "filtered_path" });
+});
+
+test("git_commit commits where the filter driver changes nothing that is stored", async () => {
+  // No driver of that name is configured, so the person's own commit stores
+  // the file as it lies there too.
+  const there = { "/repo/a.ts": statOf() };
+  const unknown = setup(there);
+  readyToCommit(unknown, [changed(".M", "a.ts")]);
+  unknown.read.answer("--get-regexp", ok("filter.other.clean\0"));
+  filtersNamed(unknown, { "a.ts": "zz" });
+  expect(
+    await call(unknown, "git_commit", { message: "m", paths: ["a.ts"] }),
+  ).toMatchObject({ ok: true });
+
+  // Without a driver in the configuration, the attributes are not read.
+  const none = setup(there);
+  readyToCommit(none, [changed(".M", "a.ts")]);
+  expect(
+    await call(none, "git_commit", { message: "m", paths: ["a.ts"] }),
+  ).toMatchObject({ ok: true });
+  expect(none.read.calls.map((one) => commandOf(one).name)).not.toContain(
+    "check-attr",
+  );
+
+  // A deleted file has no content, and what is staged went through the
+  // driver when it was staged.
+  for (const [code, paths, stats] of [
+    [".D", ["a.ts"], {}],
+    ["D.", ["a.ts"], {}],
+    ["M.", undefined, there],
+  ] as const) {
+    const harness = setup(stats);
+    readyToCommit(harness, [changed(code, "a.ts")]);
+    harness.read.answer("--get-regexp", ok("filter.zz.clean\0"));
+    filtersNamed(harness, { "a.ts": "zz" });
+    expect(
+      await call(harness, "git_commit", { message: "m", paths }),
+    ).toMatchObject({ ok: true });
+  }
+});
+
+test("git_commit asks for the attributes of the paths that are there, whatever the status calls them", async () => {
+  for (const [stats, asked] of [
+    [{ "/repo/new.ts": statOf() }, ["new.ts"]],
+    // The old name of the rename holds a file again.
+    [
+      { "/repo/new.ts": statOf(), "/repo/old.ts": statOf() },
+      ["new.ts", "old.ts"],
+    ],
+  ] as const) {
+    const harness = setup(stats);
+    readyToCommit(harness, [
+      `2 R. N... 100644 100644 100644 ${SHA} ${SHA} R100 new.ts\0old.ts`,
+    ]);
+    filterConfigured(harness);
+    expect(
+      await call(harness, "git_commit", {
+        message: "m",
+        paths: ["new.ts", "old.ts"],
+      }),
+    ).toMatchObject({ ok: true });
+    const { args } = harness.read.call("check-attr");
+    expect(args.slice(args.indexOf("--") + 1)).toEqual(asked);
+  }
+});
+
+test("git_commit is refused when the attributes cannot be read", async () => {
+  for (const reply of [exited(128, "fatal: x"), ok(""), ok("a.ts\0filter\0")]) {
+    const harness = setup({ "/repo/a.ts": statOf() });
+    readyToCommit(harness, [changed(".M", "a.ts")]);
+    harness.read.answer("--get-regexp", ok("filter.zz.clean\0"));
+    harness.read.answer("check-attr", reply);
+    expect(
+      await call(harness, "git_commit", { message: "m", paths: ["a.ts"] }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "failed" });
+    expect(harness.read.calls.map((one) => commandOf(one).name)).not.toContain(
+      "commit",
+    );
   }
 });
 
@@ -2232,7 +2382,14 @@ test("every command of the four tools that writes the index or a ref runs with t
   // is placed before it runs.
   const writes = ["diff", "add", "commit", "reset", "push"];
   const readsWorkingTree = ["status", "diff", "add", "commit", "reset"];
-  const neither = ["rev-parse", "config", "var", "ls-files", "symbolic-ref"];
+  const neither = [
+    "rev-parse",
+    "config",
+    "var",
+    "ls-files",
+    "symbolic-ref",
+    "check-attr",
+  ];
   const calls: GitCall[] = [];
 
   const status = setup();

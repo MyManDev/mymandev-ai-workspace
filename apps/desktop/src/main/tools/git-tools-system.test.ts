@@ -1630,7 +1630,7 @@ test(
 );
 
 test(
-  "a commit runs no filter driver of the repository, although a plain commit of the same paths runs one",
+  "a commit of a path that a filter driver of the repository stores in another form is refused and runs no driver, although a plain commit of the same path runs one",
   { timeout: TIMEOUT },
   async () => {
     const { base, home } = await layout();
@@ -1650,16 +1650,46 @@ test(
     // `git commit --only` re-stages the working-tree content, which is when
     // a clean filter would run.
     await writeFile(path.join(repo, "README.md"), "# Repo\nfiltered\n");
+    // With the driver off, the commit would store the file as it lies there.
+    const before = head(repo, home);
+    await writeFile(path.join(repo, "other.txt"), "other\n");
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "docs: readme",
+        paths: ["other.txt", "README.md"],
+      }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "filtered_path" });
+    expect(existsSync(marker)).toBe(false);
+    expect(head(repo, home)).toBe(before);
+    expect(git(repo, home, "status", "--porcelain")).toBe(
+      " M README.md\n?? other.txt\n",
+    );
+    // Another path of the same repository is committed, without the driver.
+    expect(
+      await run(tools, "git_commit", repo, {
+        message: "docs: other",
+        paths: ["other.txt"],
+      }),
+    ).toMatchObject({ ok: true });
+    expect(existsSync(marker)).toBe(false);
+
+    // Taken out of the index only, and ignored, the file is a deletion for
+    // the status, while a commit of its name would store what lies there.
+    const exclude = path.join(repo, ".git", "info", "exclude");
+    await writeFile(exclude, "README.md\n");
+    git(repo, home, "rm", "--quiet", "--cached", "README.md");
+    expect(git(repo, home, "status", "--porcelain")).toBe("D  README.md\n");
+    const kept = head(repo, home);
     expect(
       await run(tools, "git_commit", repo, {
         message: "docs: readme",
         paths: ["README.md"],
       }),
-    ).toMatchObject({ ok: true });
-    expect(existsSync(marker)).toBe(false);
-    expect(git(repo, home, "show", "HEAD:README.md")).toBe(
-      "# Repo\nfiltered\n",
-    );
+    ).toEqual({ ok: false, code: "git_failed", reason: "filtered_path" });
+    expect(head(repo, home)).toBe(kept);
+    git(repo, home, "reset", "--quiet");
+    await rm(exclude);
+    await rm(marker, { force: true });
 
     // The control: the same commit by hand does run the driver, so this test
     // would see a regression.

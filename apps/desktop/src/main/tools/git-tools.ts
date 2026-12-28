@@ -158,8 +158,9 @@
 //   (`--no-textconv`), for the diff, the one command that writes a patch;
 //   submodules (`--ignore-submodules=all`, so no second Git runs with
 //   another repository's configuration); and the hooks. The other commands
-//   (`rev-parse`, `config`, `var`, `ls-files --cached`, and `symbolic-ref`)
-//   read no file of the working tree and run none of these.
+//   (`rev-parse`, `config`, `var`, `ls-files --cached`, `symbolic-ref`,
+//   and `check-attr`) run none of these. Of the working tree, only
+//   `check-attr` reads anything: the `.gitattributes` files.
 // - A push that the repository's own configuration would steer does not run
 //   (Project Manager decision of 2026-12-28, #450). A push needs a
 //   transport, so Git starts the programs that its configuration names for
@@ -707,7 +708,13 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     query: readonly string[],
     context: ToolRunContext,
   ): Promise<
-    { readonly ok: true; readonly args: readonly string[] } | Failure
+    | {
+        readonly ok: true;
+        readonly args: readonly string[];
+        /** The names of the filter drivers that the options turn off. */
+        readonly drivers: readonly string[];
+      }
+    | Failure
   > {
     const outcome = await git(cwd, query, GIT_TOOL_GIT_LIMITS.query, context);
     let names: string;
@@ -719,14 +726,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     } else {
       return outcomeFailure(outcome);
     }
-    const filters = filterOverrideArgs(parseFilterDrivers(names));
+    const drivers = parseFilterDrivers(names);
+    const filters = filterOverrideArgs(drivers);
     const hooks = hookOverrideArgs(names);
     // A driver or a hook whose name cannot be written as a `-c` option, too
     // many of them, or names that are too long: the command would run a
     // program, so it does not run.
     return filters === undefined || hooks === undefined
       ? gitFailed("failed")
-      : { ok: true, args: [...filters, ...hooks] };
+      : { ok: true, args: [...filters, ...hooks], drivers };
   }
 
   /**
@@ -746,8 +754,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
    * staged diff writes no index and is passed them all the same, which
    * changes nothing for it. The status writes no index
    * (`GIT_OPTIONAL_LOCKS=0` of `git-process.ts`), and the other commands
-   * (`rev-parse`, `config`, `var`, `ls-files --cached`, `symbolic-ref`)
-   * write neither.
+   * (`rev-parse`, `config`, `var`, `ls-files --cached`, `symbolic-ref`,
+   * `check-attr`) write neither.
    */
   function hooksOff(root: string): readonly string[] {
     return [
@@ -1205,6 +1213,73 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
+   * Refuses the commit when the attribute `filter` of one of these paths
+   * names a driver that the configuration holds. Such a file is stored in
+   * another form than it has in the working tree: Git LFS stores a pointer,
+   * and git-crypt the encrypted content. The commit turns every driver off,
+   * so it would store the file as it lies there, a secret in the clear among
+   * them, and a push would send it.
+   *
+   * `git check-attr` reads the attributes from the same files as this commit
+   * and starts no program. A name that no driver of the configuration has is
+   * no reason to refuse: the person's own commit stores such a file as it
+   * lies there as well. For a path without a driver Git answers a word such
+   * as `unspecified`, which a driver can be named too; its commits are then
+   * refused, because the two cannot be told apart.
+   *
+   * A path with nothing at its name is left out, since a commit of a deletion
+   * stores no content. The file system says so and not the status: a file
+   * that was taken out of the index only (`git rm --cached`) is listed as
+   * deleted, and is not listed as untracked where the repository ignores it,
+   * while `--only` stores what lies there.
+   */
+  async function filteredPath(
+    root: string,
+    targets: readonly RepositoryPath[],
+    drivers: readonly string[],
+    context: ToolRunContext,
+  ): Promise<Failure | null> {
+    if (drivers.length === 0) {
+      return null;
+    }
+    const paths: string[] = [];
+    for (const target of targets) {
+      try {
+        await files.lstat(pathApi.join(root, ...target.segments));
+      } catch (error) {
+        if (isMissing(error)) {
+          continue;
+        }
+        // What cannot be read may be there, so its attribute decides.
+      }
+      paths.push(target.text);
+    }
+    if (paths.length === 0) {
+      return null;
+    }
+    const read = await git(
+      root,
+      ["check-attr", "-z", "filter", "--", ...paths],
+      GIT_TOOL_GIT_LIMITS.names,
+      context,
+    );
+    if (!read.ok) {
+      return outcomeFailure(read);
+    }
+    // The path, the attribute, and its value, each ended by a NUL byte. An
+    // answer of another form names no driver that could be trusted.
+    const fields = read.stdout.split("\0");
+    if (fields.length !== paths.length * 3 + 1) {
+      return gitFailed("failed");
+    }
+    return paths.some((_, index) =>
+      drivers.includes(fields[index * 3 + 2] ?? ""),
+    )
+      ? gitFailed("filtered_path")
+      : null;
+  }
+
+  /**
    * The same call with a signal of its own, for the command that puts the
    * index back after a commit that was not made: the run's own signal may
    * have aborted while the commit ran, and the runner answers `aborted`
@@ -1460,6 +1535,15 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     );
     if (!overrides.ok) {
       return overrides;
+    }
+    const filtered = await filteredPath(
+      root,
+      targets,
+      overrides.drivers,
+      context,
+    );
+    if (filtered !== null) {
+      return filtered;
     }
     // What `HEAD` was before the commit, so that the commit can be told from
     // the exit status of a command that was killed after it had written the
