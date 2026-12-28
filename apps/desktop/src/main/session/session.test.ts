@@ -8425,6 +8425,170 @@ describe("a device that goes while its new key is being confirmed", () => {
     expect(await keyFiles()).toEqual([]);
   });
 
+  /**
+   * A harness whose session and account service share a record file that
+   * another program can hold: nothing can read or delete it then. The
+   * deletion of the key waits for `keyDeletion`.
+   */
+  function heldFiles() {
+    const file = { held: false, keyDeletion: Promise.resolve() };
+    const unlessHeld = async <T>(use: () => Promise<T>): Promise<T> => {
+      if (file.held) {
+        throw fileError("EBUSY", "open", DEVICE_RECORD_FILE);
+      }
+      return use();
+    };
+    const records: DeviceRecordStore = {
+      read: () => unlessHeld(() => h.records.read()),
+      write: (record) => unlessHeld(() => h.records.write(record)),
+      delete: () => unlessHeld(() => h.records.delete()),
+    };
+    const h: Harness = harness(
+      fakeApi(),
+      { deviceRecords: records },
+      (store) => ({
+        ...store,
+        delete: async () => {
+          await file.keyDeletion;
+          await store.delete();
+        },
+      }),
+    );
+    return { h: { ...h, records }, file };
+  }
+
+  test("a revocation holds when its deletion still runs at the end of a renewal that succeeded, also when the record can neither be read nor deleted", async () => {
+    const { h, file } = heldFiles();
+    const publicKey = await existingDevice(h);
+    let deleteKey: () => void = () => undefined;
+    file.keyDeletion = new Promise((resolve) => {
+      deleteKey = resolve;
+    });
+    let succeed: (outcome: SignInOutcome) => void = () => undefined;
+    const service = await accountServiceOver(h, async () => ({
+      started: true,
+      opened: true,
+      pairingCode: "ABCD-EFGH",
+      cancel: () => undefined,
+      outcome: new Promise((resolve) => {
+        succeed = resolve;
+      }),
+    }));
+
+    const signingIn = signInToItsEnd(service);
+    await eventually(() =>
+      expect(service.status().signIn.kind).toBe("waiting"),
+    );
+    // The API revokes the device right after it answered the sign-in.
+    const revoked = revoke(h, service);
+    await eventually(() => expect(service.status().device).toBe("revoked"));
+    file.held = true;
+    succeed({
+      kind: "signed_in",
+      account: deviceRecord(publicKey),
+      newDevice: false,
+      login: "octocat",
+    });
+    await signingIn;
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_out" },
+      device: "unavailable",
+      lastOutcome: { code: "signed_in" },
+    });
+
+    deleteKey();
+    await revoked;
+    await idle();
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_out" },
+      device: "unavailable",
+    });
+
+    // The record is left, so "This is not me" must be able to delete it.
+    file.held = false;
+    await h.session.readRecordAgain();
+    await idle();
+    expect(service.status()).toMatchObject({
+      account: { kind: "signed_in" },
+      device: "key_lost",
+    });
+  });
+
+  test.each<
+    [string, (h: Harness, service: AccountService) => Promise<unknown>]
+  >([
+    ["no revocation", () => Promise.resolve()],
+    ["a revocation long before it", revoke],
+    [
+      "a revocation that its own start finds",
+      async (h) => {
+        await h.keyStore.replace();
+        advance(REPLACEMENT_GRACE_MS);
+        h.api.deviceState = "revoked";
+        h.api.tokens.clear();
+      },
+    ],
+  ])(
+    "a sign-in with %s shows its account once the record can be read",
+    async (name, before) => {
+      const { h, file } = heldFiles();
+      await existingDevice(h);
+      const service = await accountServiceOver(h, async () => {
+        const status = await h.keyStore.status();
+        if (status.protection !== "none" && status.replacementPending) {
+          return refusedStart(h);
+        }
+        const isNew = status.protection === "none";
+        expect(isNew).toBe(name !== "no revocation");
+        const key = isNew
+          ? await h.keyStore.create({ kind: "system" })
+          : h.keyStore.keys()!.current;
+        const record = {
+          ...deviceRecord(key.publicKey),
+          ...(isNew ? { deviceId: OTHER_DEVICE_ID } : {}),
+        };
+        await h.records.write(record);
+        // The API names the earlier device revoked once more, also while the
+        // session is `revoked` already.
+        if (isNew) {
+          await h.session.deviceRefused("device_revoked", DEVICE_ID);
+        }
+        file.held = true;
+        return {
+          started: true,
+          opened: true,
+          pairingCode: "ABCD-EFGH",
+          cancel: () => undefined,
+          outcome: Promise.resolve({
+            kind: "signed_in",
+            account: record,
+            newDevice: isNew,
+            login: record.login,
+          }),
+        };
+      });
+      await before(h, service);
+      await idle();
+
+      await signInToItsEnd(service);
+      expect(service.status()).toMatchObject({
+        device: "unavailable",
+        lastOutcome: { code: "signed_in" },
+      });
+
+      file.held = false;
+      await h.session.readRecordAgain();
+      await idle();
+      expect(service.status()).toMatchObject({
+        account: {
+          kind: "signed_in",
+          deviceId: name === "no revocation" ? DEVICE_ID : OTHER_DEVICE_ID,
+        },
+        device: "signed_in",
+      });
+    },
+  );
+
   test("a revoked device whose key could not be deleted is shown, so that This is not me ends its key replacement", async () => {
     const h = harness(fakeApi(), {}, (store) => ({
       ...store,

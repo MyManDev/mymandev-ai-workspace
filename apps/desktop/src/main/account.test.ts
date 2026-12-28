@@ -283,6 +283,8 @@ interface Harness {
   refreshTo: DeviceSessionState | undefined;
   /** Sets the session's state and calls its listeners, as the session does. */
   emit: (state: DeviceSessionState) => void;
+  /** Tells the session's listeners that the deletion of a gone device ended. */
+  endDeletion: () => void;
   authenticate: () => Promise<SessionResult<SessionAccount>>;
   signOut: () => Promise<SessionResult<"reported" | "pending" | "not_saved">>;
   reportSignOut: () => Promise<SessionResult<"reported" | "pending">>;
@@ -372,6 +374,7 @@ function harness(
     sessionState: SESSION_SIGNED_IN,
     refreshTo: undefined,
     emit: () => undefined,
+    endDeletion: () => undefined,
     authenticate: async () => ({ ok: true, value: SESSION_ACCOUNT }),
     signOut: async () => ({ ok: true, value: "reported" }),
     reportSignOut: async () => ({ ok: true, value: "reported" }),
@@ -393,6 +396,12 @@ function harness(
       listener(next);
     }
   };
+  const deletionListeners = new Set<() => void>();
+  state.endDeletion = () => {
+    for (const listener of [...deletionListeners]) {
+      listener();
+    }
+  };
   // A fake of the device session that logs every call.
   state.createSession = () => {
     state.log.push("session create");
@@ -404,7 +413,12 @@ function harness(
           sessionListeners.delete(listener);
         };
       },
-      onDeletionEnded: () => () => undefined,
+      onDeletionEnded: (listener) => {
+        deletionListeners.add(listener);
+        return () => {
+          deletionListeners.delete(listener);
+        };
+      },
       refresh: async () => {
         state.log.push("session refresh");
         if (state.refreshTo !== undefined) {
@@ -2457,6 +2471,26 @@ test("a revoked device stops local execution once, resets the flow, and reads th
   failing.emit({ kind: "revoked" });
   expect(failing.errors).toEqual(["The local execution could not be stopped."]);
   expect(failing.service.status().device).toBe("revoked");
+});
+
+test("a deletion from before a sign-in that ends during it keeps the account signed out", async () => {
+  const h = harness();
+  await h.service.initialize();
+  h.emit({ kind: "revoked" });
+  const attempt = startedSignIn();
+  h.start = async () => attempt.start;
+  await h.service.startSignIn();
+
+  // The deletion ends only after the sign-in wrote its record.
+  h.record = { kind: "none" };
+  h.endDeletion();
+  h.sessionState = { kind: "no_device" };
+  const done = nextStatus(h, (status) => status.signIn.kind === "idle");
+  attempt.settle(SIGNED_IN_OUTCOME);
+
+  expect(await done).toMatchObject({ account: { kind: "signed_out" } });
+  await settle();
+  expect(h.service.status().account).toEqual({ kind: "signed_out" });
 });
 
 test("a sign-in tells the session when it starts and how it ended, also when it did not start", async () => {

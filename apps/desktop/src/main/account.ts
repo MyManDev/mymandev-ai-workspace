@@ -976,10 +976,12 @@ export function createAccountService(
    */
   let accountReads = 0;
   /**
-   * Counts the ended deletions of a device that was gone. The account that a
-   * sign-in returned is not taken when one ended since that sign-in started.
+   * Counts both ends of a gone device's deletion: the `revoked` or `removed`
+   * that the session publishes before it, and its end. The account that a
+   * sign-in returned is not taken when either came since that sign-in
+   * started, also while the deletion still runs.
    */
-  let deletionsEnded = 0;
+  let deletionSteps = 0;
   /**
    * Counts the changes that may end what a workspace read is for: every
    * action of the person that may change the account or the device (a
@@ -1307,6 +1309,7 @@ export function createAccountService(
       // read now but signed out at once, and what the flow keeps of it is
       // forgotten. Once the deletion has ended, the account is read again
       // (`onDeletionEnded`).
+      deletionSteps += 1;
       accountReads += 1;
       account = SIGNED_OUT;
       replacementPending = false;
@@ -1527,7 +1530,7 @@ export function createAccountService(
       }
       created.onChange(sessionChanged);
       created.onDeletionEnded(() => {
-        deletionsEnded += 1;
+        deletionSteps += 1;
         void refreshAccount().catch(() => {
           report("The account could not be read.");
         });
@@ -1716,7 +1719,7 @@ export function createAccountService(
     opened: AccountSystem,
     held: AccountSession | null,
     outcome: SignInOutcome,
-    deletionsBefore: number,
+    stepsBefore: number,
   ): Promise<void> {
     // A cancel or the timeout of the browser part changed neither the key
     // nor the record, so a renewal's reads go on; every other outcome
@@ -1730,7 +1733,7 @@ export function createAccountService(
     // example after `device_revoked`.
     await readAfterSignIn(
       opened,
-      outcome.kind === "signed_in" && deletionsEnded === deletionsBefore
+      outcome.kind === "signed_in" && deletionSteps === stepsBefore
         ? signedIn(outcome.account)
         : null,
     );
@@ -1765,7 +1768,7 @@ export function createAccountService(
     generation += 1;
     callbackArrived = false;
     const current = generation;
-    const deletionsBefore = deletionsEnded;
+    const stepsBefore = deletionSteps;
     signIn = STARTING;
     lastOutcome = null;
     publish();
@@ -1865,7 +1868,7 @@ export function createAccountService(
       const { outcome } = started;
       void outcome
         .catch((): SignInOutcome => ({ kind: "failed", reason: "unexpected" }))
-        .then((value) => finish(opened, held, value, deletionsBefore))
+        .then((value) => finish(opened, held, value, stepsBefore))
         .catch(() => report("The sign-in outcome could not be recorded."));
       if (cancelRequested) {
         started.cancel();
