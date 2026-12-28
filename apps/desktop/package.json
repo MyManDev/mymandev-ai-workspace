@@ -9,6 +9,8 @@
     "dev": "install-electron && electron-vite dev",
     "build": "electron-vite build",
     "package:windows": "electron-vite build && node config/package-windows.ts",
+    "package:macos": "node config/check-system.ts darwin && electron-vite build && node config/package-macos.ts",
+    "package:linux": "node config/check-system.ts linux && electron-vite build && node config/package-linux.ts",
     "preview:design": "vite --config preview/vite.config.ts --configLoader native",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json && tsc -p preview/tsconfig.json",
     "test": "vitest run"

@@ -7,36 +7,77 @@
 | `dev`             | `install-electron && electron-vite dev`                                                     |
 | `build`           | `electron-vite build`                                                                       |
 | `package:windows` | `electron-vite build && node config/package-windows.ts`                                     |
+| `package:macos`   | `node config/check-system.ts darwin && electron-vite build && node config/package-macos.ts` |
+| `package:linux`   | `node config/check-system.ts linux && electron-vite build && node config/package-linux.ts`  |
 | `typecheck`       | `tsc -p tsconfig.json && tsc -p src/renderer/tsconfig.json && tsc -p preview/tsconfig.json` |
 | `preview:design`  | `vite --config preview/vite.config.ts --configLoader native`                                |
 | `test`            | `vitest run`                                                                                |
 
 Run them from the repository root with `-w @mymandev/desktop`, or from `apps/desktop`. `preview:design` shows the screens in a browser with sample data ([design preview](../preview/README.md)). `build` writes the bundles to `out/`: `out/main/index.js` (an ES module), `out/preload/index.cjs`, and `out/renderer/`. The type check, the tests, and the build do not need the Electron binary. `npx --no-install electron-vite preview` builds the application and starts it from `out/` the way a build runs: the renderer loads from `app://renderer/`.
 
-## Windows test package
+## Test packages
 
-`npm run package:windows -w @mymandev/desktop` builds the application and makes an installer for 64-bit Windows (#17). Run it on Windows. It is for trying a build on another computer. **It is not a release: do not pass it on as one.**
+Three scripts build the application and make packages without a signature, for trying a build on another computer (#17, #710). **They are not a release: do not pass them on as one.**
 
-It writes to `apps/desktop/dist/`, which Git ignores:
+| System  | Script            | Packages in `apps/desktop/dist/`                                                                                                |
+| ------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Windows | `package:windows` | `mymandev-ai-workspace-setup-<version>-x64-unsigned.exe`                                                                        |
+| macOS   | `package:macos`   | `mymandev-ai-workspace-macos-<version>-<arch>-unsigned.dmg` and `.zip`, for `arm64` and `x64`                                   |
+| Linux   | `package:linux`   | `mymandev-ai-workspace-linux-<version>-x86_64-unsigned.AppImage` and `mymandev-ai-workspace-linux-<version>-amd64-unsigned.deb` |
 
-- `mymandev-ai-workspace-setup-<version>-x64-unsigned.exe`: the installer.
-- `win-unpacked/`: the same application without an installer.
+Run a script with `npm run <script> -w @mymandev/desktop`, on its own system. `package:macos` and `package:linux` stop on another system before they build anything, and say so.
+
+**The macOS and Linux packages have not been built or started yet, on any computer.** Only their configuration is tested. What is written about them below comes from reading the source code of electron-builder and Electron and from what is known about the systems, not from a try.
+
+Git ignores `dist/`. It also gets:
+
+- `win-unpacked/`, `mac-arm64/` and `mac/` (x64), or `linux-unpacked/`: the same application without an installer.
 - `builder-debug.yml`: what electron-builder did, for finding a fault. It holds paths of the computer that made the package.
 - `builder-effective-config.yaml`: the configuration that electron-builder used. It is written only when the script runs in a terminal, outside CI.
 
-What to know before you use it:
+What to know about every package before you use it:
+
+- **It cannot sign in yet.** A packaged application uses only the fixed address of the production server, and hosting (#96) has not chosen one: `PRODUCTION_API_ORIGIN` in [`api-origin.ts`](../src/main/api-origin.ts) is null. It never reads `MYMANDEV_API_ORIGIN`. To sign in, use `npm run dev`.
+- **It has no icon of its own.** The repository has none, so the system shows Electron's.
+- **It does not hold the license notices yet** (#710).
+- **It does not update itself.** Install a newer package over it.
+- **It uses the same data as a development run** on that computer, and only one of the two can run at a time. Removing the application keeps its data: the [data folder](shell.md#local-data) and the [device key](sign-in.md#device-key).
+
+### Windows
+
+The installer is for 64-bit Windows.
 
 - **It is not signed.** Windows warns about it: SmartScreen says "Windows protected your PC" and names an unknown publisher. A company's computer may refuse it.
-- **It cannot sign in yet.** A packaged application uses only the fixed address of the production server, and hosting (#96) has not chosen one: `PRODUCTION_API_ORIGIN` in [`api-origin.ts`](../src/main/api-origin.ts) is null. It never reads `MYMANDEV_API_ORIGIN`. To sign in, use `npm run dev`.
-- **It has no icon of its own.** The repository has none, so Windows shows Electron's.
-- **It does not update itself.** Install a newer package over it.
 - **No test has run the installer.** Installing, starting the installed application, and uninstalling are not checked.
 
-The installer installs for the current user, in `%LOCALAPPDATA%\Programs\mymandev-ai-workspace`, and does not ask for an administrator. It starts the application at the end. An uninstall removes the application and keeps its data: the [data folder](shell.md#local-data) and the [device key](sign-in.md#device-key). It also leaves a copy of the installer, about 110 MB, which the installer puts in `%LOCALAPPDATA%\mymandev-ai-workspace-updater`. The installed application uses the same data as a development run on that computer, and only one of the two can run at a time.
+The installer installs for the current user, in `%LOCALAPPDATA%\Programs\mymandev-ai-workspace`, and does not ask for an administrator. It starts the application at the end. An uninstall leaves a copy of the installer, about 110 MB, which the installer puts in `%LOCALAPPDATA%\mymandev-ai-workspace-updater`.
 
-**Five switches in the packaged program** (#17, Project Manager decision of 2026-12-28). `package:windows` sets them in the program itself (Electron's fuses, `electronFuses`), where no environment variable and no command line can turn them back. `ELECTRON_RUN_AS_NODE` does not turn it into a plain Node.js, it ignores `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS`, and `--inspect` opens no Node.js debugger. Electron also takes these two variables out of its environment, so the commands that an agent runs in the packaged application do not get them either. The program loads its code only from `resources/app.asar`. It checks the archive's header as it opens the archive, against the hash that electron-builder wrote into the program, and each file as it reads it, against the hash in the header; it stops when one does not match. So a change inside the package means making the package again. A program that can write to the installation folder can still replace the whole program; only a signature shows that the program was replaced. The cookies are not encrypted by a switch yet. `npm run dev` uses Electron as it comes, without these switches.
+### macOS
 
-[`windows-package.ts`](../config/windows-package.ts) holds the configuration of electron-builder, and [`windows-package.test.ts`](../config/windows-package.test.ts) checks it. The package holds `out/` and `package.json`, in `resources/app.asar`, and no `node_modules`, because electron-vite bundles every package that the application uses. A certificate or a token in the environment changes nothing: the script never signs and never publishes. The first run downloads Electron and the tools of electron-builder into the caches of the user account. Electron is checked against the checksums in its npm package, and the tools against those in electron-builder. CI does not make the package.
+The packages are for macOS 13 (Ventura) or later, which this Electron version needs. There is a disk image and a ZIP archive for each processor that Electron supports: `arm64` for Apple silicon, and `x64` for Intel. One universal application would hold both programs, so each person would download the other one as well. A `.zip.blockmap` file lies beside each archive; it serves automatic updates and is not needed.
+
+- **It has no signing identity and is not notarized.** macOS blocks it after a download. A person who trusts the file allows it in System Settings, under Privacy & Security.
+- **It has an ad-hoc signature, which names nobody.** Apple silicon starts no program without a valid signature, and the changes that packaging makes break the one that Electron comes with. So the script makes a new one after the last change (`resetAdHocDarwinSignature`). It proves nothing about who made the package.
+- **Not tried:** building, the ad-hoc signature, starting on either processor, and removing. Such a signature is another one in every build, so macOS may ask again for access to the Keychain, which protects the [device key](sign-in.md#device-key), after a newer package is installed.
+
+To install it, move the application into the Applications folder. To remove it, move it to the Trash.
+
+### Linux
+
+Both packages are for 64-bit computers with an Intel or AMD processor.
+
+- **The deb package** is for Debian and Ubuntu: `sudo apt install ./<file>.deb`. It installs for every user, in `/opt/MyManDev AI Workspace`, with the command `mymandev-ai-workspace`. Its scripts run as root: they add the command and, where the system supports it, an AppArmor profile, and a removal takes both away again. The package names "MyManDev" as its maintainer, without an email address, which Debian's rules ask for: the project has no address for it.
+- **The AppImage** is one file that runs without an installation: make it executable and start it. It needs FUSE 2 (`libfuse2`), which newer systems often do not install. To remove it, delete the file.
+- **Neither is signed.** Do not expect Linux to warn about it; only the file name says so.
+- **Chromium's sandbox** keeps a page that an attacker took over away from the rest of the computer, and on Linux it needs user namespaces. Ubuntu 24.04 and later allow them only for programs with an AppArmor profile. The deb package installs one. **The AppImage cannot, so its start script then starts the application with `--no-sandbox`, without a message.** Use the deb package on such a system. The configuration only keeps `--no-sandbox` out of the menu entry inside the AppImage; the start script is electron-builder's.
+- **An agent's commands in the AppImage** get the environment of its start script, which puts folders of the AppImage first in `PATH`, `LD_LIBRARY_PATH`, and `XDG_DATA_DIRS`. A command can therefore load a library of the AppImage instead of the system's. Of these, Git gets only `PATH`.
+- **Not tried:** building, installing, starting, the sandbox on any system, the menu entry, and removing.
+
+### What is the same in every package
+
+**Five switches in the packaged program** (#17, Project Manager decision of 2026-12-28). Every package script sets them in the program itself (Electron's fuses, `electronFuses`), where no environment variable and no command line can turn them back. `ELECTRON_RUN_AS_NODE` does not turn it into a plain Node.js, it ignores `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS`, and `--inspect` opens no Node.js debugger. Electron also takes these two variables out of its environment, so the commands that an agent runs in the packaged application do not get them either. The program loads its code only from `app.asar` in its resources folder. On Windows and macOS, it checks the archive's header as it opens the archive, against the hash that electron-builder wrote into the program (on macOS, into its `Info.plist`), and each file as it reads it, against the hash in the header; it stops when one does not match. So a change inside the package means making the package again. Electron has no such check on Linux: there, the switch is set and does nothing, and a changed archive starts. A program that can write to the installation folder can still replace the whole program; only a signature shows that the program was replaced. The cookies are not encrypted by a switch yet. `npm run dev` uses Electron as it comes, without these switches.
+
+[`package-base.ts`](../config/package-base.ts) holds the part of electron-builder's configuration that the three systems share, and [`windows-package.ts`](../config/windows-package.ts), [`macos-package.ts`](../config/macos-package.ts), and [`linux-package.ts`](../config/linux-package.ts) add the parts of each system. A test beside each of them checks it. A package holds `out/` and `package.json`, in `app.asar`, and no `node_modules`, because electron-vite bundles every package that the application uses. A certificate, an Apple account, or a token in the environment changes nothing: the scripts sign with no identity and never publish. The first run downloads Electron and the tools of electron-builder into the caches of the user account. Electron is checked against the checksums in its npm package, and the tools against those in electron-builder. CI does not make the packages.
 
 ## Development agent switch
 
@@ -104,7 +145,7 @@ Without these three files, 10 runs with threads on Node.js 24.15.0 had no crash.
 - Storing mounted repositories across restarts (a [repository link](repositories.md#project-repositories-and-links) applies again once its folder is mounted), and the remote URL in the cloud data model (ADR 0013 defers it to M1-05; it needs a decision on persistence).
 - The rest of the account screen (#95), beyond the sign-in of this installation, the account's devices, and this device's AI provider connections. On the people screen, choosing an invitation's lifetime: the screen sends none, so every invitation lasts the API's 7 days. On the account screen, beside the [devices section](account-and-devices.md#devices-section): retrying the API's refusals. The [sign-in renewal](sign-in.md#sign-in-renewal) does not reconcile the end with the device list. The join screen does not say which limit a refused request reached, because the API does not tell them apart, and it shows the name of a workspace that a request asks to join only once the account is a member.
 - When creating a workspace: choosing its limit of unclaimed people, which the desktop does not send, so the API applies 500, and choosing the account's own name in it, which is always the account's display name. Renaming and archiving a workspace or a project, and opening a new project at once: it shows in the list when its event arrives.
-- A package to release ([ADR 0017](../../../docs/architecture/decisions/0017-desktop-packaging-signing-updates.md)): code signing, an icon, updates, and packages for macOS and Linux. The [Windows test package](#windows-test-package) is the first part. With it, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
+- A package to release ([ADR 0017](../../../docs/architecture/decisions/0017-desktop-packaging-signing-updates.md)): code signing, notarization, an icon, the license notices, updates, and the release workflow. The [test packages](#test-packages) are the first part, and those for macOS and Linux have not been built or started yet. With them, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
 - Tests that launch Electron.
 - For an agent (#294): disabling it on the desktop, and renaming it, which the API does not offer.
 - Using a stored [provider key](providers.md#provider-keys) beyond the [Claude adapter](run-context-and-adapters.md#claude-adapter) and the [Codex executor](run-context-and-adapters.md#codex-executor), and the [key check](providers.md#checking-a-key-against-the-provider) of both kinds (the Codex check has not been tried against the real API): support for the providers' CLIs, which comes later as its own slice (D1 of 2026-11-25 on #33). Nothing reads a provider CLI's credentials.

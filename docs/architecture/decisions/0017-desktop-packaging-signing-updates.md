@@ -8,7 +8,7 @@
 
 People who download the desktop application need an installer for Windows, macOS, or Linux, and later a new version. macOS blocks a downloaded application that is not signed and notarized, and Windows warns about one. An update installs code on a person's computer, so the way to it must be protected (#17).
 
-MyManDev is not a company yet. The Project Manager decided to begin with a person's accounts and to hand over to the company once it exists. The unsigned [Windows test package](../../../apps/desktop/docs/development-and-testing.md#windows-test-package) (update of 2026-12-24 in [ADR 0016](0016-desktop-toolchain.md)) is the first part, and it is not a release.
+MyManDev is not a company yet. The Project Manager decided to begin with a person's accounts and to hand over to the company once it exists. The unsigned [Windows test package](../../../apps/desktop/docs/development-and-testing.md#test-packages) (update of 2026-12-24 in [ADR 0016](0016-desktop-toolchain.md)) is the first part, and it is not a release.
 
 ## Options considered
 
@@ -48,6 +48,7 @@ The [decision paper on #17](https://github.com/MyManDev/mymandev-ai-workspace/is
 ## Evidence
 
 - [`apps/desktop/config/windows-package.ts`](../../../apps/desktop/config/windows-package.ts) and its test: the Windows test package, with the application ID, the installation for one person, `deleteAppDataOnUninstall: false`, and the switches in the packaged program.
+- [`macos-package.ts`](../../../apps/desktop/config/macos-package.ts) and [`linux-package.ts`](../../../apps/desktop/config/linux-package.ts) beside it, and their tests: the configuration of the unsigned test packages for macOS and Linux (#710). They have not been built or started yet.
 - The rest is not built yet.
 
 ## Needs Project Manager decision
