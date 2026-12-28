@@ -39,6 +39,7 @@ Issue #20 requires that configuration is loaded at startup, that no secrets are 
 - Running the API for another machine needs a code change (`API_HOST`) together with authentication, not only an environment variable.
 - On Windows, SIGTERM is never delivered, and `node --watch` restarts terminate the process without running the handler. Ctrl+C sends SIGINT, which runs it.
 - Update of 2026-11-02 (#154): besides the browser origins listed in `API_ALLOWED_ORIGINS`, `/ws` also accepts a handshake whose `Origin` is exactly `API_PUBLIC_ORIGIN`, the variable that [ADR 0014](0014-accounts-devices-and-invitations.md) added, so the API's own origin needs no entry in the list; the list's form and its empty default are unchanged. The reason is recorded in the update of 2026-11-02 (#154) in ADR 0014. The text above is unchanged.
+- Update of 2026-12-28 (#450), a Project Manager decision of that day: `API_HOST` accepts `127.0.0.1` and `::1` only. `localhost`, which the table above lists, is refused at the start like any other name, because it can stand for two addresses, and the API then answered some refused `/ws` handshakes differently on the second one. The default is unchanged, and so is the rest of the text above.
 
 ## Dependency policy
 
