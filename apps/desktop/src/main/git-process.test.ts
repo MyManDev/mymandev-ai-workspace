@@ -275,7 +275,7 @@ test("the version of Git is read from git version, also from vendor builds", () 
   expect(isSupportedGitVersion(undefined)).toBe(false);
 });
 
-test("every command turns off the file system monitors and every transport by name", () => {
+test("every command turns off the file system monitors and every transport by name, and takes no variable away from what Git starts", () => {
   const settings = GIT_GLOBAL_ARGS.filter(
     (arg, index) => GIT_GLOBAL_ARGS[index - 1] === "-c",
   );
@@ -285,6 +285,7 @@ test("every command turns off the file system monitors and every transport by na
   expect(settings).toEqual([
     "core.fsmonitor=",
     "core.useBuiltinFSMonitor=false",
+    "core.unsetEnvVars=",
     "protocol.allow=never",
     // A repository's protocol.<name>.allow=always would beat protocol.allow.
     ...["ssh", "git", "file", "http", "https", "ext"].map(
@@ -302,7 +303,7 @@ test("every command turns off the file system monitors and every transport by na
   expect(Object.isFrozen(GIT_GLOBAL_ARGS)).toBe(true);
 });
 
-test("a push allows the transports a person may use, with ext still refused, and nothing else differs", () => {
+test("a push allows the transports a person may use, with ext still refused, and leaves `core.unsetEnvVars` to the push tool's check", () => {
   const settings = GIT_PUSH_GLOBAL_ARGS.filter(
     (arg, index) => GIT_PUSH_GLOBAL_ARGS[index - 1] === "-c",
   );
@@ -433,6 +434,8 @@ test("the runner runs Git by its absolute path, without a shell, with the fixed 
     "core.fsmonitor=",
     "-c",
     "core.useBuiltinFSMonitor=false",
+    "-c",
+    "core.unsetEnvVars=",
     "-c",
     "protocol.allow=never",
     "-c",

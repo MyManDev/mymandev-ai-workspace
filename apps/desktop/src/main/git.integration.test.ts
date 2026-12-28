@@ -378,6 +378,25 @@ test(
     expect(existsSync(marker)).toBe(false);
     expect(await snapshot(partial)).toEqual(before);
 
+    // On Windows, a repository can have Git take variables away from the
+    // programs that it starts, here from the fetch: the two that hold the
+    // protections above. The options clear that setting.
+    const unset = "core.unsetEnvVars";
+    git(partial, "config", unset, "GIT_ALLOW_PROTOCOL,GIT_CONFIG_PARAMETERS");
+    plainStatus(partial, olderGit, GIT_GLOBAL_ARGS);
+    expect(existsSync(marker)).toBe(false);
+    if (process.platform === "win32") {
+      // The control: without that one option, the fetch runs.
+      const at = GIT_GLOBAL_ARGS.indexOf(`${unset}=`);
+      expect(at).toBeGreaterThan(0);
+      const others = GIT_GLOBAL_ARGS.filter(
+        (_arg, index) => index !== at && index !== at - 1,
+      );
+      plainStatus(partial, olderGit, others);
+      expect(existsSync(marker)).toBe(true);
+      await rm(marker);
+    }
+
     // The control: without both, `git status` runs the SSH command.
     plainStatus(partial, { ...setupEnvironment(), GIT_OPTIONAL_LOCKS: "0" });
     expect(existsSync(marker)).toBe(true);
