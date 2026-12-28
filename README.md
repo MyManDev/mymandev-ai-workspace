@@ -23,7 +23,7 @@ npm ci
 npm run check
 ```
 
-See [docs/development/WORKSPACE.md](docs/development/WORKSPACE.md) for setup details, root scripts, line endings, workspace layout, and package boundaries.
+See [docs/development/WORKSPACE.md](docs/development/WORKSPACE.md) for setup details, root scripts, line endings, workspace layout, and package boundaries. [docs/development/RELEASE.md](docs/development/RELEASE.md) says how the desktop packages are made and what a release needs.
 
 ## Team
 
