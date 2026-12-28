@@ -14,7 +14,7 @@ import {
   SignInRequestSchema,
   type UserId,
 } from "@mymandev/protocol";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EVENT_CHANNELS, INVOKE_CHANNELS } from "../shared/ipc-channels.ts";
 import type {
   AccountStatus,
@@ -2154,7 +2154,7 @@ test("a read on its way when the code of a renewal arrives, with the real flow a
   expect(errors).toEqual([]);
 }, 20_000);
 
-test("a refusal of the connection with the real session: still_signed_in after a renewal replaced the refused key, and nothing when the device record cannot be read, although the device still shows as signed in", async () => {
+test("a refusal of the connection with the real session: still_signed_in after a renewal replaced the refused key, and nothing while the device record cannot be read, after which the refusal applies", async () => {
   const folder = path.join(root, "MyManDev");
   const keyStore = createDeviceKeyStore({
     folder,
@@ -2233,8 +2233,16 @@ test("a refusal of the connection with the real session: still_signed_in after a
   await expect(
     service.deviceRefused("auth_failed", DEVICE_ID),
   ).resolves.toBeUndefined();
-  expect(service.status().device).toBe("signed_in");
-});
+  expect(service.status().device).toBe("unavailable");
+
+  // The record is read again at once after the system resumed.
+  unreadable = false;
+  service.systemResumed();
+  await vi.waitFor(() => expect(service.status().device).toBe("auth_failed"), {
+    timeout: 10_000,
+  });
+  service.close();
+}, 20_000);
 
 test("revoke another device as lost and lift the registration lock through IPC with the real session: confirmed in the main process, sent once, and the list loads again after each", async () => {
   const folder = path.join(root, "MyManDev");

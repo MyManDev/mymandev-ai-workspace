@@ -365,6 +365,14 @@ export interface DeviceSessionDependencies {
   readonly onError?: (message: string) => void;
 }
 
+/** A refusal of the device that arrived another way; see `deviceRefused`. */
+interface KeptRefusal {
+  readonly code: "auth_failed" | "device_revoked" | "sign_in_required";
+  readonly deviceId: DeviceId;
+  /** The key that the connection signed with (`connectionKey`). */
+  readonly signer: string | null;
+}
+
 /** The answer to a refusal that arrived another way; see `deviceRefused`. */
 export interface DeviceRefusalResult {
   /** The state after it. */
@@ -375,8 +383,8 @@ export interface DeviceRefusalResult {
    * - `ended`: applied, but something ended it before this answer, for
    *   example the end of a sign-in or a token.
    * - `stands`: nothing shows that it is over. It applies, or it is ignored
-   *   although the device may be refused: for another device, and when the
-   *   device record could not be read.
+   *   although the device may be refused, for another device. When the
+   *   device record could not be read, it waits for the next read.
    */
   readonly refusal: "key_replaced" | "ended" | "stands";
 }
@@ -579,8 +587,9 @@ export interface DeviceSession {
    * an `auth_failed` or a `sign_in_required` when the installation no longer
    * holds the key that signed the last `auth.response`: a sign-in replaced
    * it, and the next connection asks the API about the new key. The answer
-   * says whether the refusal is over, because the state alone does not: it
-   * may still be `signed_in` when the refusal could not be applied.
+   * says whether the refusal is over, because the state alone does not.
+   * While the record cannot be read, the state is `unavailable`, and the
+   * refusal waits for the read that succeeds (`keptRefusal`).
    */
   readonly deviceRefused: (
     code: "auth_failed" | "device_revoked" | "sign_in_required",
@@ -836,6 +845,15 @@ export function createDeviceSession(
 
   /** The API's last refusal of the key; cleared by a token, a sign-in, or `refresh`. */
   let refusal: "sign_in_required" | "auth_failed" | null = null;
+  /**
+   * A refusal that came while the record or the notes could not be read
+   * (`deviceRefused`). The next read that succeeds ends it: it applies then
+   * or is dropped (`keptRefusalApplies`). A sign-in, a sign-out, or a
+   * removal ends it earlier, and so does a token or `refresh`, except for
+   * `device_revoked`. The device was `unavailable` meanwhile, so after a
+   * drop the connection starts again and asks the API.
+   */
+  let keptRefusal: KeptRefusal | null = null;
   let accountMismatch = false;
   /**
    * The session notes, read once: this process holds the single-instance
@@ -1288,6 +1306,18 @@ export function createDeviceSession(
       return current;
     }
     publishedSequence = sequence;
+    if (keptRefusal !== null && !readFailed(facts)) {
+      const kept = keptRefusal;
+      keptRefusal = null;
+      if (keptRefusalApplies(kept, facts)) {
+        if (kept.code === "device_revoked") {
+          await deviceGone("revoked");
+          return settle();
+        }
+        forgetTokens();
+        refusal = kept.code;
+      }
+    }
     const wasUnread = recordUnread();
     lastFacts = facts;
     scheduleRecordRetry();
@@ -1301,15 +1331,41 @@ export function createDeviceSession(
   }
 
   /**
+   * Whether a kept refusal is about the device and the key that the
+   * installation still holds. A sign-in stores a new key before it asks the
+   * API, or sends a key again that no record names, so none came after
+   * `facts` while the key store holds their keys. A revocation names the
+   * device and not the key; any other refusal needs the key that the
+   * connection signed with as the current one, so not one that a sign-in
+   * stored since, also when its outcome is unknown.
+   */
+  function keptRefusalApplies(kept: KeptRefusal, facts: Facts): boolean {
+    return (
+      facts.kind === "ready" &&
+      facts.record.deviceId === kept.deviceId &&
+      keysUnchanged(facts) &&
+      (kept.code === "device_revoked" ||
+        facts.keys.current.publicKey === kept.signer)
+    );
+  }
+
+  /** Ends a kept refusal that the API can take back: not a revocation. */
+  function forgetKeptRefusal(): void {
+    if (keptRefusal?.code !== "device_revoked") {
+      keptRefusal = null;
+    }
+  }
+
+  function readFailed(facts: Facts | null): boolean {
+    return facts?.kind === "missing" && facts.recordUnread === true;
+  }
+
+  /**
    * Whether the last read of the record or the notes failed, so that the
    * device may be as it was. A device that is gone needs neither.
    */
   function recordUnread(): boolean {
-    return (
-      gone === null &&
-      lastFacts?.kind === "missing" &&
-      lastFacts.recordUnread === true
-    );
+    return gone === null && readFailed(lastFacts);
   }
 
   function stopRecordRetry(): void {
@@ -1729,6 +1785,7 @@ export function createDeviceSession(
     gone = kind;
     forgetTokens();
     refusal = null;
+    keptRefusal = null;
     accountMismatch = false;
     publish();
     try {
@@ -2108,6 +2165,7 @@ export function createDeviceSession(
         return failure("signed_out");
       }
       refusal = null;
+      forgetKeptRefusal();
       // The token acts for the device that signed for it, the record's.
       const held: HeldToken = {
         token: result.token,
@@ -2536,6 +2594,7 @@ export function createDeviceSession(
     const validToken = cachedToken()?.token ?? null;
     signOuts += 1;
     forgetTokens();
+    keptRefusal = null;
     await markSignedOut(facts);
     accountMismatch = false;
     // The key is not used after a sign-out, so a pending removal ends.
@@ -2581,6 +2640,8 @@ export function createDeviceSession(
         };
         // Noted first, so that the removal holds across a restart.
         await changeNotes((held) => ({ ...held, removal }));
+        // The API answers the removal, also for a revoked device.
+        keptRefusal = null;
         await settle();
         return facts;
       },
@@ -2951,6 +3012,7 @@ export function createDeviceSession(
   async function refresh(): Promise<DeviceSessionState> {
     forgetTokens();
     refusal = null;
+    forgetKeptRefusal();
     accountMismatch = false;
     const state = await settle();
     const facts = lastFacts;
@@ -2991,6 +3053,7 @@ export function createDeviceSession(
       // holds; only a corrupt marker, which names every key, ends here.
       gone = null;
       refusal = null;
+      keptRefusal = null;
       accountMismatch = false;
       // The record names the new key, so no note about a pending replacement
       // applies either. The notes in memory end before the file does, so the
@@ -3036,12 +3099,23 @@ export function createDeviceSession(
   ): Promise<DeviceRefusalResult> {
     const signer = connectionKey;
     const facts = await readFacts();
+    if (gone === null && readFailed(facts)) {
+      // Published like every other failed read, so the record is read again
+      // after a wait. When this read succeeds and the device is signed in,
+      // the refusal is over: it was about an earlier key or device.
+      keptRefusal = { code, deviceId, signer };
+      const state = await settle();
+      return {
+        state,
+        refusal: state.kind === "signed_in" ? "ended" : "stands",
+      };
+    }
     if (
       (facts.kind !== "ready" && facts.kind !== "key_not_loaded") ||
       facts.record.deviceId !== deviceId
     ) {
       // Not this installation's device: a late close of a connection of a
-      // device that it no longer holds. Or the record could not be read.
+      // device that it no longer holds. Or the key store failed.
       return { state: current, refusal: "stands" };
     }
     const held = deps.keyStore.keys();

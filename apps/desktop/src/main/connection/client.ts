@@ -142,8 +142,7 @@ const RECONNECTABLE_STOPS: ReadonlySet<ConnectionStopReason> = new Set([
  * Whether a sign-in of the device that succeeds ends a stop with `reason`,
  * also while the device stays signed in (`signInSucceeded`): every one but
  * `update_required`, which the server's protocol version causes. The session
- * moves a refused device out of the signed-in state, but not when it could
- * not read the device's record.
+ * moves a refused device out of the signed-in state.
  */
 function endsWithSignIn(reason: ConnectionStopReason | null): boolean {
   return reason !== null && reason !== "update_required";
