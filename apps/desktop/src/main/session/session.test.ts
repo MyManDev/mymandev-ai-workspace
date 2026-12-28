@@ -5185,6 +5185,253 @@ describe("outcomes of the sign-in flow", () => {
   });
 });
 
+describe("a new device after one that is gone", () => {
+  const ways: [
+    string,
+    "revoked" | "removed",
+    (h: Harness) => Promise<unknown>,
+  ][] = [
+    ["a removal", "removed", (h) => h.session.removeDevice()],
+    [
+      "a revocation by the connection",
+      "revoked",
+      (h) => h.session.deviceRefused("device_revoked", DEVICE_ID),
+    ],
+    [
+      "a revocation by a token request",
+      "revoked",
+      (h) => {
+        h.api.deviceState = "revoked";
+        return h.session.listDevices();
+      },
+    ],
+    [
+      "a revocation by the answer to a renewal",
+      "revoked",
+      async (h) => {
+        h.session.signInStarted();
+        // The flow could not delete the files.
+        await h.session.signInFinished({
+          kind: "refused",
+          code: "device_revoked",
+        });
+      },
+    ],
+  ];
+
+  /** The flow stored the key of a new device; returns the unsaved record. */
+  async function registered(h: Harness): Promise<DeviceRecord> {
+    const key = await h.keyStore.create({ kind: "system" });
+    return { ...deviceRecord(key.publicKey), deviceId: OTHER_DEVICE_ID };
+  }
+
+  /** A start of a sign-in, which writes the kept record, and its cancel. */
+  async function startedAndCancelled(
+    h: Harness,
+    record: DeviceRecord | null,
+  ): Promise<DeviceSessionState> {
+    h.session.signInStarted();
+    if (record !== null) {
+      await h.records.write(record);
+    }
+    return h.session.signInFinished({ kind: "cancelled" });
+  }
+
+  /** Its files are gone before the session learns of it. */
+  const deletedByTheFlow: (typeof ways)[number] = [
+    "a revocation by the answer to a renewal whose flow deleted the files",
+    "revoked",
+    async (h) => {
+      h.session.signInStarted();
+      await h.keyStore.delete();
+      await h.records.delete();
+      await h.session.signInFinished({
+        kind: "refused",
+        code: "device_revoked",
+      });
+    },
+  ];
+
+  test.each([...ways, deletedByTheFlow])(
+    "after %s, a device whose record only the next start of a sign-in could write is signed in, although that sign-in was cancelled",
+    async (_name, kind, leave) => {
+      const h = harness();
+      await existingDevice(h);
+      await leave(h);
+      expect(h.session.state()).toEqual({ kind });
+      h.session.signInStarted();
+      const record = await registered(h);
+      // `record_not_saved`
+      expect(await h.session.signInFinished({ kind: "failed" })).toEqual({
+        kind,
+      });
+
+      expect(await startedAndCancelled(h, record)).toMatchObject({
+        kind: "signed_in",
+        account: { deviceId: OTHER_DEVICE_ID },
+      });
+
+      const signed = await h.session.signWebSocketChallenge(challengeFrame());
+      expect(signed).toMatchObject({
+        ok: true,
+        value: { deviceId: OTHER_DEVICE_ID },
+      });
+      expect(heldKeys(h)?.current).toBe(record.publicKey);
+    },
+  );
+
+  test.each(ways)(
+    "after %s, the files of that device that could not be deleted never bring it back",
+    async (_name, kind, leave) => {
+      for (const kept of ["the record", "the key and the record"]) {
+        nextFolder();
+        const h: Harness = harness(
+          undefined,
+          {
+            deviceRecords: {
+              read: () => h.records.read(),
+              write: (record) => h.records.write(record),
+              delete: () => Promise.reject(new Error("held")),
+            },
+          },
+          (store) =>
+            kept === "the record"
+              ? store
+              : { ...store, delete: () => Promise.reject(new Error("held")) },
+        );
+        await existingDevice(h);
+        await leave(h);
+        expect((await h.records.read()).kind).toBe("record");
+
+        expect(await startedAndCancelled(h, null), kept).toEqual({ kind });
+        expect(await h.session.refresh(), kept).toEqual({ kind });
+        expect(
+          (await h.session.signWebSocketChallenge(challengeFrame())).ok,
+        ).toBe(false);
+      }
+    },
+  );
+
+  test("a new device is signed in also when the session could not delete the key of the one that is gone", async () => {
+    const h = harness(undefined, {}, (store) => ({
+      ...store,
+      delete: () => Promise.reject(new Error("held")),
+    }));
+    await existingDevice(h);
+    await h.session.removeDevice();
+    expect(await h.session.refresh()).toEqual({ kind: "removed" });
+    await h.keyStore.delete();
+    const record = await registered(h);
+
+    expect(await startedAndCancelled(h, record)).toMatchObject({
+      kind: "signed_in",
+      account: { deviceId: OTHER_DEVICE_ID },
+    });
+  });
+
+  test("a new device is signed in also when only its sign-in could delete the key of a device whose renewal was refused as revoked", async () => {
+    let held = true;
+    const h = harness(undefined, {}, (store) => ({
+      ...store,
+      delete: () => (held ? Promise.reject(new Error("held")) : store.delete()),
+    }));
+    await existingDevice(h);
+    h.session.signInStarted();
+    // This outcome names no device.
+    await h.session.signInFinished({ kind: "refused", code: "device_revoked" });
+    expect(await h.session.refresh()).toEqual({ kind: "revoked" });
+    // A renewal of the device that is left stores a new key; only a record
+    // that names that key would show that the API accepted it.
+    await h.keyStore.replace();
+    expect(await h.session.refresh()).toEqual({ kind: "revoked" });
+
+    held = false;
+    h.session.signInStarted();
+    await h.records.delete();
+    await h.keyStore.delete();
+    const record = await registered(h);
+    // `record_not_saved`
+    expect(await h.session.signInFinished({ kind: "failed" })).toEqual({
+      kind: "revoked",
+    });
+
+    expect(await startedAndCancelled(h, record)).toMatchObject({
+      kind: "signed_in",
+      account: { deviceId: OTHER_DEVICE_ID },
+    });
+  });
+
+  test("a key that is loaded only after its device was revoked does not bring that device back", async () => {
+    const before = harness();
+    await existingDevice(before);
+    // After a restart, before the key is loaded.
+    const h = harness(before.api, {}, (store) => ({
+      ...store,
+      delete: () => Promise.reject(new Error("held")),
+    }));
+    await h.session.refresh();
+    expect(h.session.state().kind).toBe("key_not_loaded");
+    await h.session.deviceRefused("device_revoked", DEVICE_ID);
+    expect(h.session.state()).toEqual({ kind: "revoked" });
+
+    await h.keyStore.load();
+    expect(heldKeys(h)).not.toBeNull();
+    expect(await h.session.refresh()).toEqual({ kind: "revoked" });
+  });
+
+  test("a read that began while an earlier device was held does not end the revocation of the later one", async () => {
+    let deleteKey: () => void = () => undefined;
+    const deleting = new Promise<void>((resolve) => {
+      deleteKey = resolve;
+    });
+    let onMarkerRead: () => Promise<void> = async () => undefined;
+    const h: Harness = harness(
+      undefined,
+      {
+        signOutMarkers: {
+          read: async () => {
+            await onMarkerRead();
+            return h.markers.read();
+          },
+          write: (marker) => h.markers.write(marker),
+          delete: () => h.markers.delete(),
+        },
+      },
+      (store) => ({
+        ...store,
+        delete: async () => {
+          await deleting;
+          await store.delete();
+        },
+      }),
+    );
+    await h.records.write(await registered(h));
+    let finishRead: () => void = () => undefined;
+    const reading = new Promise<void>((resolve) => {
+      onMarkerRead = () => {
+        onMarkerRead = async () => undefined;
+        resolve();
+        return new Promise((finish) => {
+          finishRead = finish;
+        });
+      };
+    });
+    const read = h.session.refresh();
+    await reading;
+    await h.keyStore.delete();
+    const key = await h.keyStore.create({ kind: "system" });
+    await h.records.write(deviceRecord(key.publicKey));
+    const revoked = h.session.deviceRefused("device_revoked", DEVICE_ID);
+    await eventually(() => expect(h.session.state().kind).toBe("revoked"));
+
+    finishRead();
+    expect(await read).toEqual({ kind: "revoked" });
+
+    deleteKey();
+    expect((await revoked).state).toEqual({ kind: "revoked" });
+  });
+});
+
 describe("the grace period of an uncertain sign-in", () => {
   const NO_ANSWER: SignInOutcome = { kind: "failed", reason: "no_answer" };
 
