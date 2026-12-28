@@ -117,9 +117,9 @@
 // SDK, no tool and no request starts, no post starts, and the executor
 // settles at once with `aborted`.
 //
-// Defaults until the Project Manager decides (#450), beyond those of the
-// Claude executor that this one shares: the estimate's bytes per token for
-// OpenAI's tokenizers, counting the estimate for a response without
+// Choices (Project Manager decision of 2026-12-28, #450), beyond those of
+// the Claude executor that this one shares: the estimate's bytes per token
+// for OpenAI's tokenizers, counting the estimate for a response without
 // `usage` or with counts that cannot be read, `strict: false`, leaving out a
 // reasoning item without encrypted content or without the item after it,
 // and failing a response with an output item of a kind that no request asks
@@ -271,19 +271,17 @@ export const CODEX_RUN_LIMITS: CodexRunLimits = Object.freeze({
 
 /**
  * The bytes of a request's JSON body that the estimate counts as one input
- * token (default until the Project Manager decides, #450): the Claude
- * executor's conservative bound. OpenAI's tokenizers give about 4 bytes of
- * English or code per token, so 3 overestimates plain text, and the encrypted
- * reasoning of the history, which is base64 in the body, counts by its bytes.
- * Text that counts more tokens than its bytes divided by 3 is corrected by the
- * scale (`estimateCodexRequestTokens`).
+ * token: the Claude executor's conservative bound. OpenAI's tokenizers give
+ * about 4 bytes of English or code per token, so 3 overestimates plain text,
+ * and the encrypted reasoning of the history, which is base64 in the body,
+ * counts by its bytes. Text that counts more tokens than its bytes divided
+ * by 3 is corrected by the scale (`estimateCodexRequestTokens`).
  */
 export const CODEX_ESTIMATE_BYTES_PER_TOKEN = 3;
 
 /**
  * Tokens added to each estimate for what the API adds to a request, such as
- * the tools' definitions in the model's own format, with room to spare
- * (default until the Project Manager decides, #450).
+ * the tools' definitions in the model's own format, with room to spare.
  */
 export const CODEX_ESTIMATE_OVERHEAD_TOKENS = 1_000;
 

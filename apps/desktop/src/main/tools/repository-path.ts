@@ -69,8 +69,7 @@
  * - `alias`: the real path is not the path itself under the real root: it
  *   passes through a symbolic link or a junction, also one that stays inside
  *   the repository (Project Manager decision of 2026-12-07), or it names its
- *   target in another case or by a short name (default until the Project
- *   Manager decides, #450).
+ *   target in another case or by a short name.
  * - `hard_link`: the file has more than one hard link (Project Manager
  *   decision of 2026-12-07), since another name of it may lie outside.
  * - `changed`: the file or folder changed between its check and its read,
@@ -78,7 +77,7 @@
  *   recorded.
  * - `other_device`: the file or a folder on its path lies on another device
  *   than the repository's folder: a mount of another file system inside
- *   the repository (default until the Project Manager decides, #450).
+ *   the repository.
  * - `unsettled`: a folder on the path, or the folder to list, kept changing:
  *   its change time was too recent, or moved during the call, at every
  *   attempt (`READ_TOOL_SETTLING`). Nothing was answered; a later call may
@@ -112,9 +111,9 @@ export const REPOSITORY_PATH_REFUSALS = Object.freeze([
 ] as const);
 export type RepositoryPathRefusal = (typeof REPOSITORY_PATH_REFUSALS)[number];
 
-/** The longest path that a tool takes, in UTF-16 code units (default, #450). */
+/** The longest path that a tool takes, in UTF-16 code units. */
 export const MAX_REPOSITORY_PATH_LENGTH = 1_024;
-/** The longest segment, in UTF-16 code units (default, #450). */
+/** The longest segment, in UTF-16 code units. */
 export const MAX_REPOSITORY_PATH_SEGMENT_LENGTH = 255;
 
 /**
@@ -162,8 +161,8 @@ function refused(reason: RepositoryPathRefusal): RepositoryPathParse {
 
 /**
  * The names that make a path a secret path, one closed list (Project Manager
- * decision of 2026-12-07; the list itself is a default until the Project
- * Manager decides, #450). Every rule reads one segment of the path, so a secret
+ * decision of 2026-12-07; the list itself stays as it is by the decision of
+ * 2026-12-28, #450). Every rule reads one segment of the path, so a secret
  * name refuses the entry itself and, when it is a folder, everything under
  * it: `.ssh` and `.ssh/id_rsa` alike. Each is compared in lower case,
  * because Windows and macOS name files without regard to case by default, so

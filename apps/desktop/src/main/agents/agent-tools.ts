@@ -269,8 +269,7 @@ const ANSWER_HOURS = DECISION_LIFETIME_MS / (60 * 60_000);
  * allows nothing. So it is offered in every request of every run, with and
  * without a repository, and it stays offered after a question was refused: a
  * request that offers something else than the last one loses Claude's
- * thinking (`claude-executor.ts`). The texts are a default until the Project
- * Manager decides (#450).
+ * thinking (`claude-executor.ts`).
  */
 const ASK_TOOLS: readonly AgentTool[] = Object.freeze([
   tool(
@@ -411,13 +410,13 @@ export function offeredTools(
 }
 
 /**
- * The system prompt of one request (default until the Project Manager
- * decides, #450): what the agent is, what becomes of its answer, the tools
- * of this request by name, and the rules of the tools that it holds. It is
- * sent with every request, so it stays short, and it says only what is true
- * of this request: a tool whose capability the run does not hold now is
- * neither named nor explained. It takes the tools of the request by their
- * names alone, so that a request's own tools can be passed to it.
+ * The system prompt of one request: what the agent is, what becomes of its
+ * answer, the tools of this request by name, and the rules of the tools that
+ * it holds. It is sent with every request, so it stays short, and it says
+ * only what is true of this request: a tool whose capability the run does
+ * not hold now is neither named nor explained. It takes the tools of the
+ * request by their names alone, so that a request's own tools can be passed
+ * to it.
  */
 export function agentSystemPrompt(
   tools: readonly { readonly name: string }[],

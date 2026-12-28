@@ -107,7 +107,7 @@
 // characters that show as a blank (`BLANKS`) on this side, read as a space,
 // and a line or a paragraph separator inside a name or a key on the other,
 // because a reader sees the name split there, as with a line feed inside a
-// name. Both are defaults until the Project Manager decides (#450).
+// name. Both stay so by the Project Manager's decision of 2026-12-28 (#450).
 
 /** Characters that may stand between two words of a role, or none. */
 const BETWEEN = String.raw`[^\p{L}\p{N}]*`;
@@ -332,12 +332,12 @@ const LOOK_ALIKES: ReadonlyMap<string, string> = new Map(
 /**
  * The characters that show as a blank but are neither whitespace nor
  * default-ignorable, which `fold` reads as a space (the fix round of
- * 2026-12-24, a default until the Project Manager decides, #450): the Braille
- * pattern blank U+2800, and the Egyptian hieroglyph full blank U+13441 and half
- * blank U+13442, which Unicode counts as letters. Read as what they are, a line
- * that held nothing else was not blank, so a role alone on its line took its
- * value from that line instead of from the name below it, and one of the two
- * letters beside a name or a role made it part of another word.
+ * 2026-12-24): the Braille pattern blank U+2800, and the Egyptian hieroglyph
+ * full blank U+13441 and half blank U+13442, which Unicode counts as
+ * letters. Read as what they are, a line that held nothing else was not
+ * blank, so a role alone on its line took its value from that line instead
+ * of from the name below it, and one of the two letters beside a name or a
+ * role made it part of another word.
  */
 const BLANKS = /[\u2800\u{13441}\u{13442}]/gu;
 
@@ -462,8 +462,7 @@ function linesAttributeCommitToAi(lines: readonly string[]): boolean {
  * terminal shows on that line and the second reads as a line of its own. A
  * message that would need both at once, a role behind one separator and its
  * name, not indented, behind the next, is refused by neither, and the
- * fix round of 2026-12-24 kept the rule so, a default until the Project
- * Manager decides (#450).
+ * fix round of 2026-12-24 kept the rule so.
  *
  * It never throws, whatever the text: the message schema asks
  * `isWellFormed()` before it asks this, so a lone surrogate does not reach

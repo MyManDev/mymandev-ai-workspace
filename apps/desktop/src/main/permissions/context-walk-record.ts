@@ -18,8 +18,7 @@ import type {
 } from "@mymandev/protocol";
 
 /**
- * The result code of a walk, a closed list (defaults until the Project
- * Manager decides, #450):
+ * The result code of a walk, a closed list:
  *
  * - `ok`: the file list was ready for the context, whole or cut
  *   (`truncated`). A run aborted right after the record may still not use

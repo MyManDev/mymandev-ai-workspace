@@ -25,7 +25,7 @@ import type { ScheduleTimer } from "./shell-process.ts";
 /**
  * How long a command that was stopped at a limit may take to end before it is
  * answered anyway, so that a kill that hangs cannot hold the answer. The kill
- * goes on. A default until the Project Manager decides (#450).
+ * goes on.
  */
 export const GIT_KILL_GRACE_MS = 5_000;
 

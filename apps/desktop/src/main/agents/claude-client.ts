@@ -46,24 +46,21 @@ export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 /**
  * The retries of the SDK for a request that failed with `408`, `409`,
  * `429`, a `5xx`, or a lost connection, also one that is lost while a good
- * answer arrives (`withWholeAnswer`) (its default; default until the
- * Project Manager decides, #450).
+ * answer arrives (`withWholeAnswer`) (its default).
  */
 export const CLAUDE_MAX_RETRIES = 2;
 
 /**
  * The time that one request may take until its whole answer is here,
- * retries not included, in milliseconds: the SDK's default of 10 minutes
- * (default until the Project Manager decides, #450). A request that reached
- * it is retried as one whose connection was lost.
+ * retries not included, in milliseconds: the SDK's default of 10 minutes.
+ * A request that reached it is retried as one whose connection was lost.
  */
 export const CLAUDE_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * The time that the key check's one request may take until its whole answer
  * is here, in milliseconds. A person is waiting for it, so it is far
- * shorter than a run's request (default until the Project Manager decides,
- * #450).
+ * shorter than a run's request.
  */
 export const CLAUDE_KEY_CHECK_TIMEOUT_MS = 15 * 1000;
 

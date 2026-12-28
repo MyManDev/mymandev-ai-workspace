@@ -18,8 +18,8 @@
 //    folder's real path (`outside`) and be exactly the path under it
 //    (`alias`): a path through a symbolic link or a junction is refused,
 //    also one that stays inside (Project Manager decision of 2026-12-07),
-//    and so is a path in another case or with a short name, which the real path
-//    writes otherwise (defaults until the Project Manager decides, #450).
+//    and so is a path in another case or with a short name, which the real
+//    path writes otherwise.
 // 4. Every folder from the repository's folder down to the path's parent is
 //    read with `lstat` and recorded with its change time: each must be a
 //    folder, not a link (`changed`), on the repository's device
@@ -116,8 +116,7 @@ import {
 } from "./tool-dispatcher.ts";
 
 /**
- * The bounds of the read tools (defaults until the Project Manager
- * decides, #450):
+ * The bounds of the read tools:
  *
  * - `maxFileBytes`: at most this many bytes of a file are read and
  *   answered; a longer file is read up to it and answered with
@@ -134,8 +133,7 @@ export const READ_TOOL_LIMITS = Object.freeze({
 });
 
 /**
- * How the read tools wait for settled change times (defaults until the
- * Project Manager decides, #450):
+ * How the read tools wait for settled change times:
  *
  * - `marginMs`: a folder's change time must be older than the start of the
  *   call by more than this, which is more than the steps of the clocks that
@@ -154,10 +152,7 @@ export const READ_TOOL_SETTLING = Object.freeze({
   attempts: 3,
 });
 
-/**
- * The names of the read tools (defaults until the Project Manager
- * decides, #450).
- */
+/** The names of the read tools. */
 export const READ_TOOL_NAMES = Object.freeze({
   listDirectory: "list_directory",
   readFile: "read_file",
@@ -912,8 +907,7 @@ export function createReadTools(options: ReadToolOptions): readonly Tool[] {
           size: Number(opened.size),
           truncated,
           binary: content === null,
-          // Binary content is not answered (default until the Project
-          // Manager decides, #450).
+          // Binary content is not answered.
           content,
         },
       };

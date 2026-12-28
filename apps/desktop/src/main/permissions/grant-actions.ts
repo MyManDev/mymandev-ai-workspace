@@ -22,11 +22,10 @@
 //   owned by the account, and on a known host device that is not this
 //   one), and never on its own. An agent whose host is not known, from a
 //   server without `hostDeviceId` or before this device's key is ready, is
-//   not read, because it may be this device's own (default until the
-//   Project Manager decides, #450). The answer carries no host device and no
-//   record fact; only grants of the agent that was asked for are passed
-//   on, as `GrantView`s, at most `GRANT_LIMITS.agentGrants`. Nothing is
-//   kept: each call reads again.
+//   not read, because it may be this device's own. The answer carries no
+//   host device and no record fact; only grants of the agent that was asked
+//   for are passed on, as `GrantView`s, at most `GRANT_LIMITS.agentGrants`.
+//   Nothing is kept: each call reads again.
 // - What is offered. Every capability. A grant names one scope, a
 //   repository or, for `provider.use`, a provider connection of this
 //   device, and an optional lifetime, checked with the protocol's

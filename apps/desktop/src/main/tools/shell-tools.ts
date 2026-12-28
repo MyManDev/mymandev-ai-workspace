@@ -71,8 +71,7 @@
 // command itself is free to leave that folder; the check is of where it
 // starts.
 //
-// What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`,
-// defaults until the Project Manager decides, #450):
+// What bounds a command, and what the answer says (`SHELL_TOOL_LIMITS`):
 //
 // - A wall clock of 10 minutes. At it the process tree is killed and the
 //   call is answered with `result: "timeout"`, the output the command wrote
@@ -180,17 +179,13 @@ import {
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/**
- * The name of the shell tool (default until the Project Manager
- * decides, #450).
- */
+/** The name of the shell tool. */
 export const SHELL_TOOL_NAMES = Object.freeze({
   runCommand: "run_command",
 } as const);
 
 /**
- * The bounds of the shell tool (defaults until the Project Manager
- * decides, #450):
+ * The bounds of the shell tool:
  *
  * - `timeoutMs`: the wall clock of one command, 10 minutes. The process tree
  *   is killed at it and the call is answered `timeout`.
@@ -293,14 +288,14 @@ function hasVisibleCharacter(text: string): boolean {
 }
 
 /**
- * The command of `run_command` (defaults until the Project Manager
- * decides, #450): text of at most `maxCommandLength` UTF-16 code units that is
- * well-formed (no lone surrogate, which UTF-8 cannot hold and which the record
- * of the action refuses), holds at least one character a reader can see
- * (Project Manager decision of 2026-12-23, `hasVisibleCharacter`), and holds
- * no control character but the line feed and the tab. A command that these
- * rules refuse is an invalid input (`invalid_input`), as any other input
- * that does not parse, and nothing is recorded and nothing runs.
+ * The command of `run_command`: text of at most `maxCommandLength` UTF-16
+ * code units that is well-formed (no lone surrogate, which UTF-8 cannot hold
+ * and which the record of the action refuses), holds at least one character
+ * a reader can see (Project Manager decision of 2026-12-23,
+ * `hasVisibleCharacter`), and holds no control character but the line feed
+ * and the tab. A command that these rules refuse is an invalid input
+ * (`invalid_input`), as any other input that does not parse, and nothing is
+ * recorded and nothing runs.
  *
  * On Windows a line feed is refused as well, because `cmd.exe` takes one
  * command line and runs the first line of a command that holds several:

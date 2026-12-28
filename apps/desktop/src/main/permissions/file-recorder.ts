@@ -119,9 +119,9 @@
 //   tool call, and a walk reach the operating system with their write call,
 //   which a crash of the application does not undo, and reach the disk with
 //   the next shell start, the next rotation of their series, or when their
-//   file is dropped or closed. Default until the Project Manager decides
-//   (#450): a denial loop of a misbehaving executor, or the many reads of an
-//   agent, then do not flush once for every record on the main process.
+//   file is dropped or closed: a denial loop of a misbehaving executor, or
+//   the many reads of an agent, then do not flush once for every record on
+//   the main process.
 // - Rotation. A file of the denials and shell starts or of the tool calls
 //   holds at most `maxFileBytes`, and a file of the actions at most
 //   `maxActionFileBytes`. A record that does not fit starts the next
@@ -129,7 +129,7 @@
 //   each of the first two series, and the newest `maxActionFiles` files of
 //   the actions, are kept: the older ones of that series are deleted. A
 //   closed file's content is never changed, and a file is never renamed.
-//   Defaults until the Project Manager decides (#450): 2 MiB per file and 5
+//   The limits (`ENFORCEMENT_RECORD_LIMITS`) are 2 MiB per file and 5
 //   files for the denials and shell starts and for the tool calls, so at most
 //   10 MiB for each, and 2 MiB per file and 20 files for the actions, so at
 //   most 40 MiB for them, and 60 MiB together.
@@ -242,7 +242,7 @@ export interface EnforcementRecordLimits {
 }
 
 /**
- * Defaults until the Project Manager decides (#450). For the denials and shell
+ * The limits of the files and of a line. For the denials and shell
  * starts, and for the tool calls, each on its own: a file holds at most
  * 2 MiB, about 6,300 to 6,500 denials, 7,700 shell starts, or 5,100 tool
  * calls, and the newest 5 files are kept, so each of the two series takes
@@ -308,7 +308,7 @@ export const ENFORCEMENT_RECORD_FOLDER_MODE = 0o700;
  * walk within this many milliseconds of the last attempt fails at once with
  * the last code, without touching the disk; a shell start and an action
  * about to happen always try to write, so the series of the actions never
- * waits. Default until the Project Manager decides (#450).
+ * waits.
  */
 export const ENFORCEMENT_RECORD_RETRY_MS = 1000;
 

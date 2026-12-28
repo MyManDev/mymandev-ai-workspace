@@ -161,7 +161,7 @@ export const HEARTBEAT_INTERVAL_MS = 30_000;
  * connection whose peer is gone. 10 heartbeats are 5 minutes, which leaves
  * room for several slow statements of one message in a row. One that reaches
  * the database's limit of 30 seconds fails the message, which closes the
- * connection anyway. A default until the Project Manager decides (#450).
+ * connection anyway.
  */
 export const MAX_UNREAD_HEARTBEATS = 10;
 
