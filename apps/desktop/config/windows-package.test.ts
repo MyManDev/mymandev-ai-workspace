@@ -85,6 +85,22 @@ test("only the built files and package.json go into the package, in an asar arch
   }
 });
 
+test("the packaged program is no Node.js, takes no Node.js options and no --inspect, and loads its code only from an unchanged archive", async () => {
+  const packager = await windowsPackager();
+  const { electronFuses } = packager.config;
+
+  expect(electronFuses).toEqual({
+    runAsNode: false,
+    enableNodeOptionsEnvironmentVariable: false,
+    enableNodeCliInspectArguments: false,
+    onlyLoadAppFromAsar: true,
+    enableEmbeddedAsarIntegrityValidation: true,
+  });
+  // Without the hash in the program, the check would refuse every start.
+  expect(packager.config.disableAsarIntegrity ?? false).toBe(false);
+  expect(packager.config.asar).toBe(true);
+});
+
 test("the installer is for 64-bit Windows, and its name says its version and that it is unsigned", () => {
   const { nsis, win } = windowsPackageConfiguration();
 

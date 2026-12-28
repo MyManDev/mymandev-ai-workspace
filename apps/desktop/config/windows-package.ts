@@ -36,6 +36,27 @@ export function windowsPackageConfiguration(): Configuration {
     // electron-vite bundles everything that the application loads into out/.
     files: ["out/**", "package.json"],
     asar: true,
+    // Switches in the Electron program itself, which nothing in its
+    // environment or on its command line can turn back (#17, Project
+    // Manager decision of 2026-12-28). Otherwise, another program could run
+    // its own code as this application, with its name and its access to the
+    // person's data.
+    electronFuses: {
+      // ELECTRON_RUN_AS_NODE, which makes the program a plain Node.js.
+      runAsNode: false,
+      // NODE_OPTIONS and NODE_EXTRA_CA_CERTS. Electron also takes both out
+      // of its environment, so no command that it starts gets them.
+      enableNodeOptionsEnvironmentVariable: false,
+      // --inspect and the like, which open the main process to Node.js's
+      // debugger.
+      enableNodeCliInspectArguments: false,
+      // The program loads its code only from resources/app.asar. The hash of
+      // the archive's header is written into the program, which checks it as
+      // it opens the archive, and the header holds the hash of each file,
+      // which is checked as the file is read.
+      onlyLoadAppFromAsar: true,
+      enableEmbeddedAsarIntegrityValidation: true,
+    },
     npmRebuild: false,
     // The checksums of the electron npm package, which the lockfile covers
     // (ADR 0016), instead of the list beside the archive on the server.
