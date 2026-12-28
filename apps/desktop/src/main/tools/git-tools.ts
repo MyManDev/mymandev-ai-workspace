@@ -66,12 +66,13 @@
 //   Manager decision of 2026-12-23 on #36). The push reads the remote's name
 //   and the ref once, before its action is recorded (`preparePush`), the
 //   dispatcher writes both into the action's record (`destination`), and the
-//   push then names exactly those to Git (`runPush`), reading no
-//   configuration value again itself. Git resolves the remote's URL or URLs
-//   when it pushes, from the configuration at that moment, so the record
-//   does not tell a remote that kept its name and was pointed elsewhere: a
-//   change of a remote's URL settings, by a terminal command for example, is
-//   shown only by that command's own record (`ToolActionDestination`). A
+//   push then names exactly those to Git (`runPush`), reading neither again:
+//   after the record it reads only the names of the settings that would
+//   refuse it (below). Git resolves the remote's URL or URLs when it pushes,
+//   from the configuration at that moment, so the record does not tell a
+//   remote that kept its name and was pointed elsewhere: a change of a
+//   remote's URL settings, by a terminal command for example, is shown only
+//   by that command's own record (`ToolActionDestination`). A
 //   remote or a ref that the rules of `git-push-destination.ts` refuse is no
 //   upstream, so a destination is never recorded cut or escaped. The URL is
 //   read only to see that it is set, and is never answered or recorded.
@@ -154,28 +155,23 @@
 //   another repository's configuration); and the hooks. The other commands
 //   (`rev-parse`, `config`, `var`, `ls-files --cached`, and `symbolic-ref`)
 //   read no file of the working tree and run none of these.
-// - A push is the one command that trusts the repository's configuration.
-//   It needs a transport, so the programs that Git starts for it are the
-//   ones that repository's configuration names: `core.sshCommand` or
-//   `remote.<remote>.sshCommand` as the transport, `core.gitProxy` for a
-//   `git://` URL, `core.askpass` and `credential.helper` for a credential,
-//   and `remote.<remote>.pushurl` or `url.<base>.pushInsteadOf` as the
-//   destination, which may be a configuration that came with a clone rather
-//   than one the person wrote; a destination that is a local path or a
-//   `file://` URL also runs `remote.<remote>.receivepack` (by default
-//   `git-receive-pack`) and the receiving repository's hooks on this machine.
-//   The three read commands trust none of it: they allow no transport at
-//   all. The read, write, and Git tools of an agent cannot write
-//   `.git/config`: the path rules and the write deny list refuse `.git` at
-//   every depth, and these tools write no configuration value. A terminal
-//   command can, under `terminal.execute` (`shell-tools.ts`), as it can
-//   change any file that the person can, so a program named there can come
-//   from an agent's terminal command, as it can from a clone.
-//   PENDING DECISION (Project Manager, #450, raised by the security review):
-//   whether a push is refused when the repository-local scope sets any of
-//   those keys, at the cost of refusing a per-repository deploy key, which
-//   is a common and legitimate setup. Nothing is changed until that is
-//   decided (`GIT_PUSH_GLOBAL_ARGS` in `git-process.ts`).
+// - A push that the repository's own configuration would steer does not run
+//   (Project Manager decision of 2026-12-28, #450). A push needs a
+//   transport, so Git starts the programs that its configuration names for
+//   one, to connect and to answer for a credential, and sends the commits
+//   where the configuration's URL settings point. Those of the person's
+//   global and system configuration are the person's own and are used. When
+//   `.git/config`, `config.worktree`, or a file that one of them includes
+//   holds one of the settings of `git-push-settings.ts`, which says why each
+//   is one, the push is refused (`repository_config`), whether that
+//   configuration came with the folder, was written by the person, or was
+//   written by a terminal command; a deploy key that one repository sets
+//   through `core.sshCommand` is refused with it. The check is the last thing
+//   before the push (`ownSettingsRefusal`). `remote.<remote>.url` is the
+//   destination itself and is taken as the repository names it: where it is a
+//   local path or a `file://` URL, `git-receive-pack` and the receiving
+//   repository's hooks run on this machine (above). The three read commands
+//   need none of this: they allow no transport at all.
 //
 // What an answer holds: plain JSON data with no absolute path and no
 // credential. Git's own text is never passed on. The one place where bytes
@@ -220,6 +216,13 @@ import {
 import { isInvisibleCharacter } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
 import { isBranchRef, isPushDestination } from "./git-push-destination.ts";
+import {
+  LOCAL_SETTINGS_ARGS,
+  localSettingsSteerPush,
+  SCOPED_SETTINGS_ARGS,
+  scopedSettingsSteerPush,
+  UNKNOWN_OPTION_EXIT_CODE,
+} from "./git-push-settings.ts";
 import type { GitToolRefusal } from "./git-refusals.ts";
 import {
   isMissing,
@@ -1575,13 +1578,13 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
 
   /**
    * What a push reads before its action is recorded, and every refusal that
-   * comes before anything is pushed (#36, Project Manager decision of
+   * comes before that record (#36, Project Manager decision of
    * 2026-12-23: the record of a push holds its destination): the
    * repository's checked folder, the branch that `HEAD` is on, and the
    * destination that the branch's upstream configuration names, once the
    * remote is found configured and the branch is not behind it. The
    * dispatcher records the destination, and the push then runs with a
-   * frozen copy of this object (`runPush`), reading no configuration value
+   * frozen copy of this object (`runPush`), reading none of these values
    * again: the record names the remote and the ref that the push names to
    * Git, which resolves the remote's URL or URLs itself when it pushes. A
    * refusal here leaves only the call's record, which holds the refusal, as
@@ -1671,11 +1674,62 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
+   * Null when the repository's own configuration holds none of the settings
+   * that refuse a push to `remote` (`git-push-settings.ts`), and a refusal
+   * otherwise (`repository_config`; Project Manager decision of 2026-12-28,
+   * #450). One query, and a second one only for a Git before 2.26, which does
+   * not know the first. A query that fails in any other way, and an answer
+   * that cannot be read, refuse the push too. Neither the setting nor its
+   * value is answered.
+   */
+  async function ownSettingsRefusal(
+    cwd: string,
+    remote: string,
+    context: ToolRunContext,
+  ): Promise<Failure | null> {
+    let steers = scopedSettingsSteerPush;
+    let outcome = await git(
+      cwd,
+      SCOPED_SETTINGS_ARGS,
+      GIT_TOOL_GIT_LIMITS.names,
+      context,
+    );
+    if (
+      !outcome.ok &&
+      outcome.failure === "exit" &&
+      outcome.exitCode === UNKNOWN_OPTION_EXIT_CODE
+    ) {
+      steers = localSettingsSteerPush;
+      outcome = await git(
+        cwd,
+        LOCAL_SETTINGS_ARGS,
+        GIT_TOOL_GIT_LIMITS.names,
+        context,
+      );
+    }
+    if (!outcome.ok) {
+      return outcomeFailure(outcome);
+    }
+    switch (steers(outcome.stdout, remote)) {
+      case false:
+        return null;
+      case true:
+        return gitFailed("repository_config");
+      case null:
+        return gitFailed("failed");
+    }
+  }
+
+  /**
    * Pushes the branch to the remote and the ref that `preparePush` resolved
-   * and the dispatcher recorded, and names no other: no configuration value
-   * is read again here, so a change of the branch's upstream after the
-   * record changes neither. Git resolves the remote's URL or URLs when it
-   * pushes, which the record does not hold (`ToolActionDestination`).
+   * and the dispatcher recorded, and names no other: neither is read again
+   * here, so a change of the branch's upstream after the record changes
+   * neither. Git resolves the remote's URL or URLs when it pushes, which the
+   * record does not hold (`ToolActionDestination`).
+   *
+   * Right before the push, the repository's own configuration is checked
+   * (`ownSettingsRefusal`). The check comes after the action's record, so the
+   * record of the call holds its refusal.
    */
   async function runPush(
     _input: unknown,
@@ -1686,6 +1740,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       return ABORTED;
     }
     const { root, branch, localRef, destination } = prepared;
+    const refusal = await ownSettingsRefusal(root, destination.remote, context);
+    if (refusal !== null) {
+      return refusal;
+    }
     const outcome = await pushRunner.run(
       root,
       [

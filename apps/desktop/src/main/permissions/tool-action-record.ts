@@ -122,14 +122,17 @@ export const MAX_RECORDED_COMMAND_BYTES = 1024;
  *
  * The remote's URL is never recorded: it can hold a credential, and the
  * push reads it only to see that it is set. Git resolves the remote's URL or
- * URLs when it pushes, from the repository's configuration at that moment:
+ * URLs when it pushes, from the configuration at that moment:
  * `remote.<name>.url`, one or more `remote.<name>.pushurl`, all of which a
  * push updates, `url.<base>.insteadOf`, which rewrites a push URL as well,
- * and `url.<base>.pushInsteadOf`. So the record tells a push to a remote
- * that the agent added under a name of its own from a push to the
- * project's remote, but not a push to a remote that kept its name and was
- * pointed elsewhere: a change of a remote's URL settings, by a terminal
- * command for example, is shown only by that command's own record.
+ * and `url.<base>.pushInsteadOf`; the last three only from the person's own
+ * configuration, because a push is refused when the repository's own sets one
+ * of them for it (Project Manager decision of 2026-12-28, #450). So the
+ * record tells a push to a remote that the agent added under a name of its
+ * own from a push to the project's remote, but not a push to a remote that
+ * kept its name and was pointed elsewhere: a change of a remote's URL
+ * settings, by a terminal command for example, is shown only by that
+ * command's own record.
  *
  * Both texts are held to the push's own rules
  * (`tools/git-push-destination.ts`): a remote's name of at most 100

@@ -32,6 +32,7 @@ import {
   findGitExecutable,
   GIT_PUSH_GLOBAL_ARGS,
   parseGitVersion,
+  type ExecFileFunction,
 } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import { enforcementRecordLine } from "../permissions/file-recorder.ts";
@@ -146,13 +147,16 @@ function gitWith(
 }
 
 /** The Git tools built on the real `git`, with the test's empty Git home. */
-function toolsFor(home: string): ReadonlyMap<string, Tool> {
+function toolsFor(
+  home: string,
+  startGit: ExecFileFunction = execFile,
+): ReadonlyMap<string, Tool> {
   const source = toolEnvironment(home);
   const locateGit = () =>
     findGitExecutable(source, process.platform, path, isExecutableFile);
   const tools = createGitTools({
     runner: createGitRunner({
-      execFile,
+      execFile: startGit,
       environment: buildGitEnvironment(source, process.platform),
       locateGit,
     }),
@@ -1172,6 +1176,243 @@ test(
     );
     expect(line).not.toContain("remote.git");
     expect(JSON.stringify(records)).not.toContain(path.basename(base));
+  },
+);
+
+/** What `git_push` answers for a repository whose own settings steer it. */
+const STEERED = Object.freeze({
+  ok: false,
+  code: "git_failed",
+  reason: "repository_config",
+});
+
+/** The major and minor version of the machine's Git. */
+function gitVersion(base: string, home: string): readonly [number, number] {
+  return parseGitVersion(git(base, home, "version")) ?? [0, 0];
+}
+
+function atLeast(
+  version: readonly [number, number],
+  major: number,
+  minor: number,
+): boolean {
+  return version[0] > major || (version[0] === major && version[1] >= minor);
+}
+
+/** Starts Git as one before 2.26 answers: it does not know `--show-scope`. */
+const oldGit: ExecFileFunction = (file, args, options, callback) =>
+  execFile(
+    file,
+    args.map((arg) => (arg === "--show-scope" ? "--unknown-option" : arg)),
+    options,
+    callback,
+  );
+
+/** A program that leaves a marker, as a command of the configuration. */
+async function markerProgram(
+  base: string,
+): Promise<{ readonly command: string; readonly ran: () => boolean }> {
+  const script = path.join(base, "program.sh");
+  const marker = path.join(base, "program-ran");
+  await writeFile(
+    script,
+    `#!/bin/sh\necho ran > "${marker.replaceAll("\\", "/")}"\nexit 1\n`,
+  );
+  return {
+    command: `sh '${script.replaceAll("\\", "/")}'`,
+    ran: () => existsSync(marker),
+  };
+}
+
+/** A repository whose branch has its upstream at a bare remote. */
+async function withUpstream(base: string, home: string) {
+  const { repo, remote } = await withRemote(base, home);
+  git(repo, home, "config", "branch.main.remote", "origin");
+  git(repo, home, "config", "branch.main.merge", "refs/heads/main");
+  const elsewhere = path.join(base, "elsewhere.git");
+  await mkdir(elsewhere);
+  git(elsewhere, home, "init", "--bare", "--quiet", "--initial-branch=main");
+  return { repo, remote, elsewhere };
+}
+
+test(
+  "a push is refused for settings of the repository's own configuration that steer it, in any case, and nothing is pushed or started",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote, elsewhere } = await withUpstream(base, home);
+    const tools = toolsFor(home);
+    const program = await markerProgram(base);
+    const config = path.join(repo, ".git", "config");
+    const url = (folder: string) => folder.replaceAll("\\", "/");
+    git(repo, home, "remote", "set-url", "origin", url(remote));
+    const own = await readFile(config, "utf8");
+
+    // A few of the settings; the unit test holds every name.
+    const settings: readonly (readonly [string, string])[] = [
+      [
+        '[credential "https://example.invalid"]',
+        `uiHelper = ${program.command}`,
+      ],
+      ['[Remote "origin"]', `PushURL = ${url(elsewhere)}`],
+      ['[remote "origin"]', `receivepack = ${program.command}`],
+    ];
+    for (const [section, setting] of settings) {
+      await writeFile(config, `${own}${section}\n\t${setting}\n`);
+      expect(
+        await run(tools, "git_push", repo),
+        `${section} ${setting}`,
+      ).toEqual(STEERED);
+    }
+    expect(program.ran()).toBe(false);
+    expect(remoteHead(remote, home)).toBeNull();
+    expect(remoteHead(elsewhere, home)).toBeNull();
+
+    // The controls: a plain push follows such a setting, so the test would
+    // see one that is not refused.
+    await writeFile(
+      config,
+      `${own}[remote "origin"]\n\tpushurl = ${url(elsewhere)}\n`,
+    );
+    git(repo, home, "push", "--quiet", "--no-verify", "origin", "main");
+    expect(remoteHead(elsewhere, home)).toBe(head(repo, home));
+    expect(remoteHead(remote, home)).toBeNull();
+    await writeFile(
+      config,
+      `${own}[remote "origin"]\n\treceivepack = ${program.command}\n`,
+    );
+    expect(() =>
+      git(repo, home, "push", "--quiet", "--no-verify", "origin", "main"),
+    ).toThrow();
+    expect(program.ran()).toBe(true);
+
+    git(elsewhere, home, "update-ref", "-d", "refs/heads/main");
+
+    // The same repository without any of them still pushes, also with
+    // settings that do not steer this push: an account name, a group, and the
+    // push URL of two other remotes, one with a name of another case.
+    await writeFile(
+      config,
+      `${own}[credential]\n\tusername = somebody\n` +
+        `[remote "upstream"]\n\tpushurl = ${url(elsewhere)}\n` +
+        `[remote "Origin"]\n\tpushurl = ${url(elsewhere)}\n` +
+        "[remotes]\n\tall = origin upstream\n",
+    );
+    expect(await run(tools, "git_push", repo)).toMatchObject({ ok: true });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
+    expect(remoteHead(elsewhere, home)).toBeNull();
+  },
+);
+
+test(
+  "a push still runs with the same settings in the person's own configuration, on an old Git as well",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote, elsewhere } = await withUpstream(base, home);
+    const url = (folder: string) => folder.replaceAll("\\", "/");
+    git(repo, home, "remote", "set-url", "origin", url(remote));
+    // Also from a file that the person's configuration includes.
+    await writeFile(
+      path.join(home, "more"),
+      `[url "${url(elsewhere)}"]\n\tpushInsteadOf = ${url(remote)}\n`,
+    );
+    await writeFile(
+      path.join(home, ".gitconfig"),
+      "[core]\n\tsshCommand = ssh\n[credential]\n\thelper = store\n" +
+        '[remote "origin"]\n\treceivepack = git-receive-pack\n' +
+        "[include]\n\tpath = more\n",
+    );
+    expect(await run(toolsFor(home), "git_push", repo)).toMatchObject({
+      ok: true,
+      result: { result: "pushed" },
+    });
+    // The person's own setting was followed.
+    expect(remoteHead(elsewhere, home)).toBe(head(repo, home));
+    expect(remoteHead(remote, home)).toBeNull();
+    expect(await run(toolsFor(home, oldGit), "git_push", repo)).toMatchObject({
+      ok: true,
+      result: { result: "up_to_date" },
+    });
+  },
+);
+
+test(
+  "a push is refused for a setting that the repository's configuration includes, or holds for one working tree, on an old Git as well",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote, elsewhere } = await withUpstream(base, home);
+    const version = gitVersion(base, home);
+    const url = (folder: string) => folder.replaceAll("\\", "/");
+    const tools = toolsFor(home);
+    const old = toolsFor(home, oldGit);
+    const config = path.join(repo, ".git", "config");
+    const own = await readFile(config, "utf8");
+    const steering = `[remote "origin"]\n\tpushurl = ${url(elsewhere)}\n`;
+    const included = path.join(base, "included");
+    await writeFile(included, steering);
+
+    for (const section of ["[include]", '[includeIf "gitdir:**/.git"]']) {
+      await writeFile(config, `${own}${section}\n\tpath = ${url(included)}\n`);
+      expect(await run(tools, "git_push", repo), section).toEqual(STEERED);
+      expect(await run(old, "git_push", repo), section).toEqual(STEERED);
+    }
+    // A condition that only the person's configuration fulfils: Git decides
+    // it over the whole configuration, as it does for the push.
+    if (atLeast(version, 2, 36)) {
+      await writeFile(
+        path.join(home, ".gitconfig"),
+        '[remote "own"]\n\turl = https://own.example.invalid/x.git\n',
+      );
+      await writeFile(
+        config,
+        `${own}[includeIf "hasconfig:remote.*.url:https://own.example.invalid/**"]\n\tpath = ${url(included)}\n`,
+      );
+      expect(await run(tools, "git_push", repo)).toEqual(STEERED);
+      await writeFile(path.join(home, ".gitconfig"), "");
+    }
+    await writeFile(config, own);
+
+    // A linked worktree reads the common configuration of its repository.
+    const linked = path.join(base, "linked");
+    git(repo, home, "worktree", "add", "--quiet", "-b", "side", linked);
+    git(repo, home, "config", "branch.side.remote", "origin");
+    git(repo, home, "config", "branch.side.merge", "refs/heads/side");
+    const both = await readFile(config, "utf8");
+    await writeFile(config, `${both}${steering}`);
+    expect(await run(tools, "git_push", linked)).toEqual(STEERED);
+    expect(await run(old, "git_push", linked)).toEqual(STEERED);
+    await writeFile(config, both);
+
+    // The configuration of one working tree, the main one and a linked one,
+    // where the repository turns it on (Git 2.20).
+    if (atLeast(version, 2, 20)) {
+      git(repo, home, "config", "extensions.worktreeConfig", "true");
+      for (const folder of [repo, linked]) {
+        const file = path.resolve(
+          folder,
+          git(
+            folder,
+            home,
+            "rev-parse",
+            "--git-path",
+            "config.worktree",
+          ).trim(),
+        );
+        await writeFile(file, steering);
+        expect(await run(tools, "git_push", folder)).toEqual(STEERED);
+        expect(await run(old, "git_push", folder)).toEqual(STEERED);
+        await rm(file);
+      }
+    }
+    expect(remoteHead(elsewhere, home)).toBeNull();
+    expect(remoteHead(remote, home)).toBeNull();
+
+    // With none of them, both working trees push.
+    expect(await run(tools, "git_push", repo)).toMatchObject({ ok: true });
+    expect(await run(tools, "git_push", linked)).toMatchObject({ ok: true });
+    expect(remoteHead(remote, home)).toBe(head(repo, home));
   },
 );
 
