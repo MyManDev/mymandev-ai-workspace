@@ -62,8 +62,10 @@ const EnvSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
-  // Loopback only; widening it is part of the hosting decision (#96).
-  API_HOST: z.enum(["127.0.0.1", "::1", "localhost"]).default("127.0.0.1"),
+  // Loopback only; widening it is part of the hosting decision (#96). An
+  // address and no name: `localhost` can stand for two addresses (Project
+  // Manager decision of 2026-12-28, #450).
+  API_HOST: z.enum(["127.0.0.1", "::1"]).default("127.0.0.1"),
   API_PORT: DecimalString.default("3000")
     .transform(Number)
     .pipe(z.number().int().min(0).max(65_535)),

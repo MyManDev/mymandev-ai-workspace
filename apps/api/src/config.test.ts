@@ -35,7 +35,7 @@ test("defaults apply when no variable is set", () => {
 test("known variables are read, empty strings count as unset, other variables are ignored, and the result is frozen", () => {
   const config = loadConfig({
     NODE_ENV: "production",
-    API_HOST: "localhost",
+    API_HOST: "::1",
     API_PORT: "8080",
     API_LOG_LEVEL: "warn",
     API_BODY_LIMIT_BYTES: "1024",
@@ -52,7 +52,7 @@ test("known variables are read, empty strings count as unset, other variables ar
   const { githubSignIn, githubWebhook, databaseUrl, ...plain } = config;
   assert.deepEqual(plain, {
     nodeEnv: "production",
-    host: "localhost",
+    host: "::1",
     port: 8080,
     logLevel: "warn",
     bodyLimitBytes: 1024,
@@ -123,11 +123,19 @@ test("numbers must be plain decimal integers in range, and enums must be known",
   );
 });
 
-test("API_HOST is loopback only and API_ALLOWED_ORIGINS accepts only exact http and https origins", () => {
-  for (const value of ["0.0.0.0", "::", "192.168.1.10", "example.com"]) {
+test("API_HOST is a loopback address, not a name, and API_ALLOWED_ORIGINS accepts only exact http and https origins", () => {
+  for (const value of [
+    "0.0.0.0",
+    "::",
+    "192.168.1.10",
+    "example.com",
+    "localhost",
+  ]) {
     assert.match(issuesFor({ API_HOST: value }).join("\n"), /^API_HOST: /u);
   }
-  assert.equal(loadConfig({ API_HOST: "::1" }).host, "::1");
+  for (const value of ["127.0.0.1", "::1"]) {
+    assert.equal(loadConfig({ API_HOST: value }).host, value);
+  }
 
   assert.deepEqual(
     loadConfig({
