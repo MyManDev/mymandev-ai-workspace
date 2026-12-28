@@ -66,7 +66,7 @@ const DAY_MS = 24 * 60 * 60_000;
  */
 const REPEATABLE_REGISTRATION_MS = 7 * DAY_MS;
 
-/** Per remote address, while the API is reached directly (P-63). */
+/** Per client address, also behind `API_TRUSTED_PROXY` (P-63). */
 const ROUTE_LIMIT = { max: 30, timeWindow: 10 * 60_000 };
 
 const displayNameSchema = displayText(LIMITS.displayName);

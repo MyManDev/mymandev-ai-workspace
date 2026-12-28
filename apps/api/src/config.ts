@@ -66,6 +66,9 @@ const EnvSchema = z.object({
   // address and no name: `localhost` can stand for two addresses (Project
   // Manager decision of 2026-12-28, #450).
   API_HOST: z.enum(["127.0.0.1", "::1"]).default("127.0.0.1"),
+  // The one proxy whose word for the client's address counts (#96), by its
+  // exact address; crossChecks holds it to API_HOST. Unset: no proxy.
+  API_TRUSTED_PROXY: z.enum(["127.0.0.1", "::1"]).optional(),
   API_PORT: DecimalString.default("3000")
     .transform(Number)
     .pipe(z.number().int().min(0).max(65_535)),
@@ -125,6 +128,12 @@ export type Config = Readonly<{
   nodeEnv: Env["NODE_ENV"];
   /** Loopback only; widening it is part of the hosting decision (#96). */
   host: Env["API_HOST"];
+  /**
+   * The address of the reverse proxy on this machine whose
+   * `X-Forwarded-For` names the client; null when the API is reached
+   * directly, and then no such header is read.
+   */
+  trustedProxy: Env["API_HOST"] | null;
   port: number;
   logLevel: LogLevel;
   bodyLimitBytes: number;
@@ -193,6 +202,7 @@ export function loadConfig(
   return Object.freeze({
     nodeEnv: values.NODE_ENV,
     host: values.API_HOST,
+    trustedProxy: values.API_TRUSTED_PROXY ?? null,
     port: values.API_PORT,
     logLevel: values.API_LOG_LEVEL,
     bodyLimitBytes: values.API_BODY_LIMIT_BYTES,
@@ -240,6 +250,15 @@ function crossChecks(values: Env): string[] {
   const issues: string[] = [];
   const production = values.NODE_ENV === "production";
   const origin = values.API_PUBLIC_ORIGIN;
+  // A proxy on this machine reaches a loopback address from the same one.
+  // Another value would match no connection, and every client would share
+  // the proxy's limits without a sign of it.
+  if (
+    values.API_TRUSTED_PROXY !== undefined &&
+    values.API_TRUSTED_PROXY !== values.API_HOST
+  ) {
+    issues.push("API_TRUSTED_PROXY: must be the same address as API_HOST");
+  }
   if (
     origin !== undefined &&
     !origin.startsWith("https://") &&

@@ -290,7 +290,10 @@ export async function buildApp(
               : { stream: options.logger.stream }),
           },
     bodyLimit: config.bodyLimitBytes,
-    trustProxy: false,
+    // One exact address or none. With `true`, a client could choose the
+    // address that the limits count; a number of hops does not say who
+    // connects, and Fastify then trusts nobody.
+    trustProxy: config.trustedProxy ?? false,
     // Without this, Node.js hands every request that offers another protocol
     // to the WebSocket plugin, which takes it for a handshake. A server may
     // ignore such an offer (RFC 9110, section 7.8), so a request that offers
