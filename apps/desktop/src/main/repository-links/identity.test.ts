@@ -6,6 +6,7 @@ import {
   type FolderStats,
   type LstatFunction,
   readFolderIdentity,
+  sameFileNumbers,
   sameFolderIdentity,
   systemLstat,
 } from "./identity.ts";
@@ -117,6 +118,32 @@ test("two identities are the same only when all four numbers are", () => {
     { ...identity, commonDir: { dev: "1", ino: "9" } },
   ]) {
     expect(sameFolderIdentity(identity, other)).toBe(false);
+  }
+});
+
+test("two identities have the same file numbers whatever their disks' numbers are, while the folders stay on one disk or on two", () => {
+  const on = (
+    topDev: string,
+    commonDev: string,
+    topIno = "2",
+    commonIno = "3",
+  ) => ({
+    folder: { dev: topDev, ino: topIno },
+    commonDir: { dev: commonDev, ino: commonIno },
+  });
+  for (const [recorded, read, same] of [
+    [on("1", "1"), on("1", "1"), true],
+    [on("1", "1"), on("9", "9"), true],
+    [on("1", "1"), on("9", "9", "8"), false],
+    [on("1", "1"), on("9", "9", "2", "8"), false],
+    [on("1", "1"), on("1", "9"), false],
+    // On two disks: either one renumbered, or both, but never on one.
+    [on("1", "5"), on("9", "5"), true],
+    [on("1", "5"), on("1", "9"), true],
+    [on("1", "5"), on("5", "1"), true],
+    [on("1", "5"), on("9", "9"), false],
+  ] as const) {
+    expect(sameFileNumbers(recorded, read), JSON.stringify(read)).toBe(same);
   }
 });
 

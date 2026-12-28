@@ -13,7 +13,7 @@
 //    2026-12-07), so `.gitignore` and `.github/**` are listed and read.
 // 2. The repository's folder, as the resolution named it, and its real path
 //    must each be a folder, not a link, with the identity (device and file
-//    number) that the link recorded (`changed`).
+//    number) that the resolution answered (`changed`).
 // 3. The path is resolved to its real path, which must lie inside the
 //    folder's real path (`outside`) and be exactly the path under it
 //    (`alias`): a path through a symbolic link or a junction is refused,
@@ -273,7 +273,7 @@ export interface CheckedFolder {
 /** The real path of a checked path, and what it was checked against. */
 interface Resolved {
   readonly real: string;
-  /** The device of the repository's folder, as the link recorded it. */
+  /** The device of the repository's folder, as the resolution answered it. */
   readonly dev: bigint;
   /**
    * The folders from the repository's real folder down to the path's
@@ -320,10 +320,9 @@ export function folderRefusal(stat: ToolFileStat, dev: bigint): Failure | null {
  * The repository's own folder, checked before anything under it is touched:
  * the folder that the resolution named, and its real path, must each be a
  * folder, not a link, with the identity (device and file number) that the
- * repository link recorded and the resolution read again (`changed`), so
- * that a folder swapped after the resolution moves nothing. It answers the
- * real path of the folder and the device that every path under it must lie
- * on. The Git tools (`git-tools.ts`) hold the repository's folder to the
+ * resolution answered (`changed`), so that a folder swapped after the
+ * resolution moves nothing. It answers the real path of the folder and the
+ * device that every path under it must lie on. The Git tools (`git-tools.ts`) hold the repository's folder to the
  * same check before they run a Git command in it.
  */
 export async function resolveRepositoryRoot(

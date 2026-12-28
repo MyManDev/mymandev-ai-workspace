@@ -390,9 +390,9 @@ export interface ToolRunContext {
    */
   readonly folder: string;
   /**
-   * The identity (device and file number) of `folder` that the link
-   * recorded and that the resolution read again. A tool checks that the
-   * folder it acts on still has it, and is not a link.
+   * The identity (device and file number) of `folder` that the resolution
+   * read and found to be the linked folder's. A tool checks that the folder
+   * it acts on still has it, and is not a link.
    */
   readonly folderIdentity: FileIdentity;
   /** The run's signal: stop at once when it aborts. */

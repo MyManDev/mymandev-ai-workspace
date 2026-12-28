@@ -12,8 +12,8 @@
 //   `PATH` that is not on a network share on Windows, never through a shell,
 //   with the minimal environment of `buildGitEnvironment` and no transport.
 // - In the repository's own folder only, checked right before
-//   (`resolveGitFolder`): the folder has the identity that the link
-//   recorded, and Git finds the top level of its working tree there. The
+//   (`resolveGitFolder`): the folder has the identity that the
+//   resolution answered, and Git finds the top level of its working tree there. The
 //   identity is checked again after the command, so that the names of a
 //   folder put in its place are not answered. As for the Git tools, that
 //   holds the folder and not its `.git`: a process of the same user that

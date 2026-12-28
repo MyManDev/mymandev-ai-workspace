@@ -109,7 +109,7 @@
 //   resolved for this call is held to the same check as a read
 //   (`resolveRepositoryRoot` of `read-tools.ts`): it and its real path must
 //   each be a folder, not a link, with the identity (device and file number)
-//   that the link recorded, or the call is refused (`path_refused`,
+//   that the resolution answered, or the call is refused (`path_refused`,
 //   `changed`). Git then runs in that real path, with `cwd` and nothing
 //   else; no `-C`, no `--git-dir`, and no `--work-tree` is ever passed.
 //   Because Git discovers a repository by walking up from `cwd`, the folder
@@ -612,8 +612,8 @@ export type GitFolder =
   { readonly root: string; readonly dev: bigint } | Failure;
 
 /**
- * The repository's folder for one call, held to the identity that the link
- * recorded, the device that its files lie on, and Git's own view: the
+ * The repository's folder for one call, held to the identity that the
+ * resolution answered, the device that its files lie on, and Git's own view: the
  * folder must be the top level of the working tree that Git finds when it
  * starts there. The Git tools and the file list of a run's context
  * (`tracked-files.ts`) both run Git only in a folder that passed it.

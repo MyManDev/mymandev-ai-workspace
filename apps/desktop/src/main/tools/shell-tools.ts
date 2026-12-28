@@ -60,9 +60,9 @@
 //
 // Where a command runs. In the repository's own top-level folder, as the
 // repository link resolved it for this call and held to the identity (device
-// and file number) that the link recorded, through its real path, exactly as
-// a read is held (`resolveRepositoryRoot` of `read-tools.ts`): a folder that
-// was swapped for a link or for another folder refuses the call
+// and file number) that the resolution answered, through its real path,
+// exactly as a read is held (`resolveRepositoryRoot` of `read-tools.ts`): a
+// folder that was swapped for a link or for another folder refuses the call
 // (`path_refused`, `changed`) and nothing starts. On Windows a folder on a
 // network share refuses it as well (`shell_failed`, `network_folder`):
 // `cmd.exe` cannot start in a folder whose real path begins with `\\`, so
@@ -424,8 +424,8 @@ export function createShellTools(options: ShellToolOptions): readonly Tool[] {
     input: { readonly command: string },
     context: ToolRunContext,
   ): Promise<ToolRunOutcome> {
-    // The repository's folder, held to the identity that the link recorded,
-    // and taken as its real path: the command starts there and nowhere else.
+    // The repository's folder, held to the identity that the resolution
+    // answered, and taken as its real path: the command starts there and nowhere else.
     const checked = await resolveRepositoryRoot(files, context);
     if (!("root" in checked)) {
       return checked;

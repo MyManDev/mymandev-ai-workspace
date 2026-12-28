@@ -659,6 +659,8 @@ function start(): void {
     pathApi: path,
     caseInsensitivePaths:
       process.platform === "win32" || process.platform === "darwin",
+    // macOS and Linux can give a disk another number at the next start.
+    deviceNumbersChange: process.platform !== "win32",
     // The identity of a linked folder and of its common Git folder, read
     // with `lstat` when it is linked and at each resolution.
     identify: (folders) => readFolderIdentity(systemLstat, folders),

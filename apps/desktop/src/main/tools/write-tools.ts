@@ -58,7 +58,7 @@
 //     itself is refused with it: no write names the folder itself.
 //  3. The repository's folder, as the resolution named it, and its real path
 //     must each be a folder, not a link, with the identity (device and file
-//     number) that the link recorded (`changed`).
+//     number) that the resolution answered (`changed`).
 //  4. Every folder from the repository's real folder down to the path's
 //     parent is read with `lstat` and recorded with its change time: each
 //     must be a folder, not a link (`changed`), on the repository's device
@@ -323,7 +323,7 @@ interface Root {
   /** The real path of the repository's top-level folder. */
   readonly root: string;
   readonly stat: ToolFileStat;
-  /** The device that the link recorded for the folder. */
+  /** The device that the resolution answered for the folder. */
   readonly dev: bigint;
 }
 
@@ -354,7 +354,7 @@ function isRoot(value: Root | Failure): value is Root {
 /**
  * The repository's folder, as the read tools check it: the folder that the
  * resolution named, and its real path, must each be a folder, not a link,
- * with the identity that the link recorded.
+ * with the identity that the resolution answered.
  */
 async function resolveRoot(
   files: WriteToolFileSystem,
