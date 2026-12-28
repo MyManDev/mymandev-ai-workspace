@@ -179,10 +179,10 @@ const ESCAPE_SEQUENCE = "\\u001b\\[[0-?]*[ -/]*[@-~]";
  * another code page, which the dispatcher's rule cannot see, reached the
  * provider with the person's name, or its first letters, in it.
  *
- * The colon is what frees the place: `segmentPattern` gives the drive letter
- * a short (8.3) form as well (`C_1A2B~1`), which Windows never writes and a
- * name can hold, and a match that begins with it keeps the look-behind, as
- * one that begins with a separator does.
+ * The colon is what frees the place: `plainNamePattern` gives the drive
+ * letter a short (8.3) form as well (`C_1A2B~1`), which Windows never writes
+ * and a name can hold, and a match that begins with it keeps the
+ * look-behind, as one that begins with a separator does.
  */
 const DRIVE = "[A-Za-z]:";
 
@@ -287,8 +287,8 @@ function bestFit(character: string): {
   };
 }
 
-/** A run of the characters of U+0080 and above in a name. */
-const ABOVE_ASCII = /[\u0080-\uffff]+/g;
+/** A run of the characters of U+0080 and above in a name, captured. */
+const ABOVE_ASCII = /([\u0080-\uffff]+)/;
 
 /**
  * A character class of `units`, each one UTF-16 unit, written as its escape
@@ -303,14 +303,39 @@ function unitClass(units: Iterable<string>): string {
 }
 
 /**
- * The class that matches a run of characters of U+0080 and above in a
- * broken spelling (`aboveAsciiPattern`): its members, each one UTF-16 unit,
- * and the most of them that it matches for the run.
+ * What a run of characters of U+0080 and above in a name is matched as
+ * besides its own spelling: from one to `most` of `units`, each one UTF-16
+ * unit.
  */
-function brokenRun(run: string): {
+interface BrokenRun {
   readonly units: ReadonlySet<string>;
   readonly most: number;
-} {
+}
+
+/**
+ * The broken spelling of a run of characters of U+0080 and above in a name:
+ * the run written by a command as U+FFFD, as `?`, or as the plain ASCII
+ * letters of its best fit (Project Manager decision of 2026-12-24, which
+ * accepts that a sibling folder whose name differs from the folder's only in
+ * such letters is replaced as well). A code page that does not hold a
+ * character writes `?` for it (two for a character beyond U+FFFF) or a
+ * letter of its best fit, and a byte that UTF-8 cannot read is read as
+ * U+FFFD: one for each byte that starts no character, and one for up to
+ * three bytes that start one but do not complete it, so a run can be fewer
+ * U+FFFD than characters, or more.
+ *
+ * How a run is matched is this tool's own: as any text of U+FFFD, `?`, and
+ * the letters of the best fit of its characters, of at least one character
+ * and at most four for each UTF-16 unit of the run (or the letters of a
+ * character's own best fit, where they are more). None of them is a
+ * separator. The run's own characters are not among them: what a code page
+ * writes for them, read as UTF-8, is not one of them, except by a chance
+ * misreading (code page 1251 writes `Рё` in the bytes of `и`), so a text
+ * that holds them is the run in its own spelling or the name of another
+ * folder (`项目` next to `中文项目`), which is not replaced. A `?` right
+ * after such a run can be taken for one of its letters.
+ */
+function brokenRun(run: string): BrokenRun {
   const units = new Set<string>(["\ufffd", "?"]);
   let most = 0;
   for (const character of run) {
@@ -324,117 +349,113 @@ function brokenRun(run: string): {
 }
 
 /**
- * The pattern of a run of characters of U+0080 and above in a name: the run
- * in its own spelling, or written by a command as U+FFFD, as `?`, or as the
- * plain ASCII letters of its best fit (Project Manager decision of
- * 2026-12-24, which accepts that a sibling folder whose name differs from
- * the folder's only in such letters is replaced as well). A code page that
- * does not hold a character writes `?` for it (two for a character beyond
- * U+FFFF) or a letter of its best fit, and a byte that UTF-8 cannot read is
- * read as U+FFFD: one for each byte that starts no character, and one for up
- * to three bytes that start one but do not complete it, so a run can be
- * fewer U+FFFD than characters, or more.
- *
- * How a run is matched is this tool's own: as any text of U+FFFD, `?`, and
- * the letters of the best fit of its characters, of at least one character
- * and at most four for each UTF-16 unit of the run (or the letters of a
- * character's own best fit, where they are more). The bound keeps one run
- * cheap: the class holds no separator, so at one place in a text a run is
- * tried in at most that many ways. The run's own characters are not in the
- * class: what a code page writes for them, read as UTF-8, is not one of
- * them, except by a chance misreading (code page 1251 writes `Рё` in the
- * bytes of `и`), so a text that holds them is the run in its own spelling
- * or the name of another folder (`项目` next to `中文项目`), which is not
- * replaced. A `?` right after such a run can be taken for one of its
- * letters.
+ * One UTF-16 unit as a pattern without the `u` flag compares it where it
+ * ignores case (ECMAScript, `Canonicalize`): its upper case, unless that is
+ * more than one unit, or an ASCII character for one that is none.
  */
-function aboveAsciiPattern(run: string): string {
-  const broken = brokenRun(run);
-  return `(?:${escaped(run)}|${unitClass(broken.units)}{1,${broken.most}})`;
+function caseFolded(unit: string): string {
+  const upper = unit.toUpperCase();
+  return upper.length !== 1 || (unit >= "\u0080" && upper < "\u0080")
+    ? unit
+    : upper;
 }
 
 /**
- * The look-ahead in front of the long pattern of a name that holds a run of
- * characters of U+0080 and above, and nothing for a name that holds none:
- * from `least` to `most` of the characters that the pattern can match, and
- * then a character that does not continue a name, or the end of the text.
- *
- * The class of a run can hold the ASCII letter that follows the run (`ğg`,
- * where the class of `ğ` holds `g`, and `idée`, where the class of `é`
- * holds `e`), so a text can be split between the class and the letter in
- * more than one place. The look-ahead is one class with one bound, so its
- * own time is linear, and it refuses at once, before any split is tried, a
- * place where `least` to `most` of the class's characters are followed
- * neither by a character that ends a name nor by the end of the text.
- *
- * It refuses only a place where the pattern fails as well, so the matches
- * are the same as without it:
- * - every character that the pattern can match is in the class: the name's
- *   own characters, and U+FFFD, `?` and the best-fit letters of each run.
- *   The `i` flag of Windows and macOS folds the case of a class exactly as
- *   it folds the case of the pattern;
- * - the pattern matches from `least` to `most` UTF-16 units: each ASCII
- *   character one, and each run one at least and, at most, the longer of
- *   the run and the most of its class. The folder's pattern has no `u`
- *   flag, so a character beyond U+FFFF is two units, in the class as in the
- *   pattern;
- * - in a match of the folder, a name is followed by a separator, where it is
- *   not the folder's last name, and by a place where `NAME_CHARACTER` does
- *   not match, where it is (`folderPattern`); a separator is no
- *   `NAME_CHARACTER`.
- * So wherever the pattern matches and the folder's pattern goes on after
- * it, the class's characters reach the end of the name's match, and the
- * look-ahead holds there.
+ * A part of a name that holds a run of characters of U+0080 and above: a
+ * run, which matches in its own spelling or in its broken one, or the ASCII
+ * characters between two runs, which match in their own spelling only.
  */
-function longNameLookAhead(name: string): string {
-  const runs = [...name.matchAll(ABOVE_ASCII)].map((run) => run[0]);
-  if (runs.length === 0) {
-    return "";
-  }
-  // `split("")` cuts a text into its UTF-16 units, as a pattern without the
-  // `u` flag reads it.
-  const units = new Set<string>(name.split(""));
-  let least = name.length;
-  let most = name.length;
-  for (const run of runs) {
-    const broken = brokenRun(run);
-    for (const unit of broken.units) {
+interface NamePart {
+  /** The part's own spelling, as its UTF-16 units. */
+  readonly own: readonly string[];
+  /** The broken spelling of a run, and null for ASCII characters. */
+  readonly broken: BrokenRun | null;
+  /** The fewest and the most units that the parts before this one take. */
+  readonly from: number;
+  readonly to: number;
+}
+
+/**
+ * A name that holds a run of characters of U+0080 and above. Its long form
+ * is matched in code (`longNameEnd`) and not by a pattern, because the
+ * letters of a run can also be the ASCII characters that follow it (`ğg`,
+ * where the best fit of `ğ` is `g`, and `idée`, where that of `é` is `e`).
+ * A text can then be split among the parts in more than one place, and a
+ * pattern that fails after the name tries every way to split it: for a name
+ * of twelve such runs that is up to four ways for each of them, and one
+ * line held the main process for a second.
+ */
+interface RunName {
+  /**
+   * A pattern without such a choice that matches wherever the long form
+   * does: from the fewest to the most units that the long form takes, of
+   * any that it can hold, and then a place where the name can end.
+   *
+   * It misses no match of the folder:
+   * - every unit that the long form can match is in the class: the name's
+   *   own, and those of the broken spelling of each run;
+   * - the long form matches one unit for each ASCII character and, for each
+   *   run, one at least and, at most, the longer of the run and the most of
+   *   its broken spelling. The pattern has no `u` flag, so a character
+   *   beyond U+FFFF is two units in both;
+   * - in a match of the folder, a name is followed by a separator, where it
+   *   is not the folder's last name, and by a place where `NAME_CHARACTER`
+   *   does not match, where it is; a separator is no `NAME_CHARACTER`.
+   */
+  readonly loose: string;
+  /** The pattern of any units that the long form can hold, up to its most. */
+  readonly held: string;
+  /** The parts of the long form, in order. */
+  readonly parts: readonly NamePart[];
+  /** The patterns of the name's short (8.3) forms, none off Windows. */
+  readonly shortNames: readonly string[];
+}
+
+/** `name` as a name that holds a run, or null where it holds none. */
+function runNameOf(name: string, shortNames: boolean): RunName | null {
+  const parts: NamePart[] = [];
+  const units = new Set<string>();
+  let least = 0;
+  let most = 0;
+  // The runs are at the odd places of the split, because it captures them.
+  for (const [index, part] of name.split(ABOVE_ASCII).entries()) {
+    if (part === "") {
+      continue;
+    }
+    // `split("")` cuts a text into its UTF-16 units, as a pattern without
+    // the `u` flag reads it.
+    const own = part.split("");
+    const broken = index % 2 === 1 ? brokenRun(part) : null;
+    parts.push({ own, broken, from: least, to: most });
+    for (const unit of [...own, ...(broken?.units ?? [])]) {
       units.add(unit);
     }
-    least += 1 - run.length;
-    most += Math.max(run.length, broken.most) - run.length;
+    least += broken === null ? own.length : 1;
+    most += Math.max(own.length, broken?.most ?? 0);
   }
-  return `(?=${unitClass(units)}{${least},${most}}(?!${NAME_CHARACTER}))`;
+  if (parts.every((part) => part.broken === null)) {
+    return null;
+  }
+  return {
+    loose: `${unitClass(units)}{${least},${most}}(?!${NAME_CHARACTER})`,
+    held: `${unitClass(units)}{0,${most}}`,
+    parts,
+    shortNames: shortNames ? shortNamePatterns(name) : [],
+  };
 }
 
-/**
- * The pattern of a name in its long form: its ASCII characters as they are,
- * and each run of characters of U+0080 and above as `aboveAsciiPattern`
- * matches it, behind the look-ahead of `longNameLookAhead`.
- */
-function longNamePattern(name: string): string {
-  let pattern = longNameLookAhead(name);
-  let end = 0;
-  for (const run of name.matchAll(ABOVE_ASCII)) {
-    pattern += escaped(name.slice(end, run.index)) + aboveAsciiPattern(run[0]);
-    end = run.index + run[0].length;
-  }
-  return pattern + escaped(name.slice(end));
-}
-
-/** One path segment: its own name, or a short name of it on Windows. */
-function segmentPattern(segment: string, shortNames: boolean): string {
-  const forms = [
-    longNamePattern(segment),
-    ...(shortNames ? shortNamePatterns(segment) : []),
-  ];
+/** The pattern of a name without such a run: itself, or a short name. */
+function plainNamePattern(name: string, shortNames: boolean): string {
+  const forms = [escaped(name), ...(shortNames ? shortNamePatterns(name) : [])];
   return `(?:${forms.join("|")})`;
 }
 
 /**
- * The pattern of one spelling of the folder, or null where the spelling
- * names no folder of its own (a drive root, a bare separator): a pattern of
- * such a spelling would replace every separator of the output.
+ * One spelling of the folder as the parts that match it one after another: a
+ * name that holds a run of characters of U+0080 and above, and the pattern
+ * of everything between two such names. Null where the spelling names no
+ * folder of its own (a drive root, a bare separator): a match of such a
+ * spelling would replace every separator of the output.
  *
  * A run of separators matches a run of either separator of any length, so
  * that a path which a command wrote with the other separator, or doubled for
@@ -457,10 +478,14 @@ function segmentPattern(segment: string, shortNames: boolean): string {
  * accepts the first as well; the second is then tried only where the first
  * failed, so such a run is read twice, which stays linear.
  */
-function spellingPattern(spelling: string, shortNames: boolean): string | null {
+function spellingParts(
+  spelling: string,
+  shortNames: boolean,
+): readonly (string | RunName)[] | null {
   if (spelling === "" || /[\\/]$/.test(spelling)) {
     return null;
   }
+  const parts: (string | RunName)[] = [];
   let pattern = "";
   let names = 0;
   for (const part of spelling.split(/([\\/]+)/)) {
@@ -469,19 +494,31 @@ function spellingPattern(spelling: string, shortNames: boolean): string | null {
     }
     if (/^[\\/]+$/.test(part)) {
       pattern +=
-        pattern === ""
+        pattern === "" && parts.length === 0
           ? `(?:(?<![\\\\/])|(?<=${SEGMENT_END}[\\\\/]))[\\\\/]+`
           : "[\\\\/]+";
       continue;
     }
-    pattern += segmentPattern(part, shortNames);
+    const runName = runNameOf(part, shortNames);
+    if (runName === null) {
+      pattern += plainNamePattern(part, shortNames);
+    } else {
+      if (pattern !== "") {
+        parts.push(pattern);
+      }
+      parts.push(runName);
+      pattern = "";
+    }
     // A drive letter, and the `?` and `UNC` of a prefixed path, are the
     // root's own and no name under it.
     if (!/^(?:[A-Za-z]:|\?|UNC)$/i.test(part)) {
       names += 1;
     }
   }
-  return names === 0 ? null : pattern;
+  if (pattern !== "") {
+    parts.push(pattern);
+  }
+  return names === 0 ? null : parts;
 }
 
 /**
@@ -508,6 +545,38 @@ function spellingsOf(folder: string, windows: boolean): readonly string[] {
   return spellings;
 }
 
+/**
+ * A name that holds a run of characters of U+0080 and above, as a step of a
+ * spelling of the folder: its long form, or else a short one, each followed
+ * by what must follow the name. Each pattern is sticky.
+ */
+interface NameStep {
+  readonly loose: RegExp;
+  readonly held: RegExp;
+  readonly parts: readonly NamePart[];
+  /** What must follow the name; it takes no character. */
+  readonly after: RegExp;
+  /** A short form and what must follow it, or null where there is none. */
+  readonly short: RegExp | null;
+  /** Whether the case of a letter is ignored. */
+  readonly ignoreCase: boolean;
+}
+
+/**
+ * A pattern of the folder, in two stages (`matchFrom`). A folder without a
+ * name that holds a run is matched by the first alone, and the second only
+ * repeats it.
+ */
+interface FolderPattern {
+  /**
+   * Matches at every place where a spelling of the folder does, and also
+   * where the text only could be one (`RunName.loose`).
+   */
+  readonly places: RegExp;
+  /** The steps of each spelling, in the order in which they are tried. */
+  readonly spellings: readonly (readonly (RegExp | NameStep)[])[];
+}
+
 /** The patterns of the repository's folder in a command's output. */
 interface FolderPatterns {
   /**
@@ -518,19 +587,78 @@ interface FolderPatterns {
    * whatever comes before them (`DRIVE`), and it ends where no
    * `NAME_CHARACTER` follows it. After a sequence, a spelling that begins
    * with a separator matches from the first separator of a run, as it does
-   * after a space (`spellingPattern`).
+   * after a space (`spellingParts`).
    */
-  readonly folder: RegExp;
+  readonly folder: FolderPattern;
   /**
    * A whole spelling of the folder without the boundaries around it, so also
    * one that a name's character continues before or after it, which the
    * replacement leaves as it is: `-I/real/repo`, a sibling `<folder>-old`.
    * A cut moves back to the start of one that spans it
    * (`beforeWholeSpelling`). The look-behind before a first separator
-   * (`spellingPattern`) stays, so that a run of separators is read at most
+   * (`spellingParts`) stays, so that a run of separators is read at most
    * twice.
    */
-  readonly wholeSpelling: RegExp;
+  readonly wholeSpelling: FolderPattern;
+}
+
+/**
+ * The pattern of the folder in any of `spellings`, between `start`, where
+ * the folder starts, and `end`, what must follow it.
+ */
+function folderPattern(
+  spellings: readonly (readonly (string | RunName)[])[],
+  start: string,
+  end: string,
+  ignoreCase: boolean,
+): FolderPattern {
+  const flags = ignoreCase ? "i" : "";
+  const loose = spellings.map((parts) =>
+    parts
+      .map((part) =>
+        typeof part === "string"
+          ? part
+          : `(?:${[part.loose, ...part.shortNames].join("|")})`,
+      )
+      .join(""),
+  );
+  return {
+    places: new RegExp(`${start}(?:${loose.join("|")})${end}`, `g${flags}`),
+    spellings: spellings.map((parts) =>
+      parts.map((part, index) => {
+        const last = index === parts.length - 1;
+        if (typeof part === "string") {
+          return new RegExp(`${part}${last ? end : ""}`, `y${flags}`);
+        }
+        // Between two names there is a separator.
+        const after = last ? end : "(?=[\\\\/])";
+        return {
+          loose: new RegExp(part.loose, `y${flags}`),
+          held: new RegExp(part.held, `y${flags}`),
+          parts: ignoreCase
+            ? part.parts.map(({ own, broken, from, to }) => ({
+                own: own.map(caseFolded),
+                broken: broken && {
+                  units: new Set([...broken.units].map(caseFolded)),
+                  most: broken.most,
+                },
+                from,
+                to,
+              }))
+            : part.parts,
+          after: new RegExp(after, "y"),
+          short:
+            part.shortNames.length === 0
+              ? null
+              : new RegExp(
+                  `(?:${part.shortNames.join("|")})${after}`,
+                  `y${flags}`,
+                ),
+          ignoreCase,
+        };
+      }),
+    ),
+  };
 }
 
 /**
@@ -554,13 +682,12 @@ function folderPatterns(
     // The longest spelling first, so that a prefixed form is replaced whole
     // and not left with its prefix.
     .sort((one, other) => other.length - one.length)
-    .map((spelling) => spellingPattern(spelling, windows))
-    .filter((pattern): pattern is string => pattern !== null);
+    .map((spelling) => spellingParts(spelling, windows))
+    .filter((parts) => parts !== null);
   if (patterns.length === 0) {
     return null;
   }
-  const spelling = `(?:${patterns.join("|")})`;
-  const flags = windows || platform === "darwin" ? "gi" : "g";
+  const ignoreCase = windows || platform === "darwin";
   // Where the folder starts. On Windows the starts are one look-ahead, so
   // that a place where two of them hold, such as a drive letter after a
   // space, is tried once: as alternatives, a place where the folder does not
@@ -569,9 +696,137 @@ function folderPatterns(
     ? `(?=(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE})|${DRIVE})`
     : `(?:(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE}))`;
   return {
-    folder: new RegExp(`${start}${spelling}(?!${NAME_CHARACTER})`, flags),
-    wholeSpelling: new RegExp(spelling, flags),
+    folder: folderPattern(patterns, start, `(?!${NAME_CHARACTER})`, ignoreCase),
+    wholeSpelling: folderPattern(patterns, "", "", ignoreCase),
   };
+}
+
+/**
+ * Where the long form of a name that starts at `start` ends in `text`, or -1
+ * where the name is not there: the end that a pattern of its parts would
+ * find first, which tries a run in its own spelling before its broken one,
+ * and the most units of a broken one first.
+ *
+ * The parts are gone through once each, from the last to the first, and for
+ * each place that the name can reach it is noted where the name ends when
+ * the part starts there. Every split of the text is covered so. For one
+ * place in a text, each name costs at most its own length times the
+ * characters that it can take, apart from a run of periods, which is read to
+ * its end. No split is tried on its own.
+ */
+function longNameEnd(name: NameStep, text: string, start: number): number {
+  name.loose.lastIndex = start;
+  if (!name.loose.test(text)) {
+    return -1;
+  }
+  // The units from `start` on that the long form can hold, and none after
+  // them: the name cannot end there, and `after` would read a run of periods
+  // that follows several places again for each of them.
+  name.held.lastIndex = start;
+  const units = (name.held.exec(text)?.[0] ?? "").split("");
+  if (name.ignoreCase) {
+    units.forEach((unit, at) => (units[at] = caseFolded(unit)));
+  }
+  // For each place, counted from `start`: where the name ends when the parts
+  // gone through so far start there, or -1.
+  let ends: number[] = [];
+  for (let at = 0; at <= units.length; at += 1) {
+    name.after.lastIndex = start + at;
+    ends.push(name.after.test(text) ? start + at : -1);
+  }
+  for (const { own, broken, from, to } of [...name.parts].reverse()) {
+    const before = new Array<number>(ends.length).fill(-1);
+    // The farthest place that the broken spelling reaches from `at`, and the
+    // farthest up to it from which the rest of the name matches. Both only
+    // go down with `at`, so the two loops together go over the places once.
+    // They begin as far after the last place where the part can start as the
+    // broken spelling reaches from there.
+    const last = Math.min(units.length, to + (broken?.most ?? 0));
+    let reach = last;
+    let next = last;
+    for (let at = last; at >= from; at -= 1) {
+      const end = ends[at + own.length] ?? -1;
+      if (end >= 0 && own.every((unit, index) => units[at + index] === unit)) {
+        before[at] = end;
+      }
+      if (broken === null) {
+        continue;
+      }
+      if (at < units.length && !broken.units.has(units[at] ?? "")) {
+        reach = at;
+      }
+      reach = Math.min(reach, at + broken.most);
+      while (next > at && (next > reach || (ends[next] ?? -1) < 0)) {
+        next -= 1;
+      }
+      if (next > at && before[at] === -1) {
+        before[at] = ends[next] ?? -1;
+      }
+    }
+    ends = before;
+  }
+  return ends[0] ?? -1;
+}
+
+/** Where a spelling of the folder that starts at `start` ends, or -1. */
+function spellingEnd(
+  steps: readonly (RegExp | NameStep)[],
+  text: string,
+  start: number,
+): number {
+  let end = start;
+  for (const step of steps) {
+    let pattern: RegExp | null;
+    if (step instanceof RegExp) {
+      pattern = step;
+    } else {
+      // A name ends in one place only where another follows it, before the
+      // next separator, so what follows cannot need another end of it.
+      const long = longNameEnd(step, text, end);
+      if (long >= 0) {
+        end = long;
+        continue;
+      }
+      pattern = step.short;
+    }
+    if (pattern === null) {
+      return -1;
+    }
+    pattern.lastIndex = end;
+    if (!pattern.test(text)) {
+      return -1;
+    }
+    end = pattern.lastIndex;
+  }
+  return end;
+}
+
+/**
+ * The first match of `pattern` in `text` that starts at `from` or after it,
+ * or null: the first place that could be the folder and is.
+ */
+function matchFrom(
+  pattern: FolderPattern,
+  text: string,
+  from: number,
+): { readonly start: number; readonly end: number } | null {
+  const { places, spellings } = pattern;
+  places.lastIndex = from;
+  for (
+    let place = places.exec(text);
+    place !== null;
+    place = places.exec(text)
+  ) {
+    const start = place.index;
+    for (const steps of spellings) {
+      const end = spellingEnd(steps, text, start);
+      if (end >= 0) {
+        return { start, end };
+      }
+    }
+    places.lastIndex = start + 1;
+  }
+  return null;
 }
 
 /**
@@ -586,19 +841,22 @@ interface ReplacedText {
 }
 
 /**
- * `text` with every match of `pattern` replaced by the placeholder: the text
- * that `text.replace(pattern, SHELL_FOLDER_PLACEHOLDER)` gives, with the
- * places of the placeholders kept.
+ * `text` with every match of `pattern` replaced by the placeholder, and the
+ * places of the placeholders.
  */
-function replaceFolder(text: string, pattern: RegExp): ReplacedText {
+function replaceFolder(text: string, pattern: FolderPattern): ReplacedText {
   const placeholders: number[] = [];
   let replaced = "";
   let end = 0;
-  for (const match of text.matchAll(pattern)) {
-    replaced += text.slice(end, match.index);
+  for (
+    let match = matchFrom(pattern, text, 0);
+    match !== null;
+    match = matchFrom(pattern, text, end)
+  ) {
+    replaced += text.slice(end, match.start);
     placeholders.push(replaced.length);
     replaced += SHELL_FOLDER_PLACEHOLDER;
-    end = match.index + match[0].length;
+    end = match.end;
   }
   return { text: replaced + text.slice(end), placeholders };
 }
@@ -634,7 +892,7 @@ interface CutRule {
   /** Whether a spelling of the folder holds a line end of its own. */
   readonly acrossLines: boolean;
   /** `FolderPatterns.wholeSpelling`. */
-  readonly wholeSpelling: RegExp;
+  readonly wholeSpelling: FolderPattern;
 }
 
 /**
@@ -645,7 +903,7 @@ interface CutRule {
  * match, and a match can be longer than its spelling: a separator that a
  * command doubled for its own quoting takes two units, and four where it
  * was doubled again (a path in JSON inside JSON); a unit of a run of
- * characters of U+0080 and above takes at most four (`aboveAsciiPattern`);
+ * characters of U+0080 and above takes at most four (`brokenRun`);
  * and a short (8.3) name takes at most twelve characters (eight, a period
  * and three), which is at most eight for each unit of the name that it
  * stands for (`_1A2B~1` for a name `ğ` of one unit). Eight units for each
@@ -654,7 +912,7 @@ interface CutRule {
 function cutRule(
   folders: readonly string[],
   windows: boolean,
-  wholeSpelling: RegExp,
+  wholeSpelling: FolderPattern,
 ): CutRule {
   const spellings = folders.flatMap((folder) => spellingsOf(folder, windows));
   const longest = Math.max(0, ...spellings.map((spelling) => spelling.length));
@@ -687,22 +945,20 @@ function beforeWholeSpelling(text: string, cut: number, rule: CutRule): number {
     // The start and the end of the spellings found so far that overlap.
     let start = 0;
     let end = 0;
-    pattern.lastIndex = Math.max(0, cut - rule.bound);
     for (
-      let match = pattern.exec(text);
-      match !== null && match.index < cut;
-      match = pattern.exec(text)
+      let match = matchFrom(pattern, text, Math.max(0, cut - rule.bound));
+      match !== null && match.start < cut;
+      // The next spelling can start inside this one.
+      match = matchFrom(pattern, text, match.start + 1)
     ) {
-      if (match.index >= end) {
-        start = match.index;
+      if (match.start >= end) {
+        start = match.start;
       }
-      end = Math.max(end, match.index + match[0].length);
+      end = Math.max(end, match.end);
       if (end > cut) {
         moved = start;
         break;
       }
-      // The next spelling can start inside this one.
-      pattern.lastIndex = match.index + 1;
     }
   } while (moved < cut);
   return cut;
