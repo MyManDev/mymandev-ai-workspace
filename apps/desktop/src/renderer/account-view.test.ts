@@ -24,6 +24,7 @@ import {
   DEVICE_ACTION_MESSAGES,
   DEVICE_KEY_PROBLEM_MESSAGES,
   DEVICE_STATE_MESSAGES,
+  describeDeviceKey,
   describeDeviceState,
   describeDeviceStatus,
   describeLastOutcome,
@@ -34,6 +35,7 @@ import {
   followAccountStatus,
   forgetMessage,
   initialAccountView,
+  LEFT_OVER_KEY_MESSAGE,
   nextSignInExpiryChange,
   nextSignInWaitChange,
   offersForget,
@@ -1084,6 +1086,26 @@ test("every key state that blocks the key has a message", () => {
   );
 });
 
+test("an unreadable key that is left over asks for a sign-in instead of a restart", () => {
+  const status: AccountStatus = { ...IDLE, deviceKey: "unreadable" };
+  expect(describeDeviceKey({ ...status, device: "no_device" })).toBe(
+    LEFT_OVER_KEY_MESSAGE,
+  );
+  expect(describeDeviceKey({ ...status, device: "key_not_loaded" })).toBe(
+    DEVICE_KEY_PROBLEM_MESSAGES.unreadable,
+  );
+  expect(
+    describeDeviceKey({ ...status, device: "no_device", deviceKey: "corrupt" }),
+  ).toBe(DEVICE_KEY_PROBLEM_MESSAGES.corrupt);
+  for (const deviceKey of [
+    "loading",
+    "ready",
+    "passphrase_required",
+  ] as const) {
+    expect(describeDeviceKey({ ...status, deviceKey })).toBeUndefined();
+  }
+});
+
 test("a server address problem disables the sign-in with its message", () => {
   expect(apiOriginProblem("set")).toBeUndefined();
   expect(apiOriginProblem("unset")).toBe(
@@ -1419,8 +1441,18 @@ test("a sign-in can start now only while it is offered and idle, with a ready ke
     ["api origin unset", { ...startable, apiOrigin: "unset" }],
     ["api origin invalid", { ...startable, apiOrigin: "invalid" }],
   ];
+  // A key that cannot be used blocks the sign-in while a record may name it;
+  // without a record it is left over, and the sign-in deletes it.
   for (const deviceKey of DEVICE_KEY_STATES) {
-    if (deviceKey !== "ready") {
+    if (deviceKey === "corrupt" || deviceKey === "unreadable") {
+      expect(canStartSignIn({ ...startable, deviceKey }), deviceKey).toBe(true);
+      for (const device of ["unavailable", "key_not_loaded"] as const) {
+        blocked.push([
+          `${deviceKey}, ${device}`,
+          { ...startable, deviceKey, device },
+        ]);
+      }
+    } else if (deviceKey !== "ready") {
       blocked.push([deviceKey, { ...startable, deviceKey }]);
     }
   }

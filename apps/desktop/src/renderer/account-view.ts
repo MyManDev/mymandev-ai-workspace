@@ -1,4 +1,5 @@
 import type { AccountBridge } from "../shared/desktop-bridge.ts";
+import { isLeftOverKey, keyAllowsSignIn } from "../shared/sign-in-key.ts";
 import { SIGN_IN_START_COOLDOWN_MS } from "../shared/sign-in-timing.ts";
 import type {
   AccountStatus,
@@ -505,6 +506,29 @@ export const DEVICE_KEY_PROBLEM_MESSAGES: Readonly<
   failed: "The device key could not be read.",
 });
 
+/**
+ * The message for an `unreadable` key that is left over (`isLeftOverKey`):
+ * no device record names that key, so the panel offers the sign-in instead of a
+ * restart.
+ */
+export const LEFT_OVER_KEY_MESSAGE =
+  "The system could not decrypt the device key that is left on this installation. A new sign-in replaces it.";
+
+/** The message for the device key of `status`, or none for a usable one. */
+export function describeDeviceKey(status: AccountStatus): string | undefined {
+  const { deviceKey } = status;
+  if (
+    deviceKey === "loading" ||
+    deviceKey === "ready" ||
+    deviceKey === "passphrase_required"
+  ) {
+    return undefined;
+  }
+  return deviceKey === "unreadable" && isLeftOverKey(status)
+    ? LEFT_OVER_KEY_MESSAGE
+    : DEVICE_KEY_PROBLEM_MESSAGES[deviceKey];
+}
+
 /** Why the sign-in button is disabled, for a build without a usable server address. */
 export function apiOriginProblem(state: ApiOriginState): string | undefined {
   switch (state) {
@@ -707,16 +731,17 @@ export function offersSignIn(status: AccountStatus): boolean {
 
 /**
  * Whether the panel offers a GitHub sign-in that can start now: no sign-in
- * runs, the panel offers one (`offersSignIn`), the device key is ready, and
- * the build has a usable server address. Otherwise the panel shows no
- * sign-in button or a disabled one. The home screen offers its "Sign in
- * with GitHub" only then (#219).
+ * runs, the panel offers one (`offersSignIn`), the device key allows it
+ * (`keyAllowsSignIn`, the rule of the main process), and the build has a
+ * usable server address. Otherwise the panel shows no sign-in button or a
+ * disabled one. The home screen offers its "Sign in with GitHub" only then
+ * (#219).
  */
 export function canStartSignIn(status: AccountStatus): boolean {
   return (
     status.signIn.kind === "idle" &&
     offersSignIn(status) &&
-    status.deviceKey === "ready" &&
+    keyAllowsSignIn(status) &&
     apiOriginProblem(status.apiOrigin) === undefined
   );
 }

@@ -15,6 +15,7 @@ import type { ActionButtonRef } from "./JoinRequests.tsx";
 import {
   AUTH_FAILED_WAIT_MESSAGE,
   DEVICE_KEY_PROBLEM_MESSAGES,
+  LEFT_OVER_KEY_MESSAGE,
   DEVICE_NOTES_MESSAGES,
   DEVICE_NOTES_PENDING_MESSAGE,
   DEVICE_STATE_MESSAGES,
@@ -192,7 +193,9 @@ test("signed out, the panel offers to sign in with GitHub, in the default browse
 });
 
 test("the sign-in buttons are disabled while the key is not ready and without a server address", () => {
-  expect(render({ view: known({ deviceKey: "corrupt" }) })).toContain(
+  expect(
+    render({ view: known({ deviceKey: "corrupt", device: "unavailable" }) }),
+  ).toContain(
     '<button type="button" class="panel-action button-primary" disabled="">Sign in with GitHub</button><button type="button" class="panel-action" disabled="">Use another browser</button>',
   );
   for (const [apiOrigin, code] of [
@@ -752,9 +755,28 @@ test("a key that cannot be used shows why", () => {
   for (const [deviceKey, text] of Object.entries(DEVICE_KEY_PROBLEM_MESSAGES)) {
     expect(
       render({
-        view: known({ deviceKey: deviceKey as AccountStatus["deviceKey"] }),
+        view: known({
+          deviceKey: deviceKey as AccountStatus["deviceKey"],
+          device: "key_not_loaded",
+        }),
       }),
     ).toContain(`<p class="panel-message" role="alert">${text}</p>`);
+  }
+});
+
+test("a key that is left over without a device record offers the sign-in and does not ask for a restart", () => {
+  for (const [deviceKey, text] of [
+    ["corrupt", DEVICE_KEY_PROBLEM_MESSAGES.corrupt],
+    ["unreadable", LEFT_OVER_KEY_MESSAGE],
+  ] as const) {
+    const view = known({ deviceKey, device: "no_device" });
+    const html = render({ view });
+    expect(html).toContain(`<p class="panel-message" role="alert">${text}</p>`);
+    expect(html).not.toContain("Restart the application");
+    expect(clickEveryButton({ view })).toEqual([
+      ["Sign in with GitHub", ["onStartSignIn"]],
+      ["Use another browser", ["onUseAnotherBrowser"]],
+    ]);
   }
 });
 

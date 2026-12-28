@@ -916,6 +916,30 @@ test("a key that cannot be loaded shows why, and the sign-in is refused", async 
   }
 });
 
+test("without a device record, a key of a newer version, one that waits for its passphrase, and one that could not be read still refuse the sign-in", async () => {
+  for (const [error, deviceKey] of [
+    [new DeviceKeyError("newer_format"), "newer_format"],
+    [new DeviceKeyError("passphrase_required"), "passphrase_required"],
+    [new Error("EIO"), "failed"],
+  ] as const) {
+    const h = harness();
+    h.record = { kind: "none" };
+    h.sessionState = { kind: "no_device" };
+    h.load = () => Promise.reject(error);
+    await h.service.initialize();
+
+    expect(h.service.status()).toMatchObject({
+      deviceKey,
+      device: "no_device",
+    });
+    await expect(h.service.startSignIn()).resolves.toEqual({
+      outcome: "refused",
+      reason: "key_not_ready",
+    });
+    expect(h.flows).toBe(0);
+  }
+});
+
 describe("a device key file that cannot be read for a moment", () => {
   /** The error of Windows for a file that another program holds. */
   const heldFile = () =>

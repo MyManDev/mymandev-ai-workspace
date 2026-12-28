@@ -942,7 +942,25 @@ test("the home screen offers a sign-in only while the account panel offers one t
       }),
       "not_ready",
     ],
-    ["key unusable", knownAccount({ deviceKey: "corrupt" }), "not_ready"],
+    [
+      "key unusable",
+      knownAccount({
+        account: signedInAccount,
+        deviceKey: "corrupt",
+        device: "key_not_loaded",
+      }),
+      "not_ready",
+    ],
+    [
+      "key unusable, record not read",
+      knownAccount({ deviceKey: "corrupt", device: "unavailable" }),
+      "not_ready",
+    ],
+    [
+      "key left over",
+      knownAccount({ deviceKey: "corrupt", device: "no_device" }),
+      "sign_in",
+    ],
     ["api origin unset", knownAccount({ apiOrigin: "unset" }), "not_ready"],
     ["api origin invalid", knownAccount({ apiOrigin: "invalid" }), "not_ready"],
     [
