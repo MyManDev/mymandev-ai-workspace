@@ -1,0 +1,89 @@
+# The first part of the release workflow (#711, ADR 0017): each system builds
+# its own packages of the desktop application. They have no signature and are
+# for tests only. Nothing is published: the packages are files of the run,
+# which people with a GitHub account can download until they expire.
+#
+# Signing and publishing come with #712, in a job of their own that runs in
+# the GitHub environment "release". This job reads no secret.
+name: Release
+
+# By hand only, which needs write access. Never for a pull request, and never
+# with `pull_request_target`: the code of a stranger would then run beside
+# the signing secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            os: windows-latest
+          - system: macos
+            os: macos-latest
+          - system: linux
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    # Every action is pinned to a full commit: a tag can be moved to other
+    # code. Dependabot updates the commit and the version behind it.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here talks to GitHub again, so no token stays on the disk.
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          # What a package is built from never comes from a shared cache.
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Make the packages
+        run: npm run package:${{ matrix.system }} -w @mymandev/desktop
+
+      # Apple silicon starts no application whose signature does not match.
+      # The ad-hoc signature names nobody.
+      - name: Check the ad-hoc signature
+        if: matrix.system == 'macos'
+        working-directory: apps/desktop/dist
+        run: |
+          for app in mac-arm64/*.app mac/*.app; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+          done
+
+      - name: Show the packages and their SHA-256
+        working-directory: apps/desktop/dist
+        run: shasum -a 256 *-unsigned.*
+
+      - name: Keep the packages with the run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-test-packages-${{ matrix.system }}
+          path: |
+            apps/desktop/dist/*-unsigned.*
+            !apps/desktop/dist/*.blockmap
+          if-no-files-found: error
+          retention-days: 7
+          # The packages are compressed already.
+          compression-level: 0
