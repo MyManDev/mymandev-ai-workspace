@@ -52,6 +52,12 @@
  *   every one of them. A path that is only untracked is committed by name
  *   since the Project Manager's decision of 2026-12-16: it is the new file
  *   that the commit covers.
+ * - `filtered_path`: a commit names a path that a filter driver of Git
+ *   stores in another form, as Git LFS and git-crypt do. The Git tools turn
+ *   every driver off, because it is a program that the configuration names,
+ *   so the commit would store the file as it lies in the working tree.
+ *   Nothing was written. A commit without paths is not refused: it takes
+ *   the content as it was staged.
  * - `detached_head`: `HEAD` is not a branch, so there is no branch whose
  *   upstream a push could go to.
  * - `no_upstream`: the branch configures no upstream
@@ -82,6 +88,7 @@ export const GIT_TOOL_REFUSALS = Object.freeze([
   "no_identity",
   "nothing_staged",
   "not_tracked",
+  "filtered_path",
   "detached_head",
   "no_upstream",
   "behind_upstream",

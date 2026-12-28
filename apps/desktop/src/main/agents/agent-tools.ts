@@ -197,7 +197,7 @@ const WRITE_TOOLS: readonly AgentTool[] = Object.freeze([
 const COMMIT_TOOLS: readonly AgentTool[] = Object.freeze([
   tool(
     GIT_TOOL_NAMES.commit,
-    "Commits with the person's own Git identity in this repository. No content is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists or a file you have just created, which is committed by naming it. A new file of a path that a write is refused for is refused here too, and so is a name that Git still tracks files under, such as a file written where a folder was (not_tracked). Answers { commit, branch, paths }.",
+    "Commits with the person's own Git identity in this repository. No content is staged and no hook runs: without paths it commits exactly what is already staged, with paths the working-tree content of those paths, each of which must be a change that git_status lists or a file you have just created, which is committed by naming it. A new file of a path that a write is refused for is refused here too, and so is a name that Git still tracks files under, such as a file written where a folder was (not_tracked). A path that the repository stores through a Git filter, such as Git LFS, is refused (filtered_path): the person commits it. Answers { commit, branch, paths }.",
     {
       message: field(
         "string",
