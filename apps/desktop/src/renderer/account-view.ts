@@ -581,14 +581,14 @@ export const DEVICE_STATE_MESSAGES: Readonly<
   signed_out:
     "You signed out on this device. Sign in with GitHub to use it again.",
   sign_out_report_pending:
-    "You signed out on this device. The server learns it as soon as it can be reached.",
+    "You signed out on this device. The server learns it when it next accepts the report, at the latest when the app is opened again.",
   sign_in_required: "The server asks for a new GitHub sign-in on this device.",
   auth_failed:
     "The server did not accept this device's key. Sign in with GitHub again.",
   account_mismatch:
     "This installation belongs to another GitHub account. Sign in with that account, then remove this device so that another account can use it.",
   key_lost:
-    "This device's key is missing. Sign in with GitHub to add this computer as a new device, which replaces the old one.",
+    "This device's key is missing. Sign in with GitHub to add this computer as a new device, which replaces the old one. The agents that the old device hosts are then disabled, and their unfinished runs are cancelled.",
   key_not_loaded: undefined,
   unavailable:
     "The device record or the device key of this installation cannot be read.",
