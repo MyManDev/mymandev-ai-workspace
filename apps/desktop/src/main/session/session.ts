@@ -411,9 +411,9 @@ export interface DeviceSession {
    * the tokens and the API's last refusal (`sign_in_required`,
    * `auth_failed`) and `account_mismatch`. Call it at startup after the key
    * store's `load`, after a passphrase was entered, and when the person
-   * asks to try again. `revoked` and `removed` stay until a sign-in. While
-   * a removal is pending, it also retries the removal, so it may take as
-   * long as a request.
+   * asks to try again. `revoked` and `removed` stay until a sign-in, or
+   * until the record names another device. While a removal is pending, it
+   * also retries the removal, so it may take as long as a request.
    */
   readonly refresh: () => Promise<DeviceSessionState>;
   /**
@@ -879,8 +879,20 @@ export function createDeviceSession(
    * when this process first saw it.
    */
   const notesSeen = new Map<string, { mono: number; wallAge: number }>();
-  /** Set after `device_revoked` or a confirmed removal, until a sign-in. */
-  let gone: "revoked" | "removed" | null = null;
+  /**
+   * Set after `device_revoked` or a confirmed removal, until a sign-in, or
+   * until the installation holds another device (`goneDeviceReplaced`).
+   */
+  let gone: {
+    readonly kind: "revoked" | "removed";
+    /** Null when the outcome of a sign-in, which names no device, told it. */
+    readonly deviceId: DeviceId | null;
+    /**
+     * The public keys that the key store held then, none once a store
+     * without loaded keys was emptied, or null while its keys are not known.
+     */
+    keys: readonly string[] | null;
+  } | null = null;
   let signInsRunning = 0;
   /**
    * Whether the device was `signed_in` when the running sign-in started
@@ -1218,7 +1230,7 @@ export function createDeviceSession(
 
   function stateFrom(facts: Facts | null): DeviceSessionState {
     if (gone !== null) {
-      return { kind: gone };
+      return { kind: gone.kind };
     }
     if (facts === null) {
       return { kind: "starting" };
@@ -1306,12 +1318,15 @@ export function createDeviceSession(
       return current;
     }
     publishedSequence = sequence;
+    if (goneDeviceReplaced(facts)) {
+      gone = null;
+    }
     if (keptRefusal !== null && !readFailed(facts)) {
       const kept = keptRefusal;
       keptRefusal = null;
       if (keptRefusalApplies(kept, facts)) {
         if (kept.code === "device_revoked") {
-          await deviceGone("revoked");
+          await deviceGone("revoked", kept.deviceId);
           return settle();
         }
         forgetTokens();
@@ -1328,6 +1343,24 @@ export function createDeviceSession(
       signedInAtSignIn = true;
     }
     return state;
+  }
+
+  /**
+   * Whether the installation holds another device than the one that is gone.
+   * A sign-in registers it but does not end as `signed_in` when its record
+   * cannot be written; the next start of a sign-in writes that record. The
+   * record names another device ID, or a key that the installation did not
+   * hold when the device went. The key store must still hold the keys of
+   * `facts`, because `facts` may be older than the end of the device.
+   */
+  function goneDeviceReplaced(facts: Facts): boolean {
+    return (
+      gone !== null &&
+      facts.kind === "ready" &&
+      keysUnchanged(facts) &&
+      ((gone.deviceId !== null && gone.deviceId !== facts.record.deviceId) ||
+        (gone.keys !== null && !gone.keys.includes(facts.record.publicKey)))
+    );
   }
 
   /**
@@ -1781,8 +1814,22 @@ export function createDeviceSession(
    * sign-out marker. The record stays when the key could not be deleted.
    * The listeners of `onDeletionEnded` are told right after the record.
    */
-  async function deviceGone(kind: "revoked" | "removed"): Promise<void> {
-    gone = kind;
+  async function deviceGone(
+    kind: "revoked" | "removed",
+    deviceId: DeviceId | null,
+  ): Promise<void> {
+    const held = deps.keyStore.keys();
+    const ended: NonNullable<typeof gone> = {
+      kind,
+      deviceId,
+      keys:
+        held === null
+          ? null
+          : [held.current, held.previous].flatMap((key) =>
+              key === null ? [] : [key.publicKey],
+            ),
+    };
+    gone = ended;
     forgetTokens();
     refusal = null;
     keptRefusal = null;
@@ -1790,6 +1837,7 @@ export function createDeviceSession(
     publish();
     try {
       await deps.keyStore.delete();
+      ended.keys ??= [];
       await changeRecord(() => deps.deviceRecords.delete());
     } catch {
       report("The device key or record could not be deleted.");
@@ -1932,7 +1980,7 @@ export function createDeviceSession(
           if (await deviceReplaced(facts)) {
             return { kind: "failure", failure: failure("no_device") };
           }
-          await deviceGone("revoked");
+          await deviceGone("revoked", facts.record.deviceId);
           return { kind: "failure", failure: refused("device_revoked") };
         case "sign_in_required": {
           // The signature was verified first, so the API holds this key.
@@ -2137,7 +2185,7 @@ export function createDeviceSession(
         return origin;
       }
       if (gone !== null) {
-        return gone === "revoked"
+        return gone.kind === "revoked"
           ? refused("device_revoked")
           : failure("no_device");
       }
@@ -2736,7 +2784,7 @@ export function createDeviceSession(
     if (result.ok) {
       // The API confirmed: only now are the key and the record deleted.
       if (!(await deviceReplaced(facts))) {
-        await deviceGone("removed");
+        await deviceGone("removed", facts.record.deviceId);
       }
       return succeeded("removed");
     }
@@ -2923,7 +2971,7 @@ export function createDeviceSession(
       return origin;
     }
     if (gone !== null) {
-      return gone === "revoked"
+      return gone.kind === "revoked"
         ? refused("device_revoked")
         : failure("no_device");
     }
@@ -3083,7 +3131,7 @@ export function createDeviceSession(
         }
       } else if (outcome.code === "device_revoked") {
         // The flow deleted the key and the record already.
-        await deviceGone("revoked");
+        await deviceGone("revoked", null);
       }
     }
     // Any other outcome, for example `failed` with `uncertain_refusal`,
@@ -3135,7 +3183,7 @@ export function createDeviceSession(
     }
     forgetTokens();
     if (code === "device_revoked") {
-      await deviceGone("revoked");
+      await deviceGone("revoked", deviceId);
       return { state: await settle(), refusal: "stands" };
     }
     refusal = code;
