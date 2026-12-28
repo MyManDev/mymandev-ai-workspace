@@ -383,7 +383,9 @@ export type SignInOutcomeView = z.infer<typeof SignInOutcomeSchema>;
  * for it (Linux), or why the key cannot be used: the system could not
  * decrypt it (`unreadable`), its file is damaged (`corrupt`) or from a newer
  * version (`newer_format`), Windows has no local data folder
- * (`local_data_folder_missing`), or another error (`failed`).
+ * (`local_data_folder_missing`), or another error (`failed`). A sign-in
+ * needs a `ready` key, with one exception (`keyAllowsSignIn` in
+ * `sign-in-key.ts`).
  */
 export const DEVICE_KEY_STATES = Object.freeze([
   "loading",
@@ -508,9 +510,9 @@ export type AccountStatus = z.infer<typeof AccountStatusSchema>;
 /**
  * Why a sign-in was not started: `busy` while a sign-in is open or the
  * account is being changed, `key_not_ready` while the device key is
- * loading, waits for its passphrase, or cannot be used, and `too_soon`
- * within a few seconds of the last start that opened the browser or offered
- * its address.
+ * loading, waits for its passphrase, or cannot be used and is not left over
+ * (`keyAllowsSignIn`), and `too_soon` within a few seconds of the last start
+ * that opened the browser or offered its address.
  */
 export const START_SIGN_IN_REFUSALS = Object.freeze([
   "busy",

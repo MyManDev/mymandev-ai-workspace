@@ -262,8 +262,9 @@ export interface DeviceKeyStore {
   /**
    * Deletes both key files, whether loaded or not, then the protection
    * record, and every key held stops signing. Used after the API confirmed
-   * a removal, after `device_revoked`, when a key is lost, and by "This is
-   * not me", the only way out of a key refused as `corrupt`.
+   * a removal, after `device_revoked`, when a key is lost, by a sign-in for
+   * a key that no device record names, and by "This is not me", the only way
+   * out of a key refused as `corrupt` while a record names it.
    */
   readonly delete: () => Promise<void>;
 }

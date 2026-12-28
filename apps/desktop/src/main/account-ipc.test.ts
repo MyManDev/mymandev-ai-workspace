@@ -1,5 +1,5 @@
 import { createPublicKey, randomBytes, verify } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,7 +14,7 @@ import {
   SignInRequestSchema,
   type UserId,
 } from "@mymandev/protocol";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { EVENT_CHANNELS, INVOKE_CHANNELS } from "../shared/ipc-channels.ts";
 import type {
   AccountStatus,
@@ -41,12 +41,14 @@ import {
 } from "./devices/service.ts";
 import {
   createDeviceKeyStore,
+  CURRENT_KEY_FILE,
   type DeviceKeyStore,
   PREVIOUS_KEY_FILE,
   type SystemKeyProtection,
 } from "./device-key/store.ts";
 import {
   createDeviceRecordStore,
+  DEVICE_RECORD_FILE,
   type DeviceRecordStore,
 } from "./device-record.ts";
 import type {
@@ -55,12 +57,16 @@ import type {
   IpcInvokeListener,
   StatusReceiver,
 } from "./ipc.ts";
+import { deletingProviderKeys } from "./provider-keys/device-removal.ts";
 import type { ScheduleTimer } from "./runtime.ts";
 import { createDeviceSession } from "./session/session.ts";
 import { createSessionNotesStore } from "./session/session-notes.ts";
 import { createSignOutMarkerStore } from "./session/sign-out-marker.ts";
 import { createSignInFlow } from "./sign-in/flow.ts";
-import { createRegistrationMarkerStore } from "./sign-in/registration-marker.ts";
+import {
+  createRegistrationMarkerStore,
+  REGISTRATION_MARKER_FILE,
+} from "./sign-in/registration-marker.ts";
 
 const DEV_URL = "http://localhost:5173/";
 const PASSPHRASE = "correct horse battery staple";
@@ -2623,3 +2629,407 @@ test("a workspace read refused by its own token request answers not_signed_in, a
     );
   }
 }, 20_000);
+
+/**
+ * One installation over a real folder, with the real key store, record
+ * store, flow, and session. `now` breaks the key or a file, and `boot`
+ * starts the application again over the same folder.
+ */
+function installation() {
+  const folder = path.join(root, "MyManDev");
+  const now = {
+    /** The system cannot decrypt a key. */
+    decryptFails: false,
+    /** The files that another program holds against a deletion. */
+    held: new Set<string>(),
+    /** The files that cannot be read. */
+    unread: new Set<string>(),
+    /** The system cannot encrypt a new key. */
+    encryptionMissing: false,
+    /** Runs after a file is deleted. */
+    deleted: (() => undefined) as (file: string) => void,
+  };
+  const busy = () =>
+    Promise.reject(
+      Object.assign(new Error("EBUSY: resource busy or locked"), {
+        code: "EBUSY",
+      }),
+    );
+  const fileSystem: KeyFileSystem = {
+    ...nodeKeyFileSystem,
+    unlink: async (file) => {
+      if (now.held.has(path.basename(file))) {
+        return busy();
+      }
+      await nodeKeyFileSystem.unlink(file);
+      now.deleted(path.basename(file));
+    },
+    readFile: (file) =>
+      now.unread.has(path.basename(file))
+        ? busy()
+        : nodeKeyFileSystem.readFile(file),
+  };
+  const options = { folder, platform: "win32", fileSystem } as const;
+  const records = createDeviceRecordStore(options);
+  const markers = createRegistrationMarkerStore(options);
+  /** The API keys of AI providers that this device holds. */
+  const provider = { keys: 0 };
+  const providerKeys = {
+    removeAll: async () => {
+      provider.keys = 0;
+    },
+  };
+  const { api, fetch } = deviceApi();
+  const boot = async () => {
+    const keyStore = deletingProviderKeys(
+      createDeviceKeyStore({
+        ...options,
+        systemProtection: {
+          isAsyncEncryptionAvailable: () =>
+            Promise.resolve(!now.encryptionMissing),
+          getSelectedStorageBackend: () => "unknown",
+          encryptStringAsync: (plainText) =>
+            Promise.resolve(Buffer.from(`fake:${plainText}`, "utf8")),
+          decryptStringAsync: (ciphertext) =>
+            now.decryptFails
+              ? Promise.reject(new Error("decrypt"))
+              : Promise.resolve({
+                  shouldReEncrypt: false,
+                  result: ciphertext.toString("utf8").slice("fake:".length),
+                }),
+        },
+      }),
+      providerKeys,
+      () => undefined,
+    );
+    const opened: string[] = [];
+    let clock = 0;
+    const service = createAccountService({
+      apiOrigin: { ok: true, origin: API_ORIGIN },
+      openSystem: () => ({
+        keyStore,
+        deviceRecords: records,
+        registrationMarkers: markers,
+        createFlow: () =>
+          createSignInFlow({
+            apiOrigin: { ok: true, origin: API_ORIGIN },
+            keyStore,
+            deviceRecords: records,
+            registrationMarkers: markers,
+            providerKeys,
+            openExternal: async (url) => {
+              opened.push(url);
+              return true;
+            },
+            fetch,
+            platform: "win32",
+            scheduleTimer: () => () => undefined,
+            listenerConnectionTimeoutMs: 2_000,
+          }),
+        createSession: () => sessionOver(folder, keyStore, records, fetch),
+      }),
+      focusWindow: () => undefined,
+      confirmForget: async () => true,
+      confirmRemoveDevice: async () => true,
+      confirmRevokeDevice: async () => false,
+      confirmLiftRegistrationLock: async () => false,
+      now: () => clock,
+    });
+    await service.initialize();
+    const start = () => {
+      clock += SIGN_IN_START_COOLDOWN_MS;
+      return service.startSignIn();
+    };
+    const cancel = async () => {
+      const done = idleWithOutcome(service, service.status().revision);
+      expect(service.cancelSignIn()).toBe(true);
+      return done;
+    };
+    const signIn = async () => {
+      await expect(start()).resolves.toEqual({ outcome: "started" });
+      const query = new URL(opened.at(-1) ?? "").searchParams;
+      const done = idleWithOutcome(service, service.status().revision);
+      await postForm(
+        query.get("redirect_uri") ?? "",
+        new URLSearchParams({
+          code: SIGN_IN_CODE,
+          state: query.get("state") ?? "",
+        }).toString(),
+      );
+      return done;
+    };
+    return { service, keyStore, start, cancel, signIn };
+  };
+  /** Makes the key that is stored now unusable from the next start on. */
+  const breakKey = async (how: "corrupt" | "unreadable") => {
+    if (how === "corrupt") {
+      await writeFile(path.join(folder, CURRENT_KEY_FILE), "damaged");
+    } else {
+      now.decryptFails = true;
+    }
+  };
+  const files = async () => (await readdir(folder)).sort();
+  return {
+    folder,
+    now,
+    records,
+    markers,
+    provider,
+    api,
+    boot,
+    breakKey,
+    files,
+  };
+}
+
+const KEY_NOT_READY = { outcome: "refused", reason: "key_not_ready" };
+
+describe("a device key that cannot be used and that no device record names", () => {
+  for (const how of ["corrupt", "unreadable"] as const) {
+    test(`a This is not me that could not delete the ${how} key leaves a sign-in that deletes it, also after a restart`, async () => {
+      const h = installation();
+      await (await h.boot()).signIn();
+      h.provider.keys = 1;
+      await h.breakKey(how);
+      const first = await h.boot();
+      expect(first.service.status()).toMatchObject({
+        account: { kind: "signed_in" },
+        deviceKey: how,
+        device: "key_not_loaded",
+      });
+      // The record names the key, so only "This is not me" ends this state.
+      await expect(first.start()).resolves.toEqual(KEY_NOT_READY);
+
+      h.now.held.add(CURRENT_KEY_FILE);
+      await expect(first.service.forgetAccount()).resolves.toEqual({
+        outcome: "failed",
+      });
+      const left = {
+        account: { kind: "signed_out" },
+        deviceKey: how,
+        device: "no_device",
+      };
+      expect(first.service.status()).toMatchObject(left);
+      expect(await h.files()).toEqual([CURRENT_KEY_FILE]);
+      expect(h.provider.keys).toBe(1);
+
+      // While the file is held, the start fails and the state stays.
+      await expect(first.start()).resolves.toEqual({
+        outcome: "failed",
+        code: "key_file_held",
+      });
+      expect(first.service.status()).toMatchObject(left);
+
+      // The file is free, in the same run or after a restart.
+      h.now.held.clear();
+      const second = await h.boot();
+      expect(second.service.status()).toMatchObject(left);
+      await expect(second.start()).resolves.toEqual({ outcome: "started" });
+      // The key and the provider keys go at the start, before the browser.
+      expect(await h.files()).toEqual([]);
+      expect(h.provider.keys).toBe(0);
+      expect(second.service.status()).toMatchObject({
+        signIn: { kind: "waiting" },
+        deviceKey: "ready",
+      });
+
+      // A cancelled sign-in leaves an installation that can start again.
+      expect(await second.cancel()).toMatchObject({
+        account: { kind: "signed_out" },
+        deviceKey: "ready",
+        device: "no_device",
+        lastOutcome: { code: "cancelled" },
+      });
+      h.now.decryptFails = false;
+      expect(await second.signIn()).toMatchObject({
+        account: { kind: "signed_in", deviceId: DEVICE_ID },
+        deviceKey: "ready",
+        device: "signed_in",
+        lastOutcome: { code: "signed_in" },
+      });
+      // A new device that names no device before it.
+      const { device } = SignInRequestSchema.parse(
+        JSON.parse(h.api.signInBodies.at(-1) ?? ""),
+      );
+      expect(device.kind).toBe("new");
+      expect(device).not.toHaveProperty("previousDeviceId");
+      expect((await h.boot()).service.status()).toMatchObject({
+        deviceKey: "ready",
+        device: "signed_in",
+      });
+    }, 20_000);
+  }
+
+  for (const how of ["corrupt", "unreadable"] as const) {
+    test(`the application stopped between the two deletions: a sign-in deletes both keys of a replacement too (${how})`, async () => {
+      const h = installation();
+      const before = await h.boot();
+      await before.signIn();
+      await before.keyStore.replace();
+      await h.records.delete();
+      await h.breakKey(how);
+      expect(await h.files()).toEqual([CURRENT_KEY_FILE, PREVIOUS_KEY_FILE]);
+
+      const after = await h.boot();
+      expect(after.service.status()).toMatchObject({
+        account: { kind: "signed_out" },
+        deviceKey: how,
+        device: "no_device",
+        replacementPending: false,
+      });
+      h.now.decryptFails = false;
+      expect(await after.signIn()).toMatchObject({
+        device: "signed_in",
+        lastOutcome: { code: "signed_in" },
+      });
+      expect(await h.files()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+    }, 20_000);
+  }
+
+  for (const [name, device, prepare] of [
+    [
+      "cannot be read",
+      "unavailable",
+      async (h: ReturnType<typeof installation>) => {
+        h.now.unread.add(DEVICE_RECORD_FILE);
+      },
+    ],
+    [
+      "is damaged",
+      "unavailable",
+      (h: ReturnType<typeof installation>) =>
+        writeFile(path.join(h.folder, DEVICE_RECORD_FILE), "damaged"),
+    ],
+    ["belongs to a signed-out device", "key_not_loaded", async () => undefined],
+  ] as const) {
+    test(`a sign-in stays refused while the record ${name}`, async () => {
+      const h = installation();
+      const before = await h.boot();
+      await before.signIn();
+      h.provider.keys = 1;
+      await expect(before.service.signOut()).resolves.toEqual({
+        outcome: "signed_out",
+      });
+      await prepare(h);
+      await h.breakKey("unreadable");
+      const files = await h.files();
+
+      const after = await h.boot();
+      expect(after.service.status()).toMatchObject({
+        deviceKey: "unreadable",
+        device,
+      });
+      expect(after.service.status().account.kind).not.toBe("signed_in");
+      await expect(after.start()).resolves.toEqual(KEY_NOT_READY);
+      expect(await h.files()).toEqual(files);
+      expect(h.provider.keys).toBe(1);
+    }, 20_000);
+  }
+
+  test("a start that fails after it deleted the key leaves no unusable key", async () => {
+    const h = installation();
+    await (await h.boot()).signIn();
+    await h.records.delete();
+    await h.breakKey("corrupt");
+    const after = await h.boot();
+    expect(after.service.status().deviceKey).toBe("corrupt");
+    h.now.encryptionMissing = true;
+
+    await expect(after.start()).resolves.toMatchObject({ outcome: "failed" });
+    expect(await h.files()).toEqual([]);
+    expect(after.service.status()).toMatchObject({
+      deviceKey: "ready",
+      device: "no_device",
+    });
+
+    h.now.encryptionMissing = false;
+    expect(await after.signIn()).toMatchObject({ device: "signed_in" });
+  }, 20_000);
+
+  test("a sign-in that started has a ready key, also when the key cannot be read after the deletion", async () => {
+    const h = installation();
+    await (await h.boot()).signIn();
+    await h.records.delete();
+    await h.breakKey("corrupt");
+    const after = await h.boot();
+    h.now.deleted = (file) => h.now.unread.add(file);
+
+    await expect(after.start()).resolves.toEqual({ outcome: "started" });
+    expect(after.service.status()).toMatchObject({
+      signIn: { kind: "waiting" },
+      deviceKey: "ready",
+    });
+    await after.cancel();
+  }, 20_000);
+
+  test("a failed start whose key cannot be read after the deletion keeps the state, and the next start works", async () => {
+    const h = installation();
+    await (await h.boot()).signIn();
+    await h.records.delete();
+    await h.breakKey("corrupt");
+    const after = await h.boot();
+    h.now.encryptionMissing = true;
+    h.now.deleted = (file) => h.now.unread.add(file);
+
+    await expect(after.start()).resolves.toMatchObject({ outcome: "failed" });
+    expect(await h.files()).toEqual([]);
+    expect(after.service.status()).toMatchObject({
+      deviceKey: "corrupt",
+      device: "no_device",
+    });
+
+    h.now.encryptionMissing = false;
+    h.now.deleted = () => undefined;
+    h.now.unread.clear();
+    expect(await after.signIn()).toMatchObject({
+      deviceKey: "ready",
+      device: "signed_in",
+    });
+  }, 20_000);
+
+  test("a record that can no longer be read when the sign-in starts keeps the key", async () => {
+    const h = installation();
+    const before = await h.boot();
+    await before.signIn();
+    await h.records.delete();
+    await h.breakKey("corrupt");
+    const after = await h.boot();
+    h.now.unread.add(DEVICE_RECORD_FILE);
+
+    await expect(after.start()).resolves.toEqual({
+      outcome: "failed",
+      code: "record_unreadable",
+    });
+    expect(after.service.status().deviceKey).toBe("corrupt");
+    expect(await h.files()).toEqual([CURRENT_KEY_FILE]);
+  }, 20_000);
+
+  test("a registration marker that cannot be read keeps the key; one that can be read does not, because a key that is not loaded cannot be sent again", async () => {
+    const h = installation();
+    const before = await h.boot();
+    await before.signIn();
+    const { publicKey } = before.keyStore.keys()?.current ?? {};
+    await h.records.delete();
+    await h.markers.write({
+      publicKey: publicKey ?? "",
+      at: new Date().toISOString(),
+    });
+    await h.breakKey("unreadable");
+    const after = await h.boot();
+    h.now.unread.add(REGISTRATION_MARKER_FILE);
+    await expect(after.start()).resolves.toEqual({
+      outcome: "failed",
+      code: "record_unreadable",
+    });
+    expect(after.service.status().deviceKey).toBe("unreadable");
+    expect(await h.files()).toEqual([
+      CURRENT_KEY_FILE,
+      REGISTRATION_MARKER_FILE,
+    ]);
+
+    h.now.unread.clear();
+    await expect(after.start()).resolves.toEqual({ outcome: "started" });
+    expect(await h.files()).toEqual([]);
+    await after.cancel();
+  }, 20_000);
+});

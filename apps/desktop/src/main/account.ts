@@ -55,6 +55,7 @@ import {
   type OtherDevice,
   signedOutOf,
 } from "./account-session.ts";
+import { keyAllowsSignIn } from "../shared/sign-in-key.ts";
 import { SIGN_IN_START_COOLDOWN_MS } from "../shared/sign-in-timing.ts";
 import {
   type AnyWorkspaceActionFailure,
@@ -282,13 +283,13 @@ export interface AccountService {
    */
   readonly close: () => void;
   /**
-   * Starts a sign-in after the person's action: one at a time, only with a
-   * key that is ready, and not within `SIGN_IN_START_COOLDOWN_MS` of the
-   * last start that opened the browser or offered its URL. With
-   * `{ browser: "other" }` the default browser is not opened, and the URL is
-   * offered for copying into another browser (#175). Resolves once the
-   * browser opened or the URL is ready to copy; the outcome arrives later in
-   * the status. Never rejects.
+   * Starts a sign-in after the person's action: one at a time, only when the
+   * device key allows it (`keyAllowsSignIn`), and not within
+   * `SIGN_IN_START_COOLDOWN_MS` of the last start that opened the browser or
+   * offered its URL. With `{ browser: "other" }` the default browser is not
+   * opened, and the URL is offered for copying into another browser (#175).
+   * Resolves once the browser opened or the URL is ready to copy; the
+   * outcome arrives later in the status. Never rejects.
    */
   readonly startSignIn: (
     options?: StartSignInOptions,
@@ -1127,9 +1128,10 @@ export function createAccountService(
    * previous one is only a file that could not be deleted yet, for example
    * because another program holds it. Without a record, the installation
    * holds no device whose key could be open, and the next sign-in deletes
-   * the keys that are left. Without the loaded keys, or with a record that
-   * cannot be read, it is not known which key the API holds, so the
-   * replacement is pending. Rejects when the key store cannot be read.
+   * the keys that are left, also keys that are not loaded. With a record but
+   * without the loaded keys, or with a record that cannot be read, it is not
+   * known which key the API holds, so the replacement is pending. Rejects
+   * when the key store cannot be read.
    */
   async function replacementUnresolved(
     opened: AccountSystem,
@@ -1138,15 +1140,17 @@ export function createAccountService(
     if (keyStatus.protection === "none" || !keyStatus.replacementPending) {
       return false;
     }
-    const keys = opened.keyStore.keys();
-    if (keys === null) {
-      return true;
-    }
     try {
       const read = await opened.deviceRecords.read();
-      return read.kind === "record"
-        ? read.record.publicKey !== keys.current.publicKey
-        : read.kind === "corrupt";
+      if (read.kind === "none") {
+        return false;
+      }
+      const keys = opened.keyStore.keys();
+      return (
+        read.kind === "corrupt" ||
+        keys === null ||
+        read.record.publicKey !== keys.current.publicKey
+      );
     } catch {
       return true;
     }
@@ -1576,11 +1580,10 @@ export function createAccountService(
   /**
    * Whether a sign-in whose attempt opens now renews the sign-in of the
    * device that is signed in (D4 on #95): a signed-in account and device, a
-   * ready key, and no pending key replacement. Today no sign-in can start
-   * without a ready key (`key_not_ready`), and nothing changes the key's
-   * state while a sign-in runs, so a test cannot reach the key's clause. It
-   * stays so that a later change to the start does not turn such a sign-in
-   * into a renewal.
+   * ready key, and no pending key replacement. Today a sign-in without a
+   * ready key starts only without a device (`keyAllowsSignIn`), so a test
+   * cannot reach the key's clause. It stays so that a later change to the
+   * start does not turn such a sign-in into a renewal.
    */
   function renewing(): boolean {
     return (
@@ -1620,6 +1623,28 @@ export function createAccountService(
   }
 
   /**
+   * After a flow that did not start, with a key that cannot be used and that
+   * no device record names (`keyAllowsSignIn`): the flow deletes that key
+   * before it checks the key storage and opens the browser, as it deletes
+   * every key without a record. Once no key file is left, the key is
+   * `ready`. While the old file is left, for example because another program
+   * holds it, the state stays, and the next start tries again.
+   */
+  async function readLeftOverKey(opened: AccountSystem): Promise<void> {
+    if (deviceKey === "ready") {
+      return;
+    }
+    try {
+      const stored = await opened.keyStore.status();
+      if (stored.protection === "none") {
+        deviceKey = "ready";
+      }
+    } catch {
+      // The key is still there, and still cannot be used.
+    }
+  }
+
+  /**
    * Starts the flow, with `signInStarted` before it, so that the session
    * does not resolve a pending replacement while the sign-in may still
    * register the new key, and `signInFinished` when it did not start.
@@ -1646,7 +1671,11 @@ export function createAccountService(
       // `start` never rejects; a flow that cannot be created ends here.
       report("The sign-in could not start.");
     }
-    if (started === null || !started.started) {
+    if (started?.started === true) {
+      // A flow never starts while a key that is not loaded is left.
+      deviceKey = "ready";
+    } else {
+      await readLeftOverKey(opened);
       await sessionSignInFinished(
         held,
         started === null ? UNEXPECTED_OUTCOME : started.outcome,
@@ -1753,7 +1782,7 @@ export function createAccountService(
       return Object.freeze({ outcome: "refused", reason: "busy" });
     }
     const opened = system;
-    if (opened === null || deviceKey !== "ready") {
+    if (opened === null || !keyAllowsSignIn({ deviceKey, device })) {
       return Object.freeze({ outcome: "refused", reason: "key_not_ready" });
     }
     if (

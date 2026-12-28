@@ -18,7 +18,7 @@ import {
   canStartSignIn,
   createIdleWaits,
   DEVICE_ACTION_MESSAGES,
-  DEVICE_KEY_PROBLEM_MESSAGES,
+  describeDeviceKey,
   describeDeviceStatus,
   describeLastOutcome,
   describeSignInExpiry,
@@ -311,7 +311,7 @@ function DeviceKeyNotice({
     default:
       return (
         <p className="panel-message" role="alert">
-          {DEVICE_KEY_PROBLEM_MESSAGES[status.deviceKey]}
+          {describeDeviceKey(status)}
         </p>
       );
   }
