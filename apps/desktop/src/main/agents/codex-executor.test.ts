@@ -2784,29 +2784,30 @@ test("nobody is asked once repo.read is gone while the history holds content, wh
   }
 });
 
-test("the seventh request can ask and the eighth answers, and a question on the last request asks nobody and fails the run with turn_limit", async () => {
+test("the last request but one can ask and the last one answers, and a question on the last request asks nobody and fails the run with turn_limit", async () => {
+  const last = CODEX_RUN_LIMITS.maxRequests - 1;
   const reply = (asks: number) => (index: number) =>
     index === asks
       ? response([askPerson("call_ask")])
-      : index === CODEX_RUN_LIMITS.maxRequests - 1
+      : index === last
         ? FINAL
         : response([readMain(`call_${index}`)]);
-  const seventh = harness({ ask: async () => YES, reply: reply(6) });
-  await expect(seventh.start()).resolves.toEqual({ outcome: "completed" });
-  expect(seventh.questions).toHaveLength(1);
-  expect(seventh.requests).toHaveLength(8);
-  expect(seventh.requests[6]).not.toHaveProperty("tool_choice");
-  expect(seventh.requests[7]?.tool_choice).toBe("none");
-  expect(outputsOf(seventh.requests[7]).at(-1)?.output).toBe(
+  const inTime = harness({ ask: async () => YES, reply: reply(last - 1) });
+  await expect(inTime.start()).resolves.toEqual({ outcome: "completed" });
+  expect(inTime.questions).toHaveLength(1);
+  expect(inTime.requests).toHaveLength(last + 1);
+  expect(inTime.requests[last - 1]).not.toHaveProperty("tool_choice");
+  expect(inTime.requests[last]?.tool_choice).toBe("none");
+  expect(outputsOf(inTime.requests[last]).at(-1)?.output).toBe(
     JSON.stringify({ answer: "Yes, do it." }),
   );
 
-  const eighth = harness({ ask: async () => YES, reply: reply(7) });
-  await expect(eighth.start()).resolves.toEqual({
+  const tooLate = harness({ ask: async () => YES, reply: reply(last) });
+  await expect(tooLate.start()).resolves.toEqual({
     outcome: "failed",
     reason: "turn_limit",
   });
-  expect(eighth.questions).toEqual([]);
+  expect(tooLate.questions).toEqual([]);
 });
 
 test("a question counts as one tool call of the run, and one beyond the limit asks nobody", async () => {

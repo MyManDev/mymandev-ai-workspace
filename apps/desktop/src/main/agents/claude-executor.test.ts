@@ -529,6 +529,14 @@ test("every failure code of the executor fits the reason pattern", () => {
   }
 });
 
+test("a run has 30 requests, 100 tool calls, and 400,000 tokens", () => {
+  expect(CLAUDE_RUN_LIMITS).toMatchObject({
+    maxRequests: 30,
+    maxToolCalls: 100,
+    maxRunTokens: 400_000,
+  });
+});
+
 test("a run without a repository asks Claude once with the model of the credential and posts the answer as the agent's message", async () => {
   const h = harness({ context: { ok: true, context: WITHOUT_REPOSITORY } });
   await expect(h.start()).resolves.toEqual({ outcome: "completed" });
@@ -3288,32 +3296,33 @@ test("nobody is asked once repo.read is gone while the history holds content, wh
   }
 });
 
-test("the seventh request can ask and the eighth answers, and a question on the last request asks nobody and fails the run with turn_limit", async () => {
+test("the last request but one can ask and the last one answers, and a question on the last request asks nobody and fails the run with turn_limit", async () => {
+  const last = CLAUDE_RUN_LIMITS.maxRequests - 1;
   const reply = (asks: number) => (index: number) =>
     index === asks
       ? answer([askPerson("toolu_ask")], "tool_use")
-      : index === CLAUDE_RUN_LIMITS.maxRequests - 1
+      : index === last
         ? FINAL
         : answer(
             [toolUse(`toolu_${index}`, "read_file", { path: "src/main.ts" })],
             "tool_use",
           );
-  const seventh = harness({ ask: async () => YES, reply: reply(6) });
-  await expect(seventh.start()).resolves.toEqual({ outcome: "completed" });
-  expect(seventh.questions).toHaveLength(1);
-  expect(seventh.requests).toHaveLength(8);
-  expect(seventh.requests[6]).not.toHaveProperty("tool_choice");
-  expect(seventh.requests[7]?.tool_choice).toEqual({ type: "none" });
-  expect(JSON.stringify(lastResults(seventh.requests[7]))).toContain(
+  const inTime = harness({ ask: async () => YES, reply: reply(last - 1) });
+  await expect(inTime.start()).resolves.toEqual({ outcome: "completed" });
+  expect(inTime.questions).toHaveLength(1);
+  expect(inTime.requests).toHaveLength(last + 1);
+  expect(inTime.requests[last - 1]).not.toHaveProperty("tool_choice");
+  expect(inTime.requests[last]?.tool_choice).toEqual({ type: "none" });
+  expect(JSON.stringify(lastResults(inTime.requests[last]))).toContain(
     "Yes, do it.",
   );
 
-  const eighth = harness({ ask: async () => YES, reply: reply(7) });
-  await expect(eighth.start()).resolves.toEqual({
+  const tooLate = harness({ ask: async () => YES, reply: reply(last) });
+  await expect(tooLate.start()).resolves.toEqual({
     outcome: "failed",
     reason: "turn_limit",
   });
-  expect(eighth.questions).toEqual([]);
+  expect(tooLate.questions).toEqual([]);
 });
 
 test("a question counts as one tool call of the run, and one beyond the limit asks nobody", async () => {
