@@ -1780,6 +1780,49 @@ test("a failed delete is reported and the account is read again, so This is not 
   ]);
 });
 
+test("a revocation while the account is read after a failed delete keeps the account signed out", async () => {
+  const h = harness();
+  await h.service.initialize();
+  // The removal fails before the session notes it, so the connection
+  // stays open, and the record cannot be deleted.
+  h.removeDevice = async () => ({ ok: false, reason: "record_unreadable" });
+  h.recordDelete = () => Promise.reject(new Error("EBUSY"));
+  let release: () => void = () => undefined;
+  h.readGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  h.log.length = 0;
+  const forgetting = h.service.forgetAccount();
+  await settle();
+  // The account is read again after the failed delete.
+  expect(h.log).toEqual([
+    "confirm octocat",
+    "session removeDevice",
+    "delete record",
+    "read record",
+  ]);
+
+  // The server revoked the device and closed its connection. The session
+  // publishes the revocation before it deletes the key and the record.
+  h.emit({ kind: "revoked" });
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "revoked",
+  });
+
+  // The read that was on its way still finds the record.
+  h.readGate = null;
+  release();
+  await expect(forgetting).resolves.toEqual({ outcome: "failed" });
+  expect(h.service.status()).toMatchObject({
+    account: { kind: "signed_out" },
+    device: "revoked",
+  });
+  expect(h.errors).toEqual([
+    "The account could not be forgotten on this device.",
+  ]);
+});
+
 test("a listener that throws and a window that cannot come up are reported and change nothing", async () => {
   const h = harness();
   h.service.onStatusChange(() => {
