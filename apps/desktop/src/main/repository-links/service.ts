@@ -23,7 +23,10 @@
 //   Cancel, and after a cancel another link waits a few seconds (`busy`).
 //   It records the identity of the folder and of its common Git folder
 //   (identity.ts), read again after the person confirmed, and a resolution
-//   fails closed when they changed.
+//   fails closed when they changed. On macOS and Linux, the first
+//   resolution of a stored link in a run accepts another device number,
+//   which a restart can give a disk, and later ones are held to the
+//   accepted one.
 // - A removed repository never comes back. This run keeps the ID of every
 //   repository that it saw removed: this device's removal, a removed event,
 //   and a reload of the project that no longer lists it. Every link of it
@@ -99,7 +102,9 @@ import type { LinkConfirmationRequest } from "./confirmation.ts";
 import {
   type FileIdentity,
   type FolderIdentityResult,
+  type RepositoryFolderIdentity,
   type RepositoryFolders,
+  sameFileNumbers,
   sameFolderIdentity,
 } from "./identity.ts";
 import {
@@ -167,7 +172,8 @@ export interface ProjectRepositoryState {
  *   folder.
  * - `changed_folder`: the folder or its common Git folder is not the one
  *   that was linked (its device or file number changed, or it became a
- *   symbolic link or a junction); the person links it again.
+ *   symbolic link or a junction); the person links it again. For a new
+ *   device number, see `deviceNumbersChange`.
  * - `changed`: the link or the mount changed while the folder was checked.
  * - `nested_link`: the linked folder is the same as, inside, or around a
  *   folder that the account linked to another repository on this device,
@@ -198,9 +204,9 @@ export type RepositoryFolderResolution =
       readonly folder: string;
       /**
        * The identity (`lstat`: device and file number) of the top-level
-       * folder that the link recorded and that this resolution read again,
-       * so that a caller can check that the folder it acts on is still the
-       * same folder.
+       * folder that this resolution read and found to be the linked one, so
+       * that a caller can check that the folder it acts on is still the same
+       * folder.
        */
       readonly identity: FileIdentity;
     }
@@ -270,6 +276,15 @@ export interface ProjectRepositoryServiceOptions {
    * by default.
    */
   readonly caseInsensitivePaths: boolean;
+  /**
+   * Whether this system can give a disk another device number when it is
+   * mounted again: macOS and Linux, not Windows, whose number is the
+   * volume's own serial number. Then the first comparison of a link that
+   * this run read from the store accepts another device number once, when
+   * the file numbers are the same (`sameFileNumbers`; Project Manager
+   * decision of 2026-12-28).
+   */
+  readonly deviceNumbersChange: boolean;
   /**
    * Reads the identity of a mounted repository's top-level folder and
    * common Git folder (`readFolderIdentity` with the system's `lstat`). A
@@ -656,6 +671,20 @@ export function createProjectRepositoryService(
   // The links of every account on this device, the oldest first.
   let linkState: RepositoryLinkState = "loading";
   let links: readonly RepositoryLink[] = Object.freeze([]);
+  /**
+   * The links read from the store whose folders this run has not compared
+   * yet, where a device number can change (`deviceNumbersChange`).
+   */
+  const notCompared = new WeakSet<RepositoryLink>();
+  /**
+   * The identity of a link whose first comparison accepted another device
+   * number. It holds for this run; the store keeps the recorded one, and the
+   * next run compares with that again.
+   */
+  const acceptedIdentities = new WeakMap<
+    RepositoryLink,
+    RepositoryFolderIdentity
+  >();
   /** The writes, one at a time, in the order they were asked for. */
   let writes: Promise<unknown> = Promise.resolve();
   /** Whether the file may not hold the links as they are: a save waits or failed. */
@@ -1050,6 +1079,11 @@ export function createProjectRepositoryService(
         .filter((link) => !removed.has(link.repositoryId))
         .map((link) => frozenLink(link)),
     );
+    if (options.deviceNumbersChange) {
+      for (const link of links) {
+        notCompared.add(link);
+      }
+    }
     touch();
     if (links.length !== read.length) {
       saveLinks();
@@ -1827,6 +1861,27 @@ export function createProjectRepositoryService(
     return { link, mountId, mounted };
   }
 
+  /**
+   * Whether `identity`, as just read, is that of the folders of `link`. The
+   * first call for a link of the store may accept another device number,
+   * whatever it answers; every later one compares exactly.
+   */
+  function isLinkedFolder(
+    link: RepositoryLink,
+    identity: RepositoryFolderIdentity,
+  ): boolean {
+    const first = notCompared.delete(link);
+    const known = acceptedIdentities.get(link) ?? link.identity;
+    if (sameFolderIdentity(identity, known)) {
+      return true;
+    }
+    if (!first || !sameFileNumbers(identity, known)) {
+      return false;
+    }
+    acceptedIdentities.set(link, identity);
+    return true;
+  }
+
   async function resolveFolder(
     value: unknown,
   ): Promise<RepositoryFolderResolution> {
@@ -1854,19 +1909,22 @@ export function createProjectRepositoryService(
       return resolutionFailed("changed");
     }
     if (!read.ok) {
-      // A folder that became a symbolic link or a junction was replaced.
-      return resolutionFailed(
-        read.reason === "symbolic_link" ? "changed_folder" : "folder_missing",
-      );
+      if (read.reason === "folder_missing") {
+        return resolutionFailed("folder_missing");
+      }
+      // A folder that became a symbolic link or a junction was replaced,
+      // which counts as the first comparison (`isLinkedFolder`).
+      notCompared.delete(second.link);
+      return resolutionFailed("changed_folder");
     }
-    if (!sameFolderIdentity(read.identity, second.link.identity)) {
+    if (!isLinkedFolder(second.link, read.identity)) {
       return resolutionFailed("changed_folder");
     }
     return Object.freeze({
       ok: true,
       repositoryId: parsed.data,
       folder: second.mounted.topLevel,
-      identity: second.link.identity.folder,
+      identity: read.identity.folder,
     });
   }
 

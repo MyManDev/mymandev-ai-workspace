@@ -15,6 +15,13 @@
 //   would not change when it is pointed at another folder.
 // - A file system may give a new folder the number of a deleted one, so a
 //   replacement is noticed in most cases, not in all.
+// - macOS and Linux can give a disk another device number when it is mounted
+//   again, after a restart for example, while the file numbers stay on most
+//   file systems (Linux makes them up anew for FAT, for example).
+//   So the first comparison of a stored link in a run of the application
+//   accepts another device number there (`sameFileNumbers`; Project Manager
+//   decision of 2026-12-28), and the service holds every later one to the
+//   accepted number.
 import { lstat } from "node:fs/promises";
 
 /** The device and the file number of one folder, as decimal text. */
@@ -126,5 +133,21 @@ export function sameFolderIdentity(
     a.folder.ino === b.folder.ino &&
     a.commonDir.dev === b.commonDir.dev &&
     a.commonDir.ino === b.commonDir.ino
+  );
+}
+
+/**
+ * Whether two identities differ in the device number at most: both file
+ * numbers are the same, and both folders are on one device now if they were
+ * then, and on two if they were on two.
+ */
+export function sameFileNumbers(
+  a: RepositoryFolderIdentity,
+  b: RepositoryFolderIdentity,
+): boolean {
+  return (
+    a.folder.ino === b.folder.ino &&
+    a.commonDir.ino === b.commonDir.ino &&
+    (a.folder.dev === a.commonDir.dev) === (b.folder.dev === b.commonDir.dev)
   );
 }

@@ -252,6 +252,8 @@ interface HarnessOptions {
   readonly pathApi?: PlatformPath;
   /** Whether the links ignore case; as `caseInsensitive` by default. */
   readonly linksIgnoreCase?: boolean;
+  /** Whether a disk can get another device number; not by default. */
+  readonly deviceNumbersChange?: boolean;
 }
 
 class Harness {
@@ -407,6 +409,7 @@ class Harness {
       pathApi: options.pathApi ?? path.posix,
       caseInsensitivePaths:
         options.linksIgnoreCase ?? options.caseInsensitive === true,
+      deviceNumbersChange: options.deviceNumbersChange === true,
       store: {
         read: options.read ?? (() => Promise.resolve({ kind: "none" })),
         write: async (links) => {
@@ -2676,6 +2679,121 @@ test("a folder replaced at the same path, or turned into a symbolic link, fails 
   await expect(harness.service.resolveFolder(REPO_1)).resolves.toEqual({
     ok: false,
     reason: "changed_folder",
+  });
+});
+
+/** The identity of `folder` on a disk that got the device number `dev`. */
+function onDevice(folder: string, dev: string): RepositoryFolderIdentity {
+  const { folder: top, commonDir } = identityOf(folder);
+  return { folder: { ...top, dev }, commonDir: { ...commonDir, dev } };
+}
+
+/** A harness whose store holds the link of `REPO_1`, mounted and ready. */
+async function withStoredLink(deviceNumbersChange: boolean): Promise<Harness> {
+  const harness = new Harness({
+    deviceNumbersChange,
+    read: () =>
+      Promise.resolve({ kind: "links", links: [linkOf(REPO_1, FOLDER_1)] }),
+  });
+  await harness.ready(repository(REPO_1));
+  harness.mount(MOUNT_1, FOLDER_1);
+  return harness;
+}
+
+const CHANGED_FOLDER = { ok: false, reason: "changed_folder" };
+
+test("where a disk can get another device number, the first comparison of a stored link accepts one, and every later one is held to it", async () => {
+  const harness = await withStoredLink(true);
+  harness.identities.set(FOLDER_1, onDevice(FOLDER_1, "2050"));
+  // Several resolutions at the start agree, and the callers get the number
+  // that the folder has now, which their own checks compare with.
+  const accepted = {
+    ok: true,
+    repositoryId: REPO_1,
+    folder: FOLDER_1,
+    identity: onDevice(FOLDER_1, "2050").folder,
+  };
+  await expect(
+    Promise.all([
+      harness.service.resolveFolder(REPO_1),
+      harness.service.resolveFolder(REPO_1),
+    ]),
+  ).resolves.toEqual([accepted, accepted]);
+  // The store keeps the recorded number, so nothing is written.
+  expect(harness.written).toEqual([]);
+
+  for (const dev of ["2051", "2049"]) {
+    harness.identities.set(FOLDER_1, onDevice(FOLDER_1, dev));
+    await expect(harness.service.resolveFolder(REPO_1), dev).resolves.toEqual(
+      CHANGED_FOLDER,
+    );
+  }
+  harness.identities.set(FOLDER_1, onDevice(FOLDER_1, "2050"));
+  await expect(harness.service.resolveFolder(REPO_1)).resolves.toEqual(
+    accepted,
+  );
+});
+
+test("a stored link's first comparison accepts no other file number, no folder that left the other's disk, and nothing on Windows, and it is the only one", async () => {
+  const other = onDevice(FOLDER_1, "2050");
+  for (const [deviceNumbersChange, identity] of [
+    [false, other],
+    [true, { ...other, folder: { ...other.folder, ino: "7" } }],
+    [true, { ...other, commonDir: { ...other.commonDir, ino: "7" } }],
+    [true, { ...other, commonDir: identityOf(FOLDER_1).commonDir }],
+    [true, "link"],
+  ] as const) {
+    const harness = await withStoredLink(deviceNumbersChange);
+    const name = JSON.stringify([deviceNumbersChange, identity]);
+    harness.identities.set(FOLDER_1, identity);
+    await expect(harness.service.resolveFolder(REPO_1), name).resolves.toEqual(
+      CHANGED_FOLDER,
+    );
+    // The first comparison is over, whatever it answered.
+    harness.identities.set(FOLDER_1, other);
+    await expect(harness.service.resolveFolder(REPO_1), name).resolves.toEqual(
+      CHANGED_FOLDER,
+    );
+    harness.identities.delete(FOLDER_1);
+    await expect(
+      harness.service.resolveFolder(REPO_1),
+      name,
+    ).resolves.toMatchObject({ ok: true });
+  }
+});
+
+test("a comparison that found the recorded numbers is the first one too, a missing folder is none, and a link of this run accepts no other device number", async () => {
+  const same = await withStoredLink(true);
+  await expect(same.service.resolveFolder(REPO_1)).resolves.toMatchObject({
+    ok: true,
+  });
+  same.identities.set(FOLDER_1, onDevice(FOLDER_1, "2050"));
+  await expect(same.service.resolveFolder(REPO_1)).resolves.toEqual(
+    CHANGED_FOLDER,
+  );
+  // Linked again, the link is one of this run: its first comparison is
+  // exact already.
+  await same.service.link(REPO_1, MOUNT_1);
+  same.identities.set(FOLDER_1, onDevice(FOLDER_1, "2051"));
+  await expect(same.service.resolveFolder(REPO_1)).resolves.toEqual(
+    CHANGED_FOLDER,
+  );
+  same.identities.set(FOLDER_1, onDevice(FOLDER_1, "2050"));
+  await expect(same.service.resolveFolder(REPO_1)).resolves.toMatchObject({
+    ok: true,
+  });
+
+  // A disk that is mounted a moment after the start.
+  const late = await withStoredLink(true);
+  late.folders.delete(FOLDER_1);
+  await expect(late.service.resolveFolder(REPO_1)).resolves.toEqual({
+    ok: false,
+    reason: "folder_missing",
+  });
+  late.folders.add(FOLDER_1);
+  late.identities.set(FOLDER_1, onDevice(FOLDER_1, "2050"));
+  await expect(late.service.resolveFolder(REPO_1)).resolves.toMatchObject({
+    ok: true,
   });
 });
 
