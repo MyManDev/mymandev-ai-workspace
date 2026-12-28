@@ -15,6 +15,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   utimes,
@@ -38,7 +39,11 @@ import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import { enforcementRecordLine } from "../permissions/file-recorder.ts";
 import type { FileIdentity } from "../repository-links/identity.ts";
 import { isExecutableFile } from "../repository-system.ts";
-import { createGitTools, GIT_TOOL_LIMITS } from "./git-tools.ts";
+import {
+  createGitTools,
+  GIT_TOOL_LIMITS,
+  NO_HOOKS_FOLDER,
+} from "./git-tools.ts";
 import { createSystemReadToolFileSystem } from "./read-tools.ts";
 import {
   createToolDispatcher,
@@ -67,6 +72,8 @@ const HOOKS = Object.freeze([
   "post-commit",
   "pre-push",
 ]);
+/** The marker of every hook that a repository came with (`writeHooks`). */
+const CAME_WITH = "came-with";
 
 const bases: string[] = [];
 
@@ -194,26 +201,38 @@ async function run(
   });
 }
 
-/** Writes the hooks that leave a marker in `.git` when Git runs them. */
+/**
+ * Writes the hooks that leave a marker in `.git` when Git runs them: in the
+ * repository's own folder of hooks, and in a folder with the known part of
+ * the name that these tools give `core.hooksPath`, which a repository from
+ * somebody else can come with. A push runs `reference-transaction` there.
+ */
 async function writeHooks(repo: string): Promise<void> {
-  const folder = path.join(repo, ".git", "hooks");
-  await mkdir(folder, { recursive: true });
-  for (const hook of HOOKS) {
+  const hooks = path.join(repo, ".git", "hooks");
+  const cameWith = path.join(repo, ".git", NO_HOOKS_FOLDER);
+  await mkdir(hooks, { recursive: true });
+  await mkdir(cameWith, { recursive: true });
+  for (const [folder, hook, marker] of [
+    ...HOOKS.map((hook) => [hooks, hook, hook] as const),
+    ...[...HOOKS, "reference-transaction", "post-index-change"].map(
+      (hook) => [cameWith, hook, CAME_WITH] as const,
+    ),
+  ]) {
     const file = path.join(folder, hook);
-    await writeFile(file, `#!/bin/sh\necho ran > .git/${hook}-ran\nexit 0\n`);
+    await writeFile(file, `#!/bin/sh\necho ran > .git/${marker}-ran\nexit 0\n`);
     await chmod(file, 0o755);
   }
 }
 
 /** Removes the markers, so that a setup commit does not count as a tool's. */
 async function clearMarkers(repo: string): Promise<void> {
-  for (const hook of HOOKS) {
+  for (const hook of [...HOOKS, CAME_WITH]) {
     await rm(path.join(repo, ".git", `${hook}-ran`), { force: true });
   }
 }
 
 function hooksThatRan(repo: string): string[] {
-  return HOOKS.filter((hook) =>
+  return [...HOOKS, CAME_WITH].filter((hook) =>
     existsSync(path.join(repo, ".git", `${hook}-ran`)),
   );
 }
@@ -287,6 +306,56 @@ test(
       "commit-msg",
       "post-commit",
     ]);
+  },
+);
+
+test(
+  "a commit starts no maintenance of the repository, also when the repository asks for it, although a plain commit does",
+  { timeout: TIMEOUT },
+  async (context) => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const packs = async () =>
+      (await readdir(path.join(repo, ".git", "objects", "pack"))).filter(
+        (name) => name.endsWith(".pack"),
+      ).length;
+    // Three packs where the repository allows one: maintenance is due, and
+    // it joins them before the commit ends, because it may not detach. It is
+    // off until then: a newer Git would join the packs as they are made.
+    git(repo, home, "config", "maintenance.auto", "false");
+    git(repo, home, "repack", "-d", "--quiet");
+    for (const name of ["one", "two"]) {
+      await writeFile(path.join(repo, `${name}.txt`), `${name}\n`);
+      git(repo, home, "add", "--all");
+      git(repo, home, "commit", "--quiet", "-m", `chore: ${name}`);
+      git(repo, home, "repack", "-d", "--quiet");
+    }
+    for (const [setting, value] of [
+      ["maintenance.auto", "true"],
+      ["maintenance.autoDetach", "false"],
+      ["gc.autoDetach", "false"],
+      ["gc.auto", "6700"],
+      ["gc.autoPackLimit", "1"],
+    ] as const) {
+      git(repo, home, "config", setting, value);
+    }
+    const before = await packs();
+    expect(before).toBeGreaterThan(1);
+
+    await writeFile(path.join(repo, "a.txt"), "a\n");
+    git(repo, home, "add", "a.txt");
+    expect(
+      await run(toolsFor(home), "git_commit", repo, { message: "feat: a" }),
+    ).toMatchObject({ ok: true });
+    expect(await packs()).toBe(before);
+
+    // The control: a plain commit starts it.
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    git(repo, home, "add", "b.txt");
+    git(repo, home, "commit", "--quiet", "-m", "chore: plain");
+    if ((await packs()) === before) {
+      context.skip("this Git starts no maintenance for these packs");
+    }
   },
 );
 
