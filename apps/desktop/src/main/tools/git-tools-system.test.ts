@@ -1769,6 +1769,74 @@ test(
   },
 );
 
+test(
+  "a diff starts no second Git in a submodule that a file replaced, or the reverse",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const library = await repository(base, home, "library");
+    await writeFile(path.join(library, ".env"), "TOKEN=hunter2\n");
+    git(library, home, "add", ".env");
+    git(library, home, "commit", "--quiet", "-m", "chore: settings");
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    git(
+      repo,
+      home,
+      ...["-c", "protocol.file.allow=always"],
+      ...["submodule", "--quiet", "add", library, "sub"],
+    );
+    git(repo, home, "commit", "--quiet", "-m", "chore: submodule");
+    git(repo, home, "config", "diff.submodule", "diff");
+
+    // A program that the submodule's own configuration names for a diff.
+    const marker = path.join(base, "external-ran");
+    const program = path.join(base, "external.sh");
+    await writeFile(program, `#!/bin/sh\necho ran > "${shellPath(marker)}"\n`);
+    await chmod(program, 0o755);
+    const settings = path.join(repo, ".git", "modules", "sub", "config");
+    git(
+      repo,
+      home,
+      ...["config", "--file", settings],
+      ...["diff.external", `"${shellPath(program)}"`],
+    );
+
+    const sub = path.join(repo, "sub");
+    const expectNothingOfTheSubmodule = async (): Promise<void> => {
+      const shown = await run(tools, "git_diff", repo, { staged: true });
+      expect(shown).toMatchObject({ ok: true });
+      const { patch } = (shown as { result: { patch: string } }).result;
+      expect(patch).toContain("Subproject commit");
+      expect(patch).not.toContain("hunter2");
+      expect(existsSync(marker)).toBe(false);
+      // The control: Git's own diff starts the second Git, which runs the
+      // program. That Git's exit status is of no interest here.
+      try {
+        git(repo, home, "diff", "--staged", "--ignore-submodules=all");
+      } catch {
+        // The marker below decides.
+      }
+      expect(existsSync(marker)).toBe(true);
+      await rm(marker);
+    };
+
+    git(repo, home, "rm", "--quiet", "--cached", "sub");
+    await rm(sub, { recursive: true });
+    await writeFile(sub, "a file\n");
+    git(repo, home, "add", "sub");
+    await expectNothingOfTheSubmodule();
+
+    // The reverse: the file is committed, and the submodule is staged and its
+    // folder gone.
+    const commit = git(library, home, "rev-parse", "HEAD").trim();
+    git(repo, home, "commit", "--quiet", "-m", "chore: file");
+    await rm(sub);
+    git(repo, home, ...["update-index", "--cacheinfo", `160000,${commit},sub`]);
+    await expectNothingOfTheSubmodule();
+  },
+);
+
 /**
  * A file's path as the shell that runs a hook or a filter driver takes it on
  * every platform: with forward slashes, which it reads on Windows as well.
