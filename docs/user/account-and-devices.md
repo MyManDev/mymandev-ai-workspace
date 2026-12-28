@@ -45,10 +45,14 @@ A sign-in lasts 30 days. "Signed in until" shows when it ends.
 
 ## Sign out and remove this device
 
-- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out. A run that is at work on this computer ends. Your agents here can work again after you sign in.
+- "Sign out" signs this device out. The device stays in your account. To use it again, sign in with the same GitHub account. The list on your other devices does not show that this device is signed out. A run that is at work on this computer ends. Your agents here can work again after you sign in. If the server cannot be reached, or does not accept the report of the sign-out, this device is signed out all the same. The server then learns it when it next accepts the report, at the latest when you open the application again.
 - "Remove this device" removes this device from your account and deletes its key on this computer. The application asks first. To use this computer again, sign in, and it becomes a new device. Your agents on this computer are disabled for good, and this computer's AI provider connections and their API keys are gone. You have to set up new ones.
 
 This computer holds one account at a time. To sign in here with another GitHub account, first remove this device, or choose "This is not me".
+
+### When the key of this device is missing
+
+Each device has a key of its own, which stays on that computer. If it is gone, the "This device" part says "This device's key is missing." Choose "Sign in with GitHub" to use this computer again. It becomes a new device, which replaces the old one: the agents that the old device hosts are disabled, and their unfinished runs are cancelled. While the registration lock is in force (below), lift it first from another of your devices.
 
 ## The devices of your account
 
