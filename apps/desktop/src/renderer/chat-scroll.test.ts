@@ -76,6 +76,8 @@ function openChat({ messageHeight: firstHeight = MESSAGE_HEIGHT } = {}) {
     {
       scroller: () => scroller,
       top: () => top,
+      last: () => pageHeight() - layout.window,
+      height: () => layout.window,
       end: () =>
         chatEnd({
           top,
@@ -117,10 +119,27 @@ function openChat({ messageHeight: firstHeight = MESSAGE_HEIGHT } = {}) {
       scrollPage(top + browserMoves);
       scroll.changed(next === null ? null : listsOf(next));
     },
-    /** Another height of a part of the page, or of the window. */
-    resize: (next: Partial<typeof layout>) => {
-      Object.assign(layout, next);
+    /**
+     * Another height of a part of the page, or of the window, or another
+     * width with the same part scrolling the chat, in which the messages
+     * have another height. As in a browser, the scroll position stays.
+     */
+    resize: ({
+      messageHeight: nextHeight = messageHeight,
+      ...parts
+    }: Partial<typeof layout> & { readonly messageHeight?: number }) => {
+      messageHeight = nextHeight;
+      Object.assign(layout, parts);
       scrollPage(top);
+    },
+    /** The first message in the window, and where it starts in it. */
+    firstInWindow: () => {
+      const first = shown.find(
+        ({ id }) => (messageTop(id) ?? 0) + messageHeight > 0,
+      );
+      return first === undefined
+        ? undefined
+        : { id: first.id, top: messageTop(first.id) };
     },
     /**
      * Another width of the window, in which another part of it scrolls the
@@ -398,7 +417,7 @@ test("a message that the person sent goes to the end from anywhere, and a refuse
   expect(chat.top()).toBe(chat.end());
 });
 
-test("at the end, a taller composer, a part above the chat, and a smaller window keep the last message in view; further up they move nothing", () => {
+test("at the end, a taller composer, a part above the chat, and a smaller window keep the last message in view; further up the message that the person reads keeps its place", () => {
   const changes = [{ composer: 260 }, { above: 300 }, { window: 400 }];
   for (const change of changes) {
     const chat = openChat();
@@ -412,9 +431,13 @@ test("at the end, a taller composer, a part above the chat, and a smaller window
     const reading = openChat();
     reading.show(messages(1, 40));
     reading.scrollTo(100);
+    const place = reading.messageTop("message-1");
+    const scrolls = reading.scrolls();
     reading.resize(change);
     reading.scroll.resized();
-    expect(reading.top()).toBe(100);
+    expect(reading.messageTop("message-1")).toBe(place);
+    // Only the part above the chat moved the message.
+    expect(reading.scrolls()).toBe(scrolls + ("above" in change ? 1 : 0));
   }
 });
 
@@ -542,10 +565,17 @@ test.each([
       chat.scrollTo(chat.end() + away);
       const top = chat.top();
       const scrolls = chat.scrolls();
+      const reading = chat.firstInWindow();
       chat.resize(change);
       chat.scroll.resized();
-      expect(chat.top(), `${away}`).toBe(top);
-      expect(chat.scrolls(), `${away}`).toBe(scrolls);
+      if (away < 0 && reading !== undefined) {
+        // The message that the person reads.
+        expect(chat.messageTop(reading.id), `${away}`).toBe(reading.top);
+      } else {
+        // The side panel.
+        expect(chat.top(), `${away}`).toBe(top);
+        expect(chat.scrolls(), `${away}`).toBe(scrolls);
+      }
     }
   },
 );
@@ -656,4 +686,177 @@ test("when what scrolls the chat changes, an open form keeps its place, and a pe
   atPanel.scrollTo(atPanel.end() + 500);
   atPanel.changeScroller("column", { panel: 0 });
   expect(atPanel.top()).toBe(atPanel.end());
+});
+
+test("when another width of the window wraps the messages anew, the message that the person reads keeps its place, also while the window is dragged", () => {
+  const chat = openChat();
+  chat.show(messages(1, 80));
+  // Message 21 starts at the top of the window.
+  chat.scrollTo(100 + 20 * MESSAGE_HEIGHT);
+  expect(chat.messageTop("message-21")).toBe(0);
+
+  // Narrower: the sidebar goes above the chat, and each message gets taller.
+  chat.resize({ above: 700, messageHeight: 80 });
+  chat.scroll.resized();
+  expect(chat.messageTop("message-21")).toBe(0);
+  for (let height = 79.5; height > MESSAGE_HEIGHT; height -= 1.5) {
+    chat.resize({ above: 100, messageHeight: height });
+    chat.scroll.resized();
+  }
+  expect(Math.abs(chat.messageTop("message-21") ?? 1)).toBeLessThan(1);
+  expect(chat.newMessages()).toBe(false);
+  // The person is still not at the end.
+  const top = chat.top();
+  chat.show(messages(1, 81));
+  expect(chat.top()).toBe(top);
+  expect(chat.newMessages()).toBe(true);
+});
+
+test("a message longer than the window shows the same part of it when another width gives it another height and the same part scrolls", () => {
+  const chat = openChat({ messageHeight: 4_000 });
+  chat.show(messages(1, 5));
+  chat.scrollTo(100 + 2 * 4_000 + 3_000);
+  expect(chat.messageTop("message-3")).toBe(-3_000);
+
+  chat.resize({ messageHeight: 3_200 });
+  chat.scroll.resized();
+  expect(chat.messageTop("message-3")).toBe(-2_400);
+});
+
+test("a scroll of the person whose event comes after another width is not taken back", () => {
+  for (const by of [-200, 200]) {
+    const chat = openChat();
+    chat.show(messages(1, 80));
+    chat.scrollTo(1_000);
+
+    chat.scrollBeforeEvent(1_000 + by);
+    chat.resize({ above: 400, messageHeight: 60 });
+    chat.scroll.resized();
+    expect(chat.top(), `${by}`).toBe(1_000 + by);
+    chat.scroll.scrolled();
+    expect(chat.top(), `${by}`).toBe(1_000 + by);
+  }
+});
+
+test("the page does not move twice when the browser kept the place of the message that the person reads itself", () => {
+  for (const [above, browserMoves] of [
+    [300, 200],
+    [100, -200],
+  ] as const) {
+    const chat = openChat();
+    chat.resize({ above: above - browserMoves });
+    chat.show(messages(1, 80));
+    chat.scrollTo(1_000);
+    const place = chat.firstInWindow();
+    const scrolls = chat.scrolls();
+
+    chat.resize({ above });
+    chat.scrollBeforeEvent(1_000 + browserMoves);
+    chat.scroll.resized();
+    expect(chat.messageTop(place?.id ?? ""), `${above}`).toBe(place?.top);
+    expect(chat.scrolls(), `${above}`).toBe(scrolls);
+  }
+});
+
+test("while a form is open, a change of its height moves nothing, also when the message that the person reads is below it", () => {
+  const chat = openChat();
+  chat.show(messages(1, 80));
+  chat.scrollTo(1_000);
+  chat.scroll.formChanged(true);
+  const scrolls = chat.scrolls();
+
+  // The form of a message above the window gets taller: here the part above
+  // the messages stands for it.
+  chat.resize({ above: 140 });
+  chat.scroll.resized();
+  expect(chat.top()).toBe(1_000);
+  expect(chat.scrolls()).toBe(scrolls);
+});
+
+test("while the window shows no message, for example the sidebar above the chat, the page does not move when a part above grows", () => {
+  const chat = openChat();
+  chat.resize({ above: 2_000 });
+  chat.show(messages(1, 40));
+  chat.scrollTo(60);
+  expect(chat.messageTop("message-1")).toBeGreaterThan(WINDOW_HEIGHT);
+  const scrolls = chat.scrolls();
+
+  chat.resize({ above: 2_120 });
+  chat.scroll.resized();
+  expect(chat.top()).toBe(60);
+  expect(chat.scrolls()).toBe(scrolls);
+});
+
+test("a scroll up of the person whose event comes late is not taken back when the chat gets shorter in the same moment", () => {
+  for (const change of [{ messageHeight: 40 }, { above: 60 }]) {
+    const chat = openChat();
+    chat.show(messages(1, 80));
+    chat.scrollTo(3_000);
+
+    chat.scrollBeforeEvent(2_800);
+    chat.resize(change);
+    chat.scroll.resized();
+    expect(chat.top(), JSON.stringify(change)).toBe(2_800);
+  }
+});
+
+test("a page that the browser cut off at its new foot still brings the message that the person reads back", () => {
+  const chat = openChat();
+  chat.show(messages(1, 80));
+  chat.scrollTo(chat.end() - 600);
+  const reading = chat.firstInWindow();
+
+  // Wider: the page gets shorter than the place it was scrolled to.
+  chat.resize({ messageHeight: 40 });
+  expect(chat.top()).toBe(chat.end());
+  chat.scroll.resized();
+  expect(chat.top()).toBeLessThan(chat.end());
+  // The same share of the message is above the window.
+  expect(reading).toBeDefined();
+  expect(chat.messageTop(reading?.id ?? "")).toBeCloseTo(
+    ((reading?.top ?? 0) * 40) / MESSAGE_HEIGHT,
+    0,
+  );
+});
+
+test("the page does not move again when the browser kept a line of a long message in its place, which differs from its share", () => {
+  for (const [messageHeight, browserMoves] of [
+    [3_200, -1_500],
+    [4_800, 1_500],
+  ] as const) {
+    const chat = openChat({ messageHeight: 4_000 });
+    chat.show(messages(1, 5));
+    chat.scrollTo(100 + 2 * 4_000 + 3_000);
+    const scrolls = chat.scrolls();
+
+    chat.resize({ messageHeight });
+    chat.scrollBeforeEvent(chat.top() + browserMoves);
+    const top = chat.top();
+    chat.scroll.resized();
+    expect(chat.top(), `${messageHeight}`).toBe(top);
+    expect(chat.scrolls(), `${messageHeight}`).toBe(scrolls);
+  }
+});
+
+test("a position rounded by one pixel still lets the message that the person reads keep its place; two pixels are a scroll", () => {
+  for (const [by, kept] of [
+    [1, true],
+    [-1, true],
+    [2, false],
+    [-2, false],
+  ] as const) {
+    const chat = openChat();
+    chat.show(messages(1, 80));
+    chat.scrollTo(1_000);
+    expect(chat.messageTop("message-19")).toBe(0);
+
+    chat.resize({ above: 150 });
+    chat.scrollBeforeEvent(1_000 + by);
+    chat.scroll.resized();
+    if (kept) {
+      expect(chat.messageTop("message-19"), `${by}`).toBe(0);
+    } else {
+      expect(chat.top(), `${by}`).toBe(1_000 + by);
+    }
+  }
 });

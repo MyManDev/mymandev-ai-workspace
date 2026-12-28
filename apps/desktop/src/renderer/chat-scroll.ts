@@ -16,6 +16,10 @@ export interface ChatPage {
   readonly scroller: () => unknown;
   /** How far the page is scrolled. */
   readonly top: () => number;
+  /** The last scroll position, at the foot of the page. */
+  readonly last: () => number;
+  /** The height of what shows the page: the window or the column. */
+  readonly height: () => number;
   /** The scroll position of the chat's end (`chatEnd`). */
   readonly end: () => number;
   /** Where a message's body stands in the window, or undefined without it. */
@@ -87,7 +91,13 @@ function hasNews(before: ChatLists | null, after: ChatLists): boolean {
  *   window gets smaller. The end stays in view as well when the chat gets
  *   shorter above the side panel of a narrow window, for example because a
  *   wider one wraps fewer lines.
- * - A person who scrolled away from the end stays where they are.
+ * - A person who scrolled away from the end stays where they are. When the
+ *   window gets another size and nothing moved the page, the message that
+ *   they read keeps its place in the window: a window that gets another
+ *   width and height at once keeps the scroll position, so the lines that
+ *   wrap anew above that message would move it. When the browser moved the
+ *   page itself, or the person did, nothing moves it again; nor while a
+ *   form is open, or while the window shows no message.
  *   `onNewMessages` says whether another author's message came meanwhile; it
  *   ends once the end is reached, or passed by a scroll.
  * - A message that the person sent goes to the end, wherever they were.
@@ -178,19 +188,60 @@ export function createChatScroll(
     page.scrollTo(page.end());
     read();
   };
-  /** Another part of the window scrolls the chat now, from its own top. */
-  const scrollerChanged = () => {
+  /**
+   * How far the message that the person read moved from its place in the
+   * window, or undefined without it.
+   */
+  const readingMoved = () => {
     const box = reading === undefined ? undefined : page.message(reading.id);
     if (reading === undefined || box === undefined) {
+      return undefined;
+    }
+    // Another width has other lines, so a long message has another height.
+    const height = box.bottom - box.top;
+    return box.top + reading.above * height - reading.below;
+  };
+  /** Another part of the window scrolls the chat now, from its own top. */
+  const scrollerChanged = () => {
+    const moved = readingMoved();
+    if (moved === undefined) {
       goToEnd();
     } else {
-      // The other width has other lines, so a long message has another height.
-      const height = box.bottom - box.top;
-      page.scrollTo(
-        page.top() + box.top + reading.above * height - reading.below,
-      );
+      page.scrollTo(page.top() + moved);
       read();
     }
+  };
+  /** Follows something that moved, unless the browser did so already. */
+  const moveBy = (pixels: number) => {
+    if (Math.abs(pixels) >= 1) {
+      page.scrollTo(page.top() + pixels);
+    }
+  };
+  /**
+   * Whether the message that the person reads can be put back in its place:
+   * they read further up without a form, the message started in the window,
+   * and the page did not move since, or only went up to its new foot
+   * because the page got shorter. A page that moved otherwise was moved by
+   * the person, whose event comes later, or by the browser, which keeps a
+   * line of the text in place itself in a window that gets only another
+   * width. At the top of the page, what comes above the messages shows, as
+   * there the browser keeps nothing either.
+   */
+  const mayKeepReading = () => {
+    if (atEnd || formOpen || top <= 0 || reading === undefined) {
+      return false;
+    }
+    const now = page.top();
+    const cut = now < top - 1 && now >= page.last() - 1;
+    return reading.below < page.height() && (Math.abs(now - top) <= 1 || cut);
+  };
+  /** Puts the message that the person reads back in its place. */
+  const keepReading = () => {
+    const moved = readingMoved();
+    if (moved !== undefined) {
+      moveBy(moved);
+    }
+    read();
   };
   const resized = () => {
     if (page.scroller() !== scroller) {
@@ -204,7 +255,9 @@ export function createChatScroll(
     // Two pixels or less are a rounded position, which must not add up over
     // the many sizes of a window that is dragged.
     const below = distance < -2 ? -distance : 0;
-    if (!atEnd || left) {
+    if (mayKeepReading()) {
+      keepReading();
+    } else if (!atEnd || left) {
       read();
     } else if (distanceNow() > distance + 1) {
       // A pixel or less is a rounded position, not growth.
@@ -224,12 +277,6 @@ export function createChatScroll(
       first === undefined
         ? undefined
         : { id: first.id, top: first.top, page: page.top() };
-  };
-  /** Follows something that moved, unless the browser did so already. */
-  const moveBy = (pixels: number) => {
-    if (Math.abs(pixels) >= 1) {
-      page.scrollTo(page.top() + pixels);
-    }
   };
   const keepPlace = () => {
     const box = place === undefined ? undefined : page.message(place.id);
