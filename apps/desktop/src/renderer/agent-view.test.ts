@@ -49,6 +49,7 @@ import {
   runStopControls,
   runStopOf,
   runStopsAfter,
+  runStopsLeft,
   startRunStop,
   type AgentPanelView,
   type RunStops,
@@ -1266,6 +1267,10 @@ function panelStops() {
     show: (view: AgentPanelView) => {
       stops = runStopsAfter(stops, view);
     },
+    /** The panel leaves the project or the page. */
+    leave: (projectId = PROJECT) => {
+      stops = runStopsLeft(stops, projectId);
+    },
     view: (projectId = PROJECT) => runStopOf(stops, projectId),
     stops: () => stops,
   };
@@ -1278,6 +1283,45 @@ function withRuns(
 ): AgentPanelView {
   return known({ unfinishedRuns, finishedRuns });
 }
+
+test("a sentence whose run is gone ends when the panel leaves, and the others stay for the next time", async () => {
+  const pressed = run("d101", BUILDER, "running");
+  const other = run("d102", BUILDER, "running");
+  const refusal: RunStopResult = { outcome: "refused", reason: "not_found" };
+
+  // Nothing to end, and a run that is still in progress keeps its sentence.
+  const panel = panelStops();
+  panel.leave();
+  expect(panel.stops()).toBe(NO_RUN_STOPS);
+  panel.show(withRuns([other, pressed]));
+  panel.press(pressed.id);
+  const waiting = panel.stops();
+  panel.leave();
+  expect(panel.stops()).toBe(waiting);
+
+  // The run left before its answer came: the panel showed the answer, and
+  // a later run that came and went while it was away does not bring it back.
+  panel.show(withRuns([other]));
+  await panel.answer(0, refusal);
+  expect(panel.view().sentence).toBe(describeRunStopResult(refusal));
+  panel.leave(OTHER_PROJECT);
+  expect(panel.view().sentence).toBe(describeRunStopResult(refusal));
+  panel.leave();
+  expect(panel.view()).toMatchObject({ sentence: "", sentenceRunId: null });
+  panel.show(withRuns([other]));
+  expect(panel.view().sentence).toBe("");
+
+  // An answer that comes while the panel is away shows when it is back.
+  const away = panelStops();
+  away.show(withRuns([other, pressed]));
+  away.press(pressed.id);
+  away.show(withRuns([other]));
+  away.leave();
+  expect(away.view().sentence).toBe("");
+  await away.answer(0, refusal);
+  away.show(withRuns([other]));
+  expect(away.view().sentence).toBe(describeRunStopResult(refusal));
+});
 
 test("a stop's sentence ends once its run has left the runs in progress, so that it never stands under the next run", async () => {
   const stopped = run("d101", BUILDER, "running");

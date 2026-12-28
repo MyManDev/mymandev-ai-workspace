@@ -45,6 +45,7 @@ import { AccountScreen } from "./AccountScreen.tsx";
 import {
   RunningCommandsIndicator,
   useHeldAgentCreateForms,
+  useHeldRunStops,
 } from "./AgentPanel.tsx";
 import {
   initialAccountView,
@@ -297,6 +298,9 @@ export function App({
   // The forms that create an agent, which outlive the agent panel.
   const agentForms = useHeldAgentCreateForms();
   const endAgentForms = agentForms.sessionEnded;
+  // The stops of the runs, which outlive the agent panel as well.
+  const runStops = useHeldRunStops();
+  const endRunStops = runStops.sessionEnded;
   // The grant and revoke actions, which outlive the permission screen.
   const heldGrantActions = useHeldGrantActions(grants);
   const endGrantActions = heldGrantActions?.sessionEnded;
@@ -310,6 +314,7 @@ export function App({
     chatDrafts.sessionEnded();
     endDecisions?.();
     endAgentForms();
+    endRunStops();
     endGrantActions?.();
     endPeopleSession?.();
     endJoinSession?.();
@@ -317,6 +322,7 @@ export function App({
     chatDrafts,
     endDecisions,
     endAgentForms,
+    endRunStops,
     endGrantActions,
     endPeopleSession,
     endJoinSession,
@@ -493,6 +499,7 @@ export function App({
           focusAfterShow={focusAfterShow}
           agents={agents}
           agentForms={agentForms}
+          runStops={runStops}
           repositories={repositories}
           projectRepositories={projectRepositories}
         />

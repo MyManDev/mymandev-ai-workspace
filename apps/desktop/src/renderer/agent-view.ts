@@ -715,6 +715,23 @@ export function runStopsAfter(stops: RunStops, view: AgentPanelView): RunStops {
   );
 }
 
+/**
+ * The stops after the panel left `projectId` or the page: a sentence whose
+ * run had already left the runs in progress ends, because the panel has
+ * shown it, and nobody sees the change of the runs that would end it. The
+ * sentence of an answer that comes later is kept for the next time that
+ * the panel shows the project. Returns `stops` itself without such a
+ * sentence.
+ */
+export function runStopsLeft(stops: RunStops, projectId: string): RunStops {
+  const current = runStopOf(stops, projectId);
+  return current.sentenceRunId === null ||
+    current.runsInProgress === null ||
+    current.runsInProgress.includes(current.sentenceRunId)
+    ? stops
+    : withRunStop(stops, { ...current, sentence: "", sentenceRunId: null });
+}
+
 /** What the stop of the panel's runs shows, and what it does. */
 export interface RunStopControls {
   readonly view: RunStopView;
@@ -723,9 +740,8 @@ export interface RunStopControls {
 
 /**
  * The stop controls of `projectId` over the stops of every project, which
- * `update` changes (React's state setter in `AgentPanel`). An answer
- * changes the stops of the project that it was sent for, also while
- * another project is shown.
+ * `update` changes (`useHeldRunStops`). An answer changes the stops of the
+ * project that it was sent for, also while another project is shown.
  */
 export function runStopControls(
   agents: Pick<AgentBridge, "stopRun">,

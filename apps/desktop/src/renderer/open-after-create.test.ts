@@ -8,11 +8,11 @@
 // This checks `App`'s wiring of the paths and the `useCreation` hook: the
 // button offered, the click, and the focus once the button leaves, and the
 // same for a project that the home screen lists. The last
-// eleven tests check when `App` forgets the texts of the chat composers, the
-// forms that create an agent, the people action that waits, a pasted
-// invitation code, and the answers for the join screen, for the devices
-// section, and for the AI providers section, and when its header stops
-// saying that a new sign-in must wait.
+// thirteen tests check when `App` forgets the texts of the chat composers,
+// the forms that create an agent, the stops of the runs, the people action
+// that waits, a pasted invitation code, and the answers for the join screen,
+// for the devices section, and for the AI providers section, and when its
+// header stops saying that a new sign-in must wait.
 //
 // The stand-in knows six hooks only: useState, useReducer, useMemo,
 // useCallback, useRef, and useEffect. Any other hook of React throws a clear
@@ -40,6 +40,7 @@ import type {
   DefinePersonResult,
   RegisterProviderConnectionResult,
   RevokeOtherDeviceResult,
+  RunStopResult,
   WorkspaceView,
 } from "../shared/ipc-contract.ts";
 
@@ -176,8 +177,14 @@ const {
 const { HomeScreen } = await import("./WorkspaceScreens.tsx");
 const { describeProviderConnections, PROVIDER_CONNECTION_UNKNOWN_MESSAGES } =
   await import("./provider-connection-view.ts");
-const { AGENT_CREATE_MESSAGES, agentCreateControls, idleAgentCreate } =
-  await import("./agent-view.ts");
+const {
+  AGENT_CREATE_MESSAGES,
+  agentCreateControls,
+  idleAgentCreate,
+  idleRunStop,
+  RUN_STOP_MESSAGES,
+  runStopControls,
+} = await import("./agent-view.ts");
 
 const WORKSPACE_A = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a1";
 const WORKSPACE_B = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a2";
@@ -445,6 +452,11 @@ function shell(
       propsWith<{
         agentForms: import("./AgentPanel.tsx").HeldAgentCreateForms;
       }>("agentForms").agentForms,
+    /** The stops of the runs, as the open project's panel gets them. */
+    runStops: () =>
+      propsWith<{
+        runStops: import("./AgentPanel.tsx").HeldRunStops;
+      }>("runStops").runStops,
     /** The people actions and what they show, as the people screen gets them. */
     heldPeople: () => {
       const { people, peopleView } = propsWith<{
@@ -1607,4 +1619,118 @@ test("App tells its header that a new sign-in must wait until the time that the 
   win.dispatchEvent(new Event("focus"));
   app.render();
   expect(app.signInWaits()).toBe(false);
+});
+
+const STOPPED_RUN = "0191d8a0-0000-7000-8000-00000000d101";
+
+/** The shell with a project open and a stop of one of its runs that waits. */
+function runStopWaits() {
+  const sent: string[] = [];
+  const answers: ((result: RunStopResult) => void)[] = [];
+  const agents = {
+    stopRun: (runId: string) => {
+      sent.push(runId);
+      return new Promise<RunStopResult>((resolve) => {
+        answers.push(resolve);
+      });
+    },
+  };
+  const fake = fakeWorkspaces({ outcome: "unknown" });
+  const app = shell(fake.bridge);
+  fake.publish(workspaceState());
+  app.render();
+  /** The stops of `projectId`, as the panel gets them while it shows it. */
+  const stops = (projectId: string) => {
+    const held = app.runStops();
+    return runStopControls(agents, projectId, held.stops, held.update);
+  };
+  const open = (projectId: string) =>
+    app.dispatch({ type: "open-project", projectId });
+  const stop = () => {
+    open(PROJECT);
+    stops(PROJECT).onStop(STOPPED_RUN);
+    app.render();
+  };
+  stop();
+  return {
+    app,
+    fake,
+    stops,
+    open,
+    stop,
+    showPanel: (panel: "agents" | "repositories") =>
+      app.dispatch({ type: "show-panel", panel }),
+    /** The runs whose stop was sent. */
+    sent,
+    answer: async (index: number) => {
+      answers[index]?.({ outcome: "ok" });
+      await settle();
+      app.render();
+    },
+  };
+}
+
+test("App keeps the stops of the runs in each project while another screen or the repositories tab is shown: a stop that waits, which is not sent again, and the sentence of its answer (#590)", async () => {
+  for (const place of ["screen", "tab"] as const) {
+    for (const answered of [false, true]) {
+      const { app, stops, open, showPanel, sent, answer } = runStopWaits();
+      if (place === "screen") {
+        app.show("about");
+      } else {
+        showPanel("repositories");
+      }
+      if (answered) {
+        await answer(0);
+      }
+      if (place === "screen") {
+        open(PROJECT);
+      } else {
+        showPanel("agents");
+      }
+      expect(stops(PROJECT).view).toMatchObject({
+        pending: new Set(answered ? [] : [STOPPED_RUN]),
+        sentence: answered
+          ? RUN_STOP_MESSAGES.done
+          : RUN_STOP_MESSAGES.stopping,
+        sentenceRunId: STOPPED_RUN,
+      });
+      expect(stops(NEW_PROJECT).view).toEqual(idleRunStop(NEW_PROJECT));
+
+      if (!answered) {
+        stops(PROJECT).onStop(STOPPED_RUN);
+        app.render();
+        await answer(0);
+        expect(stops(PROJECT).view).toMatchObject({
+          pending: new Set(),
+          sentence: RUN_STOP_MESSAGES.done,
+        });
+      }
+      expect(sent).toEqual([STOPPED_RUN]);
+    }
+  }
+});
+
+test("App forgets the stops of the runs with a state without a signed-in device, also when the next state comes before App renders again, and an answer that comes later changes no stop", async () => {
+  const { app, fake, stops, open, stop, answer } = runStopWaits();
+  // One render follows both states, so it shows only the second one.
+  fake.publish(
+    workspaceState({
+      status: "signed_out",
+      workspaces: [],
+      selectedWorkspaceId: null,
+      projects: [],
+    }),
+  );
+  fake.publish(workspaceState());
+  app.render();
+  open(PROJECT);
+  expect(stops(PROJECT).view).toEqual(idleRunStop(PROJECT));
+
+  // Nor does it end a stop that was sent since.
+  stop();
+  await answer(0);
+  expect(stops(PROJECT).view).toMatchObject({
+    pending: new Set([STOPPED_RUN]),
+    sentence: RUN_STOP_MESSAGES.stopping,
+  });
 });

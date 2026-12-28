@@ -1545,9 +1545,10 @@ test("the panel passes every agent activity through the stops as it shows it", (
   // agent-view.test.ts.
   const code = sourceOfPanel();
   for (const part of [
-    "const { view, stop } = useAgentPanel(agents, projectId);",
-    "followAgentActivity(bridge, (next) => { setView(next); setStops((held) => runStopsAfter(held, next)); })",
-    ": runStopControls(bridge, projectId, stops, setStops)",
+    "const { view, stop } = useAgentPanel(agents, runStops, projectId);",
+    "followAgentActivity(bridge, (next) => { setView(next); update?.((stops) => runStopsAfter(stops, next)); }), [bridge, update]);",
+    "useEffect(() => () => update?.((stops) => runStopsLeft(stops, projectId)), [update, projectId]);",
+    ": runStopControls(bridge, projectId, held.stops, held.update)",
   ]) {
     expect(code).toContain(part);
   }
