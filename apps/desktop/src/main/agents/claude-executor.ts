@@ -89,6 +89,12 @@
 //    every tool that may be granted during the wait; otherwise the run fails
 //    with `token_limit`. The last request allows no tool (`tool_choice:
 //    none`), so that Claude answers with what it has.
+//    Every request resends the whole history, so a run asks Claude to cache
+//    it (Project Manager decision of 2026-12-28, #450): the tools and the
+//    system prompt in every request, and in a run with a repository the
+//    messages as well, up to their end, except in the last request, which
+//    no other request reads. The cache changes what a token costs, not how
+//    many tokens count toward the limit above.
 // 5. The answer. The text of Claude's final answer becomes the body of a
 //    chat message (`chatAnswerBody`), posted as the agent's message with the
 //    injected `RunAnswerPoster` while the run is still `running`; the run is
@@ -107,8 +113,8 @@
 // estimate of a request's tokens and its scale from the reported input of
 // the run's requests so far, the tool results that count as content, the
 // system prompt's text, the shape of the first message, requests that are
-// not streamed, no `thinking`, `effort`, sampling, or caching parameter
-// (the model is the person's choice, and those differ between models), the
+// not streamed, no `thinking`, `effort`, or sampling parameter (the model
+// is the person's choice, and those differ between models), the
 // tools of the repository offered only when the context holds the file list,
 // one check of each of `repo.write`, `git.commit`, and `git.push` per
 // request, the thinking blocks left out of the history once the list is left
@@ -468,6 +474,17 @@ function anthropicTool(offered: AgentTool): Anthropic.Tool {
   });
 }
 
+/**
+ * Asks Claude to keep what stands before it for at least five minutes,
+ * counted from the start of the last request that wrote or read it. Writing
+ * costs a quarter more than plain input, and reading a tenth of it or less,
+ * so it pays from the second request on. Text that is too short for the model's cache is not kept, and
+ * nothing fails for it.
+ */
+const PROMPT_CACHE: Anthropic.CacheControlEphemeral = Object.freeze({
+  type: "ephemeral",
+});
+
 /** The input tokens of one answer, cache reads and writes included. */
 function inputTokensOf(message: Anthropic.Message): number {
   const usage = message.usage;
@@ -653,9 +670,20 @@ export function createClaudeExecutor(
     ): Anthropic.MessageCreateParamsNonStreaming => ({
       model: modelId,
       max_tokens: limits.maxOutputTokens,
-      system: agentSystemPrompt(tools),
+      // The mark also covers the tools, which stand before the system prompt.
+      // It holds when the messages change or the last request allows no tool.
+      system: [
+        {
+          type: "text",
+          text: agentSystemPrompt(tools),
+          cache_control: PROMPT_CACHE,
+        },
+      ],
       messages: [...history],
       tools: tools.map(anthropicTool),
+      // Without a repository, the first answer is nearly always the final
+      // one, so nothing would read its messages again.
+      ...(last || !repository.included ? {} : { cache_control: PROMPT_CACHE }),
       ...(last ? { tool_choice: { type: "none" as const } } : {}),
     });
 
