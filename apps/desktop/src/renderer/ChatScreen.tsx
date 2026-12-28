@@ -1031,6 +1031,11 @@ function chatPage(section: RefObject<HTMLElement | null>): ChatPage {
   return {
     scroller: () => screenScroller(document),
     top: () => screenScroller(document).scrollTop,
+    last: () => {
+      const { scrollHeight, clientHeight } = screenScroller(document);
+      return scrollHeight - clientHeight;
+    },
+    height: () => screenScroller(document).clientHeight,
     end: () => {
       const { scrollTop, clientHeight, scrollHeight } =
         screenScroller(document);
