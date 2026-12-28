@@ -27,7 +27,7 @@ Three scripts build the application and make packages without a signature, for t
 
 Run a script with `npm run <script> -w @mymandev/desktop`, on its own system. `package:macos` and `package:linux` stop on another system before they build anything, and say so.
 
-**The macOS and Linux packages have not been built or started yet, on any computer.** Only their configuration is tested. What is written about them below comes from reading the source code of electron-builder and Electron and from what is known about the systems, not from a try.
+**Nobody has installed or started the macOS and Linux packages yet.** The first run of the [release workflow](../../../.github/workflows/release.yml) built them on 2026-12-28. What is written below about installing and starting them comes from reading the source code of electron-builder and Electron and from what is known about the systems, not from a try.
 
 Git ignores `dist/`. It also gets:
 
@@ -58,7 +58,7 @@ The packages are for macOS 13 (Ventura) or later, which this Electron version ne
 
 - **It has no signing identity and is not notarized.** macOS blocks it after a download. A person who trusts the file allows it in System Settings, under Privacy & Security.
 - **It has an ad-hoc signature, which names nobody.** Apple silicon starts no program without a valid signature, and the changes that packaging makes break the one that Electron comes with. So the script makes a new one after the last change (`resetAdHocDarwinSignature`). It proves nothing about who made the package.
-- **Not tried:** building, the ad-hoc signature, starting on either processor, and removing. Such a signature is another one in every build, so macOS may ask again for access to the Keychain, which protects the [device key](sign-in.md#device-key), after a newer package is installed.
+- **Not tried:** starting on either processor, and removing. The build works for both, and `codesign --verify` accepts the ad-hoc signature of both applications. Such a signature is another one in every build, so macOS may ask again for access to the Keychain, which protects the [device key](sign-in.md#device-key), after a newer package is installed.
 
 To install it, move the application into the Applications folder. To remove it, move it to the Trash.
 
@@ -71,7 +71,7 @@ Both packages are for 64-bit computers with an Intel or AMD processor.
 - **Neither is signed.** Do not expect Linux to warn about it; only the file name says so.
 - **Chromium's sandbox** keeps a page that an attacker took over away from the rest of the computer, and on Linux it needs user namespaces. Ubuntu 24.04 and later allow them only for programs with an AppArmor profile. The deb package installs one. **The AppImage cannot, so its start script then starts the application with `--no-sandbox`, without a message.** Use the deb package on such a system. The configuration only keeps `--no-sandbox` out of the menu entry inside the AppImage; the start script is electron-builder's.
 - **An agent's commands in the AppImage** get the environment of its start script, which puts folders of the AppImage first in `PATH`, `LD_LIBRARY_PATH`, and `XDG_DATA_DIRS`. A command can therefore load a library of the AppImage instead of the system's. Of these, Git gets only `PATH`.
-- **Not tried:** building, installing, starting, the sandbox on any system, the menu entry, and removing.
+- **Not tried:** installing, starting, the sandbox on any system, the menu entry, and removing. The build works, and the deb package was read without installing it: it holds the AppArmor profile, the menu entry, and the license notices.
 
 ### License notices
 
@@ -167,7 +167,7 @@ Without these three files, 10 runs with threads on Node.js 24.15.0 had no crash.
 - Storing mounted repositories across restarts (a [repository link](repositories.md#project-repositories-and-links) applies again once its folder is mounted), and the remote URL in the cloud data model (ADR 0013 defers it to M1-05; it needs a decision on persistence).
 - The rest of the account screen (#95), beyond the sign-in of this installation, the account's devices, and this device's AI provider connections. On the people screen, choosing an invitation's lifetime: the screen sends none, so every invitation lasts the API's 7 days. On the account screen, beside the [devices section](account-and-devices.md#devices-section): retrying the API's refusals. The [sign-in renewal](sign-in.md#sign-in-renewal) does not reconcile the end with the device list. The join screen does not say which limit a refused request reached, because the API does not tell them apart, and it shows the name of a workspace that a request asks to join only once the account is a member.
 - When creating a workspace: choosing its limit of unclaimed people, which the desktop does not send, so the API applies 500, and choosing the account's own name in it, which is always the account's display name. Renaming and archiving a workspace or a project, and opening a new project at once: it shows in the list when its event arrives.
-- A package to release ([ADR 0017](../../../docs/architecture/decisions/0017-desktop-packaging-signing-updates.md)): code signing, notarization, an icon, updates, and the release workflow. The [test packages](#test-packages) are the first part, and those for macOS and Linux have not been built or started yet. With them, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
+- A package to release ([ADR 0017](../../../docs/architecture/decisions/0017-desktop-packaging-signing-updates.md)): code signing, notarization, an icon, updates, and the part of the release workflow that signs and publishes. The [test packages](#test-packages) are the first part, and nobody has started those for macOS and Linux yet. With them, how a packaged application finds Git: on macOS, an application started from the Finder gets a short `PATH`, so the inspection may find `/usr/bin/git`, the stub that offers to install the Xcode command line tools when they are missing.
 - Showing the [license notices](#license-notices) in the application, or saying there where they are.
 - Tests that launch Electron.
 - For an agent (#294): disabling it on the desktop, and renaming it, which the API does not offer.

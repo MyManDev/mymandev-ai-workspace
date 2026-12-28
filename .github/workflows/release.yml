@@ -74,7 +74,14 @@ jobs:
 
       - name: Show the packages and their SHA-256
         working-directory: apps/desktop/dist
-        run: shasum -a 256 *-unsigned.*
+        # The bash of the Windows runner has no `shasum`, and not every macOS
+        # has `sha256sum`.
+        run: |
+          if command -v sha256sum > /dev/null; then
+            sha256sum -- *-unsigned.*
+          else
+            shasum -a 256 -- *-unsigned.*
+          fi
 
       - name: Keep the packages with the run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

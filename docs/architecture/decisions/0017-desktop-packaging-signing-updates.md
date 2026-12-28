@@ -48,8 +48,8 @@ The [decision paper on #17](https://github.com/MyManDev/mymandev-ai-workspace/is
 ## Evidence
 
 - [`apps/desktop/config/windows-package.ts`](../../../apps/desktop/config/windows-package.ts) and its test: the Windows test package, with the application ID, the installation for one person, `deleteAppDataOnUninstall: false`, and the switches in the packaged program.
-- [`macos-package.ts`](../../../apps/desktop/config/macos-package.ts) and [`linux-package.ts`](../../../apps/desktop/config/linux-package.ts) beside it, and their tests: the configuration of the unsigned test packages for macOS and Linux (#710). They have not been built or started yet.
-- [`license-notices.ts`](../../../apps/desktop/config/license-notices.ts) and its test: the license notices of every package (decision 8, #710). Only the Windows test package has been made with them.
+- [`macos-package.ts`](../../../apps/desktop/config/macos-package.ts) and [`linux-package.ts`](../../../apps/desktop/config/linux-package.ts) beside it, and their tests: the configuration of the unsigned test packages for macOS and Linux (#710). They were built for the first time on 2026-12-28, by the release workflow. Nobody has started them yet.
+- [`license-notices.ts`](../../../apps/desktop/config/license-notices.ts) and its test: the license notices of every package (decision 8, #710). The test packages of all three systems have been made with them.
 - [`release.yml`](../../../.github/workflows/release.yml): the part of the release workflow that makes the unsigned packages on the machines of GitHub (decisions 2 and 6, #711). The part that signs and publishes comes with #712.
 - The rest is not built yet.
 
