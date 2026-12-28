@@ -18,6 +18,9 @@ import {
   readdir,
   readFile,
   rm,
+  rmdir,
+  symlink,
+  unlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -1706,6 +1709,63 @@ test(
       "README.md",
     );
     expect(existsSync(marker)).toBe(true);
+  },
+);
+
+test(
+  "neither a diff nor a commit takes a file from behind a tracked folder that became a link",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    await mkdir(path.join(repo, "dir"));
+    await writeFile(path.join(repo, "dir", "a.txt"), "inside\n");
+    git(repo, home, "add", "dir/a.txt");
+    git(repo, home, "commit", "--quiet", "-m", "chore: folder");
+    const before = head(repo, home);
+
+    // Git for Windows does not take a junction for a link, so it lists the
+    // file behind it as a change; elsewhere the tracked file is deleted.
+    const outside = path.join(base, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "a.txt"), "private\n");
+    const linked = path.join(repo, "dir");
+    await rm(linked, { recursive: true });
+    const links = [() => symlink(outside, linked, "junction")];
+    if (process.platform === "win32") {
+      // Node.js calls a junction to a volume's GUID path a folder.
+      const drive = path.parse(outside).root;
+      const volume = execFileSync("mountvol", [drive, "/L"], {
+        encoding: "utf8",
+      }).trim();
+      const target = volume + outside.slice(drive.length);
+      links.push(async () => {
+        execFileSync("cmd", ["/d", "/c", "mklink", "/J", linked, target]);
+        expect((await lstat(linked)).isSymbolicLink()).toBe(false);
+      });
+    }
+    for (const link of links) {
+      await link();
+      if (process.platform === "win32") {
+        // The control: Git's own diff reads the file.
+        expect(git(repo, home, "diff")).toContain("private");
+      }
+      expect(await run(tools, "git_diff", repo, {})).toMatchObject({
+        ok: true,
+        result: { patch: "", files: 0, omitted: 1 },
+      });
+      expect(
+        await run(tools, "git_commit", repo, {
+          message: "docs: a",
+          paths: ["dir/a.txt"],
+        }),
+      ).toEqual({ ok: false, code: "path_refused", reason: "alias" });
+      expect(head(repo, home)).toBe(before);
+      // The link alone; the folder that it leads to stays.
+      await unlink(linked).catch(() => rmdir(linked));
+      expect(existsSync(path.join(outside, "a.txt"))).toBe(true);
+    }
   },
 );
 
