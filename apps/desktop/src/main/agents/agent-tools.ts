@@ -217,7 +217,7 @@ const COMMIT_TOOLS: readonly AgentTool[] = Object.freeze([
 const PUSH_TOOLS: readonly AgentTool[] = Object.freeze([
   tool(
     GIT_TOOL_NAMES.push,
-    "Pushes the current branch to its upstream, with the person's own Git configuration. Never forced, never to another remote or ref, and refused while the branch is behind its upstream. Answers { branch, remote, ref, result }, the result pushed or up_to_date.",
+    "Pushes the current branch to its upstream, with the person's own Git configuration. Never forced, never to another remote or ref, and refused while the branch is behind its upstream, or when the repository's own Git configuration holds one of the settings that the application does not accept there for a push, such as core.sshCommand, a credential setting other than username and useHttpPath, or a push URL (repository_config). Answers { branch, remote, ref, result }, the result pushed or up_to_date.",
   ),
 ]);
 

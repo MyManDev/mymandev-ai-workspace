@@ -41,7 +41,8 @@ This list cannot be complete. A changed source file or test also runs when you, 
 - A commit has your name and e-mail address, as Git on your computer has them for this repository. Without them, the commit is refused. The application does not mark the commit as made by an agent.
 - An agent can commit the files that it names, or everything that is staged. That includes what you staged yourself, so do not leave changes staged that should not be committed.
 - A push goes only to the upstream of the current branch, and never with force. It uses the Git access that is set up on your computer. It is refused when the upstream has commits that the branch does not have.
-- For a push, Git also follows the repository's own configuration in `.git/config`, which can name a program to run. Do not grant `git.push` on a repository folder that you got from somebody else, unless you trust its configuration.
+- A push is refused when the repository's own configuration in `.git/config` holds one of a list of settings that can start a program or change where the push goes, for example `core.sshCommand`, any `credential` setting except `username` and `useHttpPath`, or a separate push address for the remote that the push goes to. A deploy key that you set up for one repository in this way does not work for an agent's push. The same settings in your global Git configuration keep working.
+- A push goes to the address that the repository has for its remote. On a repository folder that you got from somebody else, check that address before you grant `git.push`.
 - The Git hooks of the linked repository do not run for these commits and pushes. A check in a hook does not protect you here.
 
 ### Commands on your computer

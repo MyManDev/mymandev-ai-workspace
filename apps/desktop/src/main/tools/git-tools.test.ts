@@ -10,6 +10,12 @@ import type { GitLimits, GitOutcome, GitRunner } from "../git-process.ts";
 import type { EnforcementRecord, HeldRun } from "../permissions/enforcement.ts";
 import type { ToolActionRecord } from "../permissions/tool-action-record.ts";
 import { attributesCommitToAi } from "./commit-attribution.ts";
+import {
+  LOCAL_SETTINGS_ARGS,
+  PLAIN_CREDENTIAL_SETTINGS,
+  PUSH_STEERING_SETTINGS,
+  SCOPED_SETTINGS_ARGS,
+} from "./git-push-settings.ts";
 import { GIT_TOOL_REFUSALS } from "./git-refusals.ts";
 import {
   createGitTools,
@@ -37,6 +43,7 @@ interface GitCall {
   readonly cwd: string;
   readonly args: readonly string[];
   readonly limits: GitLimits;
+  readonly signal: AbortSignal | undefined;
 }
 
 function ok(stdout = ""): GitOutcome {
@@ -48,7 +55,7 @@ function exited(exitCode: number, stderr = "", stdout = ""): GitOutcome {
 }
 
 function broke(
-  failure: "timeout" | "too-large" | "git-missing",
+  failure: "timeout" | "too-large" | "git-missing" | "aborted",
   stdout = "",
 ): GitOutcome {
   return { ok: false, failure, exitCode: null, stdout, stderr: "" };
@@ -66,8 +73,9 @@ function runnerDouble() {
       cwd: string,
       args: readonly string[],
       limits: GitLimits,
+      signal?: AbortSignal,
     ): Promise<GitOutcome> => {
-      const call: GitCall = { cwd, args: [...args], limits };
+      const call: GitCall = { cwd, args: [...args], limits, signal };
       calls.push(call);
       for (const entry of replies) {
         if (args.includes(entry.holds)) {
@@ -292,6 +300,7 @@ test("the Git refusal codes are a closed list", () => {
     "detached_head",
     "no_upstream",
     "behind_upstream",
+    "repository_config",
     "push_rejected",
     "failed",
   ]);
@@ -2362,7 +2371,7 @@ function pushAction(run: ReturnType<typeof dispatched>): ToolActionRecord {
   return actions[0] as ToolActionRecord;
 }
 
-test("a push's action record holds the remote's name and the ref, and the push names exactly those: no Git command reads anything between the record and the push", async () => {
+test("a push's action record holds the remote's name and the ref, and the push names exactly those: only the check of the repository's own settings runs between the record and the push", async () => {
   const harness = setup();
   readyToPush(harness);
   harness.read.answer("status", ok(porcelain([])));
@@ -2400,12 +2409,17 @@ test("a push's action record holds the remote's name and the ref, and the push n
     action.destination?.remote,
     `refs/heads/main:${action.destination?.ref}`,
   ]);
-  // Every command of the read runner, the configuration's included, ran
-  // before the record, and only the push ran after it.
+  // Every command of the read runner ran before the record, but for the one
+  // query of the repository's own settings, which is the last thing before
+  // the push.
   expect(run.marks[0]).toEqual({
     kind: "tool_action_started",
-    reads: harness.read.calls.length,
+    reads: harness.read.calls.length - 1,
     pushes: 0,
+  });
+  expect(harness.read.calls.at(-1)).toMatchObject({
+    cwd: FOLDER,
+    args: SCOPED_SETTINGS_ARGS,
   });
   expect(
     harness.read.calls.filter((one) => one.args.includes("--get")),
@@ -2597,4 +2611,286 @@ test("a ref or a remote's name that holds a character a reader would not see, a 
     ).toEqual(["tool_call_allowed"]);
     expect(harness.push.calls, label).toEqual([]);
   }
+});
+
+// A push that the repository's own configuration would steer does not run
+// (Project Manager decision of 2026-12-28, #450).
+
+/** The settings that refuse a push, as Git writes their names. */
+const STEERING_NAMES = Object.freeze([
+  "core.sshcommand",
+  "core.gitproxy",
+  "core.askpass",
+  "core.alternaterefscommand",
+  "core.unsetenvvars",
+  "ssh.variant",
+  "credential.helper",
+  "credential.https://example.invalid/A.b.helper",
+  // Settings that a credential helper reads, not Git.
+  "credential.uihelper",
+  "credential.https://example.invalid/A.b.uihelper",
+  "credential.provider",
+  "credential.trace",
+  "credential.tracesecrets",
+  "credential.httpproxy",
+  "credential.httpsproxy",
+  "credential.https://example.invalid.oauthtokenendpoint",
+  "credential.plaintextstorepath",
+  // A name that nobody knows, and an allowed one that is not the variable.
+  "credential.somethingnew",
+  "credential.username.somethingnew",
+  "gc.recentobjectshook",
+  "hook.Lint.command",
+  "hook.Lint.event",
+  "http.proxy",
+  "http.https://example.invalid/.proxy",
+  "http.curloptresolve",
+  "http.https://example.invalid/.curloptresolve",
+  "remote.origin.pushurl",
+  "remote.origin.receivepack",
+  "remote.origin.uploadpack",
+  "remote.origin.vcs",
+  "remote.origin.proxy",
+  // These count for every remote.
+  "remote.Another.One.receivepack",
+  "remote.Another.One.uploadpack",
+  "remote.Another.One.vcs",
+  "remote.Another.One.proxy",
+  "remotes.origin",
+  "url.https://token@example.invalid/.insteadof",
+  "url.https://token@example.invalid/.pushinsteadof",
+]);
+
+/** Settings of a repository that neither start a program nor move a push. */
+const PLAIN_NAMES = Object.freeze([
+  "core.repositoryformatversion",
+  "core.autocrlf",
+  "remote.origin.url",
+  "remote.origin.fetch",
+  "remote.pushdefault",
+  // Another remote than the pushed one, `origin`: Git compares the case.
+  "remote.upstream.pushurl",
+  "remote.Origin.pushurl",
+  "remote.origin.pushurl.pushurl",
+  "remote.pushurl",
+  "remotes.all",
+  "remotes.origin.all",
+  "branch.main.remote",
+  "branch.main.merge",
+  "http.sslverify",
+  "http.extraheader",
+  "credential.username",
+  "credential.usehttppath",
+  "credential.https://example.invalid/A.b.username",
+  "credential.https://example.invalid/A.b.usehttppath",
+  "user.email",
+  // A listed variable's name as the middle part or in another section.
+  "branch.core.sshcommand.remote",
+  "alias.proxy",
+]);
+
+/** The output of the scoped query: a scope and a name for each setting. */
+function scoped(...settings: readonly (readonly [string, string])[]) {
+  return ok(settings.map(([scope, name]) => `${scope}\0${name}\0`).join(""));
+}
+
+/** Makes `remote` the remote of the branch, instead of `origin`. */
+function pushingTo(remote: string): Readonly<Record<string, GitOutcome>> {
+  return {
+    "branch.main.remote": ok(`${remote}\0`),
+    [`remote.${remote}.url`]: ok("https://example.invalid/project.git\0"),
+  };
+}
+
+/** Runs a push whose settings query answers `reply`. */
+async function pushWith(reply: GitOutcome) {
+  const harness = setup();
+  readyToPush(harness);
+  harness.read.answer("--show-scope", reply);
+  harness.push.answer("push", ok("To remote\n\tdone\n"));
+  return { harness, outcome: await call(harness, "git_push") };
+}
+
+test("git_push refuses each setting of the repository's own configuration that steers a push, in every scope of the repository, and takes it from the person's", async () => {
+  // Every setting of the list has a name here, so none is untested. The
+  // names that a rule of their own refuses are not in the list.
+  const named = new Set(
+    STEERING_NAMES.map(
+      (name) =>
+        `${name.slice(0, name.indexOf("."))}${name.slice(name.lastIndexOf("."))}`,
+    ).filter(
+      (name) =>
+        !name.startsWith("credential.") &&
+        name !== "remotes.origin" &&
+        name !== "remote.pushurl",
+    ),
+  );
+  expect([...named].sort()).toEqual([...PUSH_STEERING_SETTINGS].sort());
+  expect(PLAIN_CREDENTIAL_SETTINGS).toEqual(["username", "usehttppath"]);
+  const plain = PLAIN_NAMES.map((name) => ["local", name] as const);
+  for (const name of STEERING_NAMES) {
+    // A scope that this code does not know counts as the repository's.
+    for (const scope of ["local", "worktree", "submodule", "unknown", ""]) {
+      const { harness, outcome } = await pushWith(
+        scoped(...plain, [scope, name], ["command", "protocol.allow"]),
+      );
+      // The answer holds the code alone: neither the name nor a value.
+      expect(outcome, `${scope} ${name}`).toEqual({
+        ok: false,
+        code: "git_failed",
+        reason: "repository_config",
+      });
+      expect(harness.push.calls, `${scope} ${name}`).toEqual([]);
+    }
+    for (const scope of ["system", "global", "command"]) {
+      const { harness, outcome } = await pushWith(
+        scoped([scope, name], ...plain),
+      );
+      expect(outcome, `${scope} ${name}`).toMatchObject({ ok: true });
+      expect(harness.push.calls, `${scope} ${name}`).toHaveLength(1);
+    }
+  }
+});
+
+test("git_push counts a push URL and a group of the pushed remote alone, on an old Git as well", async () => {
+  const cases: readonly (readonly [string, string, boolean])[] = [
+    ["upstream", "remote.upstream.pushurl", true],
+    ["upstream", "remote.origin.pushurl", false],
+    ["upstream", "remotes.upstream", true],
+    ["upstream", "remotes.origin", false],
+    // A remote's name keeps its case, and a group's is written in lower case.
+    ["Team.Fork", "remote.Team.Fork.pushurl", true],
+    ["Team.Fork", "remote.team.fork.pushurl", false],
+    ["Team.Fork", "remote.Fork.pushurl", false],
+    ["Team.Fork", "remote.Team.pushurl", false],
+    ["Fork", "remotes.fork", true],
+  ];
+  for (const [remote, name, refused] of cases) {
+    for (const old of [false, true]) {
+      const label = `${remote} ${name} ${old}`;
+      const harness = setup();
+      readyToPush(harness, pushingTo(remote));
+      harness.read.answer(
+        "--show-scope",
+        old ? exited(129) : scoped(["local", name]),
+      );
+      harness.read.answer("--local", ok(`${name}\0`));
+      harness.push.answer("push", ok("To remote\n\tdone\n"));
+      const outcome = await call(harness, "git_push");
+      if (refused) {
+        expect(outcome, label).toMatchObject({ reason: "repository_config" });
+        expect(harness.push.calls, label).toEqual([]);
+      } else {
+        expect(outcome, label).toMatchObject({ ok: true, result: { remote } });
+        expect(harness.push.calls, label).toHaveLength(1);
+      }
+    }
+  }
+});
+
+test("an abort during the check of the repository's own settings reaches its query, and nothing is pushed", async () => {
+  for (const old of [false, true]) {
+    const harness = setup();
+    readyToPush(harness);
+    const controller = new AbortController();
+    // As the real runner: only a signal that it was given stops the query.
+    const abortedQuery = (query: GitCall): GitOutcome => {
+      controller.abort();
+      return query.signal?.aborted === true ? broke("aborted") : ok();
+    };
+    harness.read.answer("--show-scope", old ? exited(129) : abortedQuery);
+    harness.read.answer("--local", abortedQuery);
+    harness.push.answer("push", ok("To remote\n\tdone\n"));
+    expect(
+      await call(
+        {
+          ...harness,
+          context: { ...harness.context, signal: controller.signal },
+        },
+        "git_push",
+      ),
+    ).toEqual({ ok: false, code: "aborted" });
+    expect(harness.push.calls).toEqual([]);
+  }
+});
+
+test("git_push checks the repository's own settings with one query, and with a second one only where Git does not know the first", async () => {
+  const { harness } = await pushWith(scoped(["local", "remote.origin.url"]));
+  const queries = (of: Harness) =>
+    of.read.calls.filter((one) => one.args.includes("--list"));
+  expect(queries(harness).map((one) => one.args)).toEqual([
+    SCOPED_SETTINGS_ARGS,
+  ]);
+
+  // Git before 2.26: every name of the second answer is the repository's.
+  const old = async (names: readonly string[]) => {
+    const one = setup();
+    readyToPush(one);
+    one.read.answer("--show-scope", exited(129, "error: unknown option"));
+    one.read.answer("--local", ok(names.map((name) => `${name}\0`).join("")));
+    one.push.answer("push", ok("To remote\n\tdone\n"));
+    const outcome = await call(one, "git_push");
+    expect(queries(one).map((entry) => entry.args)).toEqual([
+      SCOPED_SETTINGS_ARGS,
+      LOCAL_SETTINGS_ARGS,
+    ]);
+    return { outcome, pushes: one.push.calls.length };
+  };
+  expect(await old(PLAIN_NAMES)).toMatchObject({
+    outcome: { ok: true },
+    pushes: 1,
+  });
+  for (const name of [...STEERING_NAMES, "extensions.worktreeconfig"]) {
+    expect(await old([...PLAIN_NAMES, name]), name).toEqual({
+      outcome: { ok: false, code: "git_failed", reason: "repository_config" },
+      pushes: 0,
+    });
+  }
+});
+
+test("git_push does not push when the repository's own settings cannot be read", async () => {
+  const cases: readonly (readonly [GitOutcome, object])[] = [
+    [exited(128, "fatal: bad config line 3"), { reason: "failed" }],
+    [exited(1), { reason: "failed" }],
+    [broke("timeout"), { reason: "timeout" }],
+    [broke("too-large"), { code: "answer_too_large" }],
+    // An answer that is cut, or that is no list of pairs.
+    [ok("local\0remote.origin.url"), { reason: "failed" }],
+    [ok("local\0remote.origin.url\0local\0"), { reason: "failed" }],
+  ];
+  for (const [reply, refusal] of cases) {
+    const { harness, outcome } = await pushWith(reply);
+    expect(outcome).toMatchObject({ ok: false, ...refusal });
+    expect(harness.push.calls).toEqual([]);
+  }
+  for (const reply of [exited(128), exited(129), ok("remote.origin.url")]) {
+    const harness = setup();
+    readyToPush(harness);
+    harness.read.answer("--show-scope", exited(129));
+    harness.read.answer("--local", reply);
+    expect(await call(harness, "git_push")).toMatchObject({ reason: "failed" });
+    expect(harness.push.calls).toEqual([]);
+  }
+});
+
+test("a push refused for the repository's own settings leaves its action's record and its call's, which hold no setting", async () => {
+  const harness = setup();
+  readyToPush(harness);
+  harness.read.answer(
+    "--show-scope",
+    scoped(["local", "url.https://token@example.invalid/.insteadof"]),
+  );
+  const run = dispatched(harness, "git.push");
+  expect(await run.dispatcher.call(run.context, "git_push", {})).toEqual({
+    ok: false,
+    code: "git_failed",
+    reason: "repository_config",
+  });
+  expect(run.records.map((entry) => entry.kind)).toEqual([
+    "tool_action_started",
+    "tool_call_allowed",
+  ]);
+  expect(run.records[1]).toMatchObject({ result: "git_failed" });
+  expect(JSON.stringify(run.records)).not.toMatch(/token|insteadof/i);
+  expect(harness.push.calls).toEqual([]);
 });

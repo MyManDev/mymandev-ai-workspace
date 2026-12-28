@@ -108,30 +108,17 @@ export const GIT_GLOBAL_ARGS = Object.freeze([
  * `GIT_ALLOW_PROTOCOL` overrides every protocol setting of the
  * configuration.
  *
- * What a push trusts, exactly: the configuration of that repository. With a
- * transport allowed, the programs that Git starts for a push are the ones
- * that repository's own configuration names, not the person's by any other
- * definition: `core.sshCommand` and `remote.<remote>.sshCommand` name the
- * transport program, `core.askpass` and `credential.helper` name the
- * programs that answer for a credential, and `remote.<remote>.pushurl` and
- * `url.<base>.pushInsteadOf` move the destination. A repository that was
- * cloned with such a configuration, or that a person set up that way, is
- * taken as it stands. The read, write, and Git tools of an agent cannot
- * write `.git/config` (`.git` is refused for reading and for writing at
- * every depth, and the Git tools write no configuration value), but a
- * terminal command can, under `terminal.execute`, as it can change any file
- * that the person can, so a program named there can come from an agent's
- * terminal command, as it can from a clone. It is what the push trusts, and
- * the read commands trust none of it, because they allow no transport at
- * all.
- *
- * PENDING DECISION (Project Manager, #450, raised by the security review of
- * the Git tools): whether to refuse a push when the repository-local scope
- * sets `core.sshCommand`, `remote.<remote>.sshCommand`, `core.askpass`,
- * `credential.helper`, `remote.<remote>.pushurl`, or any
- * `url.*.pushInsteadOf`. The cost is that a per-repository deploy key, a
- * common and legitimate setup, would be refused with them. Nothing of the
- * behaviour is changed until that is decided.
+ * With a transport allowed, Git starts the programs that its configuration
+ * names for a push, and sends the commits where the configuration's URL
+ * settings point; a credential helper can read settings of its own from that
+ * configuration too.
+ * These options do not change that. The push tool checks for it (Project
+ * Manager decision of 2026-12-28, #450): right before the push it refuses one
+ * whose repository holds, in its own configuration, one of the settings of
+ * `tools/git-push-settings.ts`. The same settings in the person's global and
+ * system configuration are followed. A deploy key that one repository sets
+ * through `core.sshCommand` is refused with them. The read commands need no
+ * such check, because they allow no transport at all.
  */
 export const GIT_PUSH_GLOBAL_ARGS = Object.freeze([
   "--no-pager",

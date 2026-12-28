@@ -64,6 +64,12 @@
  *   remote-tracking ref knows it. The push is refused rather than brought up
  *   to date, because merging or rebasing changes the working tree (default
  *   until the Project Manager decides, #450).
+ * - `repository_config`: the repository's own Git configuration holds one of
+ *   the settings of `git-push-settings.ts`, which can start a program during
+ *   the push or change where the push goes (Project Manager decision of
+ *   2026-12-28, #450). The same setting in the person's global or system
+ *   configuration refuses nothing. The answer names neither the setting nor
+ *   its value, since both can hold a URL with a token. Nothing was pushed.
  * - `push_rejected`: the remote refused the update, as the `!` flag of the
  *   ref in the output of `git push --porcelain` says. Nothing is retried,
  *   and a force is never offered.
@@ -80,6 +86,7 @@ export const GIT_TOOL_REFUSALS = Object.freeze([
   "detached_head",
   "no_upstream",
   "behind_upstream",
+  "repository_config",
   "push_rejected",
   "failed",
 ] as const);
