@@ -80,6 +80,7 @@ import {
   CONNECTION_ACTION_LABELS,
   CONNECTION_STATUS_TEXT_ID,
   createDeviceRemoval,
+  createReconnector,
   describeConnectionView,
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
@@ -330,6 +331,7 @@ export function App({
   const accountView = useAccountView(account);
   const signInWaits = useSignInWait(accountView);
   const removal = useDeviceRemoval(account, accountView);
+  const reconnect = useReconnect(connection, connectionView);
   const onActionFocus = useConnectionStatusFocus(
     describeConnectionView(connectionView, accountView).actions,
   );
@@ -414,14 +416,8 @@ export function App({
             view={connectionView}
             account={accountView}
             signInWaits={signInWaits}
-            onReconnect={
-              connection === undefined
-                ? undefined
-                : () => {
-                    // The status shows what follows; a refusal changes nothing.
-                    connection.reconnect().catch(() => undefined);
-                  }
-            }
+            onReconnect={reconnect.onReconnect}
+            reconnectNote={reconnect.note}
             onReconnecting={removal.onReconnecting}
             onRemoveDevice={removal.onRemove}
             onActionFocus={onActionFocus}
@@ -1012,6 +1008,30 @@ function useConnectionView(
 }
 
 /**
+ * The reconnect of the connection indicator and the note of one that was
+ * refused as `too_soon`, while the shell is mounted. The logic is in
+ * `createReconnector`; a new connection status ends the note.
+ */
+function useReconnect(
+  connection: ConnectionBridge | undefined,
+  connectionView: ConnectionView,
+): {
+  readonly note: string | undefined;
+  readonly onReconnect: (() => void) | undefined;
+} {
+  const [note, setNote] = useState<string | undefined>(undefined);
+  const reconnector = useMemo(
+    () =>
+      connection === undefined
+        ? undefined
+        : createReconnector(connection, setNote),
+    [connection],
+  );
+  useEffect(() => reconnector?.statusChanged(), [reconnector, connectionView]);
+  return { note, onReconnect: reconnector?.reconnect };
+}
+
+/**
  * "Remove this device and register again" for the connection indicator,
  * through the account bridge, while the shell is mounted. The logic is in
  * `createDeviceRemoval`; the account status and a reconnect from the
@@ -1085,18 +1105,20 @@ function useConnectionStatusFocus(
  * The connection status in the sidebar: the state, a fixed sentence about
  * the reason, and "Retry now", or "Reconnect here once" and "Remove this
  * device and register again", where the person can act. An action shows
- * only with its handler. The main process confirms a removal in a native
- * dialog; the result's message joins the status. While a removal runs, the
- * buttons stay focusable and do nothing (`aria-disabled`), so the dialog
- * gives the focus back to the button (the Project Manager's decision of
- * 2026-11-06). A sign-in starts only from the account panel or the home
- * screen, on the person's click.
+ * only with its handler. A reconnect that was refused because the last one
+ * was a moment ago says so (`reconnectNote`). The main process confirms a
+ * removal in a native dialog; the result's message joins the status. While
+ * a removal runs, the buttons stay focusable and do nothing
+ * (`aria-disabled`), so the dialog gives the focus back to the button (the
+ * Project Manager's decision of 2026-11-06). A sign-in starts only from the
+ * account panel or the home screen, on the person's click.
  */
 export function ConnectionStatusIndicator({
   view,
   account,
   signInWaits = false,
   onReconnect,
+  reconnectNote,
   onReconnecting,
   onRemoveDevice,
   onActionFocus,
@@ -1108,6 +1130,8 @@ export function ConnectionStatusIndicator({
   /** Whether a new sign-in cannot start yet, so that no sentence asks for one. */
   readonly signInWaits?: boolean | undefined;
   readonly onReconnect?: (() => void) | undefined;
+  /** Why the last reconnect did nothing, while the status is the same. */
+  readonly reconnectNote?: string | undefined;
   /**
    * The removal's `reconnecting`: "Retry now" and "Reconnect here once"
    * call it before `onReconnect`, so the message of the last removal ends.
@@ -1157,6 +1181,9 @@ export function ConnectionStatusIndicator({
         )}
         {removal.message === undefined ? null : (
           <span className="connection-status-detail">{removal.message}</span>
+        )}
+        {reconnectNote === undefined ? null : (
+          <span className="connection-status-detail">{reconnectNote}</span>
         )}
       </p>
       {actions.map((action) => {

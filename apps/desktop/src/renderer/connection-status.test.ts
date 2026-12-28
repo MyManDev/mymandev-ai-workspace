@@ -7,6 +7,7 @@ import {
   DEVICE_STATES,
   type AccountStatus,
   type ConnectionStatus,
+  type ReconnectResult,
   type RemoveDeviceResult,
 } from "../shared/ipc-contract.ts";
 import {
@@ -20,6 +21,7 @@ import {
   CONNECTION_ACTION_LABELS,
   CONNECTION_STATUS_TEXT_ID,
   createDeviceRemoval,
+  createReconnector,
   describeConnectionView,
   deviceRemovalMessage,
   focusesStatus,
@@ -27,6 +29,7 @@ import {
   initialConnectionView,
   isConnected,
   OFFLINE_SIGN_IN_DETAIL,
+  RECONNECT_TOO_SOON_MESSAGE,
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
@@ -818,5 +821,77 @@ test("the message of a removal that waits for the server follows the device: the
       views.at(-1),
       after.kind === "known" ? after.status.device : after.kind,
     ).toEqual(IDLE_DEVICE_REMOVAL);
+  }
+});
+
+/** A reconnector whose answers the test gives, and every note it showed. */
+function reconnectorHarness() {
+  const answers: ((result: ReconnectResult | Error) => void)[] = [];
+  const notes: (string | undefined)[] = [];
+  const reconnector = createReconnector(
+    {
+      reconnect: () =>
+        new Promise((resolve, reject) => {
+          answers.push((result) =>
+            result instanceof Error ? reject(result) : resolve(result),
+          );
+        }),
+    },
+    (note) => notes.push(note),
+  );
+  const answer = async (index: number, result: ReconnectResult | Error) => {
+    answers[index]?.(result);
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  return { reconnector, answers, notes, answer };
+}
+
+const TOO_SOON: ReconnectResult = { outcome: "refused", reason: "too_soon" };
+
+test("a reconnect that is refused as too_soon says so until the next status or the next reconnect", async () => {
+  const h = reconnectorHarness();
+  h.reconnector.reconnect();
+  expect(h.notes).toEqual([]);
+  await h.answer(0, TOO_SOON);
+  expect(h.notes).toEqual([RECONNECT_TOO_SOON_MESSAGE]);
+
+  h.reconnector.statusChanged();
+  h.reconnector.statusChanged();
+  expect(h.notes).toEqual([RECONNECT_TOO_SOON_MESSAGE, undefined]);
+
+  // The next reconnect takes the note away before its own answer.
+  h.notes.length = 0;
+  h.reconnector.reconnect();
+  await h.answer(1, TOO_SOON);
+  h.reconnector.reconnect();
+  expect(h.notes).toEqual([RECONNECT_TOO_SOON_MESSAGE, undefined]);
+  await h.answer(2, { outcome: "reconnecting" });
+  expect(h.notes).toEqual([RECONNECT_TOO_SOON_MESSAGE, undefined]);
+});
+
+test("a refusal that a new status or a later reconnect overtook says nothing", async () => {
+  const h = reconnectorHarness();
+  h.reconnector.reconnect();
+  h.reconnector.statusChanged();
+  await h.answer(0, TOO_SOON);
+  h.reconnector.reconnect();
+  h.reconnector.reconnect();
+  await h.answer(1, TOO_SOON);
+  expect(h.notes).toEqual([]);
+});
+
+test("any other answer of a reconnect, and one that fails, says nothing beside the status", async () => {
+  for (const result of [
+    { outcome: "reconnecting" },
+    { outcome: "refused", reason: "not_signed_in" },
+    { outcome: "refused", reason: "update_required" },
+    { outcome: "refused", reason: "already_open" },
+    new Error("The call failed."),
+  ] as const) {
+    const h = reconnectorHarness();
+    h.reconnector.reconnect();
+    await h.answer(0, result);
+    expect(h.notes).toEqual([]);
   }
 });

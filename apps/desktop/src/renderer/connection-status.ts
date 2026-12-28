@@ -1,4 +1,7 @@
-import type { AccountBridge } from "../shared/desktop-bridge.ts";
+import type {
+  AccountBridge,
+  ConnectionBridge,
+} from "../shared/desktop-bridge.ts";
 import type {
   ConnectionOfflineReason,
   ConnectionState,
@@ -445,6 +448,70 @@ export function createDeviceRemoval(
       if (!running && message !== undefined) {
         showMessage(undefined);
       }
+    },
+  });
+}
+
+/**
+ * Beside the status after "Retry now" or "Reconnect here once" was refused
+ * as `too_soon`: within a few seconds of the last reconnect, or after too
+ * many in 10 minutes. The Project Manager approved the sentence on
+ * 2026-12-28.
+ */
+export const RECONNECT_TOO_SOON_MESSAGE =
+  "Not tried again yet: it was tried a moment ago. Wait a little and try again.";
+
+export interface Reconnector {
+  /** The person asked for a reconnect beside the status. */
+  readonly reconnect: () => void;
+  /** A new connection status came: a note of the last reconnect goes. */
+  readonly statusChanged: () => void;
+}
+
+/**
+ * The reconnect of the indicator, through the connection bridge. `onNote`
+ * gets the note of a reconnect that was refused as `too_soon`, and
+ * undefined once it goes: at the next reconnect, or with the next status,
+ * which then says what follows, also when that status came before the
+ * answer. Any other refusal comes with a status that says why, and changes
+ * nothing here.
+ */
+export function createReconnector(
+  connection: Pick<ConnectionBridge, "reconnect">,
+  onNote: (note: string | undefined) => void,
+): Reconnector {
+  /** Counts the reconnects and the statuses, so that a late answer is told. */
+  let turn = 0;
+  let shown = false;
+  const show = (note: string | undefined) => {
+    if (note !== undefined || shown) {
+      shown = note !== undefined;
+      onNote(note);
+    }
+  };
+  const next = () => {
+    turn += 1;
+    show(undefined);
+    return turn;
+  };
+  return Object.freeze({
+    reconnect: () => {
+      const asked = next();
+      connection.reconnect().then(
+        (result) => {
+          if (
+            asked === turn &&
+            result.outcome === "refused" &&
+            result.reason === "too_soon"
+          ) {
+            show(RECONNECT_TOO_SOON_MESSAGE);
+          }
+        },
+        () => undefined,
+      );
+    },
+    statusChanged: () => {
+      next();
     },
   });
 }

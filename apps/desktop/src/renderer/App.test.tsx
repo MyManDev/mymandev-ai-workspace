@@ -57,6 +57,7 @@ import {
   focusesStatus,
   IDLE_DEVICE_REMOVAL,
   OFFLINE_SIGN_IN_DETAIL,
+  RECONNECT_TOO_SOON_MESSAGE,
   REGISTER_AGAIN_MESSAGE,
   REMOVAL_NOT_DONE,
   REMOVAL_PENDING_MESSAGE,
@@ -2097,6 +2098,8 @@ test("no button is offered once the device is no longer signed in, as after a si
 /** The props of an element that the tests read or call. */
 interface TestProps {
   readonly children?: ReactNode;
+  readonly role?: string;
+  readonly className?: string;
   readonly onClick?: () => void;
   readonly onFocus?: () => void;
   readonly onBlur?: (event: TestBlurEvent) => void;
@@ -2230,6 +2233,38 @@ test("a blur while the window has no focus, as when the removal's native dialog 
   removeButton(running)?.props.onBlur?.(blurEvent(true));
   expect(note).toBeUndefined();
   expect(focusesStatus(note, confirmed, true)).toBe(false);
+});
+
+test("the note of a refused reconnect is a detail inside the status that is announced", () => {
+  const props = {
+    view: {
+      kind: "known",
+      status: {
+        state: "waiting",
+        reason: "timeout",
+        retryAt: "2026-11-03T10:00:01.000Z",
+        revision: 1,
+      },
+    },
+    account: SIGNED_IN_ACCOUNT,
+    onReconnect: () => undefined,
+  } as const;
+  const details = (reconnectNote?: string) => {
+    const status = elementsOf(
+      ConnectionStatusIndicator({ ...props, reconnectNote }),
+    ).find((element) => element.props.role === "status");
+    expect(status).toBeDefined();
+    return elementsOf(status)
+      .filter(
+        (element) => element.props.className === "connection-status-detail",
+      )
+      .map((element) => element.props.children);
+  };
+  const before = details();
+  expect(details(RECONNECT_TOO_SOON_MESSAGE)).toEqual([
+    ...before,
+    RECONNECT_TOO_SOON_MESSAGE,
+  ]);
 });
 
 test("Retry now and Reconnect here once call the removal's reconnecting and then the reconnect, the removal calls its own handler, and nothing else does", () => {
