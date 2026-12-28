@@ -114,7 +114,11 @@ const NAME_CHARACTER = `(?:[^${CLOSING}\\\\/.]|\\.(?!\\.*(?:[${CLOSING}]|$)))`;
  * round). What comes before the folder has only one thing to stop: a match
  * that is the tail of a longer path, `/real/repo` where the folder is
  * `/repo`. That needs the characters which genuinely end a segment's name -
- * a letter, a digit, a dot, a hyphen, an underscore - and nothing else.
+ * a letter, a digit, a dot, a hyphen, an underscore - and nothing else. On
+ * Windows a match that begins with a drive letter and its colon is the tail
+ * of no longer file path, as no file name holds a colon, so the folder
+ * starts there whatever comes before it (`DRIVE`), though a longer drive or
+ * scheme name that ends in the drive letter gives that letter to the match.
  *
  * Every character of `CLOSING` is a boundary here as well, because a line
  * that closes the folder with a quote or a space opens it with one
@@ -138,8 +142,9 @@ const NAME_CHARACTER = `(?:[^${CLOSING}\\\\/.]|\\.(?!\\.*(?:[${CLOSING}]|$)))`;
  * the folder, where it blocked the match as the punctuation above did, at
  * the same cost. The folder therefore also starts right after a complete
  * sequence (`ESCAPE_SEQUENCE`), a place that the pattern of the folder
- * accepts besides those that this class leaves open (`folderPatterns`); a
- * letter anywhere else still continues a name.
+ * accepts besides those that this class leaves open (`folderPatterns`), as
+ * it accepts a drive letter and its colon on Windows (`DRIVE`); a letter
+ * anywhere else still continues a name.
  */
 const SEGMENT_END = `[^${CLOSING}\\\\/=@#$%&+!^~]`;
 
@@ -159,6 +164,27 @@ const SEGMENT_END = `[^${CLOSING}\\\\/=@#$%&+!^~]`;
  * it.
  */
 const ESCAPE_SEQUENCE = "\\u001b\\[[0-?]*[ -/]*[@-~]";
+
+/**
+ * A drive letter and its colon, as they are written in a pattern: where the
+ * folder starts on Windows, whatever comes before them. A spelling that
+ * begins with them (`C:\Users\me\repo`) is the tail of no longer file path,
+ * because no file name holds a colon, so no character in front of the drive
+ * letter can make the match another folder, though a longer drive or scheme
+ * name that ends in the drive letter gives that letter to the match. The
+ * look-behind before the folder (`SEGMENT_END`) refused a letter there all
+ * the same, so a folder glued to a compiler's flag (`-IC:\...`, `/IC:\...`,
+ * `-LC:\...`, `/FoC:\...`) was left as it was: a plain spelling cost an
+ * `answer_has_path` refusal, and a short (8.3) spelling, or one written in
+ * another code page, which the dispatcher's rule cannot see, reached the
+ * provider with the person's name, or its first letters, in it.
+ *
+ * The colon is what frees the place: `segmentPattern` gives the drive letter
+ * a short (8.3) form as well (`C_1A2B~1`), which Windows never writes and a
+ * name can hold, and a match that begins with it keeps the look-behind, as
+ * one that begins with a separator does.
+ */
+const DRIVE = "[A-Za-z]:";
 
 /** Escapes the characters that a regular expression reads as syntax. */
 function escaped(text: string): string {
@@ -487,17 +513,18 @@ interface FolderPatterns {
   /**
    * The folder between the boundaries: what the replacement replaces. It
    * starts at the start of the text, after a character that is no
-   * `SEGMENT_END`, or right after a complete escape sequence
-   * (`ESCAPE_SEQUENCE`), and it ends where no `NAME_CHARACTER` follows it.
-   * After a sequence, a spelling that begins with a separator matches from
-   * the first separator of a run, as it does after a space
-   * (`spellingPattern`).
+   * `SEGMENT_END`, right after a complete escape sequence
+   * (`ESCAPE_SEQUENCE`), or, on Windows, at a drive letter and its colon,
+   * whatever comes before them (`DRIVE`), and it ends where no
+   * `NAME_CHARACTER` follows it. After a sequence, a spelling that begins
+   * with a separator matches from the first separator of a run, as it does
+   * after a space (`spellingPattern`).
    */
   readonly folder: RegExp;
   /**
    * A whole spelling of the folder without the boundaries around it, so also
    * one that a name's character continues before or after it, which the
-   * replacement leaves as it is: `-I<folder>` and a sibling `<folder>-old`.
+   * replacement leaves as it is: `-I/real/repo`, a sibling `<folder>-old`.
    * A cut moves back to the start of one that spans it
    * (`beforeWholeSpelling`). The look-behind before a first separator
    * (`spellingPattern`) stays, so that a run of separators is read at most
@@ -534,11 +561,15 @@ function folderPatterns(
   }
   const spelling = `(?:${patterns.join("|")})`;
   const flags = windows || platform === "darwin" ? "gi" : "g";
+  // Where the folder starts. On Windows the starts are one look-ahead, so
+  // that a place where two of them hold, such as a drive letter after a
+  // space, is tried once: as alternatives, a place where the folder does not
+  // match would be tried again from the second of them.
+  const start = windows
+    ? `(?=(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE})|${DRIVE})`
+    : `(?:(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE}))`;
   return {
-    folder: new RegExp(
-      `(?:(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE}))${spelling}(?!${NAME_CHARACTER})`,
-      flags,
-    ),
+    folder: new RegExp(`${start}${spelling}(?!${NAME_CHARACTER})`, flags),
     wholeSpelling: new RegExp(spelling, flags),
   };
 }
