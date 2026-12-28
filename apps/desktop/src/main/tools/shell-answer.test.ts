@@ -21,6 +21,7 @@ function hidden(
       truncated: false,
       result: "exited",
     },
+    streamsOpen: false,
     folders: [folder],
     platform,
     maxBytes: 1024 * 1024,
@@ -136,6 +137,7 @@ test("an answer that is cut looks for the whole spelling of such a folder across
       truncated: true,
       result: "exited",
     },
+    streamsOpen: false,
     folders: [`/home/${"ğg".repeat(12)}/repo`],
     platform: "linux",
     maxBytes: 1024 * 1024,
@@ -184,6 +186,7 @@ test("a cut inside a sibling of such a folder moves back to its start, as it doe
               truncated,
               result: "exited",
             },
+            streamsOpen: false,
             folders: [folder],
             platform,
             maxBytes,
@@ -233,6 +236,7 @@ test("the cut to the answer bound keeps a placeholder whole or not at all, on ei
     return Array.from({ length: 40 }, (_, room) => {
       const answer = shellAnswerOf({
         answer: { ...empty, [stream]: text, truncated },
+        streamsOpen: false,
         folders: [folder],
         platform: "win32",
         // `false`, which a finished answer is measured with, is a byte more.

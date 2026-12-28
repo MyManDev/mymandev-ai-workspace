@@ -548,6 +548,64 @@ test("a command that leaves a program behind is answered on its own exit, not he
   await until("the program left behind to die", () => !alive(child));
 });
 
+test("an unfinished line of a program left behind, which ends with the start of the folder, is dropped from the answer", async () => {
+  const { repo } = await layout();
+  const pidFile = path.join(repo, "child.pid");
+  // The program writes a whole line and the start of the folder, says so,
+  // and stays alive with the command's streams. It ends by itself after two
+  // minutes, in case this test fails before it ends the program.
+  await writeFile(
+    path.join(repo, "child.mjs"),
+    [
+      'import { renameSync, writeFileSync, writeSync } from "node:fs";',
+      `writeSync(1, "started\\n" + ${JSON.stringify(repo.slice(0, -2))});`,
+      'writeFileSync("child.tmp", String(process.pid));',
+      `renameSync("child.tmp", ${JSON.stringify(pidFile)});`,
+      "setTimeout(() => {}, 120_000);",
+      "",
+    ].join("\n"),
+  );
+  // The command itself ends, with 0, once the program has written.
+  await writeFile(
+    path.join(repo, "wait.mjs"),
+    [
+      'import { existsSync } from "node:fs";',
+      `const file = ${JSON.stringify(pidFile)};`,
+      "const timer = setInterval(() => {",
+      "  if (existsSync(file)) clearInterval(timer);",
+      "}, 20);",
+      "",
+    ].join("\n"),
+  );
+  const command =
+    process.platform === "win32"
+      ? `start /b "" ${NODE} child.mjs & ${NODE} wait.mjs`
+      : `${NODE} child.mjs & ${NODE} wait.mjs`;
+  const answer = resultOf(
+    await runCommand(
+      toolOf({ timeoutMs: 60_000, maxBytes: 4_096 }),
+      repo,
+      command,
+    ),
+  );
+  // The program outlives the command, so the test ends it, before it checks
+  // the answer.
+  const child = await startedChild(pidFile);
+  try {
+    process.kill(child, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+  await until("the program left behind to die", () => !alive(child));
+  expect(answer).toEqual({
+    exitCode: 0,
+    stdout: "started\n",
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+});
+
 test("a folder that is not the one the link recorded starts no command", async () => {
   const { repo } = await layout();
   const answer = await runCommand(

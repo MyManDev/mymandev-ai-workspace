@@ -67,6 +67,7 @@ function ended(
     stdout: "",
     stderr: "",
     truncated: false,
+    streamsOpen: false,
     end: "exited",
     ...over,
   };
@@ -943,6 +944,7 @@ async function answered(options: {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly truncated?: boolean;
+  readonly streamsOpen?: boolean;
   readonly exitCode?: number | null;
   readonly end?: Extract<ShellOutcome, { ok: true }>["end"];
   readonly maxAnswerBytes?: number;
@@ -962,6 +964,7 @@ async function answered(options: {
         stdout: options.stdout ?? "",
         stderr: options.stderr ?? "",
         truncated: options.truncated ?? false,
+        streamsOpen: options.streamsOpen ?? false,
         end: options.end ?? "exited",
       }),
     ).runner,
@@ -2124,6 +2127,33 @@ test("where the output bound cut the output of a command that exited with 0, its
     stdout: "ok\r\n",
     stderr: "",
     truncated: true,
+    result: "exited",
+  });
+});
+
+test("where a program that the command left behind still held the streams, the unfinished last line of each is dropped, and whole lines stay", async () => {
+  // The runner stops reading a short while after the exit
+  // (`SHELL_EXIT_DRAIN_MS`), and the program can be in the middle of its
+  // output then, also where the command itself ended with 0.
+  const open = { ...WINDOWS, exitCode: 0, streamsOpen: true } as const;
+  expect(
+    await answered({
+      ...open,
+      stdout: `ok\r\n${WINDOWS_START}`,
+      stderr: WINDOWS_START,
+    }),
+  ).toEqual({
+    exitCode: 0,
+    stdout: "ok\r\n",
+    stderr: "",
+    truncated: true,
+    result: "exited",
+  });
+  expect(await answered({ ...open, stdout: "ready\r\n" })).toEqual({
+    exitCode: 0,
+    stdout: "ready\r\n",
+    stderr: "",
+    truncated: false,
     result: "exited",
   });
 });
