@@ -361,13 +361,32 @@ export function parseFilterDrivers(output: string): string[] {
 export const MAX_FILTER_DRIVERS = 64;
 
 /**
+ * The most characters that the `-c` options with a repository's own names may
+ * take, as Git writes them.
+ */
+const MAX_OVERRIDE_LENGTH = 12_000;
+
+/**
+ * Whether Git takes all of these `-c` options. Git hands them on in one
+ * environment variable, in which it writes a `'` and a `!` as four
+ * characters each. Windows allows 32,767 characters there, and Git leaves out
+ * an option that no longer fits, without an error.
+ */
+export function overridesFit(args: readonly string[]): boolean {
+  return args.join(" ").replace(/['!]/gu, "0000").length <= MAX_OVERRIDE_LENGTH;
+}
+
+/**
  * `-c` options that turn off every program of these filter drivers for one
  * command. `git status` runs a driver's `clean` or `process` program when it
  * compares a file with the index, and a repository's own configuration can
  * name any program there. An empty command means no filter, and
  * `required=false` keeps Git from failing without it. Returns undefined when
- * a name cannot be written as a `-c` option, because it contains "=", which
- * ends the key, or there are too many.
+ * a name cannot be written as a `-c` option, or when the drivers are too many
+ * or their names too long (`overridesFit`). A name that cannot be written
+ * contains "=", which ends the key, or U+FFFD, which stands in Git's output
+ * for bytes that are no UTF-8, so that the options would name another driver
+ * and leave this one on.
  */
 export function filterOverrideArgs(
   drivers: readonly string[],
@@ -377,12 +396,12 @@ export function filterOverrideArgs(
   }
   const args: string[] = [];
   for (const driver of drivers) {
-    if (driver.includes("=") || driver.includes("\0")) {
+    if (/[=\0\ufffd]/u.test(driver)) {
       return undefined;
     }
     for (const setting of ["clean=", "smudge=", "process=", "required=false"]) {
       args.push("-c", `filter.${driver}.${setting}`);
     }
   }
-  return args;
+  return overridesFit(args) ? args : undefined;
 }

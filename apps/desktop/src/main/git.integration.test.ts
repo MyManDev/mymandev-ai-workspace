@@ -385,6 +385,57 @@ test(
   TIMEOUT,
 );
 
+test.each([
+  // The byte 0xff is never part of UTF-8.
+  { problem: "is no UTF-8", folder: "driver-bytes", name: "\xff", before: "" },
+  // Git writes a `'` as four characters: with the first name, the options
+  // for the second one no longer fit where Git for Windows keeps them.
+  {
+    problem: "comes after a very long one",
+    folder: "driver-length",
+    name: "x".repeat(300),
+    before: `[filter "${"'".repeat(1950)}"]\n\tclean = cat\n`,
+  },
+])(
+  "a filter driver whose name $problem stops the inspection, and its program does not run",
+  async ({ folder, name, before }) => {
+    const named = path.join(root, folder);
+    const marker = path.join(named, ".git", "named-filter-ran");
+    await mkdir(named);
+    git(named, "init", "--quiet");
+    await writeFile(path.join(named, "a.txt"), "a\n");
+    git(named, "add", "--all");
+    await appendFile(
+      path.join(named, ".git", "config"),
+      Buffer.from(
+        `${before}[filter "${name}"]\n\tclean = "echo ran > .git/named-filter-ran; cat"\n`,
+        "latin1",
+      ),
+    );
+    await writeFile(
+      path.join(named, ".git", "info", "attributes"),
+      Buffer.from(`a.txt filter=${name}\n`, "latin1"),
+    );
+    // Another time and the same size, so that a status reads the file.
+    await utimes(path.join(named, "a.txt"), 1_000_000, 1_000_000);
+
+    const located = await inspector.locate(named);
+    if (located.kind !== "repository") {
+      throw new Error(`expected a repository, got ${located.reason}`);
+    }
+    expect(await inspector.inspect(located.location)).toEqual({
+      kind: "unavailable",
+      problem: "unsupported-config",
+    });
+    expect(existsSync(marker)).toBe(false);
+
+    // The control: a plain status runs it.
+    plainStatus(named, setupEnvironment());
+    expect(existsSync(marker)).toBe(true);
+  },
+  TIMEOUT,
+);
+
 test(
   "a subfolder, a plain folder, the Git directory, and a bare repository are refused",
   async () => {
