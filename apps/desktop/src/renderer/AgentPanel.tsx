@@ -24,6 +24,7 @@ import {
   RUN_STOP_MESSAGES,
   runStopControls,
   runStopsAfter,
+  runStopsLeft,
   type AgentCreateControls,
   type AgentCreateForms,
   type AgentPanelView,
@@ -131,7 +132,7 @@ export interface AgentPanelContentProps {
   readonly create?: AgentCreateControls | undefined;
   /**
    * The stop of the runs in progress that this device hosts; none without
-   * the bridge. Its status paragraph follows the runs in progress.
+   * the bridge or the stops that the shell holds. Its status paragraph follows the runs in progress.
    */
   readonly stop?: RunStopControls | undefined;
   /** Follows the focus of the stop buttons (`useFocusAfterStop`). */
@@ -800,8 +801,9 @@ export interface HeldRunStops extends HeldForPanel<RunStops> {
  * Holds the stops while the shell is mounted, as the forms above, so that a
  * stop that waits and the sentence of its answer outlive the agent panel
  * (#590, Project Manager decision of 2026-12-28). A sentence still ends with
- * its run: the panel passes the first agent activity that it gets after it
- * opened again through the stops as well (`runStopsAfter`).
+ * its run: the panel ends one whose run is gone as it leaves the page
+ * (`runStopsLeft`), and passes the first agent activity that it gets after
+ * it opened again through the stops as well (`runStopsAfter`).
  */
 export function useHeldRunStops(): HeldRunStops {
   const { value, update, sessionEnded } = useHeldForPanel(NO_RUN_STOPS);
@@ -992,7 +994,9 @@ function useRunningCommands(bridge: ShellBridge | undefined): {
  * undefined without them or without the bridge. Each project has its own
  * pending stops and sentence (`runStopControls`). Every activity passes
  * through the stops as it arrives, so that a sentence ends with its run in
- * the same render as the run leaves the list (`runStopsAfter`).
+ * the same render as the run leaves the list (`runStopsAfter`), and when
+ * the panel leaves the project, a sentence whose run is gone ends
+ * (`runStopsLeft`).
  */
 function useAgentPanel(
   bridge: AgentBridge | undefined,
@@ -1015,6 +1019,10 @@ function useAgentPanel(
             update?.((stops) => runStopsAfter(stops, next));
           }),
     [bridge, update],
+  );
+  useEffect(
+    () => () => update?.((stops) => runStopsLeft(stops, projectId)),
+    [update, projectId],
   );
   return {
     view,

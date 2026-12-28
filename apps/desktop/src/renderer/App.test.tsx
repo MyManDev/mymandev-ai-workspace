@@ -1111,6 +1111,9 @@ test("the project panel follows the mount list and the project's repositories fo
   expect(panel).toContain(
     "const mounts = useMountList(repositories); const project = useProjectRepositories(projectRepositories, projectId, mounts); return (<ProjectPanelContent panel={panel} projectId={projectId} dispatch={dispatch} focusAfterShow={focusAfterShow} agents={agents} agentForms={agentForms} runStops={runStops} repositories={repositories} mounts={mounts} project={project} />); }",
   );
+  expect(code.slice(content)).toContain(
+    "<AgentPanel agents={agents} agentForms={agentForms} runStops={runStops} projectId={projectId}",
+  );
   // The content, which switches the tabs, calls no hook, so a switch keeps
   // what the project panel holds.
   expect(code.slice(content)).not.toMatch(/\buse[A-Z]\w*\(/);
