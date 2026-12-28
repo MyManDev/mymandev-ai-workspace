@@ -27,7 +27,7 @@ When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "
 
 A project also has a side panel with two tabs. "Agents" shows the runs in progress, the project's agents with what each one does now, and the finished runs (see [Agents and runs](agents-and-runs.md)). "Repositories" shows the project's repositories, and the Git repositories that you added on this computer (see [Repositories](repositories.md)).
 
-At the bottom of the sidebar, "Cloud" says whether this computer is connected to the MyManDev server, for example "Cloud: Connected". With "Offline", "Waiting to reconnect", or "Stopped", it also says why. While the application waits to reconnect, "Retry now" tries again at once. "Local runtime" is a part of the application itself: "Running" there does not mean that an agent is at work.
+At the bottom of the sidebar, "Cloud" says whether this computer is connected to the MyManDev server, for example "Cloud: Connected". With "Offline", "Waiting to reconnect", or "Stopped", it also says why. While the application waits to reconnect, "Retry now" tries again at once. When it was tried a moment ago, a note asks you to wait a little. "Local runtime" is a part of the application itself: "Running" there does not mean that an agent is at work.
 
 ## Keep your GitHub account safe
 
