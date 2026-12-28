@@ -108,6 +108,14 @@ export type ShellOutcome =
       readonly stderr: string;
       /** Whether the output bound cut the two texts above. */
       readonly truncated: boolean;
+      /**
+       * Whether the streams had not closed when the call was answered: the
+       * wait after the exit (`SHELL_EXIT_DRAIN_MS`) or after a kill
+       * (`SHELL_KILL_GRACE_MS`) ended before a close came, because a
+       * program that the command left behind can hold them open. The two
+       * texts can then stop in the middle of what such a program writes.
+       */
+      readonly streamsOpen: boolean;
       readonly end: ShellCommandEnd;
     }
   | { readonly ok: false; readonly failure: ShellFailure };
@@ -155,6 +163,8 @@ export const SHELL_KILL_GRACE_MS = 5_000;
  * that was already queued can be processed after the drain has fired, and
  * the answer then misses a tail of at most one pipe buffer. The alternative
  * would be to wait on the streams, which is the close that may never come.
+ * An answer that the window's end gives says so (`streamsOpen` of
+ * `ShellOutcome`).
  */
 export const SHELL_EXIT_DRAIN_MS = 250;
 
@@ -433,7 +443,11 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         signal?.removeEventListener("abort", onAbort);
         resolve(outcome);
       };
-      const answer = (end: ShellCommandEnd, exitCode: number | null) => {
+      const answer = (
+        end: ShellCommandEnd,
+        exitCode: number | null,
+        streamsOpen: boolean,
+      ) => {
         settle(
           Object.freeze({
             ok: true,
@@ -441,6 +455,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
             stdout: decode(stdout),
             stderr: decode(stderr),
             truncated,
+            streamsOpen,
             end,
           } as const),
         );
@@ -470,7 +485,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         cancelTimeout();
         killTree();
         cancelGrace = scheduleTimer(() => {
-          answer(end, null);
+          answer(end, null, true);
         }, SHELL_KILL_GRACE_MS);
       };
       const entry: RunningCommand = {
@@ -557,14 +572,14 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         );
       });
       /** The answer of a process that is over, by itself or at a bound. */
-      const answerEnd = (exitCode: number | null) => {
+      const answerEnd = (exitCode: number | null, streamsOpen: boolean) => {
         if (killedBy === undefined) {
-          answer("exited", exitCode);
+          answer("exited", exitCode, streamsOpen);
           return;
         }
         // The tree was killed at a bound: the code of a killed process says
         // nothing, so the bound is what the answer carries.
-        answer(killedBy, null);
+        answer(killedBy, null, streamsOpen);
       };
       child.onExit((exitCode) => {
         exited = true;
@@ -578,12 +593,12 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
         cancelTimeout();
         cancelDrain();
         cancelDrain = scheduleTimer(() => {
-          answerEnd(exitCode);
+          answerEnd(exitCode, true);
         }, SHELL_EXIT_DRAIN_MS);
       });
       child.onClose((exitCode) => {
         exited = true;
-        answerEnd(exitCode);
+        answerEnd(exitCode, false);
       });
       // The abort listener above is added right after the start, which is
       // synchronous: no abort can fall between the two, so none is missed

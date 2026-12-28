@@ -230,6 +230,7 @@ test("a command runs in the folder it is given, with the application's environme
     stdout: "hi\n",
     stderr: "",
     truncated: false,
+    streamsOpen: false,
     end: "exited",
   });
 });
@@ -291,6 +292,7 @@ test("a command that ends by itself answers its exit code, both its streams, and
     stdout: "out",
     stderr: "err",
     truncated: false,
+    streamsOpen: false,
     end: "exited",
   });
   expect(harness.killed).toEqual([]);
@@ -328,6 +330,7 @@ test("the output bound counts both streams together, cuts them there, kills the 
     stdout: "0123456789",
     stderr: "abcdef",
     truncated: true,
+    streamsOpen: false,
     end: "output_limit",
   });
 });
@@ -342,6 +345,7 @@ test("output of exactly the bound is not truncated, and the command is not kille
   await expect(running).resolves.toMatchObject({
     exitCode: 0,
     truncated: false,
+    streamsOpen: false,
     end: "exited",
   });
 });
@@ -361,6 +365,7 @@ test("the wall clock kills the tree and answers what the command wrote until the
     stdout: "started",
     stderr: "",
     truncated: false,
+    streamsOpen: false,
     end: "timeout",
   });
 });
@@ -375,6 +380,7 @@ test("a killed command that never closes is answered after the grace, and only o
   await expect(running).resolves.toMatchObject({
     ok: true,
     exitCode: null,
+    streamsOpen: true,
     end: "timeout",
   });
   // A close that comes after the answer changes nothing.
@@ -406,6 +412,7 @@ test("a command is answered on its own exit, after a short drain, even when noth
     stdout: "up",
     stderr: "note",
     truncated: false,
+    streamsOpen: true,
     end: "exited",
   });
   expect(harness.killed).toEqual([]);
@@ -426,6 +433,7 @@ test("a close inside the drain answers at once, and a later exit or close change
     stdout: "hi",
     stderr: "",
     truncated: false,
+    streamsOpen: false,
     end: "exited",
   });
   expect(harness.timers.every((timer) => timer.cancelled)).toBe(true);
@@ -451,6 +459,7 @@ test("a command that a bound killed is answered on its exit as well, with the bo
     stdout: "started",
     stderr: "",
     truncated: false,
+    streamsOpen: true,
     end: "timeout",
   });
 });
@@ -523,6 +532,7 @@ test("a stop after the process exited, before the answer, kills nothing and answ
     stdout: "passed",
     stderr: "",
     truncated: false,
+    streamsOpen: true,
     end: "exited",
   });
   expect(harness.killed).toEqual([]);
@@ -545,6 +555,7 @@ test("output that passes the bound after the process exited is cut, kills nothin
     stdout: "0123456789",
     stderr: "abcdef",
     truncated: true,
+    streamsOpen: true,
     end: "exited",
   });
   expect(harness.killed).toEqual([]);
@@ -568,6 +579,7 @@ test("a run's abort after the process exited, before the answer, kills nothing a
     stdout: "",
     stderr: "warning",
     truncated: false,
+    streamsOpen: false,
     end: "exited",
   });
   expect(harness.killed).toEqual([]);
@@ -591,6 +603,7 @@ test("a stop in the grace after a bound kill, once the process exited, kills not
     stdout: "0123456789abcdef",
     stderr: "",
     truncated: true,
+    streamsOpen: true,
     end: "output_limit",
   });
   expect(harness.killed).toEqual([4242]);

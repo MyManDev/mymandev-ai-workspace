@@ -16,10 +16,11 @@
 //    write, and its text can then end with the start of the folder,
 //    `/home/<name>/Proj`, which the replacement does not see, because it
 //    matches whole spellings only, and which the dispatcher's rule does not
-//    refuse either. The line is dropped where the answer says that its
-//    streams may have stopped so (`mayBeUnfinished`): `truncated` is true,
-//    `result` is not `exited`, or `exitCode` is not 0. An answer that is
-//    `exited` with the exit code 0 and not `truncated` is not touched.
+//    refuse either. The line is dropped where the streams may have stopped
+//    so (`mayBeUnfinished`): `truncated` is true, `result` is not
+//    `exited`, `exitCode` is not 0, or the streams were still open when the
+//    runner answered. An answer that is `exited` with the exit code 0 and
+//    not `truncated`, and whose streams had closed, is not touched.
 // 3. **The answer is cut to the bound that the tool promises**
 //    (`fitShellAnswer`). The bound is a bound of the answer's own JSON text,
 //    measured, not of the bytes of output that were read: JSON escaping
@@ -895,13 +896,19 @@ function replaceFolder(text: string, pattern: FolderPattern): ReplacedText {
  * byte; or the command did not end with the exit code 0. A crash, an abort
  * or a kill can end a program in the middle of a write, and the interpreter
  * that the runner started then answers with a code of its own, which no
- * number tells from the code of a program that failed by itself. Any other
- * answer, `exited` with the exit code 0 and `truncated: false`, is taken as
+ * number tells from the code of a program that failed by itself. The runner
+ * also stops reading a short while after the exit where a program that the
+ * command left behind still holds the streams (`streamsOpen`), and that
+ * program can be in the middle of its output. Any other answer, `exited`
+ * with the exit code 0, `truncated: false` and closed streams, is taken as
  * written to its end.
  */
-function mayBeUnfinished(answer: ShellAnswer): boolean {
+function mayBeUnfinished(answer: ShellAnswer, streamsOpen: boolean): boolean {
   return (
-    answer.truncated || answer.result !== "exited" || answer.exitCode !== 0
+    answer.truncated ||
+    answer.result !== "exited" ||
+    answer.exitCode !== 0 ||
+    streamsOpen
   );
 }
 
@@ -1221,19 +1228,21 @@ function fitShellAnswer(
 
 /**
  * The answer of a command, ready to leave the device: the repository's
- * folder replaced by the placeholder in both texts, the unfinished last
- * line of each dropped where the answer says that the streams may have
- * stopped in the middle of a write (`mayBeUnfinished`), and then the answer
- * cut to `maxBytes` of its own JSON text. The replacement comes first: a
- * whole match is then one placeholder, which no cut splits, where a
- * drop of the raw text could cut a match in two and keep its start; and the
- * replacement changes the size of the texts, which the cut measures. A
- * spelling of the folder that the replacement left, because a name's
- * character continues it, is text that either cut could split, so both
- * look for one across the cut as well (`beforeSplit`).
+ * folder replaced by the placeholder in both texts, the unfinished last line
+ * of each dropped where the streams may have stopped in the middle of a
+ * write (`mayBeUnfinished`), and then the answer cut to `maxBytes` of its
+ * own JSON text. The replacement comes first: a whole match is then one
+ * placeholder, which no cut splits, where a drop of the raw text could cut a
+ * match in two and keep its start; and the replacement changes the size of
+ * the texts, which the cut measures. A spelling of the folder that the
+ * replacement left, because a name's character continues it, is text that
+ * either cut could split, so both look for one across the cut as well
+ * (`beforeSplit`).
  */
 export function shellAnswerOf(options: {
   readonly answer: ShellAnswer;
+  /** Whether the streams were still open when the runner answered. */
+  readonly streamsOpen: boolean;
   /** Every spelling of the repository's folder that the tool holds. */
   readonly folders: readonly string[];
   readonly platform: NodeJS.Platform;
@@ -1259,7 +1268,7 @@ export function shellAnswerOf(options: {
     stdout: stdout.placeholders,
     stderr: stderr.placeholders,
   };
-  if (!mayBeUnfinished(answer)) {
+  if (!mayBeUnfinished(answer, options.streamsOpen)) {
     return fitShellAnswer(
       { ...answer, stdout: stdout.text, stderr: stderr.text },
       options.maxBytes,

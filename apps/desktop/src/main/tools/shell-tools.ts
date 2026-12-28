@@ -91,8 +91,9 @@
 //   (200 KiB of control characters never reaches this bound and does not fit
 //   the answer bound, so both are true of one answer). `truncated` is also
 //   true where the tool dropped an unfinished last line, which it does only
-//   in an answer that this bound cut, that a bound ended, or whose exit
-//   code is not 0 (`shell-answer.ts`).
+//   in an answer that this bound cut, that a bound ended, whose exit code is
+//   not 0, or that was given while a program that the command left behind
+//   still held its streams open (`shell-answer.ts`).
 // - 256 KiB of the answer's own JSON text, which is the bound that the
 //   caller is given (security review of 2026-12-18, defect 1). The two
 //   bounds are the same number and are not the same bound: the JSON of 256
@@ -398,6 +399,7 @@ function answerOf(
           truncated: outcome.truncated,
           result: outcome.end,
         },
+        streamsOpen: outcome.streamsOpen,
         folders,
         platform,
         maxBytes: maxAnswerBytes,
