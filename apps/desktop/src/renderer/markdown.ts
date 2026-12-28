@@ -383,7 +383,7 @@ function headingOf(line: string): string | null {
 
 /**
  * Whether a line is a horizontal line: three or more of `-`, `*`, or `_`.
- * Five stars with spaces between them are the times of a cron job.
+ * Five or six stars with spaces between them are the times of a cron job.
  */
 function isRule(line: string): boolean {
   if (indentOf(line) > BLOCK_INDENT || !/^\s*[-*_]/.test(line)) {
@@ -393,7 +393,7 @@ function isRule(line: string): boolean {
   return (
     marks.length >= 3 &&
     runLength(marks, 0) === marks.length &&
-    !/^\*(?: \*){4}$/.test(line.trim())
+    !/^\*(?: \*){4,5}$/.test(line.trim())
   );
 }
 
@@ -441,14 +441,21 @@ interface Marker {
 }
 
 /**
+ * A star before another one, or before one to three numbers and two stars
+ * next to each other, as in `* 2 * * *`. A calculation has no such two.
+ */
+const CRON_TIMES =
+  /^\s*\*[ \t]+(?:\*[ \t]|(?:(?:\*\/)?\d[\d,/-]*[ \t]+){1,3}\*[ \t]+\*(?:[ \t/]|$))/;
+
+/**
  * The mark of a list item: `-`, `*`, `1.`, or `1)`, and white space. A `+` is
- * none, because it says which line of a change was added. A star before
- * another one is none either, as in the times of a cron job.
+ * none, because it says which line of a change was added. A star is none
+ * either where the times of a cron job start (`CRON_TIMES`).
  */
 function markerOf(line: string): Marker | null {
-  const mark = /^\s*(-|\*(?![ \t]+\*[ \t])|\d{1,9}[.)])(?=[ \t]|$)/.exec(line);
+  const mark = /^\s*([-*]|\d{1,9}[.)])(?=[ \t]|$)/.exec(line);
   const indent = indentOf(line);
-  if (mark === null || indent > BLOCK_INDENT) {
+  if (mark === null || indent > BLOCK_INDENT || CRON_TIMES.test(line)) {
     return null;
   }
   const written = mark[1] ?? "";
@@ -808,10 +815,11 @@ function addressEnd(text: string, start: number): number | undefined {
 type Side = "space" | "punctuation" | "word" | "letter";
 
 /**
- * "word" is a Latin, Greek, or Cyrillic letter, or a digit; a mark between
- * two of them stands inside a word. "letter" is one of any other script, for
- * example a Chinese or an Arabic one, beside which bold text can start and
- * end.
+ * "word" is a Latin, Greek, or Cyrillic letter, a digit, or a letter of
+ * mathematics, such as an italic x of its own or the micro sign, for which
+ * Unicode names no script. A mark between two of them stands inside a word.
+ * "letter" is one of any other script, for example a Chinese or an Arabic
+ * one, beside which bold text can start and end.
  */
 function sideOf(character: string): Side {
   if (character === "" || /\s/.test(character)) {
@@ -820,14 +828,28 @@ function sideOf(character: string): Side {
   if (/[\p{P}\p{S}]/u.test(character)) {
     return "punctuation";
   }
-  return /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{N}]/u.test(
+  return /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{N}\p{Math}\u00b5]/u.test(
     character,
   )
     ? "word"
     : "letter";
 }
 
+/**
+ * The character before a place. After a letter with combining marks, such as
+ * an x with a line above it, that is the letter. The marks after anything
+ * else count themselves, because they can make an emoji of a digit.
+ */
 function characterBefore(text: string, at: number): string {
+  let end = at;
+  while (/\p{M}/u.test(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  const letter = characterEndingAt(text, end);
+  return /\p{L}/u.test(letter) ? letter : characterEndingAt(text, at);
+}
+
+function characterEndingAt(text: string, at: number): string {
   const pair = at > 1 ? (text.codePointAt(at - 2) ?? 0) : 0;
   return pair > 0xffff ? text.slice(at - 2, at) : text.slice(at - 1, at);
 }
@@ -846,15 +868,17 @@ const STARTS_NOTHING = new RegExp(
     // *.log, */5, and a.*
     String.raw`^[^*]?\*[./]`,
     String.raw`^\.\*(?!\*)`,
-    // a._b
-    String.raw`^\._`,
+    // a._b, and {a}_b
+    String.raw`^[.)\]}%]_`,
     // (a)*b, and (a)**2
     String.raw`^[)\]}]\*`,
     // COUNT(*), and f(a, *)
     String.raw`^[^*_]?[*_]+[)\]},;]`,
     // "*", and "s3:*"
     String.raw`^(["'])[*_]+\1`,
-    String.raw`^:\*+["']`,
+    String.raw`^:\*+["':]`,
+    // A^*B
+    String.raw`^\^\*(?!\*)`,
   ].join("|"),
   "u",
 );
@@ -869,6 +893,8 @@ const ENDS_NOTHING = new RegExp(
     String.raw`^[)\]}]\*+[([{]`,
     // **/, and *.ts
     String.raw`^[\p{P}\p{S}]\*+(?:\/|\.\p{L})`,
+    // a_{b}, and a_${b}
+    String.raw`^[^\s]_+\$?\{`,
     // _shared_/a, and _private_.a
     String.raw`^._+(?:\/|\.\p{L})`,
   ].join("|"),
@@ -959,7 +985,10 @@ function closeRuns(text: string, open: Run[], closer: Run): void {
     open.length = found;
     const size = opener.left > 1 && closer.left > 1 ? 2 : 1;
     const inner = text.slice(opener.at + opener.length, closer.at);
-    if (!isFormatted(closer.mark, size, inner)) {
+    if (
+      !isFormatted(closer.mark, size, inner) ||
+      isBetweenPlaceholders(text, opener, closer)
+    ) {
       return;
     }
     opener.opened += 1;
@@ -970,6 +999,17 @@ function closeRuns(text: string, open: Run[], closer: Run): void {
       open.push(opener);
     }
   }
+}
+
+/**
+ * Whether two underscores join placeholders to one name, as in
+ * `<a>_b_<c>`. Between two tags of HTML, the text can be italic.
+ */
+function isBetweenPlaceholders(text: string, from: Run, to: Run): boolean {
+  const after = text.slice(to.at + to.length, to.at + to.length + 4);
+  return (
+    to.mark === "_" && text[from.at - 1] === ">" && /^<(?!br\b)\w/i.test(after)
+  );
 }
 
 /**

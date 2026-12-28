@@ -218,6 +218,121 @@ test("a mark inside a name, a calculation, a path, a file pattern, or an express
   }
 });
 
+test("a mark that joins placeholders to one name stays, and so do the marks of a formula", () => {
+  for (const text of [
+    "{date}_report_{id}.pdf",
+    "[date]_[name]_[version].zip and (a)_(b)_(c)",
+    "${name}_test.ts or test_${name}.ts",
+    "backup_$(date)_full_$(host).tar",
+    "{a}__{b c}__{d}",
+    "<project>_<env>_<region> and <a>_<b>_<c>_<d>",
+    "<name>_test.ts or test_<name>.ts",
+    "_config and test_{env}, or _config and test_${env}",
+    "LIKE '%_test_%'",
+    String.raw`\hat{y}_i = \sum_{j=1}^{n} w_j x_{ij}`,
+    "$A^*A = AA^*$",
+    "arn:aws:logs:*:123456789012:*",
+  ]) {
+    expectPlain(text);
+  }
+  // Beside a bracket, a colon, a percent sign, or a tag, a text has its
+  // format.
+  expect(inline("(a) _b_, (_c_) {_d_} [_e_]: _f_% _{g}_")).toEqual([
+    "(a) ",
+    emphasis("b"),
+    ", (",
+    emphasis("c"),
+    ") {",
+    emphasis("d"),
+    "} [",
+    emphasis("e"),
+    "]: ",
+    emphasis("f"),
+    "% ",
+    emphasis("{g}"),
+  ]);
+  expect(inline("a: *b*: c")).toEqual(["a: ", emphasis("b"), ": c"]);
+  expect(inline("a<br>_b_<br>c <td>_d_</td>")).toEqual([
+    "a<br>",
+    emphasis("b"),
+    "<br>c <td>",
+    emphasis("d"),
+    "</td>",
+  ]);
+  expect(inline("_a_<b> <c>_d_ e")).toEqual([
+    emphasis("a"),
+    "<b> <c>",
+    emphasis("d"),
+    " e",
+  ]);
+});
+
+test("two stars stay after a letter with a combining mark and after a letter of mathematics", () => {
+  for (const text of [
+    // An x and a y with a line above them.
+    "x\u0304**2 + y\u0304**2",
+    // The micro sign, italic letters of mathematics, and the real numbers.
+    "\u00b5**2 + \u00b5**2",
+    "\u{1d465}**2 + \u{1d466}**2",
+    "\u211d**2 + \u211d**3",
+  ]) {
+    expectPlain(text);
+  }
+  // Bold text still starts after a vowel sign of Hindi, a long vowel of
+  // Japanese, a kana with a combining mark, a vowel mark of Arabic, and an
+  // emoji made of a digit, of a letter, or of a sign.
+  for (const [before, bold] of [
+    ["\u0928\u092e\u0938\u094d\u0924\u0947", "\u0926\u0941\u0928\u093f"],
+    ["\u30c7\u30fc\u30bf\u30fc", "\u30b5\u30fc\u30d0\u30fc"],
+    ["\u304b\u3099", "\u5f37\u8abf"],
+    ["\u0645\u064e", "\u0628\u064b"],
+    ["1\ufe0f\u20e3", "a"],
+    ["\u2139\ufe0f", "a"],
+    ["\u26a0\ufe0f", "a"],
+  ] as const) {
+    expect(inline(`${before}**${bold}** b`), before).toEqual([
+      before,
+      strong(bold),
+      " b",
+    ]);
+  }
+  expect(inline("**cafe\u0301** a")).toEqual([strong("cafe\u0301"), " a"]);
+});
+
+test("a cron job whose times start with a star is no list and no line", () => {
+  for (const text of [
+    "* * * * * *",
+    "* * * * * * /usr/bin/a",
+    "* 2 * * *",
+    "* */2 * * * /usr/bin/a",
+    "* 9-17 * * 1-5 /usr/bin/a",
+    "* 0,30 1 * * /usr/bin/a",
+    "* 1 2 3 * *",
+  ]) {
+    expectPlain(text);
+  }
+  for (const item of [
+    "3 apples",
+    "2 - 4 people come",
+    "1, 2, 3, 4, 5",
+    "1 2 3 4 5",
+    "2 * 3 * 4 = 24",
+    "2 * 3 * 4 * 5",
+  ]) {
+    expect(parseMarkdown(`* ${item}`), item).toEqual([
+      bullets([paragraph(item)]),
+    ]);
+  }
+  expect(parseMarkdown("* 2 * **a** and *b*")).toEqual([
+    bullets([paragraph("2 * ", strong("a"), " and ", emphasis("b"))]),
+  ]);
+  expect(parseMarkdown("* * *\n* * * *\n* * * * * * *")).toEqual([
+    { kind: "rule" },
+    { kind: "rule" },
+    { kind: "rule" },
+  ]);
+});
+
 test("code in a line keeps everything in it, with as many backticks as it needs", () => {
   expect(inline("Run `a *b* **c** [d](e) \\* <f>` now")).toEqual([
     "Run ",
@@ -735,6 +850,12 @@ const REPEATED: readonly string[] = [
   "- a\n\n\n",
   "1\\. ",
   "\u{1f600}*",
+  "\u0304",
+  "a\u0304**",
+  "<a>_b_",
+  "{a}_",
+  "* 2 ",
+  "* 2 3 4 * ",
 ];
 
 /** Texts of about this length that take the most steps. */
