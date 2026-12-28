@@ -14,7 +14,9 @@
 //   `SHELL`: a variable of the environment would otherwise choose the
 //   program that runs the agent's text.
 // - The environment is the application's own, passed on unchanged (default
-//   until the Project Manager decides, #450). A command needs the environment
+//   until the Project Manager decides, #450); the packaged application has
+//   no `NODE_OPTIONS` and no `NODE_EXTRA_CA_CERTS`, which Electron takes out
+//   (`windows-package.ts`). A command needs the environment
 //   of the project's own tools - the `PATH` that a version manager set, the
 //   proxy variables of the person's network - and it runs as the person's
 //   own user in their own repository, so withholding variables would protect
