@@ -7,15 +7,40 @@ const DESKTOP = fileURLToPath(new URL("..", import.meta.url));
 /** The digits of the commit that the version text shows. */
 const COMMIT_DIGITS = 7;
 
-/** The full ID of the commit that is checked out, as Git prints it. */
-function readHeadCommit(): string {
-  return execFileSync("git", ["rev-parse", "HEAD"], {
+function git(...args: string[]): string {
+  return execFileSync("git", args, {
     cwd: DESKTOP,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 10_000,
     windowsHide: true,
   });
+}
+
+/** The full ID of the commit that is checked out, as Git prints it. */
+function readHeadCommit(): string {
+  return git("rev-parse", "HEAD");
+}
+
+/**
+ * The full ID of the commit that is checked out, or null without Git or
+ * outside a repository.
+ */
+export function headCommit(
+  readCommit: () => string = readHeadCommit,
+): string | null {
+  let commit: string;
+  try {
+    commit = readCommit().trim();
+  } catch {
+    return null;
+  }
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? commit : null;
+}
+
+/** Whether a file of the repository, also a new one, is not committed. */
+export function hasUncommittedChanges(): boolean {
+  return git("status", "--porcelain").trim() !== "";
 }
 
 /** The desktop package's version, from its package.json. */
@@ -37,15 +62,10 @@ export function appVersion(
   version: string,
   readCommit: () => string = readHeadCommit,
 ): string {
-  let commit: string;
-  try {
-    commit = readCommit().trim();
-  } catch {
-    return version;
-  }
-  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)
-    ? `${version} (commit ${commit.slice(0, COMMIT_DIGITS)})`
-    : version;
+  const commit = headCommit(readCommit);
+  return commit === null
+    ? version
+    : `${version} (commit ${commit.slice(0, COMMIT_DIGITS)})`;
 }
 
 /** Vite's `define` for the renderer: `import.meta.env.APP_VERSION`. */

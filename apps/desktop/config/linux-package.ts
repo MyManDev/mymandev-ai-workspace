@@ -1,4 +1,5 @@
 import type { CliOptions, Configuration } from "electron-builder";
+import { REPOSITORY_URL } from "./license-notices.ts";
 import { basePackageConfiguration, PACKAGE_NAME } from "./package-base.ts";
 
 // The Linux test packages (#710): an AppImage and a deb package without a
@@ -13,7 +14,7 @@ export function linuxPackageConfiguration(): Configuration {
       ...base.extraMetadata,
       // A deb package names a homepage. Without this, electron-builder would
       // take it from the Git remote of the folder that it runs in.
-      homepage: "https://github.com/MyManDev/mymandev-ai-workspace",
+      homepage: REPOSITORY_URL,
       // The name of the menu entry's file. Electron and the menu entry both
       // use it, so the desktop shows a window under the right entry.
       desktopName: `${PACKAGE_NAME}.desktop`,
