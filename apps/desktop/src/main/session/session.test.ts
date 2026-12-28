@@ -2986,6 +2986,311 @@ describe("a device record that cannot be read for a moment", () => {
     expect(state).toMatchObject({ kind: "account_mismatch", signedOut: true });
   });
 
+  describe("a connection that the API refused meanwhile", () => {
+    const CODES = [
+      "sign_in_required",
+      "auth_failed",
+      "device_revoked",
+    ] as const;
+    type Code = (typeof CODES)[number];
+    const REFUSED = {
+      sign_in_required: "sign_in_required",
+      auth_failed: "auth_failed",
+      device_revoked: "revoked",
+    } as const;
+
+    /** A device that connected and was refused while its record is held. */
+    async function refusedWhileHeld(code: Code): Promise<Harness> {
+      const h = harness();
+      await existingDevice(h);
+      const signed = await h.session.signWebSocketChallenge(challengeFrame());
+      expect(signed.ok).toBe(true);
+      h.readRecord = recordHeld;
+      expect(await h.session.deviceRefused(code, DEVICE_ID)).toEqual({
+        state: { kind: "unavailable", reason: "record_unreadable" },
+        refusal: "stands",
+      });
+      h.states.length = 0;
+      h.calls.length = 0;
+      return h;
+    }
+
+    /** The other program lets the file go, and the next read runs. */
+    async function readableAgain(h: Harness): Promise<void> {
+      h.readRecord = () => h.records.read();
+      await nextTry(h);
+      expect(h.timers).toEqual([]);
+    }
+
+    function kinds(h: Harness): string[] {
+      return h.states.map((state) => state.kind);
+    }
+
+    test.each(CODES)(
+      "%s applies at the first read that succeeds, without a request",
+      async (code) => {
+        const h = await refusedWhileHeld(code);
+        await nextTry(h);
+        expect(h.session.state().kind).toBe("unavailable");
+
+        await readableAgain(h);
+
+        expect(kinds(h)).toEqual([REFUSED[code]]);
+        expect(await keyFiles()).toEqual(
+          code === "device_revoked"
+            ? []
+            : [CURRENT_KEY_FILE, DEVICE_RECORD_FILE],
+        );
+        expect(h.api.requests).toEqual([]);
+        // It applied once: `refresh` forgets it, but not a revocation.
+        expect((await h.session.refresh()).kind).toBe(
+          code === "device_revoked" ? "revoked" : "signed_in",
+        );
+      },
+    );
+
+    test.each(CODES)(
+      "%s applies at once when only one read of the record fails",
+      async (code) => {
+        const h = harness();
+        await existingDevice(h);
+        await h.session.signWebSocketChallenge(challengeFrame());
+        h.readRecord = () => {
+          h.readRecord = () => h.records.read();
+          return recordHeld();
+        };
+
+        expect(await h.session.deviceRefused(code, DEVICE_ID)).toMatchObject({
+          state: { kind: REFUSED[code] },
+          refusal: "stands",
+        });
+        expect(h.timers).toEqual([]);
+      },
+    );
+
+    test.each(CODES)("%s never applies to a new device", async (code) => {
+      for (const finished of [false, true]) {
+        nextFolder();
+        const h = await refusedWhileHeld(code);
+        h.session.signInStarted();
+        await idle();
+        await h.keyStore.delete();
+        const key = await h.keyStore.create({ kind: "system" });
+        await h.records.write({
+          ...deviceRecord(key.publicKey),
+          deviceId: OTHER_DEVICE_ID,
+        });
+        if (finished) {
+          await h.session.signInFinished({ kind: "signed_in" });
+        }
+        await readableAgain(h);
+
+        expect(kinds(h)).toEqual(["signed_in"]);
+        expect(h.session.state()).toMatchObject({
+          account: { deviceId: OTHER_DEVICE_ID },
+        });
+        expect(heldKeys(h)?.current).toBe(key.publicKey);
+      }
+    });
+
+    test.each(CODES)(
+      "%s never applies after a sign-in of the same device succeeded",
+      async (code) => {
+        const h = await refusedWhileHeld(code);
+        h.session.signInStarted();
+        await idle();
+        const keys = await h.keyStore.replace();
+        await h.records.write(deviceRecord(keys.current.publicKey));
+        await h.keyStore.confirmReplacement();
+        await h.session.signInFinished({ kind: "signed_in" });
+
+        await readableAgain(h);
+
+        expect(kinds(h)).toEqual(["signed_in"]);
+        expect(heldKeys(h)?.current).toBe(keys.current.publicKey);
+      },
+    );
+
+    test.each(["sign_in_required", "auth_failed"] as const)(
+      "%s does not apply once a sign-in stored a new key, also when its record was not saved",
+      async (code) => {
+        const h = await refusedWhileHeld(code);
+        h.session.signInStarted();
+        await idle();
+        const keys = await h.keyStore.replace();
+        h.api.publicKey = keys.current.publicKey;
+        await h.session.signInFinished({ kind: "failed" });
+
+        await readableAgain(h);
+
+        expect(kinds(h)).toEqual(["signed_in"]);
+        expect((await h.session.authenticate()).ok).toBe(true);
+        expect(await recordKey(h)).toBe(keys.current.publicKey);
+      },
+    );
+
+    test("a refusal does not come back after a token, a sign-out, a removal, or a forgotten account", async () => {
+      const ways: [Code, string, (h: Harness) => Promise<unknown>][] = [
+        ["sign_in_required", "signed_in", (h) => h.session.authenticate()],
+        ["sign_in_required", "signed_in", (h) => h.session.refresh()],
+        ["sign_in_required", "signed_out", (h) => h.session.signOut()],
+        ["device_revoked", "signed_out", (h) => h.session.signOut()],
+        ["sign_in_required", "removal_pending", (h) => removeOffline(h)],
+        ["device_revoked", "removal_pending", (h) => removeOffline(h)],
+        [
+          "device_revoked",
+          "no_device",
+          async (h) => {
+            await h.records.delete();
+            await h.keyStore.delete();
+            await h.session.refresh();
+          },
+        ],
+      ];
+      for (const [code, kind, act] of ways) {
+        nextFolder();
+        const h = await refusedWhileHeld(code);
+        h.readRecord = () => h.records.read();
+        await act(h);
+        await h.session.readRecordAgain();
+
+        expect(kinds(h).at(-1), `${code} ${kind}`).toBe(kind);
+        expect(kinds(h), `${code} ${kind}`).not.toContain(REFUSED[code]);
+        expect(h.timers).toEqual([]);
+      }
+    });
+
+    test("refresh does not forget a revocation", async () => {
+      const h = await refusedWhileHeld("device_revoked");
+      await h.session.refresh();
+      await readableAgain(h);
+
+      expect(kinds(h)).toEqual(["revoked"]);
+    });
+
+    test.each(CODES)(
+      "%s waits as unavailable while the record never becomes readable, and changes nothing on the disk",
+      async (code) => {
+        const h = await refusedWhileHeld(code);
+        for (let read = 0; read < 12; read += 1) {
+          await nextTry(h);
+        }
+
+        expect(h.states).toEqual([]);
+        expect(h.session.state().kind).toBe("unavailable");
+        expect(h.calls).toEqual([]);
+        expect(await keyFiles()).toEqual([
+          CURRENT_KEY_FILE,
+          DEVICE_RECORD_FILE,
+        ]);
+
+        // A record that turns out corrupt ends the refusal with the reads.
+        h.readRecord = () => Promise.resolve({ kind: "corrupt" });
+        await nextTry(h);
+        h.readRecord = () => h.records.read();
+        expect((await h.session.refresh()).kind).toBe("signed_in");
+      },
+    );
+
+    test("a revocation applies also while the new key of a renewal is not confirmed", async () => {
+      const h = harness();
+      await existingDevice(h);
+      await h.session.signWebSocketChallenge(challengeFrame());
+      h.session.signInStarted();
+      await h.keyStore.replace();
+      h.readRecord = recordHeld;
+      expect(
+        (await h.session.deviceRefused("device_revoked", DEVICE_ID)).state.kind,
+      ).toBe("unavailable");
+
+      await readableAgain(h);
+
+      expect(h.session.state()).toEqual({ kind: "revoked" });
+      expect(await keyFiles()).toEqual([]);
+    });
+
+    test("a read during which a sign-in stores a new key applies no refusal", async () => {
+      for (const code of CODES) {
+        nextFolder();
+        let onMarkerRead: () => Promise<unknown> = async () => undefined;
+        const h: Harness = harness(undefined, {
+          signOutMarkers: {
+            read: async () => {
+              await onMarkerRead();
+              return h.markers.read();
+            },
+            write: (marker) => h.markers.write(marker),
+            delete: () => h.markers.delete(),
+          },
+        });
+        await existingDevice(h);
+        await h.session.signWebSocketChallenge(challengeFrame());
+        h.readRecord = recordHeld;
+        await h.session.deviceRefused(code, DEVICE_ID);
+        h.states.length = 0;
+        // The read has the earlier record and key by now.
+        onMarkerRead = async () => {
+          onMarkerRead = async () => undefined;
+          await h.keyStore.delete();
+          await h.keyStore.create({ kind: "system" });
+        };
+        h.readRecord = () => h.records.read();
+        await nextTry(h);
+
+        await eventually(() =>
+          expect(h.session.state().kind, code).toBe("signed_in"),
+        );
+        expect(kinds(h), code).toEqual(["signed_in"]);
+        expect(heldKeys(h), code).not.toBeNull();
+      }
+    });
+
+    test("a refusal about a key that was replaced before is over, so that the connection starts again", async () => {
+      const h = harness();
+      await existingDevice(h);
+      await h.session.signWebSocketChallenge(challengeFrame());
+      const keys = await h.keyStore.replace();
+      await h.records.write(deviceRecord(keys.current.publicKey));
+      await h.keyStore.confirmReplacement();
+      await h.session.signInFinished({ kind: "signed_in" });
+      h.readRecord = () => {
+        h.readRecord = () => h.records.read();
+        return recordHeld();
+      };
+
+      expect(
+        await h.session.deviceRefused("sign_in_required", DEVICE_ID),
+      ).toMatchObject({ state: { kind: "signed_in" }, refusal: "ended" });
+    });
+
+    test("a late revocation of a removed device whose files are held leaves it removed", async () => {
+      const h = harness(undefined, {}, (store) => ({
+        ...store,
+        delete: () => Promise.reject(new Error("held")),
+      }));
+      await existingDevice(h);
+      expect((await h.session.removeDevice()).ok).toBe(true);
+      h.readRecord = recordHeld;
+      await h.session.deviceRefused("device_revoked", DEVICE_ID);
+      h.readRecord = () => h.records.read();
+
+      expect((await h.session.refresh()).kind).toBe("removed");
+    });
+
+    test("a refusal for another device leaves the device signed in", async () => {
+      const h = harness();
+      await existingDevice(h);
+      await h.session.signWebSocketChallenge(challengeFrame());
+      h.readRecord = recordHeld;
+      await h.session.deviceRefused("device_revoked", OTHER_DEVICE_ID);
+
+      await readableAgain(h);
+
+      expect(h.session.state().kind).toBe("signed_in");
+      expect(await keyFiles()).toEqual([CURRENT_KEY_FILE, DEVICE_RECORD_FILE]);
+    });
+  });
+
   test("close ends the wait, and a read on its way starts no other", async () => {
     const h = harness();
     await unreadRecord(h);
@@ -5750,27 +6055,6 @@ describe("tokens, clocks, and late refusals", () => {
     ).toMatchObject({ state: { kind: "signed_in" }, refusal: "ended" });
     await finished;
     expect(h.session.state().kind).toBe("signed_in");
-  });
-
-  test("a refusal stands when the device record cannot be read, although the state stays signed_in", async () => {
-    let unreadable = false;
-    const h: Harness = harness(undefined, {
-      deviceRecords: {
-        read: () =>
-          unreadable
-            ? Promise.reject(new Error("unreadable"))
-            : h.records.read(),
-        write: (record) => h.records.write(record),
-        delete: () => h.records.delete(),
-      },
-    });
-    await existingDevice(h);
-    await h.session.signWebSocketChallenge(challengeFrame());
-
-    unreadable = true;
-    expect(
-      await h.session.deviceRefused("auth_failed", DEVICE_ID),
-    ).toMatchObject({ state: { kind: "signed_in" }, refusal: "stands" });
   });
 
   test("a refusal of a connection that signed with the previous key holds while the device still holds that key", async () => {
