@@ -256,16 +256,16 @@ export interface CodexRunLimits {
 }
 
 /**
- * The limits (defaults until the Project Manager decides, #450): the Claude
+ * The limits (Project Manager decision of 2026-12-28, #450): the Claude
  * executor's values (`CLAUDE_RUN_LIMITS`), so that a run is held to the
  * same bounds whichever provider answers it.
  */
 export const CODEX_RUN_LIMITS: CodexRunLimits = Object.freeze({
-  maxRequests: 8,
+  maxRequests: 30,
   maxOutputTokens: 16_000,
   maxRunTokens: 400_000,
   maxToolCallsPerRequest: 10,
-  maxToolCalls: 40,
+  maxToolCalls: 100,
   maxToolResultBytesPerTurn: 256 * 1024,
 });
 

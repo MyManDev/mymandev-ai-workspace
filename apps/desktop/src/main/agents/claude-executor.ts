@@ -260,18 +260,20 @@ export interface ClaudeRunLimits {
 }
 
 /**
- * The limits (defaults until the Project Manager decides, #450): 8 requests,
+ * The limits (Project Manager decision of 2026-12-28, #450): 30 requests,
  * 16,000 output tokens each (the size that a request that is not streamed
  * finishes well within the SDK's timeout), 400,000 tokens over the run,
- * 10 tool calls of one answer and 40 over the run, and 256 KiB of tool
- * results of one answer (two whole files of the read tools' 128 KiB).
+ * 10 tool calls of one answer and 100 over the run, and 256 KiB of tool
+ * results of one answer (two whole files of the read tools' 128 KiB). The
+ * tokens bound what a run costs; the requests and the calls leave room to
+ * read, change, test, correct, and commit in one run.
  */
 export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
-  maxRequests: 8,
+  maxRequests: 30,
   maxOutputTokens: 16_000,
   maxRunTokens: 400_000,
   maxToolCallsPerRequest: 10,
-  maxToolCalls: 40,
+  maxToolCalls: 100,
   maxToolResultBytesPerTurn: 256 * 1024,
 });
 
