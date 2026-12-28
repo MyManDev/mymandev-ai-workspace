@@ -953,11 +953,15 @@ export type WorkspaceSwitchOptions = z.infer<
  * The result of selecting a workspace or opening a project: `ok`, `waiting`
  * when `count` chat messages wait to be sent and nothing changed, so that
  * the renderer can ask the person and repeat the switch with
- * `discardWaiting`, or `refused`. The server may have stored
- * `mayBeStoredCount` of the waiting messages already.
+ * `discardWaiting`, `stayed` when the main process asked whether to end
+ * the runs at work in the selected workspace and the person chose to stay,
+ * so that nothing changed (#606; only for selecting a workspace), or
+ * `refused`. The server may have stored `mayBeStoredCount` of the waiting
+ * messages already.
  */
 export const WorkspaceActionResultSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("ok") }),
+  z.object({ outcome: z.literal("stayed") }),
   z.object({
     outcome: z.literal("waiting"),
     count: z.int().min(1).max(MAX_WAITING_CHAT_MESSAGES),
@@ -1073,8 +1077,9 @@ const CreateUnknownSchema = z.object({ outcome: z.literal("unknown") });
  * The result of creating a workspace: `ok` with the new workspace's ID and
  * whether the main process selected it, `refused`, or `unknown`. The
  * account's own person in it, the owner, stays in the main process, and no
- * user ID crosses. It is not selected when chat messages wait to be sent or
- * when another workspace was selected while the create was on its way.
+ * user ID crosses. It is not selected when chat messages wait to be sent,
+ * when a run is at work on this device in the selected workspace, or when
+ * another workspace was selected while the create was on its way.
  */
 export const CreateWorkspaceResultSchema = z.discriminatedUnion("outcome", [
   z.object({

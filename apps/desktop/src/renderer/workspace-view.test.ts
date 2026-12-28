@@ -475,6 +475,47 @@ test("a workspace switch that answers waiting asks with the count and changes no
   expect(fake.selects).toHaveLength(1);
 });
 
+test("a workspace switch after which the person stayed, asked by the main process, shows no message, asks nothing, and changes nothing", async () => {
+  const { fake, app, controller } = harness();
+  controller.start();
+  fake.listener?.(READY);
+  const shown = app.state;
+  app.actions.length = 0;
+
+  controller.select(WORKSPACE_ID);
+  fake.selects[0]?.answer.resolve({ outcome: "stayed" });
+  await settle();
+  expect(app.messages).toEqual([undefined, undefined]);
+  expect(app.questions).toEqual([]);
+  expect(app.state).toBe(shown);
+  expect(app.actions).toEqual([]);
+  expect(fake.selects).toHaveLength(1);
+});
+
+test("a double click on a workspace shows the outcome that the main process gives to both clicks, once", async () => {
+  const { fake, app, controller } = harness();
+  controller.select(WORKSPACE_ID);
+  controller.select(WORKSPACE_ID);
+  expect(fake.selects).toHaveLength(2);
+  for (const { answer } of fake.selects) {
+    answer.resolve(TOO_SOON);
+  }
+  await settle();
+  expect(app.messages).toEqual([
+    undefined,
+    undefined,
+    SELECT_REFUSAL_MESSAGES.too_soon,
+  ]);
+
+  controller.select(WORKSPACE_ID);
+  controller.select(WORKSPACE_ID);
+  for (const { answer } of fake.selects.slice(2)) {
+    answer.resolve(waitingAnswer(2));
+  }
+  await settle();
+  expect(app.questions).toEqual([question("workspace", 2)]);
+});
+
 test("discarding the messages repeats the workspace switch with the discard option, and its answer counts", async () => {
   const { fake, app, controller } = harness();
 

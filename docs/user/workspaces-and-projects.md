@@ -22,12 +22,12 @@ Select a workspace, then choose "New project" on the "Home" screen or in the sid
 
 ## Open what you created
 
-- A new workspace is usually selected at once. When it is not, for example because chat messages still wait to be sent, the screen says "The workspace was created." and offers "Open this workspace".
+- A new workspace is usually selected at once. When it is not, for example because chat messages still wait to be sent or one of your agents is at work on this computer in the selected workspace, the screen says "The workspace was created." and offers "Open this workspace".
 - A new project shows in the list of projects once the server reports it. Then the screen says "The project was created.", and the sidebar offers "Open this project" when you created it there.
 
 You can also select a workspace or open a project in the sidebar at any time, and open a project on the "Home" screen. If chat messages still wait to be sent, the application asks first whether to keep them or to discard them and switch (see [Chat](chat.md#before-waiting-messages-are-discarded)). Discarding a message does not take it back if it was already sent.
 
-Selecting another workspace ends the runs of your agents that are at work on this computer, and the application does not ask first (see [What ends a run](agents-and-runs.md#what-ends-a-run)). Opening another project does not end them.
+Selecting another workspace ends the runs of your agents that are at work on this computer, so the application asks first. "Stay" changes nothing, and the agent works on. "Switch workspace" ends the runs, and also discards chat messages that still wait to be sent; the question then names them too (see [What ends a run](agents-and-runs.md#what-ends-a-run)). If another agent starts to work while the question is open, the application asks again. Opening another project does not end a run.
 
 ## Not available yet
 

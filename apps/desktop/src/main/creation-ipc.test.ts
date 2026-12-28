@@ -4,6 +4,7 @@ import {
   type MemberId,
   MEMBERSHIP_ROUTE_ERRORS,
   PROJECT_ROUTE_ERRORS,
+  type RunId,
   type WorkspaceId,
 } from "@mymandev/protocol";
 import { expect, test } from "vitest";
@@ -61,6 +62,7 @@ const NEW_WORKSPACE = id(0xa3) as WorkspaceId;
 const OWNER = id(0xc1) as MemberId;
 const NEW_OWNER = id(0xc3) as MemberId;
 const PROJECT = id(0xe1);
+const RUN = id(0xf1) as RunId;
 const USER_ID = id(0xb1);
 const DEVICE_ID = id(0xd1);
 const AT = "2026-11-05T10:00:00.000Z";
@@ -188,6 +190,8 @@ function fakeWorkspaces(
   options: {
     readonly added?: boolean;
     readonly switch?: ChatSwitchResult;
+    /** The workspaces in which a run is at work when the create answers. */
+    readonly atWork?: readonly string[];
     /** Runs when the create answers, before the main process selects. */
     readonly onAdd?: () => void;
   } = {},
@@ -229,6 +233,8 @@ function fakeWorkspaces(
     listReloads: () => listReloads,
     workspaces,
     switcher,
+    runsAtWork: (workspaceId: WorkspaceId) =>
+      options.atWork?.includes(workspaceId) === true ? [RUN] : [],
     select: (next: string | null) => {
       selected = next;
     },
@@ -266,6 +272,7 @@ function register(
       account: account.account,
       workspaces: workspaces.workspaces,
       switcher: workspaces.switcher,
+      runsAtWork: workspaces.runsAtWork,
       onError: (message) => errors.push(message),
     },
   );
@@ -471,6 +478,7 @@ test("the main process checks the workspace ID again with the protocol's ID sche
       account: account.account,
       workspaces: workspaces.workspaces,
       switcher: workspaces.switcher,
+      runsAtWork: workspaces.runsAtWork,
     });
     await expect(actions.createProject(value, PROJECT_NAME)).resolves.toEqual({
       outcome: "refused",
@@ -497,6 +505,7 @@ test("a name that the protocol refuses, such as a blank one or one with a line f
           account: account.account,
           workspaces: workspaces.workspaces,
           switcher: workspaces.switcher,
+          runsAtWork: workspaces.runsAtWork,
         }),
         entry.channel,
       );
@@ -745,6 +754,34 @@ test("a confirmed workspace create is not selected while chat messages wait to b
   expect(gone.switches).toEqual([]);
 });
 
+test("a confirmed workspace create is not selected while a run is at work in the selected workspace, which the selection would end, and is in the list all the same (#606)", async () => {
+  const busy = fakeWorkspaces(WORKSPACE, { atWork: [WORKSPACE] });
+  await expect(
+    register(fakeAccount(), busy).call(
+      INVOKE_CHANNELS.createWorkspace,
+      WORKSPACE_NAME,
+    ),
+  ).resolves.toEqual({
+    outcome: "ok",
+    workspaceId: NEW_WORKSPACE,
+    selected: false,
+  });
+  expect(busy.added).toEqual([
+    [{ id: NEW_WORKSPACE, name: WORKSPACE_NAME }, NEW_OWNER],
+  ]);
+  expect(busy.switches).toEqual([]);
+  expect(busy.workspaces.selectedWorkspaceId()).toBe(WORKSPACE);
+
+  // A run of another workspace does not end by the selection.
+  const elsewhere = fakeWorkspaces(WORKSPACE, { atWork: [OTHER_WORKSPACE] });
+  await expect(
+    register(fakeAccount(), elsewhere).call(
+      INVOKE_CHANNELS.createWorkspace,
+      WORKSPACE_NAME,
+    ),
+  ).resolves.toMatchObject({ outcome: "ok", selected: true });
+});
+
 test("a confirmed project create answers the new project's ID only and changes nothing in the main process; a project of another workspace is unknown", async () => {
   const workspaces = fakeWorkspaces();
   const { call } = register(fakeAccount(), workspaces);
@@ -982,6 +1019,7 @@ async function liveService(answered: () => Answer = createdWorkspace) {
           ? { kind: "switched" }
           : { kind: "refused" },
     },
+    runsAtWork: () => [],
     onError: () => undefined,
   });
   return { service, actions, account, reads, requested, receive };

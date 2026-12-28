@@ -5734,6 +5734,175 @@ test("wired: an answer while the grant store cannot be read holds the run's retu
   expect(h.violations).toEqual([]);
 });
 
+// The runs at work (#606): what a switch to another workspace ends.
+
+/**
+ * Selects workspace B: the grant store then holds no grants of workspace A,
+ * so every check for it denies, and no project of it is open.
+ */
+function switchAway(h: Harness): void {
+  h.workspaceId = WS_B;
+  h.openProject(null);
+  h.grantsWorkspace = WS_B;
+  h.enforcementAnswer = "store_unusable";
+  h.grantsChanged();
+}
+
+/** Selects workspace A again, whose grants the store then holds. */
+function switchBack(h: Harness): void {
+  h.workspaceId = WS_A;
+  h.openProject(PROJECT_1);
+  h.grantsWorkspace = WS_A;
+  h.enforcementAnswer = null;
+  h.grantsChanged();
+}
+
+test("a run counts as at work in its workspace from its start on its way until its end, and a queued run does not", async () => {
+  const h = new Harness({
+    runs: [
+      run(1, "queued"),
+      run(2, "queued"),
+      run(3, "queued", { agent: AGENT_B }),
+    ],
+  });
+  const atWork = () => h.supervisor.runsAtWork(WS_A);
+  expect(atWork()).toEqual([]);
+  await h.answerProviders();
+  // Run 1's start is on its way, run 3's waits for it, and run 2 waits for
+  // its agent.
+  expect(h.walk()).toEqual(["1 queued>running"]);
+  expect(atWork()).toEqual([runId(1)]);
+  h.ackAndStep();
+  h.ackAndStep();
+  expect(h.claude.calls).toHaveLength(2);
+  expect(atWork()).toEqual([runId(1), runId(3)]);
+  expect(h.supervisor.runsAtWork(WS_B)).toEqual([]);
+  // Also while another project of the workspace, or none, is open.
+  h.openProject(null);
+  expect(atWork()).toEqual([runId(1), runId(3)]);
+
+  // A run that ended here is only reported.
+  h.claude.calls[1]!.resolve({ outcome: "completed" });
+  await settle();
+  expect(atWork()).toEqual([runId(1)]);
+  h.supervisor.stop(runId(1));
+  expect(atWork()).toEqual([]);
+  h.supervisor.close();
+  expect(atWork()).toEqual([]);
+});
+
+test("a start on its way that was stopped here is not at work, and each workspace has its own runs", async () => {
+  const h = new Harness({ runs: [run(1, "queued")] });
+  await h.answerProviders();
+  expect(h.supervisor.runsAtWork(WS_A)).toEqual([runId(1)]);
+  h.supervisor.stop(runId(1));
+  expect(h.supervisor.runsAtWork(WS_A)).toEqual([]);
+
+  const g = await runsInTwoWorkspaces();
+  expect(g.supervisor.runsAtWork(WS_A)).toEqual([runId(1)]);
+  expect(g.supervisor.runsAtWork(WS_B)).toEqual([runId(2)]);
+  g.claude.calls[0]!.resolve({ outcome: "completed" });
+  await settle();
+  expect(g.supervisor.runsAtWork(WS_A)).toEqual([]);
+  expect(g.supervisor.runsAtWork(WS_B)).toEqual([runId(2)]);
+});
+
+test("a run that waits for its owner's answer is not at work, and a switch does not end it, also once the answer came; it is at work while its question is being stored and once its return to running is on its way", async () => {
+  const { h, questions, execution } = await askingHarness();
+  const atWork = () => h.supervisor.runsAtWork(WS_A);
+  const asked = follow(execution.ask(QUESTION));
+  // The question may still be refused, and the run then goes on.
+  expect(atWork()).toEqual([runId(1)]);
+  questions.lastAsked.resolve(storedAnswer());
+  await settle();
+  // Its transition to awaiting_input is due, on its way, and acknowledged.
+  expect(atWork()).toEqual([]);
+  h.advance(STEP);
+  expect(h.walk().at(-1)).toBe(`1 ${WAITING}`);
+  expect(atWork()).toEqual([]);
+  h.ack();
+  h.advance(STEP);
+  expect(h.runState(1)).toBe("awaiting_input");
+  expect(atWork()).toEqual([]);
+
+  switchAway(h);
+  await settle();
+  h.advance(10 * STEP);
+  expect(execution.signal.aborted).toBe(false);
+  expect(asked.outcome).toBeUndefined();
+  expect(h.sent).toHaveLength(2);
+
+  // The answer comes while the other workspace is selected: the run is held.
+  questions.lastWait.resolve(ANSWER);
+  await settle();
+  h.advance(10 * STEP);
+  expect(h.sent).toHaveLength(2);
+  expect(execution.signal.aborted).toBe(false);
+  expect(atWork()).toEqual([]);
+
+  switchBack(h);
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  expect(atWork()).toEqual([runId(1)]);
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  expect(atWork()).toEqual([runId(1)]);
+  expect(h.violations).toEqual([]);
+});
+
+test("an answered run that the unusable grant store holds is not at work: a switch does not end it, and it goes on once the store is usable for its workspace again", async () => {
+  const { h, asked, execution } = await heldReturn();
+  const atWork = () => h.supervisor.runsAtWork(WS_A);
+  expect(atWork()).toEqual([]);
+  switchAway(h);
+  h.advance(10 * STEP);
+  await settle();
+  expect(execution.signal.aborted).toBe(false);
+  expect(h.sent).toHaveLength(2);
+  expect(atWork()).toEqual([]);
+
+  // Back in workspace A, whose grants are still being read, and then held.
+  switchBack(h);
+  expect(h.sent).toHaveLength(2);
+  expect(atWork()).toEqual([]);
+  h.grantsUsable = true;
+  h.grantsChanged();
+  expect(h.walk().at(-1)).toBe(`1 ${RESUMED}`);
+  expect(atWork()).toEqual([runId(1)]);
+  h.ack();
+  await settle();
+  expect(asked.outcome).toEqual(ANSWERED);
+  expect(h.violations).toEqual([]);
+});
+
+test("what counts as at work ends by a switch: a run with a held action at once, and a start on its way once it is acknowledged", async () => {
+  const h = await started();
+  h.claude.last.execution.check(
+    { capability: "provider.use", agentId: AGENT_A },
+    undefined,
+  );
+  expect(h.supervisor.runsAtWork(WS_A)).toEqual([runId(1)]);
+  h.advance(STEP);
+  switchAway(h);
+  expect(h.claude.last.execution.signal.aborted).toBe(true);
+  expect(h.supervisor.runsAtWork(WS_A)).toEqual([]);
+  expect(h.walk().at(-1)).toBe(
+    `1 running>failed ${HOST_RUN_REASONS.grantCheckUnavailable}`,
+  );
+
+  const g = new Harness({ runs: [run(1, "queued")], providerUseCheck: true });
+  await g.answerProviders();
+  expect(g.walk()).toEqual(["1 queued>running"]);
+  expect(g.supervisor.runsAtWork(WS_A)).toEqual([runId(1)]);
+  switchAway(g);
+  g.ackAndStep();
+  expect(g.claude.calls).toEqual([]);
+  expect(g.walk().at(-1)).toBe(
+    `1 running>failed ${HOST_RUN_REASONS.grantCheckUnavailable}`,
+  );
+  expect(g.supervisor.runsAtWork(WS_A)).toEqual([]);
+});
+
 const moduleFolder = path.dirname(fileURLToPath(import.meta.url));
 
 test("no log holds an ID or a name, and the files never log with console", () => {

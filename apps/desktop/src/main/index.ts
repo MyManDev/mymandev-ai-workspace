@@ -165,7 +165,11 @@ import {
   closeProjectWithPage,
   closeWithWaitingConfirmed,
   closeWithWaitingTexts,
+  confirmInWindow,
   followQuitRequests,
+  LEAVE_WORKSPACE_CONFIRMATION,
+  leaveWorkspaceConfirmed,
+  leaveWorkspaceTexts,
   registerWorkspaceIpc,
 } from "./workspace-ipc.ts";
 
@@ -900,17 +904,36 @@ function start(): void {
   // goes through the chat service's `switchProject` and `selectWorkspace`,
   // which answer `waiting` while chat messages wait to be sent, so that the
   // person is asked first.
-  registerWorkspaceIpc(ipcMain, rendererUrl, workspaces, chat);
+  // Selecting another workspace also ends the runs at work in the selected
+  // one, because the grant store holds the selected workspace's grants only,
+  // so a native dialog asks first (the Project Manager's decision of
+  // 2026-12-28 on #606).
+  registerWorkspaceIpc(ipcMain, rendererUrl, workspaces, chat, {
+    runsAtWork: runSupervisor.runsAtWork,
+    waitingMessages: () => countWaitingMessages(chat.state().pending),
+    accountStatus: account.status,
+    confirm: (leaving) =>
+      confirmInWindow(mainWindow, async (window) =>
+        leaveWorkspaceConfirmed(
+          await dialog.showMessageBox(window, {
+            ...LEAVE_WORKSPACE_CONFIRMATION,
+            buttons: [...LEAVE_WORKSPACE_CONFIRMATION.buttons],
+            ...leaveWorkspaceTexts(leaving),
+          }),
+        ),
+      ),
+  });
   // Creating a workspace and a project (#95, D7) has one strict channel
   // each, and each sends one write of the allowlist with the account
   // service, once. A new workspace joins the list at once and is selected
   // through the chat service's switch, which never drops waiting messages,
-  // and an uncertain create loads the list again; a new project comes with
-  // its workspace event.
+  // unless a run is at work in the selected one, and an uncertain create
+  // loads the list again; a new project comes with its workspace event.
   registerCreationIpc(ipcMain, rendererUrl, {
     account,
     workspaces,
     switcher: chat,
+    runsAtWork: runSupervisor.runsAtWork,
   });
   // Copying the workspace ID (#95; the Project Manager's decision of
   // 2026-11-13) is the only way to the clipboard: the session denies the

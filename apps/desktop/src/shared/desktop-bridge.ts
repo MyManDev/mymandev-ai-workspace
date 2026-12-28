@@ -348,6 +348,13 @@ export interface WorkspaceBridge {
    * the switch with `{ discardWaiting: true }` to drop them. The bridge
    * passes on only that fixed option of its own, nothing else from the
    * renderer.
+   *
+   * While runs are at work on this device in the selected workspace, the
+   * main process asks the person first, in a native dialog that also names
+   * the waiting messages, and it resolves once they chose: to `stayed`, with
+   * nothing changed, when they stay. Meanwhile, another call for the same
+   * workspace resolves to the same result, and one for another workspace
+   * that would end runs resolves to `stayed` at once.
    */
   readonly select: (
     workspaceId: string,
@@ -371,8 +378,9 @@ export interface WorkspaceBridge {
    * it is the owner and has the account's display name. Resolves to `ok`
    * with the new workspace's ID and whether the main process selected it:
    * the new workspace joins the list at once, and it is selected unless
-   * chat messages wait to be sent or another workspace was selected while
-   * the create was on its way. An empty name, or one of more than 100
+   * chat messages wait to be sent, a run is at work on this device in the
+   * selected workspace, or another workspace was selected while the create
+   * was on its way. An empty name, or one of more than 100
    * characters, is refused by the contract, and the call rejects; the main
    * process then refuses a blank name and control, format, and invisible
    * characters with `invalid`. It is sent once: `unknown` says that the

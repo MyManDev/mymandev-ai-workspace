@@ -365,7 +365,8 @@ export type SwitchAnswer =
  * and its next state brings the new workspace's projects. While chat
  * messages wait to be sent, nothing changes and the answer is `waiting`
  * with their counts; `{ discardWaiting: true }` repeats the switch and
- * drops them.
+ * drops them. While an agent is at work in the selected workspace, the main
+ * process asks first, in its own dialog; staying there shows no message.
  */
 export async function switchWorkspace(
   workspaces: Pick<WorkspaceBridge, "select">,
@@ -379,6 +380,8 @@ export async function switchWorkspace(
         : await workspaces.select(workspaceId, options);
     switch (result.outcome) {
       case "ok":
+      case "stayed":
+        // Staying is the person's own choice, in the main process's dialog.
         return { kind: "done", message: undefined };
       case "waiting":
         return {

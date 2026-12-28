@@ -1,6 +1,8 @@
 import {
   type CreateProjectResponse,
   type CreateWorkspaceResponse,
+  type RunId,
+  type WorkspaceId,
   WorkspaceIdSchema,
 } from "@mymandev/protocol";
 import { INVOKE_CHANNELS } from "../shared/ipc-channels.ts";
@@ -139,6 +141,11 @@ export interface CreationActionsOptions {
    */
   readonly switcher: Pick<ChatService, "selectWorkspace">;
   /**
+   * The host run supervisor's runs at work in a workspace
+   * (agents/run-supervisor.ts), which selecting another one ends.
+   */
+  readonly runsAtWork: (workspaceId: WorkspaceId) => readonly RunId[];
+  /**
    * Receives a fixed message when a write throws, which the account
    * service never does. Defaults to `console.error`.
    */
@@ -160,12 +167,16 @@ export interface CreationActionsOptions {
  *   service's list at once and loads the list again (`addWorkspace`). It
  *   then selects it through the chat service's switch, which subscribes to
  *   it and loads its people and projects, but only while the selection is
- *   the one that the create began with and no chat message waits to be
- *   sent: a workspace that the person selected meanwhile stays selected,
- *   and a waiting message is never dropped. Only the new workspace's ID and
- *   whether it was selected cross IPC; the account's person and its user ID
- *   stay here. After an uncertain create, the list loads again, once
- *   (`reloadList`), because the screen sends the person to it.
+ *   the one that the create began with, no run is at work in it on this
+ *   device, and no chat message waits to be sent: a workspace that the
+ *   person selected meanwhile stays selected, a run at work is never ended
+ *   (the Project Manager's decision of 2026-12-28 on #606), and a waiting
+ *   message is never dropped. The screen then offers to open the new
+ *   workspace, which asks first (`workspace-ipc.ts`). Only the new
+ *   workspace's ID and whether it was selected cross IPC; the account's
+ *   person and its user ID stay here. After an uncertain create, the list
+ *   loads again, once (`reloadList`), because the screen sends the person
+ *   to it.
  * - A project goes only to the selected workspace, by the ID that the
  *   screen showed; another workspace is refused as `not_selected` before
  *   anything is sent. Nothing changes the projects here: the API sends
@@ -177,7 +188,7 @@ export interface CreationActionsOptions {
 export function createCreationActions(
   options: CreationActionsOptions,
 ): CreationActions {
-  const { account, workspaces, switcher } = options;
+  const { account, workspaces, switcher, runsAtWork } = options;
   const onError =
     options.onError ?? ((message: string) => console.error(message));
 
@@ -218,6 +229,7 @@ export function createCreationActions(
       const selected =
         added &&
         workspaces.selectedWorkspaceId() === selectedBefore &&
+        (selectedBefore === null || runsAtWork(selectedBefore).length === 0) &&
         switcher.selectWorkspace(workspace.id, KEEP_WAITING).kind ===
           "switched";
       return Object.freeze({
