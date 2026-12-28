@@ -49,7 +49,7 @@ npm runs scripts with `cmd.exe` on Windows and `sh` on other systems. Keep root 
 
 ## Continuous integration
 
-`.github/workflows/check.yml` runs `npm ci` and `npm run check` on Linux, Windows, and macOS for every pull request and for every push to `develop` and `main`, and then builds the desktop application with `npm run build -w @mymandev/desktop`. It installs the latest Node.js release that matches `.nvmrc` and does not use a dependency cache. CI never downloads the Electron binary and never launches Electron ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). A pull request is ready for review only when all three jobs pass.
+`.github/workflows/check.yml` runs `npm ci` and `npm run check` on Linux, Windows, and macOS for every pull request and for every push to `develop` and `main`, and then builds the desktop application with `npm run build -w @mymandev/desktop`. On Linux only, it then runs the [joint tests](#joint-tests). It installs the latest Node.js release that matches `.nvmrc` and does not use a dependency cache. CI never downloads the Electron binary and never launches Electron ([ADR 0016](../architecture/decisions/0016-desktop-toolchain.md)). A pull request is ready for review only when all three jobs pass.
 
 `.github/workflows/database.yml` runs when a pull request, or a push to `develop` or `main`, changes `apps/api`, `packages/database`, `packages/protocol`, the lockfile, or the workflow itself. It applies the migrations to a PostgreSQL 18 service container on Linux, compares the schema with PGlite, and runs the database and API tests on that server; see [packages/database/README.md](../../packages/database/README.md).
 
@@ -124,7 +124,7 @@ These rules apply to every workspace. They are enforced in review; lint does not
 
 - `apps/*` contains applications. `packages/*` contains libraries.
 - Applications may depend on packages, and packages may depend on other packages. Packages never depend on applications.
-- Applications never import from other applications. Code shared between applications lives in a package.
+- Applications never import from other applications. Code shared between applications lives in a package. The one exception is `apps/joint-tests`, which holds only tests and imports the API and the desktop; nothing imports from it. See [Joint tests](#joint-tests).
 - Dependencies between workspaces must not form cycles.
 - Import another workspace only by its package name, for example `@mymandev/<name>`. Do not use relative paths into another workspace's directory.
 - Every workspace declares the dependencies it uses in its own `package.json`: runtime and build dependencies, type packages, and workspace-specific ESLint plugins. The shared tools (`typescript`, `eslint`, `@eslint/js`, `typescript-eslint`, `eslint-config-prettier`, and `prettier`) are declared only in the root `package.json` and are not declared again in workspaces.
@@ -203,6 +203,14 @@ Node-side workspaces use the built-in Node.js test runner, `node:test`; see [ADR
 - The pages of the website are checked by `scripts/website.test.mjs`, because `apps/website` is not a workspace and has no `test` script.
 - Vitest is never added to the root `package.json`, and nobody runs `node --test` at the root without a path: it would also run the Vitest files. The root `test` script names `scripts/*.test.mjs`.
 - Coverage (`--experimental-test-coverage`) is optional and not a gate.
+
+### Joint tests
+
+`apps/joint-tests` (`@mymandev/joint-tests`) runs the real API and the real main-process services of the desktop in one process, over loopback connections and an embedded database. It finds what the tests of each side with their fakes cannot: a request, an event, or a refusal that the two sides understand differently. Electron, GitHub, the browser, and the AI providers are played by the test. It holds a small set of named scenarios; a case that one side can show alone belongs in the tests of that side.
+
+Run them from the repository root with `npm run test:joint -w @mymandev/joint-tests`, or one file with `node --test apps/joint-tests/src/chat.test.ts`. A joint test waits for conditions, never for a fixed time, and moves the shared clock forward instead of waiting for an expiry.
+
+The workspace has no `test` script, so `npm test` and `npm run check` do not run the joint tests on any system; its files are formatted, linted, and type-checked like all others. CI runs the joint tests on Linux only, as a step of the `check` job.
 
 ## Adding a workspace
 
@@ -295,7 +303,7 @@ The desktop application shell (issue #3) builds on this baseline; the toolchain 
 
 ## Planned workspaces
 
-This list records the expected direction and is not binding. `packages/protocol`, `apps/api`, `packages/database`, `packages/permissions`, and `apps/desktop` exist so far. Each other one is created by the task that needs it, as decided by the project manager; see [ROADMAP.md](../process/ROADMAP.md).
+This list records the expected direction and is not binding. `packages/protocol`, `apps/api`, `packages/database`, `packages/permissions`, `apps/desktop`, and `apps/joint-tests` exist so far. Each other one is created by the task that needs it, as decided by the project manager; see [ROADMAP.md](../process/ROADMAP.md).
 
 - `apps/desktop`
 - `apps/api`

@@ -1,0 +1,19 @@
+{
+  "name": "@mymandev/joint-tests",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test:joint": "node --test --test-timeout=120000 --test-concurrency=2 \"src/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.17",
+    "@mymandev/api": "0.0.0",
+    "@mymandev/database": "0.0.0",
+    "@mymandev/desktop": "0.0.0",
+    "@mymandev/protocol": "0.0.0",
+    "@types/node": "24.19.5"
+  }
+}

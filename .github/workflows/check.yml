@@ -60,3 +60,11 @@ jobs:
       # build does not need the Electron binary, and CI never launches Electron.
       - name: Build the desktop application
         run: npm run build -w @mymandev/desktop
+
+      # The real API and the real desktop services in one process, without
+      # Electron. `npm run check` does not run them: one system is enough for
+      # what they check, the contract between the two sides, and Linux is the
+      # fastest of the three.
+      - name: Joint tests
+        if: matrix.os == 'ubuntu-latest'
+        run: npm run test:joint -w @mymandev/joint-tests
