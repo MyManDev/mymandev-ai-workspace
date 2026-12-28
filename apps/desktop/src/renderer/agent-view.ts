@@ -723,7 +723,7 @@ export interface RunStopControls {
 
 /**
  * The stop controls of `projectId` over the stops of every project, which
- * `update` changes (React's state setter in `AgentPanel`). An answer
+ * `update` changes (`useHeldRunStops`). An answer
  * changes the stops of the project that it was sent for, also while
  * another project is shown.
  */

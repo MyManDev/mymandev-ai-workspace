@@ -30,6 +30,7 @@ import {
   type AgentRow,
   type RunRow,
   type RunStopControls,
+  type RunStops,
 } from "./agent-view.ts";
 import { Avatar } from "./Avatar.tsx";
 import { keepHeldEnter } from "./held-enter.ts";
@@ -73,6 +74,7 @@ type StopFocusReport = (element: Element | undefined) => void;
 export function AgentPanel({
   agents,
   agentForms,
+  runStops,
   projectId,
   onOpenPermissions,
 }: {
@@ -83,11 +85,16 @@ export function AgentPanel({
    * (`useHeldAgentCreateForms`); no form shows without them.
    */
   readonly agentForms: HeldAgentCreateForms | undefined;
+  /**
+   * The stops of the runs, which the shell holds (`useHeldRunStops`); no
+   * run has a stop button without them.
+   */
+  readonly runStops: HeldRunStops | undefined;
   readonly projectId: string;
   /** Shows the Permissions screen of the open project. */
   readonly onOpenPermissions?: (() => void) | undefined;
 }) {
-  const { view, stop } = useAgentPanel(agents, projectId);
+  const { view, stop } = useAgentPanel(agents, runStops, projectId);
   const create = useAgentCreate(
     agents,
     agentForms,
@@ -725,21 +732,45 @@ function Time({
   return <time dateTime={timestamp}>{formatAgentTime(timestamp, format)}</time>;
 }
 
+/** What the shell holds for the agent panel until the account's session ends. */
+interface HeldForPanel<T> {
+  /**
+   * Changes what is held. Once the session ended, it changes nothing, so
+   * that an answer that comes later reaches nothing that was started since.
+   */
+  readonly update: (change: (current: T) => T) => void;
+  /** The account's session ended: forgets what is held for all projects. */
+  readonly sessionEnded: () => void;
+}
+
+/**
+ * Holds a value while the shell is mounted, `none` at the start and after
+ * the end of the account's session. `none` must be a constant.
+ */
+function useHeldForPanel<T>(none: T): HeldForPanel<T> & { readonly value: T } {
+  const [held, setHeld] = useState({ value: none, session: 0 });
+  const { value, session } = held;
+  const update = useCallback(
+    (change: (current: T) => T) =>
+      setHeld((now) => {
+        const next = now.session === session ? change(now.value) : now.value;
+        return next === now.value ? now : { value: next, session };
+      }),
+    [session],
+  );
+  const sessionEnded = useCallback(
+    () => setHeld((now) => ({ value: none, session: now.session + 1 })),
+    [none],
+  );
+  return { value, update, sessionEnded };
+}
+
 /**
  * The forms that create an agent, which the shell holds for the agent
  * panel, one for each project (`agentCreateControls`).
  */
-export interface HeldAgentCreateForms {
+export interface HeldAgentCreateForms extends HeldForPanel<AgentCreateForms> {
   readonly forms: AgentCreateForms;
-  /**
-   * Changes the forms. Once they ended, it changes nothing, so that an
-   * answer that comes later reaches no form that was started since.
-   */
-  readonly update: (
-    change: (current: AgentCreateForms) => AgentCreateForms,
-  ) => void;
-  /** The account's session ended: forgets the forms of all projects. */
-  readonly sessionEnded: () => void;
 }
 
 /**
@@ -751,28 +782,30 @@ export interface HeldAgentCreateForms {
  * session only (Project Manager decision of 2026-12-24).
  */
 export function useHeldAgentCreateForms(): HeldAgentCreateForms {
-  const [held, setHeld] = useState({
-    forms: NO_AGENT_CREATE_FORMS,
-    session: 0,
-  });
-  const { forms, session } = held;
-  const update = useCallback(
-    (change: (current: AgentCreateForms) => AgentCreateForms) =>
-      setHeld((now) => {
-        const next = now.session === session ? change(now.forms) : now.forms;
-        return next === now.forms ? now : { forms: next, session };
-      }),
-    [session],
+  const { value, update, sessionEnded } = useHeldForPanel(
+    NO_AGENT_CREATE_FORMS,
   );
-  const sessionEnded = useCallback(
-    () =>
-      setHeld((now) => ({
-        forms: NO_AGENT_CREATE_FORMS,
-        session: now.session + 1,
-      })),
-    [],
-  );
-  return { forms, update, sessionEnded };
+  return { forms: value, update, sessionEnded };
+}
+
+/**
+ * The stops of the runs that this device hosts, which the shell holds for
+ * the agent panel, for each project (`runStopControls`).
+ */
+export interface HeldRunStops extends HeldForPanel<RunStops> {
+  readonly stops: RunStops;
+}
+
+/**
+ * Holds the stops while the shell is mounted, as the forms above, so that a
+ * stop that waits and the sentence of its answer outlive the agent panel
+ * (#590, Project Manager decision of 2026-12-28). A sentence still ends with
+ * its run: the panel passes the first agent activity that it gets after it
+ * opened again through the stops as well (`runStopsAfter`).
+ */
+export function useHeldRunStops(): HeldRunStops {
+  const { value, update, sessionEnded } = useHeldForPanel(NO_RUN_STOPS);
+  return { stops: value, update, sessionEnded };
 }
 
 /**
@@ -955,14 +988,15 @@ function useRunningCommands(bridge: ShellBridge | undefined): {
 
 /**
  * Follows the agent activity while the panel is shown: the view, and the
- * stop of the runs of `projectId`, or undefined without the bridge. Each
- * project keeps its own pending stops and sentence while the panel is
- * shown (`runStopControls`). Every activity passes through the stops as it
- * arrives, so that a sentence ends with its run in the same render as the
- * run leaves the list (`runStopsAfter`).
+ * stop of the runs of `projectId` over the stops that the shell holds, or
+ * undefined without them or without the bridge. Each project has its own
+ * pending stops and sentence (`runStopControls`). Every activity passes
+ * through the stops as it arrives, so that a sentence ends with its run in
+ * the same render as the run leaves the list (`runStopsAfter`).
  */
 function useAgentPanel(
   bridge: AgentBridge | undefined,
+  held: HeldRunStops | undefined,
   projectId: string,
 ): {
   readonly view: AgentPanelView;
@@ -971,22 +1005,22 @@ function useAgentPanel(
   const [view, setView] = useState(() =>
     initialAgentPanelView(bridge !== undefined),
   );
-  const [stops, setStops] = useState(NO_RUN_STOPS);
+  const update = held?.update;
   useEffect(
     () =>
       bridge === undefined
         ? undefined
         : followAgentActivity(bridge, (next) => {
             setView(next);
-            setStops((held) => runStopsAfter(held, next));
+            update?.((stops) => runStopsAfter(stops, next));
           }),
-    [bridge],
+    [bridge, update],
   );
   return {
     view,
     stop:
-      bridge === undefined
+      bridge === undefined || held === undefined
         ? undefined
-        : runStopControls(bridge, projectId, stops, setStops),
+        : runStopControls(bridge, projectId, held.stops, held.update),
   };
 }

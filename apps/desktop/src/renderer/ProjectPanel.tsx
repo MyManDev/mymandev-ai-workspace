@@ -4,7 +4,11 @@ import type {
   ProjectRepositoriesBridge,
   RepositoryBridge,
 } from "../shared/desktop-bridge.ts";
-import { AgentPanel, type HeldAgentCreateForms } from "./AgentPanel.tsx";
+import {
+  AgentPanel,
+  type HeldAgentCreateForms,
+  type HeldRunStops,
+} from "./AgentPanel.tsx";
 import {
   useProjectRepositories,
   type ProjectRepositoriesControls,
@@ -78,6 +82,7 @@ export function ProjectPanel({
   focusAfterShow,
   agents,
   agentForms,
+  runStops,
   repositories,
   projectRepositories,
 }: {
@@ -90,6 +95,8 @@ export function ProjectPanel({
   readonly agents?: AgentBridge | undefined;
   /** The forms that create an agent, which the shell holds. */
   readonly agentForms?: HeldAgentCreateForms | undefined;
+  /** The stops of the runs, which the shell holds. */
+  readonly runStops?: HeldRunStops | undefined;
   /** The repository functions from the preload script; undefined outside Electron. */
   readonly repositories?: RepositoryBridge | undefined;
   /** The project repository functions from the preload script; undefined outside Electron. */
@@ -109,6 +116,7 @@ export function ProjectPanel({
       focusAfterShow={focusAfterShow}
       agents={agents}
       agentForms={agentForms}
+      runStops={runStops}
       repositories={repositories}
       mounts={mounts}
       project={project}
@@ -127,6 +135,7 @@ export function ProjectPanelContent({
   focusAfterShow,
   agents,
   agentForms,
+  runStops,
   repositories,
   mounts,
   project,
@@ -140,6 +149,8 @@ export function ProjectPanelContent({
   readonly agents?: AgentBridge | undefined;
   /** The forms that create an agent, which the shell holds. */
   readonly agentForms?: HeldAgentCreateForms | undefined;
+  /** The stops of the runs, which the shell holds. */
+  readonly runStops?: HeldRunStops | undefined;
   /** The repository functions from the preload script; undefined outside Electron. */
   readonly repositories?: RepositoryBridge | undefined;
   /** This device's mount list (`useMountList`). */
@@ -197,6 +208,7 @@ export function ProjectPanelContent({
           <AgentPanel
             agents={agents}
             agentForms={agentForms}
+            runStops={runStops}
             projectId={projectId}
             onOpenPermissions={() => {
               // The screen can be shown already and still be out of view,
