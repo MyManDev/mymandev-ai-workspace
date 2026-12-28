@@ -169,6 +169,8 @@ import {
 
 export interface AppProps {
   /** The Electron version from the preload script; undefined outside Electron. */
+  /** The version and the commit of the build, for the About screen. */
+  readonly appVersion?: string | undefined;
   readonly electronVersion?: string | undefined;
   /** The local runtime from the preload script; undefined outside Electron. */
   readonly runtime?: RuntimeBridge | undefined;
@@ -247,6 +249,7 @@ export interface AppProps {
 }
 
 export function App({
+  appVersion,
   electronVersion,
   runtime,
   repositories,
@@ -446,6 +449,7 @@ export function App({
         <RunningCommandsIndicator shell={shell} />
         <ScreenContent
           view={state.view}
+          appVersion={appVersion}
           electronVersion={electronVersion}
           workspaceBridge={workspaces}
           people={people}
@@ -508,6 +512,7 @@ export function App({
 
 function ScreenContent({
   view,
+  appVersion,
   electronVersion,
   workspaceBridge,
   people,
@@ -543,6 +548,7 @@ function ScreenContent({
   creation,
 }: {
   readonly view: ShellView;
+  readonly appVersion: string | undefined;
   readonly electronVersion: string | undefined;
   /** The workspace functions, for the copy of the workspace ID. */
   readonly workspaceBridge: WorkspaceBridge | undefined;
@@ -642,7 +648,12 @@ function ScreenContent({
         />
       );
     case "about":
-      return <AboutScreen electronVersion={electronVersion} />;
+      return (
+        <AboutScreen
+          appVersion={appVersion}
+          electronVersion={electronVersion}
+        />
+      );
     case "chat":
       // Each project gets its own screen, so no run form moves to another
       // one; the drafts keep each project's composer.

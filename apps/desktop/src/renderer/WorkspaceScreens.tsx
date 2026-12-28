@@ -301,8 +301,11 @@ function HomeProjects({
 }
 
 export function AboutScreen({
+  appVersion,
   electronVersion,
 }: {
+  /** The version and the commit, for example "0.0.0 (commit 1a2b3c4)". */
+  readonly appVersion: string | undefined;
   readonly electronVersion: string | undefined;
 }) {
   return (
@@ -311,6 +314,9 @@ export function AboutScreen({
         About
       </h2>
       <p>{PRODUCT_NAME}</p>
+      <p>
+        {appVersion === undefined ? "Version unknown" : `Version ${appVersion}`}
+      </p>
       <p>
         {electronVersion === undefined
           ? "Electron version unknown"

@@ -1,5 +1,6 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "electron-vite";
+import { appVersionDefine } from "./config/app-version.ts";
 import { contentSecurityPolicy } from "./config/csp.ts";
 
 // electron-vite bundles three targets into out/: the main process
@@ -17,6 +18,8 @@ export default defineConfig({
     },
   },
   renderer: {
+    // The About screen shows the version and the commit of the build.
+    define: appVersionDefine(),
     plugins: [react(), contentSecurityPolicy()],
   },
 });

@@ -1595,6 +1595,18 @@ test("the problem and a switch message share the one status paragraph", () => {
   );
 });
 
+test("the about screen shows the version and the commit of the build", () => {
+  expect(
+    render({
+      appVersion: "0.0.0 (commit 1a2b3c4)",
+      initialView: { screen: "about" },
+    }),
+  ).toContain("<p>Version 0.0.0 (commit 1a2b3c4)</p>");
+  expect(render({ initialView: { screen: "about" } })).toContain(
+    "<p>Version unknown</p>",
+  );
+});
+
 test("the about screen shows the Electron version from the preload script", () => {
   expect(
     render({ electronVersion: "44.9.0", initialView: { screen: "about" } }),
