@@ -211,6 +211,62 @@ test("a cut inside a sibling of such a folder moves back to its start, as it doe
       }
     }
   }
+}, 30_000); // Proves the places and not the time, also on a slow machine.
+
+test("the cut to the answer bound keeps a placeholder whole or not at all, on either stream, and cuts the same text of the command's own as any other", () => {
+  const folder = "C:\\Users\\dev\\repo";
+  // The bound, and the answers that keep every length of a text up to past
+  // the placeholder: each byte of the bound is one character here.
+  const answers = (
+    stream: "stdout" | "stderr",
+    text: string,
+    truncated: boolean,
+  ) => {
+    const empty = {
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      truncated: true,
+      result: "exited",
+    } as const;
+    const wrapper = JSON.stringify(empty).length;
+    return Array.from({ length: 40 }, (_, room) => {
+      const answer = shellAnswerOf({
+        answer: { ...empty, [stream]: text, truncated },
+        folders: [folder],
+        platform: "win32",
+        // `false`, which a finished answer is measured with, is a byte more.
+        maxBytes: wrapper + room + (truncated ? 0 : 1),
+      });
+      expect(JSON.stringify(answer).length).toBeLessThanOrEqual(
+        wrapper + room + 1,
+      );
+      expect(answer.truncated).toBe(true);
+      return answer[stream];
+    });
+  };
+  const rest = "b".repeat(60);
+  const written = `aa -I${SHELL_FOLDER_PLACEHOLDER}/include ${rest}`;
+  const start = written.indexOf("<");
+  const end = start + SHELL_FOLDER_PLACEHOLDER.length;
+  for (const stream of ["stdout", "stderr"] as const) {
+    // A finished answer, and one whose unfinished last line is dropped.
+    for (const [after, truncated] of [
+      ["", false],
+      ["\nunfinished", true],
+    ] as const) {
+      expect(
+        answers(stream, `aa -I${folder}/include ${rest}${after}`, truncated),
+      ).toEqual(
+        Array.from({ length: 40 }, (_, room) =>
+          written.slice(0, room > start && room < end ? start : room),
+        ),
+      );
+      expect(answers(stream, written + after, truncated)).toEqual(
+        Array.from({ length: 40 }, (_, room) => written.slice(0, room)),
+      );
+    }
+  }
 });
 
 test("a name of runs is replaced in every way that its letters can be split among them, and in no other text", () => {

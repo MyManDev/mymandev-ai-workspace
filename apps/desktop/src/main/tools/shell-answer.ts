@@ -28,8 +28,8 @@
 //    would get nothing of a command that ran.
 //
 // Both cuts, the drop of rule 2 and the cut of rule 3, move back to the
-// start of a whole spelling of the folder that the replacement left and
-// that spans the cut, as `beforeWholeSpelling` finds one.
+// start of a whole spelling of the folder that the replacement left, or of
+// a placeholder that it wrote, where one spans the cut (`beforeSplit`).
 //
 // Why here and not in the dispatcher's `answer_has_path` rule. That rule
 // can only refuse a whole answer, which would refuse the ordinary answer
@@ -856,8 +856,8 @@ function matchFrom(
 
 /**
  * A text of a command with the repository's folder replaced, and the places
- * where the replacement wrote the placeholder, which the drop of an
- * unfinished last line must not split (`withoutUnfinishedLine`).
+ * where the replacement wrote the placeholder, which a cut must not split
+ * (`beforeSplit`).
  */
 interface ReplacedText {
   readonly text: string;
@@ -990,6 +990,29 @@ function beforeWholeSpelling(text: string, cut: number, rule: CutRule): number {
 }
 
 /**
+ * Where a cut of a replaced text at `cut` falls: before a whole spelling of
+ * the folder that spans it (`beforeWholeSpelling`), and then at the start of
+ * a placeholder that the replacement wrote, where it would split one, so
+ * that what is kept never ends in a part of a placeholder, which a reader
+ * would take for output. The same text where the command wrote it itself is
+ * output, and is cut as any other. The text can be the start of the text
+ * that `placeholders` was made for, as their places are the same in it.
+ */
+function beforeSplit(
+  replaced: ReplacedText,
+  cut: number,
+  rule: CutRule,
+): number {
+  const before = beforeWholeSpelling(replaced.text, cut, rule);
+  return (
+    replaced.placeholders.find(
+      (start) =>
+        start < before && before < start + SHELL_FOLDER_PLACEHOLDER.length,
+    ) ?? before
+  );
+}
+
+/**
  * A text of an answer that may be unfinished (`mayBeUnfinished`), without
  * its unfinished last line: what follows its last line end (`\n` or `\r`),
  * and of a line longer than L only the last L units.
@@ -1004,26 +1027,17 @@ function beforeWholeSpelling(text: string, cut: number, rule: CutRule): number {
  * the folder holds a line end, the last L units are dropped whatever lines
  * they hold.
  *
- * The cut moves back to the start of a whole spelling of the folder that
- * spans it (`beforeWholeSpelling`), then to the start of a placeholder that
- * the replacement wrote, where it would split one, and to the start of a
- * surrogate pair, so that what is kept never ends in a part of a
- * placeholder, which a reader would take for output, or in half of a
- * character.
+ * The cut moves back to the start of a whole spelling of the folder or of a
+ * placeholder that spans it (`beforeSplit`), and to the start of a surrogate
+ * pair, so that what is kept never ends in half of a character.
  */
 function withoutUnfinishedLine(replaced: ReplacedText, rule: CutRule): string {
-  const { text, placeholders } = replaced;
+  const { text } = replaced;
   const lineEnd = rule.acrossLines
     ? -1
     : Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
   let cut = Math.max(lineEnd + 1, text.length - rule.bound);
-  cut = beforeWholeSpelling(text, cut, rule);
-  const split = placeholders.find(
-    (start) => start < cut && cut < start + SHELL_FOLDER_PLACEHOLDER.length,
-  );
-  if (split !== undefined) {
-    cut = split;
-  }
+  cut = beforeSplit(replaced, cut, rule);
   const before = text.charCodeAt(cut - 1);
   const after = text.charCodeAt(cut);
   if (
@@ -1113,6 +1127,14 @@ function answerBytes(answer: ShellAnswer): number {
   return Buffer.byteLength(JSON.stringify(answer), "utf8");
 }
 
+/** What the cut to the answer bound must not split (`beforeSplit`). */
+interface AnswerCuts {
+  readonly rule: CutRule;
+  /** `ReplacedText.placeholders` of each text. */
+  readonly stdout: readonly number[];
+  readonly stderr: readonly number[];
+}
+
 /**
  * The answer cut to `maxBytes` of its own JSON text.
  *
@@ -1130,15 +1152,15 @@ function answerBytes(answer: ShellAnswer): number {
  * of output and the bytes of JSON is assumed anywhere.
  *
  * A cut that lands inside a whole spelling of the folder that the
- * replacement left moves back to its start (`beforeWholeSpelling`), where a
- * `rule` is given: the start of it that the cut would keep is seen neither
- * by the replacement nor by the dispatcher's rule. A shorter text fits as
- * well.
+ * replacement left, or inside a placeholder that it wrote, moves back to its
+ * start (`beforeSplit`), where `cuts` are given: the start of a spelling
+ * that the cut would keep is seen neither by the replacement nor by the
+ * dispatcher's rule. A shorter text fits as well.
  */
 function fitShellAnswer(
   answer: ShellAnswer,
   maxBytes: number,
-  rule: CutRule | null,
+  cuts: AnswerCuts | null,
 ): ShellAnswer {
   if (answerBytes(answer) <= maxBytes) {
     return answer;
@@ -1148,22 +1170,28 @@ function fitShellAnswer(
   const wrapper = answerBytes({ ...answer, stdout: "", stderr: "" });
   const room = maxBytes - wrapper;
   /**
-   * `text` cut to `budget` bytes inside a JSON string, and back to the start
-   * of a whole spelling of the folder that spans the cut.
+   * `text`, the text of `stream`, cut to `budget` bytes inside a JSON
+   * string, and back to the start of what the cut must not split.
    */
-  const cut = (text: string, budget: number): string => {
+  const cut = (
+    stream: "stdout" | "stderr",
+    text: string,
+    budget: number,
+  ): string => {
     const kept = cutToEncoded(text, budget);
-    return rule === null || kept.length === text.length
-      ? kept
-      : text.slice(0, beforeWholeSpelling(text, kept.length, rule));
+    if (cuts === null || kept.length === text.length) {
+      return kept;
+    }
+    const replaced = { text, placeholders: cuts[stream] };
+    return text.slice(0, beforeSplit(replaced, kept.length, cuts.rule));
   };
   let { stdout, stderr } = answer;
   const errorBytes = encodedLength(stderr);
   if (errorBytes > room) {
-    stderr = cut(stderr, room);
+    stderr = cut("stderr", stderr, room);
     stdout = "";
   } else {
-    stdout = cut(stdout, room - errorBytes);
+    stdout = cut("stdout", stdout, room - errorBytes);
   }
   // Measured again, and cut further while it does not fit: the costs above
   // are this engine's, and a bound that is checked is worth more than a bound
@@ -1175,9 +1203,9 @@ function fitShellAnswer(
       break;
     }
     if (stdout === "") {
-      stderr = cut(stderr, Math.max(0, encodedLength(stderr) - over));
+      stderr = cut("stderr", stderr, Math.max(0, encodedLength(stderr) - over));
     } else {
-      stdout = cut(stdout, Math.max(0, encodedLength(stdout) - over));
+      stdout = cut("stdout", stdout, Math.max(0, encodedLength(stdout) - over));
     }
   }
   return Object.freeze({
@@ -1195,12 +1223,12 @@ function fitShellAnswer(
  * line of each dropped where the answer says that the streams may have
  * stopped in the middle of a write (`mayBeUnfinished`), and then the answer
  * cut to `maxBytes` of its own JSON text. The replacement comes first: a
- * whole match is then one placeholder, which the drop never splits, where a
+ * whole match is then one placeholder, which no cut splits, where a
  * drop of the raw text could cut a match in two and keep its start; and the
  * replacement changes the size of the texts, which the cut measures. A
  * spelling of the folder that the replacement left, because a name's
  * character continues it, is text that either cut could split, so both
- * look for one across the cut (`beforeWholeSpelling`).
+ * look for one across the cut as well (`beforeSplit`).
  */
 export function shellAnswerOf(options: {
   readonly answer: ShellAnswer;
@@ -1224,11 +1252,16 @@ export function shellAnswerOf(options: {
   );
   const stdout = replaceFolder(answer.stdout, patterns.folder);
   const stderr = replaceFolder(answer.stderr, patterns.folder);
+  const cuts = {
+    rule,
+    stdout: stdout.placeholders,
+    stderr: stderr.placeholders,
+  };
   if (!mayBeUnfinished(answer)) {
     return fitShellAnswer(
       { ...answer, stdout: stdout.text, stderr: stderr.text },
       options.maxBytes,
-      rule,
+      cuts,
     );
   }
   const keptStdout = withoutUnfinishedLine(stdout, rule);
@@ -1246,6 +1279,6 @@ export function shellAnswerOf(options: {
         keptStderr.length < stderr.text.length,
     },
     options.maxBytes,
-    rule,
+    cuts,
   );
 }
