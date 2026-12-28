@@ -481,6 +481,25 @@ function promptOf(
   return agentSystemPrompt(toolNames(params).map((name) => ({ name })));
 }
 
+/** The system prompt of a request, which is one block of text. */
+function systemOf(
+  params: Anthropic.MessageCreateParamsNonStreaming | undefined,
+): string {
+  const system = params?.system;
+  assert(Array.isArray(system) && system.length === 1);
+  return system[0]?.text ?? "";
+}
+
+/** A copy of `params` as the last request: no tool, and no mark at its end. */
+function asLast(
+  params: Anthropic.MessageCreateParamsNonStreaming,
+): Anthropic.MessageCreateParamsNonStreaming {
+  const last = structuredClone(params);
+  delete last.cache_control;
+  last.tool_choice = { type: "none" };
+  return last;
+}
+
 /** The tools of `repo.read`, which go with the file list. */
 const READ_TOOL_NAMES_OFFERED = [
   "list_directory",
@@ -541,8 +560,8 @@ test("a run without a repository asks Claude once with the model of the credenti
   // Without the file list, the one tool is the question to the owner, and
   // no parameter differs between models.
   expect(toolNames(params)).toEqual(["ask_person"]);
-  expect(params?.system).toBe(promptOf(params));
-  expect(params?.system).toContain(
+  expect(systemOf(params)).toBe(promptOf(params));
+  expect(systemOf(params)).toContain(
     "Your only tool for this request is ask_person",
   );
   expect(params).not.toHaveProperty("tool_choice");
@@ -601,7 +620,7 @@ test("the file list goes in its own block after repo.read was checked again, and
     "The repository's files are listed above. A file that Git does not track yet can be missing from the list, and a deleted file can still be in it: list_directory shows a folder as it is now. You may read the files with the tools.\n<request>\nWhy does the build fail?\n</request>",
   ]);
   expect(toolNames(params)).toEqual(ALL_TOOL_NAMES_OFFERED);
-  expect(params?.system).toBe(promptOf(params));
+  expect(systemOf(params)).toBe(promptOf(params));
   expect(params).not.toHaveProperty("tool_choice");
   expect(JSON.stringify(h.requests)).not.toContain(FOLDER);
 });
@@ -728,7 +747,7 @@ test("a tool is offered only while its capability is granted, and a denial of on
       "provider.use",
     ]);
     // The prompt of the request names the tools of that request.
-    expect(h.requests[0]?.system, name).toBe(promptOf(h.requests[0]));
+    expect(systemOf(h.requests[0]), name).toBe(promptOf(h.requests[0]));
   }
 });
 
@@ -783,7 +802,7 @@ test("a check that allows another capability or another repository offers no too
       "git_commit",
       "git_push",
     ]);
-    expect(h.requests[0]?.system, name).not.toContain("write_file");
+    expect(systemOf(h.requests[0]), name).not.toContain("write_file");
   }
 });
 
@@ -808,7 +827,7 @@ test("the tools of a request are decided again for the next one: a capability th
       "git_commit",
       "git_push",
     ]);
-    expect(params.system).not.toContain("write_file");
+    expect(systemOf(params)).not.toContain("write_file");
   }
   // One check of each capability per request, and no more.
   expect(
@@ -1056,7 +1075,7 @@ test("the estimate of a request that offers other tools than the last one does n
 test("the system prompt of a request says what the run may do, names the tools of that request, and holds the rule of each tool that it names", async () => {
   const granted = harness();
   await expect(granted.start()).resolves.toEqual({ outcome: "completed" });
-  const prompt = String(granted.requests[0]?.system);
+  const prompt = systemOf(granted.requests[0]);
   for (const name of ALL_TOOL_NAMES_OFFERED) {
     expect(prompt, name).toContain(name);
   }
@@ -1119,7 +1138,7 @@ test("the system prompt of a request says what the run may do, names the tools o
     without: ["repo.write", "git.commit", "git.push"],
   });
   await expect(readOnly.start()).resolves.toEqual({ outcome: "completed" });
-  const limited = String(readOnly.requests[0]?.system);
+  const limited = systemOf(readOnly.requests[0]);
   for (const name of [...WRITE_TOOL_NAMES_OFFERED, "git_commit", "git_push"]) {
     expect(limited, name).not.toContain(name);
   }
@@ -1660,6 +1679,46 @@ test("the last request allows no tool, and a tool call then fails the run with t
   expect(h.posts).toEqual([]);
 });
 
+test("every request marks the system prompt for the cache, and the messages of a run with a repository are marked up to the last request", async () => {
+  const mark = { type: "ephemeral" };
+  const h = harness({
+    limits: { maxRequests: 3 },
+    reply: (index) =>
+      index < 2
+        ? answer(
+            [toolUse(`toolu_${index}`, "list_directory", { path: "." })],
+            "tool_use",
+          )
+        : FINAL,
+  });
+  await expect(h.start()).resolves.toEqual({ outcome: "completed" });
+  expect(h.requests.map((params) => params.cache_control)).toEqual([
+    mark,
+    mark,
+    undefined,
+  ]);
+  for (const params of h.requests) {
+    expect(params.system).toEqual([
+      { type: "text", text: promptOf(params), cache_control: mark },
+    ]);
+    // Claude reads the cache only while nothing before the mark changes.
+    expect(params.tools).toEqual(h.requests[0]?.tools);
+    expect(params.system).toEqual(h.requests[0]?.system);
+  }
+  const [first, second, third] = h.requests.map(({ messages }) => messages);
+  expect(second?.slice(0, first?.length)).toEqual(first);
+  expect(third?.slice(0, second?.length)).toEqual(second);
+  // No block of the history has a mark, so a request marks two places.
+  expect(JSON.stringify(third)).not.toContain("cache_control");
+
+  const alone = harness({ context: { ok: true, context: WITHOUT_REPOSITORY } });
+  await expect(alone.start()).resolves.toEqual({ outcome: "completed" });
+  expect(alone.requests[0]).not.toHaveProperty("cache_control");
+  expect(alone.requests[0]?.system).toEqual([
+    { type: "text", text: promptOf(alone.requests[0]), cache_control: mark },
+  ]);
+});
+
 test("an answer on the last request is posted", async () => {
   const h = harness({
     limits: { maxRequests: 2 },
@@ -1696,6 +1755,31 @@ test("no request starts once the run's tokens reached the limit", async () => {
   });
   expect(h.requests).toHaveLength(1);
   expect(h.toolRuns).toHaveLength(1);
+});
+
+test("the tokens that Claude wrote to its cache or read from it count toward the run's limit like any other", async () => {
+  for (const field of [
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+  ] as const) {
+    const h = harness({
+      limits: { maxOutputTokens: 100, maxRunTokens: 100_000 },
+      reply: (index) =>
+        index === 0
+          ? answer(
+              [toolUse("toolu_0", "list_directory", { path: "." })],
+              "tool_use",
+              { input_tokens: 0, output_tokens: 0, [field]: 100_000 },
+            )
+          : FINAL,
+    });
+    await expect(h.start(), field).resolves.toEqual({
+      outcome: "failed",
+      reason: "token_limit",
+    });
+    expect(h.requests, field).toHaveLength(1);
+  }
 });
 
 test("the tokens below the limit let the next request go", async () => {
@@ -1791,8 +1875,7 @@ async function secondRequests() {
   const omitted = (
     count: number,
   ): Anthropic.MessageCreateParamsNonStreaming => {
-    const params = structuredClone(whole);
-    params.tool_choice = { type: "none" };
+    const params = asLast(whole);
     const [request, assistant, results] = params.messages;
     assert(assistant !== undefined && typeof assistant.content !== "string");
     assert(results !== undefined && typeof results.content !== "string");
@@ -2761,7 +2844,7 @@ test("the owner's answer goes back as the result of the call, without a tool rec
   ]);
   assert(first !== undefined && second !== undefined);
   expect(second.tools).toEqual(first.tools);
-  expect(second.system).toBe(first.system);
+  expect(second.system).toEqual(first.system);
   expect(second).not.toHaveProperty("tool_choice");
   expect(boundThinking(second).map(({ id }) => id)).toEqual(["t0"]);
   expect(h.records).toEqual([]);
@@ -2901,7 +2984,7 @@ test("a run without a repository asks twice, once without an answer, and then an
   expect(h.requests).toHaveLength(3);
   for (const params of h.requests) {
     expect(toolNames(params)).toEqual(["ask_person"]);
-    expect(params.system).toBe(h.requests[0]?.system);
+    expect(params.system).toEqual(h.requests[0]?.system);
     expect(params).not.toHaveProperty("tool_choice");
   }
   // The refused question changed nothing of what is offered, so the
@@ -3172,14 +3255,16 @@ test("a question is asked only with room for the longest answer and for every to
       context.repository.included ? ALL_TOOL_NAMES_OFFERED : ["ask_person"],
     );
     // The check measures the last request, which also names its tool choice.
-    const used =
-      maxRunTokens -
-      estimateRequestTokens({ ...roomy, tool_choice: { type: "none" } });
+    const used = maxRunTokens - estimateRequestTokens(asLast(roomy));
 
     const exact = await run(used);
     expect(exact.outcome, name).toEqual({ outcome: "completed" });
     expect(exact.h.questions, name).toHaveLength(1);
-    expect(exact.h.requests[1], name).toEqual(roomy);
+    // With a repository, the mark at the end makes a request a little longer
+    // than the last one, which has none, so only the last one fits here.
+    expect(exact.h.requests[1], name).toEqual(
+      context.repository.included ? asLast(roomy) : roomy,
+    );
 
     const short = await run(used + 1);
     expect(short.outcome, name).toEqual({
@@ -3217,10 +3302,10 @@ test("a question is still asked when the next request fits only without a large 
     });
     return { h, outcome: await h.start() };
   };
-  const expected = structuredClone((await run(0)).h.requests[2]);
-  assert(expected !== undefined);
-  const whole = estimateRequestTokens(expected);
-  expected.tool_choice = { type: "none" };
+  const roomy = (await run(0)).h.requests[2];
+  assert(roomy !== undefined);
+  const whole = estimateRequestTokens(roomy);
+  const expected = asLast(roomy);
   expected.messages[2] = {
     role: "user",
     content: [
@@ -3356,7 +3441,8 @@ test("a question beyond the limit of tool calls leaves no room for an answer, so
   };
   const roomy = (await run(0)).h.requests[1];
   assert(roomy !== undefined);
-  const needed = estimateRequestTokens(roomy);
+  // It goes as the last request, which is a little shorter.
+  const needed = estimateRequestTokens(asLast(roomy));
 
   const exact = await run(maxRunTokens - needed);
   expect(exact.outcome).toEqual({ outcome: "completed" });
@@ -3391,9 +3477,9 @@ test("a last request that is shortened leaves out the results of the other tools
   const limits = { maxOutputTokens: 100, maxRunTokens };
   const roomy = harness({ limits, ask, reply: reply(0) });
   await expect(roomy.start()).resolves.toEqual({ outcome: "completed" });
-  const expected = structuredClone(roomy.requests[2]);
-  assert(expected !== undefined);
-  expected.tool_choice = { type: "none" };
+  const whole = roomy.requests[2];
+  assert(whole !== undefined);
+  const expected = asLast(whole);
   expect(expected.messages[2]).toEqual({
     role: "user",
     content: [
