@@ -172,8 +172,7 @@ import {
  * The longest wait for the first list of this device's connections
  * (`listKnown`): the pause after a read that the server answered with
  * `rate_limited`, and the 30 seconds that the request after it may take
- * (`API_REQUEST_TIMEOUT_MS`). A default until the Project Manager decides
- * (#450).
+ * (`API_REQUEST_TIMEOUT_MS`).
  */
 export const PROVIDER_LIST_WAIT_MS = RATE_LIMITED_RETRY_MS + 30_000;
 
@@ -315,8 +314,7 @@ export function providerKeyStateAfterFailure(error: unknown): ProviderKeyState {
  * How often list reads repeat a check that failed when the system may have
  * been asked to decrypt the key. A system that asks the person first gives
  * `unreadable` when they refuse, so a repetition with every list read would
- * ask them again at every reconnect. A default until the Project Manager
- * decides (#450).
+ * ask them again at every reconnect.
  */
 const DECRYPTION_RECHECKS = 1;
 
@@ -930,11 +928,10 @@ export function createProviderConnectionService(
    * while one runs writes again after it. A failure is logged with fixed
    * text and changes nothing that is shown: the verdicts stay in memory
    * until the process ends. A failed write is tried again with the next
-   * change, and with the backoff of a failed write of the repository links
-   * (default until the Project Manager decides, #450), so that the file
-   * does not keep a verdict that was dropped. No write starts before the
-   * first read of the file answered (`checksLoaded`); a change made
-   * meanwhile is written then.
+   * change, and with the backoff of a failed write of the repository links,
+   * so that the file does not keep a verdict that was dropped. No write
+   * starts before the first read of the file answered (`checksLoaded`); a
+   * change made meanwhile is written then.
    *
    * A close does not stop the writes, as the seen claims' writes are not
    * stopped (claims/service.ts): the file's write is asynchronous, so a

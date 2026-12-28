@@ -47,8 +47,7 @@ export const SYSTEM_TIMERS: Timers = Object.freeze({
  * each failed read in a row. After `STATUS_RETRY_LIMIT` retries the next read
  * waits for a file change, or, when the repository is not watched, for a
  * window that gets the focus: a repository whose status always takes too long
- * must not be read without end while nobody looks at it. Defaults until the
- * Project Manager decides (#450).
+ * must not be read without end while nobody looks at it.
  */
 export const STATUS_RETRY_BASE_MS = 10_000;
 export const STATUS_RETRY_LIMIT = 5;

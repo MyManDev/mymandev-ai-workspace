@@ -54,8 +54,8 @@
 //   path or a `file://` URL: Git starts `git-receive-pack` for that
 //   repository on this machine without the push's `-c` options, so its
 //   `pre-receive`, `update`, `post-receive`, `post-update`, and
-//   `reference-transaction` hooks run here, and whether such a push is
-//   refused is open (Project Manager, #450).
+//   `reference-transaction` hooks run here. Whether such a push is refused
+//   is an open question for the Project Manager.
 // - A push goes only to the branch's configured upstream, with the person's
 //   existing Git credentials, never a force, and no credential is stored.
 //   The remote and the ref come from `branch.<name>.remote` and
@@ -247,10 +247,7 @@ import {
   type ToolRunOutcome,
 } from "./tool-dispatcher.ts";
 
-/**
- * The names of the Git tools (defaults until the Project Manager
- * decides, #450).
- */
+/** The names of the Git tools. */
 export const GIT_TOOL_NAMES = Object.freeze({
   status: "git_status",
   diff: "git_diff",
@@ -284,8 +281,7 @@ const NO_AUTO_MAINTENANCE = Object.freeze([
 ]);
 
 /**
- * The bounds of the Git tools (defaults until the Project Manager
- * decides, #450):
+ * The bounds of the Git tools:
  *
  * - `maxChanges`: at most this many changed paths are answered by
  *   `git_status`; more is answered with `truncated: true`. The counts of the
@@ -311,11 +307,10 @@ export const GIT_TOOL_LIMITS = Object.freeze({
 });
 
 /**
- * What one Git command of a tool may take (defaults until the Project
- * Manager decides, #450). A command that runs longer is killed (`timeout`), and
- * one that writes more output is killed as well (`answer_too_large`). A push
- * reaches a remote over the network, so it gets the longest time; every
- * other command is local.
+ * What one Git command of a tool may take. A command that runs longer is
+ * killed (`timeout`), and one that writes more output is killed as well
+ * (`answer_too_large`). A push reaches a remote over the network, so it gets
+ * the longest time; every other command is local.
  */
 export const GIT_TOOL_GIT_LIMITS: Readonly<
   Record<"query" | "status" | "names" | "diff" | "commit" | "push", GitLimits>
@@ -497,10 +492,9 @@ function hasVisibleCharacter(text: string): boolean {
 }
 
 /**
- * A commit message (defaults until the Project Manager decides, #450): text
- * of at most `maxMessageLength` UTF-16 code units that is well-formed (no lone
- * surrogate, which UTF-8 cannot hold), holds no control character but the
- * line feed, holds no character that reorders text
+ * A commit message: text of at most `maxMessageLength` UTF-16 code units
+ * that is well-formed (no lone surrogate, which UTF-8 cannot hold), holds no
+ * control character but the line feed, holds no character that reorders text
  * (`REORDERING_CHARACTERS`), and holds at least one character a reader can
  * see. A message that these rules refuse is an invalid input
  * (`invalid_input`), as any other input that does not parse. A zero-width
@@ -548,8 +542,7 @@ const StatusInputSchema = z.strictObject({});
  * `git_diff`: no field shows the changes of the working tree against the
  * index, which is what an agent has just written; `staged: true` shows the
  * changes of the index against `HEAD`, which is what a commit without paths
- * would commit; `path` narrows both to one path of the repository (defaults
- * until the Project Manager decides, #450).
+ * would commit; `path` narrows both to one path of the repository.
  */
 const DiffInputSchema = z.strictObject({
   path: z.string().optional(),

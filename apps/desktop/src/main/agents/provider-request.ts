@@ -83,7 +83,7 @@ export function withProviderRequestOptions(
  *   the connection failed. Left to itself, the Anthropic SDK does so only
  *   for a `TypeError`, which Electron's `fetch` does not give here, and the
  *   OpenAI SDK never. An answer that was produced and lost is produced, and
- *   may be paid, again (default until the Project Manager decides, #450).
+ *   may be paid, again.
  * - A good answer that forbids another attempt (`x-should-retry: false`,
  *   which both SDKs obey for a refusal) is returned, and fails again where
  *   the SDK reads it, which then sends nothing again.

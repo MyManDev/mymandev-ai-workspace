@@ -24,7 +24,7 @@ const scheduleWithSetTimeout: ScheduleTimer = (callback, delayMs) => {
 /**
  * The longest time, from the first `will-quit`, that the quit waits for the
  * kills of running commands, so that a kill that hangs cannot keep the
- * application open. A default until the Project Manager decides (#450).
+ * application open.
  */
 export const QUIT_KILL_WAIT_MS = 5_000;
 

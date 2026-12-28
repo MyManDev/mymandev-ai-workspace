@@ -95,13 +95,13 @@ export const TRACKED_FILES_ARGS_BEFORE_SPARSE: readonly string[] =
 const USAGE_ERROR = 129;
 
 /**
- * What the command may take (defaults until the Project Manager decides, #450).
- * The time is that of the whole repository part of a context, whose deadline
- * aborts the command through the signal in any case. An index with more
- * output is cut at the bound: the entries that were read are used, and the
- * list says `truncated: true`. The bound also holds the time that
- * `trackedFileList` takes, up to about two seconds on a slow computer: nothing
- * else of the main process runs meanwhile, the deadline's timer included.
+ * What the command may take. The time is that of the whole repository part
+ * of a context, whose deadline aborts the command through the signal in any
+ * case. An index with more output is cut at the bound: the entries that were
+ * read are used, and the list says `truncated: true`. The bound also holds
+ * the time that `trackedFileList` takes, up to about two seconds on a slow
+ * computer: nothing else of the main process runs meanwhile, the deadline's
+ * timer included.
  */
 export const TRACKED_FILES_GIT_LIMITS: GitLimits = Object.freeze({
   timeoutMs: REPOSITORY_FILE_LIST_LIMITS.deadlineMs,

@@ -24,9 +24,9 @@
 // - The model reads fixed sentences and the person's answer, never a text of
 //   the server and never its own question again.
 //
-// Defaults until the Project Manager decides (#450): the sentences below, the
-// code `not_run`, taking the first of several questions, and the refusal of an
-// input with another field.
+// Project Manager decision of 2026-12-28 (#450): the sentences below, the
+// code `not_run`, taking the first of several questions, and the refusal of
+// an input with another field stay as they are.
 //
 // Nothing here knows a wire: each executor puts the results in its own
 // provider's blocks. This module must not import a provider SDK.

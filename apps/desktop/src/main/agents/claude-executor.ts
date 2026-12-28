@@ -109,21 +109,21 @@
 // settles at once with `aborted`, which the supervisor ignores. A post that
 // was already sent may still be stored by the server.
 //
-// Defaults until the Project Manager decides (#450): the limits' values, the
-// estimate of a request's tokens and its scale from the reported input of
-// the run's requests so far, the tool results that count as content, the
-// system prompt's text, the shape of the first message, requests that are
-// not streamed, no `thinking`, `effort`, or sampling parameter (the model
-// is the person's choice, and those differ between models), the
-// tools of the repository offered only when the context holds the file list,
-// one check of each of `repo.write`, `git.commit`, and `git.push` per
-// request, the thinking blocks left out of the history once the list is left
-// out, a request offers something else than the last one, or the last request
-// is trimmed, the failure codes, and posting the answer before `running ->
-// completed`. The question to the owner has its own (`ask-person.ts`). The
-// shell tool is declared for every request of a run with a
-// repository, which is not a default but what the decision of 2026-12-16
-// leaves (`SHELL_TOOLS`).
+// Choices (Project Manager decision of 2026-12-28, #450): the limits'
+// values, the estimate of a request's tokens and its scale from the reported
+// input of the run's requests so far, the tool results that count as
+// content, the system prompt's text, the shape of the first message,
+// requests that are not streamed, no `thinking`, `effort`, or sampling
+// parameter (the model is the person's choice, and those differ between
+// models), the tools of the repository offered only when the context holds
+// the file list, one check of each of `repo.write`, `git.commit`, and
+// `git.push` per request, the thinking blocks left out of the history once
+// the list is left out, a request offers something else than the last one,
+// or the last request is trimmed, the failure codes, and posting the answer
+// before `running -> completed`. The question to the owner has its own
+// (`ask-person.ts`). The shell tool is declared for every request of a run
+// with a repository, which is what the decision of 2026-12-16 leaves
+// (`SHELL_TOOLS`).
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderConnectionId } from "@mymandev/protocol";
 import type {
@@ -279,28 +279,26 @@ export const CLAUDE_RUN_LIMITS: ClaudeRunLimits = Object.freeze({
 
 /**
  * The bytes of a request's JSON body that the estimate counts as one input
- * token (default until the Project Manager decides, #450): a conservative upper
- * bound, as the security review asked. Claude's tokenizers give about 3 to
- * 4 bytes of English or code per token, the tokenizer of the newer models
- * (Claude Opus 4.7 and later, every model of the closed list) up to a third
- * more tokens for the same text, and the body's JSON makes the text longer,
- * not shorter: a tool result is JSON text inside JSON, so each of its quotes
- * and line breaks is escaped twice. Text that is mostly rare characters
- * could still count more tokens than its bytes divided by 3; the run's
- * tally then corrects with the counts that Claude reports, and the estimate
- * of every later request is scaled by the furthest that the reported input
- * of a request so far passed its estimate (`estimateRequestTokens`). The SDK's
- * `countTokens` is not used: it is another request to the provider that
- * sends the same repository content, so it would need its own checks of
- * `provider.use` and `repo.read`, and it adds a round trip and its own rate
- * limit to every turn.
+ * token: a conservative upper bound, as the security review asked. Claude's
+ * tokenizers give about 3 to 4 bytes of English or code per token, the
+ * tokenizer of the newer models (Claude Opus 4.7 and later, every model of
+ * the closed list) up to a third more tokens for the same text, and the
+ * body's JSON makes the text longer, not shorter: a tool result is JSON text
+ * inside JSON, so each of its quotes and line breaks is escaped twice. Text
+ * that is mostly rare characters could still count more tokens than its
+ * bytes divided by 3; the run's tally then corrects with the counts that
+ * Claude reports, and the estimate of every later request is scaled by the
+ * furthest that the reported input of a request so far passed its estimate
+ * (`estimateRequestTokens`). The SDK's `countTokens` is not used: it is
+ * another request to the provider that sends the same repository content, so
+ * it would need its own checks of `provider.use` and `repo.read`, and it
+ * adds a round trip and its own rate limit to every turn.
  */
 export const CLAUDE_ESTIMATE_BYTES_PER_TOKEN = 3;
 
 /**
  * Tokens added to each estimate for what the API adds to a request, such as
- * the system prompt of tool use (a few hundred tokens), with room to spare
- * (default until the Project Manager decides, #450).
+ * the system prompt of tool use (a few hundred tokens), with room to spare.
  */
 export const CLAUDE_ESTIMATE_OVERHEAD_TOKENS = 1_000;
 

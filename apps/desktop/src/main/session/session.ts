@@ -80,7 +80,6 @@ export const REPLACEMENT_GRACE_MS = 10 * 60_000;
  * minutes. The mint that cached the token comes on top: one token and two of
  * each request. An ask in which the API refuses both keys costs one more of
  * each request (`mint`); if every ask did, they would take 30 of the 60.
- * Default until the Project Manager decides (#450).
  */
 export const REPLACEMENT_ASK_INTERVAL_MS = 60_000;
 
@@ -116,8 +115,7 @@ export const DEVICE_LIST_MAX_ANSWER_BYTES = 1024 * 1024;
  * each failed read in a row up to `RECORD_RETRY_MAX_MS` and then goes on with
  * that wait, because one read of a small file costs little and the device
  * stays offline until one succeeds. The session notes, which lie next to the
- * record, are read again and written again with the same waits. Defaults
- * until the Project Manager decides (#450).
+ * record, are read again and written again with the same waits.
  */
 export const RECORD_RETRY_BASE_MS = 1_000;
 export const RECORD_RETRY_MAX_MS = 60_000;
@@ -2492,8 +2490,7 @@ export function createDeviceSession(
    * the device holds, unless the file names them all already. If the first
    * write fails, a second one follows at once, before anything waits for the
    * network. A marker that cannot be written then holds in memory, and
-   * `reportInQueue` tries once more. The number of tries is a default until
-   * the Project Manager decides (#450).
+   * `reportInQueue` tries once more.
    */
   function markSignedOut(facts: ReadyFacts): Promise<void> {
     const publicKeys = markedKeys(facts);

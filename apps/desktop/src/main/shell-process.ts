@@ -13,18 +13,17 @@
 //   (`shellProgram`), never taken from the command, from `COMSPEC`, or from
 //   `SHELL`: a variable of the environment would otherwise choose the
 //   program that runs the agent's text.
-// - The environment is the application's own, passed on unchanged (default
-//   until the Project Manager decides, #450); the packaged application has
-//   no `NODE_OPTIONS` and no `NODE_EXTRA_CA_CERTS`, which Electron takes out
-//   (`package-base.ts`). A command needs the environment
-//   of the project's own tools - the `PATH` that a version manager set, the
-//   proxy variables of the person's network - and it runs as the person's
-//   own user in their own repository, so withholding variables would protect
-//   nothing that the command could not read from the person's files anyway.
-//   This is the capability that `terminal.execute` grants, and the grant is
-//   what stands in front of it. Two things are true of it and are not
-//   excuses (security review of 2026-12-18): the inherited environment hands
-//   a command `SSH_AUTH_SOCK`, `GIT_*`, `AWS_*`,
+// - The environment is the application's own, passed on unchanged; the
+//   packaged application has no `NODE_OPTIONS` and no `NODE_EXTRA_CA_CERTS`,
+//   which Electron takes out (`package-base.ts`). A command needs the
+//   environment of the project's own tools - the `PATH` that a version
+//   manager set, the proxy variables of the person's network - and it runs
+//   as the person's own user in their own repository, so withholding
+//   variables would protect nothing that the command could not read from the
+//   person's files anyway. This is the capability that `terminal.execute`
+//   grants, and the grant is what stands in front of it. Two things are true
+//   of it and are not excuses (security review of 2026-12-18): the inherited
+//   environment hands a command `SSH_AUTH_SOCK`, `GIT_*`, `AWS_*`,
 //   `GOOGLE_APPLICATION_CREDENTIALS` and whatever else the person's profile
 //   exports, which one `env` reaches without reading a file; and the
 //   environment that a packaged application inherits is not always the

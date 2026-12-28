@@ -10,9 +10,9 @@
 // record hold (the record holds the result `git_failed`, never the reason).
 
 /**
- * Why a Git tool refuses, a closed list (defaults until the Project Manager
- * decides, #450). It is the `reason` of the call refusal `git_failed`, as
- * `REPOSITORY_PATH_REFUSALS` is the reason of `path_refused`.
+ * Why a Git tool refuses, a closed list. It is the `reason` of the call
+ * refusal `git_failed`, as `REPOSITORY_PATH_REFUSALS` is the reason of
+ * `path_refused`.
  *
  * - `git_unavailable`: no `git` was found, it is older than
  *   `MIN_GIT_VERSION`, or its version check failed: `git version` could not
@@ -62,8 +62,7 @@
  *   upstream (Project Manager decision of 2026-12-07).
  * - `behind_upstream`: the branch is behind its upstream as the local
  *   remote-tracking ref knows it. The push is refused rather than brought up
- *   to date, because merging or rebasing changes the working tree (default
- *   until the Project Manager decides, #450).
+ *   to date, because merging or rebasing changes the working tree.
  * - `repository_config`: the repository's own Git configuration holds one of
  *   the settings of `git-push-settings.ts`, which can start a program during
  *   the push or change where the push goes (Project Manager decision of

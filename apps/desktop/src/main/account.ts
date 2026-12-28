@@ -504,8 +504,7 @@ export { SIGN_IN_START_COOLDOWN_MS };
  * The wait before the startup reads the files of the device key again after
  * a file error, for example while another program holds one. It doubles with
  * each failed read in a row. After `KEY_LOAD_RETRY_LIMIT` retries, 15
- * seconds in all, the key state is `failed` until the next start. Defaults
- * until the Project Manager decides (#450).
+ * seconds in all, the key state is `failed` until the next start.
  */
 export const KEY_LOAD_RETRY_BASE_MS = 1_000;
 export const KEY_LOAD_RETRY_LIMIT = 4;
@@ -514,7 +513,7 @@ export const KEY_LOAD_RETRY_LIMIT = 4;
  * The wait before a sign-out that the API has not learned is reported again
  * (ADR 0014: the desktop reports it when it is online again). It doubles with
  * each try up to `SIGN_OUT_REPORT_RETRY_MAX_MS` and starts again when the
- * system resumes. Defaults until the Project Manager decides (#450).
+ * system resumes.
  */
 export const SIGN_OUT_REPORT_RETRY_BASE_MS = 30_000;
 export const SIGN_OUT_REPORT_RETRY_MAX_MS = 300_000;

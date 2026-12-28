@@ -196,8 +196,7 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
 
 /**
  * The bounds of the write tools (`maxContentBytes` by the Project Manager's
- * decision of 2026-12-14; the others defaults until the Project Manager
- * decides, #450):
+ * decision of 2026-12-14):
  *
  * - `maxContentBytes`: the longest content that `write_file` writes, in
  *   bytes of UTF-8, and so the largest file that it leaves behind; a longer
@@ -211,11 +210,9 @@ import { isDeniedWritePath, isNestedDenyParent } from "./write-deny-list.ts";
  *   of JSON, which the dispatcher refuses before the tool is reached, with
  *   its own code for an input it cannot take (`invalid_input`). What always
  *   fits is 32 KiB of characters that JSON writes as themselves; a content
- *   with escapes fits until the whole input reaches 64 KiB. A code of its
- *   own for an input that is too large is a question for the Project
- *   Manager (#450), which `apps/desktop/docs/tool-execution.md` holds
- *   ("Defaults that the Project Manager is to settle"), because a new refusal
- *   code is also a new value of the recorded results of a call.
+ *   with escapes fits until the whole input reaches 64 KiB. An input that is
+ *   too large has no code of its own, because a new refusal code is also a
+ *   new value of the recorded results of a call.
  * - `maxEditedBytes`: the largest file that `edit_file` reads, and the
  *   largest file that it leaves behind, in bytes. It is the read tools'
  *   `READ_TOOL_LIMITS.maxFileBytes` (128 KiB), the ceiling of what
@@ -246,10 +243,7 @@ export const WRITE_TOOL_LIMITS = Object.freeze({
   tempPrefix: ".mymandev-write-",
 });
 
-/**
- * The names of the write tools (defaults until the Project Manager
- * decides, #450).
- */
+/** The names of the write tools. */
 export const WRITE_TOOL_NAMES = Object.freeze({
   writeFile: "write_file",
   editFile: "edit_file",
@@ -545,8 +539,7 @@ async function foldersHold(
  * A folder of the path whose change time moved for another reason answers
  * `changed` although the action already happened, because after the action
  * nothing can be started again: the action's own record is on the device,
- * and the agent reads the path again to see what is there (default until the
- * Project Manager decides, #450).
+ * and the agent reads the path again to see what is there.
  */
 async function foldersUnchanged(
   files: WriteToolFileSystem,
@@ -660,8 +653,8 @@ const NANOSECONDS_PER_MILLISECOND = 1_000_000n;
  * and the subject is the path that the call names, as the call wrote it: the
  * dispatcher holds it to the lexical path rules itself and refuses the call
  * when it does not pass. For `move_path` it is the destination, the path
- * that the move creates (default until the Project Manager decides, #450: one
- * record holds one path, and the record format has one subject).
+ * that the move creates (one record holds one path, and the record format
+ * has one subject).
  */
 function pathSubject<Input>(of: (input: Input) => string) {
   return Object.freeze({ kind: "path" as const, of });
@@ -1336,8 +1329,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       }
       const { root, target } = ready;
       if (target.existing !== null) {
-        // A folder that is already there is the answer of this call too
-        // (default until the Project Manager decides, #450).
+        // A folder that is already there is the answer of this call too.
         return target.existing.kind === "directory"
           ? { ok: true, result: { path: target.text, created: false } }
           : failed("not_a_directory");
@@ -1410,8 +1402,8 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
         }
       } catch (error) {
         const code = errorCode(error);
-        // A folder with entries is never deleted (default until the Project
-        // Manager decides, #450): the call names each path that it deletes.
+        // A folder with entries is never deleted: the call names each path
+        // that it deletes.
         if (code === "ENOTEMPTY" || code === "EEXIST") {
           return failed("not_empty");
         }
@@ -1459,18 +1451,14 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
       if (existing.kind !== "file" && existing.kind !== "directory") {
         return failed("not_a_file");
       }
-      // A move never overwrites (default until the Project Manager
-      // decides, #450).
+      // A move never overwrites.
       if (to.existing !== null) {
         return failed("exists");
       }
       if (existing.kind === "directory") {
         // A folder is never moved into itself: the file system refuses it
         // (`EINVAL`), and refusing it here says so without acting at all.
-        // It has no code of its own (`write_failed`), which is a default
-        // and a question for the Project Manager (#450)
-        // (`apps/desktop/docs/tool-execution.md`, "Defaults that the Project
-        // Manager is to settle").
+        // It has no code of its own (`write_failed`).
         if (to.leaf.startsWith(`${from.leaf}${pathApi.sep}`)) {
           return failed("write_failed");
         }
@@ -1606,9 +1594,7 @@ const CREATE_FLAGS =
  * holds declarations and the files that this repository's own checks and its
  * CI run, not every file that runs code, so any `*.sh` outside a denied folder
  * and `gradlew` are writable (`write-deny-list.ts`, "What the list does not
- * do"). Defaults until the Project Manager decides (#450): this mode for a new
- * file, the nine permission bits of a replaced file carried over, and `setuid`,
- * `setgid`, and the sticky bit never carried over.
+ * do"). `setuid`, `setgid`, and the sticky bit are never carried over.
  */
 const CREATE_MODE = 0o666;
 

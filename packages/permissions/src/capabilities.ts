@@ -12,8 +12,8 @@ import type {
 // whole grant travels on the wire. The scope types are re-exported from
 // there. The two scope constants cannot be: re-exporting a value would import
 // one. They are copies, which `satisfies` holds equal to the protocol's, so
-// that a difference does not compile, and a test compares them. Provisional
-// (#450): see "Open decisions" in the protocol README.
+// that a difference does not compile, and a test compares them; "Choices and
+// their alternatives" in the protocol README says why.
 
 export type {
   GrantScopeKind,

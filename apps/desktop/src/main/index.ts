@@ -487,15 +487,14 @@ function start(): void {
   // the data folder, which the single-instance lock keeps to this instance.
   // The record of a shell start is flushed to disk before the check allows
   // it; when a record cannot be written, the check denies the start
-  // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept
-  // (defaults until the Project Manager decides, #450). The recorder touches
-  // the disk at the first record only, and it closes, flushing its file, after
-  // every service that checks, and only once the microtasks of the quit
-  // have drained (`closeAfterDrain`): the tool call or the context walk that
-  // the run supervisor's close aborted writes its record two microtask
-  // turns later, which a close in the same loop would refuse. The logs are
-  // fixed text with a failure code at most, never a record, an ID, or a
-  // path.
+  // (`record_failed`). The files rotate at 2 MiB, and the newest 5 are kept.
+  // The recorder touches the disk at the first record only, and it closes,
+  // flushing its file, after every service that checks, and only once the
+  // microtasks of the quit have drained (`closeAfterDrain`): the tool call
+  // or the context walk that the run supervisor's close aborted writes its
+  // record two microtask turns later, which a close in the same loop would
+  // refuse. The logs are fixed text with a failure code at most, never a
+  // record, an ID, or a path.
   const enforcementRecorder = createSystemEnforcementRecorder((message) =>
     console.info(message),
   );
