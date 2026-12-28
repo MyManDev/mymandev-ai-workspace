@@ -88,8 +88,9 @@ test("the application gets a new ad-hoc signature after its last change, without
   const { config } = await macosPackager();
 
   expect(config.electronFuses?.resetAdHocDarwinSignature).toBe(true);
-  // A hook could change the application after the signature.
-  for (const hook of ["afterPack", "afterSign", "afterAllArtifactBuild"]) {
+  // These hooks could change the application after the signature. The one of
+  // the license notices, afterPack, runs before it.
+  for (const hook of ["afterSign", "afterAllArtifactBuild"]) {
     expect(config).not.toHaveProperty(hook);
   }
 });

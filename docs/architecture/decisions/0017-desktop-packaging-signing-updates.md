@@ -49,6 +49,7 @@ The [decision paper on #17](https://github.com/MyManDev/mymandev-ai-workspace/is
 
 - [`apps/desktop/config/windows-package.ts`](../../../apps/desktop/config/windows-package.ts) and its test: the Windows test package, with the application ID, the installation for one person, `deleteAppDataOnUninstall: false`, and the switches in the packaged program.
 - [`macos-package.ts`](../../../apps/desktop/config/macos-package.ts) and [`linux-package.ts`](../../../apps/desktop/config/linux-package.ts) beside it, and their tests: the configuration of the unsigned test packages for macOS and Linux (#710). They have not been built or started yet.
+- [`license-notices.ts`](../../../apps/desktop/config/license-notices.ts) and its test: the license notices of every package (decision 8, #710). Only the Windows test package has been made with them.
 - The rest is not built yet.
 
 ## Needs Project Manager decision

@@ -4,6 +4,7 @@ import electronChecksums from "electron/checksums.json" with { type: "json" };
 import { Packager, WinPackager } from "electron-builder";
 import { afterEach, expect, test, vi } from "vitest";
 import { PRODUCT_NAME } from "../src/shared/product.ts";
+import { addLicenseNotices } from "./license-notices.ts";
 import {
   windowsPackageConfiguration,
   windowsPackageOptions,
@@ -38,6 +39,7 @@ test("the configuration is exactly this, so a change of the shared part cannot c
     directories: { output: "dist" },
     files: ["out/**", "package.json"],
     asar: true,
+    afterPack: addLicenseNotices,
     electronFuses: {
       runAsNode: false,
       enableNodeOptionsEnvironmentVariable: false,

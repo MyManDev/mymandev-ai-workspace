@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CliOptions, Configuration } from "electron-builder";
 import { describe, expect, test } from "vitest";
+import { addLicenseNotices } from "./license-notices.ts";
 import { linuxPackageOptions } from "./linux-package.ts";
 import { macosPackageOptions } from "./macos-package.ts";
 
@@ -75,6 +76,12 @@ describe.each(SYSTEMS)(
       for (const option of ["files", "extraFiles", "extraResources", "asar"]) {
         expect(configuration[section]).not.toHaveProperty(option);
       }
+    });
+
+    test("the license notices are put into the package", () => {
+      const { afterPack } = configurationOf(optionsFor(PROJECT_DIR));
+
+      expect(afterPack).toBe(addLicenseNotices);
     });
 
     test("each Electron archive is checked against the checksum in the installed electron package", () => {

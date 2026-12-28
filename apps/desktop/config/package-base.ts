@@ -1,6 +1,7 @@
 import electronChecksums from "electron/checksums.json" with { type: "json" };
 import type { Configuration } from "electron-builder";
 import { PRODUCT_NAME } from "../src/shared/product.ts";
+import { addLicenseNotices } from "./license-notices.ts";
 
 // What the test packages for Windows, macOS, and Linux share (#17, #710,
 // ADR 0017). windows-package.ts, macos-package.ts, and linux-package.ts add
@@ -38,6 +39,8 @@ export function basePackageConfiguration() {
     // electron-vite bundles everything that the application loads into out/.
     files: ["out/**", "package.json"],
     asar: true,
+    // Puts the license notices into the package, and stops without them.
+    afterPack: addLicenseNotices,
     // Switches in the Electron program itself, which nothing in its
     // environment or on its command line can turn back (#17, Project
     // Manager decision of 2026-12-28). Otherwise, another program could run
