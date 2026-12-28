@@ -22,6 +22,7 @@ The sidebar on the left lists the screens of the selected workspace: "Home", "Ac
 - "Account" shows this device and its sign-in, every device of your account, and the AI provider connections of this device.
 - "People" shows the people of the selected workspace, and for the owner and the admins also the recent claims, the open invitations, and the join requests.
 - "Join" lets you join a workspace with an invitation code, or ask to join one with its ID.
+- "About" shows the version of the application and the commit that it was built from, for example "Version 0.0.0 (commit 1a2b3c4)". Name them when you report a problem.
 
 When you open a project, its screens appear: "Chat", "Tasks", "Decisions", and "Permissions". "Tasks" has no content today. "Decisions" is the place for the questions that agents ask during their runs, and a number beside its name says how many of them wait for an answer from this computer (see [Questions of an agent](agents-and-runs.md#questions-of-an-agent)).
 

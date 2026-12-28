@@ -11,6 +11,7 @@ if (container === null) {
 createRoot(container).render(
   <StrictMode>
     <App
+      appVersion={import.meta.env.APP_VERSION}
       electronVersion={window.desktop?.electronVersion}
       runtime={window.desktop?.runtime}
       repositories={window.desktop?.repositories}
