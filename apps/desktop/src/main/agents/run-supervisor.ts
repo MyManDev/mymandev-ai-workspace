@@ -131,10 +131,10 @@
 //   from the activity of the open project. The device gets no event of the
 //   server or of another device from a workspace that is not selected, so
 //   the end of a run there is heard only once its project is open again;
-//   until then, a run there that waits for an answer goes on waiting, at
-//   most until the end of its wait. The device's own report of a run's end
-//   comes back as the same event while it is on its way, so it changes
-//   nothing.
+//   until then, a run there that waits for an answer goes on waiting, and
+//   one whose answer came there is held, both at most until the end of the
+//   wait (see "Questions"). The device's own report of a run's end comes
+//   back as the same event while it is on its way, so it changes nothing.
 // - Interrupted runs (default 6 of 2026-11-24). A lost connection aborts
 //   every run, which is reported `failed` with `host_interrupted`. After
 //   each reload of the runs, a run of an adopted agent in `running` or
@@ -259,8 +259,28 @@
 //   `failed` with `executor_failed`. The waiting run stays held: its agent is
 //   busy, a reload never reports it as interrupted, and a change of the
 //   grants checks its held actions as always (an executor holds none while it
-//   waits), so the wait goes on. No wait survives a restart, after which the
-//   run is reported interrupted.
+//   waits), so the wait goes on. `awaiting_input -> running` is held while
+//   the grant store cannot check the run's grants (`grantsCheckable`): until
+//   the store is usable and holds the records of the run's workspace, which
+//   it does only while that workspace is selected. The execution checks its
+//   grants again before it goes on, and a check meanwhile would deny
+//   (`store_unusable`, or `no_grant` in another workspace's records), so the
+//   executor would fail the run, or leave its repository out, although
+//   nothing was revoked. The answer can come meanwhile: after the owner
+//   selected another workspace and back, the store is unusable until
+//   `GET /grant-records` answers, and the answer can also come while another
+//   workspace is selected (the reply to the owner's answer can come after
+//   the switch, and the decision service reads the decisions of a waiting
+//   run's project after every `workspace.subscribed`). While it is held,
+//   nothing else is sent for the run, which stays `awaiting_input`, the
+//   `ask` does not answer, the transitions of other runs go on, and every
+//   other end of the run goes as for a waiting run; the store's change
+//   signal, which also comes when the store becomes usable, sends it. The
+//   hold ends with the time of the wait (the Project Manager's decision of
+//   2026-12-28): the answer does not stop the timer, and a return that is
+//   held at that time or later is given up. The run is then aborted and
+//   reported `failed` with `grant_check_unavailable`. No wait survives a
+//   restart, after which the run is reported interrupted.
 // - Sends. One transition in flight at a time, at most one send every
 //   `RUN_SUPERVISOR_SEND_INTERVAL_MS`, resends included. The host run model
 //   checks every transition against `RUN_TRANSITIONS` and every reason
@@ -350,7 +370,9 @@ export const HOST_RUN_REASONS = Object.freeze({
   /**
    * A grant could not be checked: the grant store was not usable, the clock
    * or the check failed, or an input was malformed (#55, accepted on
-   * 2026-11-25).
+   * 2026-11-25). Also for an answered run whose grants the store could not
+   * check until the end of its wait (the Project Manager's decision of
+   * 2026-12-28; see "Questions").
    */
   grantCheckUnavailable: "grant_check_unavailable",
   /**
@@ -497,8 +519,15 @@ export type RunSupervisorAgents = Pick<
   | "reloadedRuns"
   | "requestReload"
 >;
-/** The part of the grant store that the supervisor uses. */
-export type RunSupervisorGrants = Pick<GrantStoreService, "onGrantsChanged">;
+/**
+ * The part of the grant store that the supervisor uses: its change signal,
+ * and `read` and `workspaceId`, to tell whether it can check the grants of
+ * a run whose answer came (see "Questions").
+ */
+export type RunSupervisorGrants = Pick<
+  GrantStoreService,
+  "onGrantsChanged" | "read" | "workspaceId"
+>;
 
 export interface RunSupervisorOptions {
   readonly account: RunSupervisorAccount;
@@ -654,6 +683,7 @@ interface Wait {
    * The monotonic time at which the wait ends without an answer, once the
    * question is stored: `DECISION_LIFETIME_MS` and
    * `RUN_SUPERVISOR_ANSWER_MARGIN_MS` after the HTTP answer that stored it.
+   * From then on, an answered run whose return is held ends as well.
    */
   endsAt: number | null;
   /** The answer, once `answerOf` gave one. */
@@ -2160,6 +2190,17 @@ export function createRunSupervisor(
     );
   }
 
+  /**
+   * Whether the grant store can check the grants of a run of `workspaceId`
+   * now: it is usable, and it holds that workspace's records, which it does
+   * only while the workspace is selected. Otherwise a check for the run
+   * denies (`store_unusable`, or `no_grant` in another workspace's records),
+   * though nothing was revoked. See "Questions".
+   */
+  function grantsCheckable(workspaceId: WorkspaceId): boolean {
+    return grants.read().usable && grants.workspaceId() === workspaceId;
+  }
+
   /** The next due entry that may go now, or null. */
   function nextDue(): Entry | null {
     const live = liveActivity();
@@ -2171,6 +2212,13 @@ export function createRunSupervisor(
       if (stage.notBefore !== undefined && stage.notBefore > now()) {
         // Sent again after the backoff of a `rate_limited`.
         wakeUpAt(stage.notBefore);
+        continue;
+      }
+      if (stage.purpose === "resume" && !grantsCheckable(entry.workspaceId)) {
+        // The execution checks its grants again before it goes on: the
+        // resume waits until the grant store can check them, and the
+        // store's change signal evaluates again, or until the time of the
+        // wait is over (`endOverdueReturns`). See "Questions".
         continue;
       }
       if (stage.purpose === "finish" || stage.execution !== undefined) {
@@ -2710,11 +2758,11 @@ export function createRunSupervisor(
 
   /**
    * What `RunQuestions.answerOf` gave for `wait`, or `null` for its
-   * rejection. The answer wins over the end of the wait, whose timer stops.
-   * An answer that is not the contract's, or a rejection, is ignored:
-   * `answerOf` answers once, so the run then waits until the end of its wait
-   * or another end. The decision service cannot give such an answer today
-   * (see "Questions").
+   * rejection. The answer wins over the end of the wait, whose timer goes on
+   * for a return that is held (`endOverdueReturns`). An answer that is not
+   * the contract's, or a rejection, is ignored: `answerOf` answers once, so
+   * the run then waits until the end of its wait or another end. The
+   * decision service cannot give such an answer today (see "Questions").
    */
   function answerCame(
     entry: Entry,
@@ -2734,8 +2782,6 @@ export function createRunSupervisor(
       return;
     }
     wait.answer = answer;
-    wait.cancelTimer?.();
-    wait.cancelTimer = null;
     log("A run's question was answered.");
     if (wait.phase !== "waiting") {
       // `running -> awaiting_input` is due or on its way: its
@@ -2751,7 +2797,8 @@ export function createRunSupervisor(
    * Follows the end of `wait`, `endsAt`, by the monotonic clock, with a
    * timer in steps of at most `SIGN_IN_TIMER_STEP_MS`; never by the
    * question's `expiresAt`. Once it passed without an answer, the run is
-   * aborted and reported `failed` with `no_answer`.
+   * aborted and reported `failed` with `no_answer`; with one, the evaluation
+   * after it ends a return that is still held (`endOverdueReturns`).
    */
   function followAnswerWait(
     entry: Entry,
@@ -2760,15 +2807,14 @@ export function createRunSupervisor(
   ): void {
     wait.cancelTimer?.();
     wait.cancelTimer = null;
-    if (
-      execution.wait !== wait ||
-      wait.answer !== null ||
-      wait.endsAt === null
-    ) {
+    if (execution.wait !== wait || wait.endsAt === null) {
       return;
     }
     const left = wait.endsAt - now();
     if (left <= 0) {
+      if (wait.answer !== null) {
+        return;
+      }
       log(
         `A run got no answer to its question in time (${HOST_RUN_REASONS.noAnswer}).`,
       );
@@ -2787,6 +2833,43 @@ export function createRunSupervisor(
       },
       Math.min(left, SIGN_IN_TIMER_STEP_MS),
     );
+  }
+
+  /**
+   * Ends every answered run whose `awaiting_input -> running` is held
+   * (`grantsCheckable`) once the time of its wait is over: the run is
+   * aborted and reported `failed` with `grant_check_unavailable`. That is
+   * also so when the grant store stops being able to check only after that
+   * time, so no return is ever held without an end. See "Questions".
+   */
+  function endOverdueReturns(): void {
+    for (const entry of [...entries.values()]) {
+      const stage = entry.stage;
+      if (
+        stage.kind !== "due" ||
+        stage.purpose !== "resume" ||
+        entry.deviceId !== device ||
+        grantsCheckable(entry.workspaceId)
+      ) {
+        continue;
+      }
+      const endsAt = stage.execution?.wait?.endsAt ?? null;
+      if (endsAt === null || now() < endsAt) {
+        continue;
+      }
+      log(
+        `An answered run could not go on in time (${HOST_RUN_REASONS.grantCheckUnavailable}).`,
+      );
+      abortExecution(
+        entry,
+        {
+          from: "awaiting_input",
+          to: "failed",
+          reason: HOST_RUN_REASONS.grantCheckUnavailable,
+        },
+        "due",
+      );
+    }
   }
 
   /**
@@ -2880,6 +2963,7 @@ export function createRunSupervisor(
             readProviderConnections();
           }
         }
+        endOverdueReturns();
         pump();
       } while (again && !closed);
     } finally {

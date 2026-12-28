@@ -52,12 +52,14 @@
 //   revoked since, frozen, or not usable. Only records of the selected
 //   workspace are kept, because only its events reach this device; the
 //   answer must name this device and the account of the connection, or it is
-//   refused.
+//   refused. `workspaceId()` names that workspace, or none: a check for a
+//   run of another workspace finds no grant.
 // - The change signal. `onGrantsChanged` calls its listeners whenever the
 //   records change, the store becomes unusable, or a held grant reaches its
-//   `expiresAt`. The host run supervisor checks every held action again
-//   with the enforcement point on each call and aborts each run with a
-//   denial.
+//   `expiresAt`, and once after a `read()` that made it unusable by ending a
+//   bound late, also when an answer gives the same records again before
+//   then. The host run supervisor checks every held action again with the
+//   enforcement point on each call and aborts each run with a denial.
 //
 // The logs are fixed text with a failure code at most, never an ID.
 import {
@@ -170,9 +172,20 @@ export interface GrantStoreService extends GrantStore {
    */
   readonly read: () => GrantStoreRead;
   /**
+   * The workspace whose records the store holds: the selected one, or null
+   * without one. A usable `read()` gives that workspace's records only, so a
+   * check for a run of another workspace finds no grant (`no_grant`). The
+   * host run supervisor reads it before it sends `awaiting_input -> running`
+   * for a run whose answer came.
+   */
+  readonly workspaceId: () => WorkspaceId | null;
+  /**
    * Calls `listener`, without arguments, after every change of the records,
    * when the store becomes unusable, and when a held grant reaches its
-   * `expiresAt`. The result removes the listener. A listener that throws is
+   * `expiresAt`; and once after a `read()` that made the store unusable by
+   * ending a bound late, also when an answer gives the same records again
+   * before then, because that read gave a state that the listeners were not
+   * told of. The result removes the listener. A listener that throws is
    * logged and changes nothing.
    *
    * The host run supervisor uses it to stop work that is no longer allowed
@@ -359,6 +372,13 @@ export function createGrantStore(
   let publishedKey: string | null = null;
   /** A held grant reached its expiry since the listeners were last told. */
   let expired = false;
+  /**
+   * `read()` gave a state that the listeners were not told of: it made the
+   * store unusable by ending a bound late. They are told at the next flush,
+   * also when the records are the same again by then, so that a reader that
+   * saw the store unusable hears that it is usable again.
+   */
+  let readUntold = false;
   const listeners = new Set<() => void>();
 
   function setUnusable(): void {
@@ -386,11 +406,12 @@ export function createGrantStore(
 
   /** Tells the listeners about a change since the last time. */
   function flush(): void {
-    if (currentKey === publishedKey && !expired) {
+    if (currentKey === publishedKey && !expired && !readUntold) {
       return;
     }
     publishedKey = currentKey;
     expired = false;
+    readUntold = false;
     scheduleExpiry();
     for (const listener of [...listeners]) {
       try {
@@ -843,12 +864,18 @@ export function createGrantStore(
   return Object.freeze({
     read: () => {
       // A bound ends on the wall clock as well, should its timer be late;
-      // the listeners hear of it once, after this read.
+      // when that makes the store unusable, the listeners hear of it once,
+      // after this read, also when an answer gives the same records again
+      // before they are told.
       if (expireLate()) {
+        if (currentKey !== publishedKey) {
+          readUntold = true;
+        }
         queueMicrotask(flush);
       }
       return current;
     },
+    workspaceId: () => selected,
     onGrantsChanged: (listener: () => void) => {
       const entry = () => listener();
       listeners.add(entry);

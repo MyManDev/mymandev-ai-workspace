@@ -53,7 +53,8 @@ export interface RunQuestions {
    * resolves as soon as the service has seen the answer, also when it came
    * before this call, or with null once `signal` aborts. Never rejects.
    * The supervisor aborts after `DECISION_LIFETIME_MS` from the answer of
-   * `ask` and a margin of one minute (the run fails with `no_answer`), on the
+   * `ask` and a margin of one minute (the run fails with `no_answer`, or with
+   * `grant_check_unavailable` when it was answered and is held), on the
    * owner's stop, on a sign-out, and on a lost connection (first slice: the
    * run fails as today).
    */
