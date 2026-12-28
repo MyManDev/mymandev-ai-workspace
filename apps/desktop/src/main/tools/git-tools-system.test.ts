@@ -320,7 +320,9 @@ test(
         (name) => name.endsWith(".pack"),
       ).length;
     // Three packs where the repository allows one: maintenance is due, and
-    // it joins them before the commit ends, because it may not detach.
+    // it joins them before the commit ends, because it may not detach. It is
+    // off until then: a newer Git would join the packs as they are made.
+    git(repo, home, "config", "maintenance.auto", "false");
     git(repo, home, "repack", "-d", "--quiet");
     for (const name of ["one", "two"]) {
       await writeFile(path.join(repo, `${name}.txt`), `${name}\n`);
