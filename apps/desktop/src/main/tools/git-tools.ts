@@ -156,7 +156,8 @@
 //   `.gitattributes`, which chooses the driver, is a file an agent may
 //   write. An external diff driver (`--no-ext-diff`) and a textconv filter
 //   (`--no-textconv`), for the diff, the one command that writes a patch;
-//   submodules (`--ignore-submodules=all`, so no second Git runs with
+//   submodules (`--ignore-submodules=all`, and for the diff
+//   `--submodule=short` as well, so no second Git runs with
 //   another repository's configuration); and the hooks. The other commands
 //   (`rev-parse`, `config`, `var`, `ls-files --cached`, and `symbolic-ref`)
 //   read no file of the working tree and run none of these.
@@ -987,6 +988,11 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     "--no-textconv",
     "--no-color",
     "--ignore-submodules=all",
+    // Where a file replaced a submodule, or the reverse, the option above
+    // does not apply. With `diff.submodule=diff` or `log` in the
+    // configuration, Git would then start a second Git in the submodule, which
+    // gets none of these options.
+    "--submodule=short",
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "-U3",

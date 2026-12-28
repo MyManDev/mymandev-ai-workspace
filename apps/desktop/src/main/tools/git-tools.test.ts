@@ -736,6 +736,7 @@ test("git_diff runs with every program of a diff turned off, and shows the worki
   expect(patch.args).toContain("--no-ext-diff");
   expect(patch.args).toContain("--no-textconv");
   expect(patch.args).toContain("--ignore-submodules=all");
+  expect(patch.args).toContain("--submodule=short");
   // Every command of a diff takes its pathspecs literally, and runs with the
   // hooks off: a diff of the working tree writes the index when it finds a
   // file whose timestamp changed while its content did not, and Git runs
