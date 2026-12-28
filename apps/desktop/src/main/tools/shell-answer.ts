@@ -389,18 +389,15 @@ interface RunName {
   /**
    * A pattern without such a choice that matches wherever the long form
    * does: from the fewest to the most units that the long form takes, of
-   * any that it can hold, and then a place where the name can end.
+   * any that it can hold. What must follow the name is not in it.
    *
-   * It misses no match of the folder:
+   * It misses no match of the long form:
    * - every unit that the long form can match is in the class: the name's
    *   own, and those of the broken spelling of each run;
    * - the long form matches one unit for each ASCII character and, for each
    *   run, one at least and, at most, the longer of the run and the most of
    *   its broken spelling. The pattern has no `u` flag, so a character
-   *   beyond U+FFFF is two units in both;
-   * - in a match of the folder, a name is followed by a separator, where it
-   *   is not the folder's last name, and by a place where `NAME_CHARACTER`
-   *   does not match, where it is; a separator is no `NAME_CHARACTER`.
+   *   beyond U+FFFF is two units in both.
    */
   readonly loose: string;
   /** The pattern of any units that the long form can hold, up to its most. */
@@ -437,7 +434,7 @@ function runNameOf(name: string, shortNames: boolean): RunName | null {
     return null;
   }
   return {
-    loose: `${unitClass(units)}{${least},${most}}(?!${NAME_CHARACTER})`,
+    loose: `${unitClass(units)}{${least},${most}}`,
     held: `${unitClass(units)}{0,${most}}`,
     parts,
     shortNames: shortNames ? shortNamePatterns(name) : [],
@@ -575,6 +572,15 @@ interface FolderPattern {
   readonly places: RegExp;
   /** The steps of each spelling, in the order in which they are tried. */
   readonly spellings: readonly (readonly (RegExp | NameStep)[])[];
+  /**
+   * Whether a match ends at the farthest end that a spelling, and the long
+   * and the short form of a name in it, give at its place, and not at the
+   * first that is found. Without a boundary after the folder the long form
+   * can end inside the short one: for a name `idé`, `IDE4F2~1` begins with
+   * its broken spelling `IDE`.
+   * A name's own spelling still comes before its broken one.
+   */
+  readonly farthest: boolean;
 }
 
 /** The patterns of the repository's folder in a command's output. */
@@ -595,9 +601,10 @@ interface FolderPatterns {
    * one that a name's character continues before or after it, which the
    * replacement leaves as it is: `-I/real/repo`, a sibling `<folder>-old`.
    * A cut moves back to the start of one that spans it
-   * (`beforeWholeSpelling`). The look-behind before a first separator
-   * (`spellingParts`) stays, so that a run of separators is read at most
-   * twice.
+   * (`beforeWholeSpelling`), so it ends as far as a spelling of the folder
+   * reaches (`FolderPattern.farthest`). The look-behind before a first
+   * separator (`spellingParts`) stays, so that a run of separators is read
+   * at most twice.
    */
   readonly wholeSpelling: FolderPattern;
 }
@@ -611,6 +618,7 @@ function folderPattern(
   start: string,
   end: string,
   ignoreCase: boolean,
+  farthest: boolean,
 ): FolderPattern {
   const flags = ignoreCase ? "i" : "";
   const loose = spellings.map((parts) =>
@@ -633,7 +641,7 @@ function folderPattern(
         // Between two names there is a separator.
         const after = last ? end : "(?=[\\\\/])";
         return {
-          loose: new RegExp(part.loose, `y${flags}`),
+          loose: new RegExp(`${part.loose}${after}`, `y${flags}`),
           held: new RegExp(part.held, `y${flags}`),
           parts: ignoreCase
             ? part.parts.map(({ own, broken, from, to }) => ({
@@ -658,6 +666,7 @@ function folderPattern(
         };
       }),
     ),
+    farthest,
   };
 }
 
@@ -696,8 +705,14 @@ function folderPatterns(
     ? `(?=(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE})|${DRIVE})`
     : `(?:(?<!${SEGMENT_END})|(?<=${ESCAPE_SEQUENCE}))`;
   return {
-    folder: folderPattern(patterns, start, `(?!${NAME_CHARACTER})`, ignoreCase),
-    wholeSpelling: folderPattern(patterns, "", "", ignoreCase),
+    folder: folderPattern(
+      patterns,
+      start,
+      `(?!${NAME_CHARACTER})`,
+      ignoreCase,
+      false,
+    ),
+    wholeSpelling: folderPattern(patterns, "", "", ignoreCase, true),
   };
 }
 
@@ -768,61 +783,71 @@ function longNameEnd(name: NameStep, text: string, start: number): number {
   return ends[0] ?? -1;
 }
 
-/** Where a spelling of the folder that starts at `start` ends, or -1. */
+/**
+ * Where a spelling of the folder that starts at `start` ends, or -1. A name
+ * that another one follows ends in one place only, before the next
+ * separator, in its long form and in its short one, so what follows it
+ * cannot need another end of it.
+ */
 function spellingEnd(
   steps: readonly (RegExp | NameStep)[],
   text: string,
   start: number,
+  farthest: boolean,
 ): number {
   let end = start;
   for (const step of steps) {
-    let pattern: RegExp | null;
+    const from = end;
+    end = -1;
+    let pattern: RegExp | null = null;
     if (step instanceof RegExp) {
       pattern = step;
     } else {
-      // A name ends in one place only where another follows it, before the
-      // next separator, so what follows cannot need another end of it.
-      const long = longNameEnd(step, text, end);
-      if (long >= 0) {
-        end = long;
-        continue;
+      end = longNameEnd(step, text, from);
+      if (end < 0 || farthest) {
+        pattern = step.short;
       }
-      pattern = step.short;
     }
-    if (pattern === null) {
+    if (pattern !== null) {
+      pattern.lastIndex = from;
+      if (pattern.test(text)) {
+        end = Math.max(end, pattern.lastIndex);
+      }
+    }
+    if (end < 0) {
       return -1;
     }
-    pattern.lastIndex = end;
-    if (!pattern.test(text)) {
-      return -1;
-    }
-    end = pattern.lastIndex;
   }
   return end;
 }
 
 /**
- * The first match of `pattern` in `text` that starts at `from` or after it,
- * or null: the first place that could be the folder and is.
+ * The first match of `pattern` in `text` that starts at `from` or after it
+ * and before `until`, or null: the first place that could be the folder and
+ * is.
  */
 function matchFrom(
   pattern: FolderPattern,
   text: string,
   from: number,
+  until: number,
 ): { readonly start: number; readonly end: number } | null {
-  const { places, spellings } = pattern;
+  const { places, spellings, farthest } = pattern;
   places.lastIndex = from;
   for (
     let place = places.exec(text);
-    place !== null;
+    place !== null && place.index < until;
     place = places.exec(text)
   ) {
     const start = place.index;
+    let end = -1;
     for (const steps of spellings) {
-      const end = spellingEnd(steps, text, start);
-      if (end >= 0) {
-        return { start, end };
+      if (end < 0 || farthest) {
+        end = Math.max(end, spellingEnd(steps, text, start, farthest));
       }
+    }
+    if (end >= 0) {
+      return { start, end };
     }
     places.lastIndex = start + 1;
   }
@@ -849,9 +874,9 @@ function replaceFolder(text: string, pattern: FolderPattern): ReplacedText {
   let replaced = "";
   let end = 0;
   for (
-    let match = matchFrom(pattern, text, 0);
+    let match = matchFrom(pattern, text, 0, text.length);
     match !== null;
-    match = matchFrom(pattern, text, end)
+    match = matchFrom(pattern, text, end, text.length)
   ) {
     replaced += text.slice(end, match.start);
     placeholders.push(replaced.length);
@@ -946,10 +971,10 @@ function beforeWholeSpelling(text: string, cut: number, rule: CutRule): number {
     let start = 0;
     let end = 0;
     for (
-      let match = matchFrom(pattern, text, Math.max(0, cut - rule.bound));
-      match !== null && match.start < cut;
+      let match = matchFrom(pattern, text, Math.max(0, cut - rule.bound), cut);
+      match !== null;
       // The next spelling can start inside this one.
-      match = matchFrom(pattern, text, match.start + 1)
+      match = matchFrom(pattern, text, match.start + 1, cut)
     ) {
       if (match.start >= end) {
         start = match.start;

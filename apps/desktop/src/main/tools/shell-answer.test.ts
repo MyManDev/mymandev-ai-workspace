@@ -145,6 +145,74 @@ test("an answer that is cut looks for the whole spelling of such a folder across
   expect(text.startsWith(answer.stdout)).toBe(true);
 });
 
+test("a cut inside a sibling of such a folder moves back to its start, as it does for a plain name, in each spelling, at each place, and for both cuts", () => {
+  const windows = "C:\\Users\\dev\\";
+  const cases: readonly [
+    platform: NodeJS.Platform,
+    parent: string,
+    name: string,
+    spellings: readonly string[],
+  ][] = [
+    ["win32", windows, "repo-real", ["repo-real", "REPO-R~1"]],
+    [
+      "win32",
+      windows,
+      "idée-réel",
+      ["idée-réel", "id?e-r\ufffdel", "idee-reel", "IDÉE-RÉEL", "IDE-RE~1"],
+    ],
+    // The short name begins with a broken spelling of the long one, `IDE`,
+    // and the cut moves back from all of it.
+    ["win32", windows, "idé", ["idé", "ideee", "IDE4F2~1"]],
+    ["linux", "/home/dev/", "idée-réel", ["idée-réel", "id??e-reel"]],
+    ["darwin", "/Users/dev/", "idée-réel", ["idée-réel", "IDEE-R?EL"]],
+  ];
+  for (const [platform, parent, name, spellings] of cases) {
+    const folder = parent + name;
+    // L, the units that the drop of an unfinished last line takes.
+    const taken = 8 * (folder.length + (platform === "win32" ? 4 : 0)) + 64;
+    for (const written of spellings) {
+      for (const before of ["log ", "log -I"]) {
+        const start = before.length;
+        const end = start + parent.length + written.length;
+        const line = `${before}${parent}${written}-old/src`;
+        const kept = (stdout: string, truncated: boolean, maxBytes: number) =>
+          shellAnswerOf({
+            answer: {
+              exitCode: 0,
+              stdout,
+              stderr: "",
+              truncated,
+              result: "exited",
+            },
+            folders: [folder],
+            platform,
+            maxBytes,
+          }).stdout;
+        // The unfinished last line: the last L units begin at `cut`.
+        for (let cut = start; cut < end; cut += 1) {
+          const rest = "y".repeat(taken - (line.length - cut));
+          expect(kept(line + rest, true, 1024 * 1024), line).toBe(before);
+        }
+        // The answer bound: from one that cuts before the path to one that
+        // keeps it whole, and nothing between the two is kept.
+        const lengths = new Set<number>();
+        for (let maxBytes = 70; maxBytes < 200; maxBytes += 1) {
+          const answer = kept(line + "y".repeat(200), false, maxBytes);
+          expect(line + "y".repeat(200)).toContain(answer);
+          lengths.add(answer.length);
+        }
+        expect(lengths, line).toContain(start);
+        expect(lengths, line).toContain(end);
+        for (const length of lengths) {
+          expect(length <= start || length >= end, `${line} ${length}`).toBe(
+            true,
+          );
+        }
+      }
+    }
+  }
+});
+
 test("a name of runs is replaced in every way that its letters can be split among them, and in no other text", () => {
   // Every text of up to seven of these characters in the name's place,
   // against the plain pattern of the name, which has few enough ways here.
