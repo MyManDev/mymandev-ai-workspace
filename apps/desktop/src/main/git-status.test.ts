@@ -381,6 +381,8 @@ test("every program of every filter driver is turned off", () => {
 test("a driver name that cannot be written as a -c option, or too many, is refused", () => {
   expect(filterOverrideArgs(["a=b"])).toBeUndefined();
   expect(filterOverrideArgs(["ok", "x\0y"])).toBeUndefined();
+  // What a byte that is no UTF-8 becomes when Git's output is read.
+  expect(filterOverrideArgs(["ok", "x\ufffdy"])).toBeUndefined();
   expect(
     filterOverrideArgs(
       Array.from({ length: MAX_FILTER_DRIVERS + 1 }, (_, index) => `d${index}`),
@@ -391,4 +393,17 @@ test("a driver name that cannot be written as a -c option, or too many, is refus
       Array.from({ length: MAX_FILTER_DRIVERS }, (_, index) => `d${index}`),
     ),
   ).toHaveLength(MAX_FILTER_DRIVERS * 8);
+});
+
+test("driver names that make the options longer than Git takes on Windows are refused", () => {
+  expect(filterOverrideArgs(["x".repeat(2900)])).toHaveLength(8);
+  expect(filterOverrideArgs(["x".repeat(3000)])).toBeUndefined();
+  expect(filterOverrideArgs(["x".repeat(1500), "y".repeat(1500)])).toBe(
+    undefined,
+  );
+  // Git writes each of these as four characters.
+  for (const mark of ["'", "!"]) {
+    expect(filterOverrideArgs([mark.repeat(700)])).toHaveLength(8);
+    expect(filterOverrideArgs([mark.repeat(750)])).toBeUndefined();
+  }
 });
