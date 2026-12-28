@@ -1,8 +1,14 @@
-import { ProjectIdSchema, WorkspaceIdSchema } from "@mymandev/protocol";
+import {
+  ProjectIdSchema,
+  WorkspaceIdSchema,
+  type RunId,
+  type WorkspaceId,
+} from "@mymandev/protocol";
 import { EVENT_CHANNELS, INVOKE_CHANNELS } from "../shared/ipc-channels.ts";
 import {
   MAX_WAITING_CHAT_MESSAGES,
   WORKSPACE_LIMITS,
+  type AccountStatus,
   type WorkspaceActionResult,
   type WorkspaceSwitchOptions,
   type WorkspaceView,
@@ -14,6 +20,7 @@ import type {
   ChatSwitchResult,
   WaitingChatMessages,
 } from "./chat/service.ts";
+import { heldDevice, pausedDevice, signedInDevice } from "./held-device.ts";
 import {
   createEventPublisher,
   createInvokeHandler,
@@ -30,6 +37,7 @@ const TOO_SOON: WorkspaceActionResult = Object.freeze({
   outcome: "refused",
   reason: "too_soon",
 });
+const STAYED: WorkspaceActionResult = Object.freeze({ outcome: "stayed" });
 const KEEP_WAITING: ChatSwitchOptions = Object.freeze({
   discardWaiting: false,
 });
@@ -92,10 +100,11 @@ export const WORKSPACE_SWITCH_WINDOW_MS = 60_000;
 
 /** The renderer's actions on the workspace service. */
 export interface WorkspaceActions {
+  /** A promise only when the person is asked about runs at work. */
   readonly selectWorkspace: (
     workspaceId: string,
     options?: WorkspaceSwitchOptions,
-  ) => WorkspaceActionResult;
+  ) => WorkspaceActionResult | Promise<WorkspaceActionResult>;
   readonly openProject: (
     projectId: string | null,
     options?: WorkspaceSwitchOptions,
@@ -112,6 +121,53 @@ export type WorkspaceSwitcher = Pick<
   ChatService,
   "selectWorkspace" | "switchProject"
 >;
+
+/** What selecting another workspace ends and discards. */
+export interface WorkspaceLeaving {
+  /** How many runs are at work in the selected workspace, from 1. */
+  readonly runs: number;
+  /**
+   * The chat messages that wait to be sent; none when the page has just
+   * asked about them and the person chose to discard them.
+   */
+  readonly waiting: WaitingChatMessages;
+}
+
+/** The question before a switch ends runs at work (#606). */
+export interface WorkspaceLeavingQuestion {
+  /**
+   * The host run supervisor's runs at work (agents/run-supervisor.ts),
+   * compared here only: no run ID reaches the renderer or the question.
+   */
+  readonly runsAtWork: (workspaceId: WorkspaceId) => readonly RunId[];
+  readonly waitingMessages: () => WaitingChatMessages;
+  /** The account service's status, which tells another account. */
+  readonly accountStatus: () => AccountStatus;
+  /** Asks the person; true to select the other workspace. */
+  readonly confirm: (leaving: WorkspaceLeaving) => Promise<boolean>;
+}
+
+const NONE_WAITING: WaitingChatMessages = Object.freeze({
+  count: 0,
+  mayBeStoredCount: 0,
+});
+
+/** What the person agreed to with a switch. It covers nothing more. */
+interface SwitchAgreement {
+  /** The workspace that was selected when they agreed. */
+  readonly selected: WorkspaceId | null;
+  /** The runs that they agreed to end. */
+  readonly runs: ReadonlySet<RunId>;
+  /** The most waiting messages that they agreed to discard. */
+  readonly messages: number;
+}
+
+/** A switch that needs the person's choice first: what it would end. */
+interface UnansweredSwitch {
+  readonly outcome: "ask";
+  readonly selected: WorkspaceId;
+  readonly runs: readonly RunId[];
+}
 
 function switchResult(result: ChatSwitchResult): WorkspaceActionResult {
   switch (result.kind) {
@@ -142,51 +198,179 @@ function switchResult(result: ChatSwitchResult): WorkspaceActionResult {
  * `discardWaiting` says that the person chose to discard them (the Project
  * Manager's decision of 2026-11-05 on #27). Only a switch that happened
  * counts against the budget. `now` is a monotonic clock in milliseconds.
+ *
+ * While runs are at work in the selected workspace, selecting another one
+ * ends them, so `leaving` asks the person first, in the main process (the
+ * Project Manager's decision of 2026-12-28 on #606):
+ *
+ * - It is one question. When chat messages wait too, it names them as well,
+ *   and choosing to switch discards them, so the page does not ask again.
+ *   Without a run at work, only the page asks, as before.
+ * - Staying changes nothing and answers `stayed`.
+ * - While the question is open, a select of the same workspace, such as the
+ *   second click of a double click, gets the open question's result, so
+ *   that the page shows it. A select of another one that ends runs answers
+ *   `stayed`. Neither opens a second question.
+ * - The choice to switch covers only what the question named, so everything
+ *   is checked again after it. The person is asked again, with the present
+ *   state, while runs are at work in the selected workspace and the
+ *   question named another workspace, not all of these runs, or fewer
+ *   messages than wait now. A run that ended meanwhile does not ask again.
+ *   Without a run at work, messages that the choice does not cover are
+ *   kept: the switch answers `waiting`, and the page asks about them. Each
+ *   further question names the messages that wait then, also those that the
+ *   page asked about. No question follows without a choice to switch, and
+ *   staying always ends the select.
+ * - The choice does not outlast the account: after a sign-out, or a sign-in
+ *   as another account, the answer is `stayed`.
+ * - A question that fails changes nothing, and the select fails with it.
  */
 export function createWorkspaceActions(
   service: Pick<WorkspaceService, "state" | "selectedWorkspaceId">,
   switcher: WorkspaceSwitcher,
+  leaving: WorkspaceLeavingQuestion,
   now: () => number = () => performance.now(),
 ): WorkspaceActions {
   /** When the switches within the budget's window were accepted, oldest first. */
   const switches: number[] = [];
+  /** The select whose question about runs at work is open. */
+  let open: {
+    readonly workspaceId: WorkspaceId;
+    readonly answer: Promise<WorkspaceActionResult>;
+  } | null = null;
+
+  /**
+   * Selects `workspaceId` as far as `agreed` covers what that ends and
+   * discards, or tells the runs that the person must be asked about first.
+   */
+  function select(
+    workspaceId: WorkspaceId,
+    agreed: SwitchAgreement,
+  ): WorkspaceActionResult | UnansweredSwitch {
+    const selected = service.selectedWorkspaceId();
+    const same = selected === agreed.selected;
+    /** Whether the person agreed to discard every message that waits. */
+    const discards = () =>
+      same &&
+      agreed.messages > 0 &&
+      leaving.waitingMessages().count <= agreed.messages;
+    if (workspaceId === selected) {
+      return switchResult(
+        switcher.selectWorkspace(
+          workspaceId,
+          discards() ? DISCARD_WAITING : KEEP_WAITING,
+        ),
+      );
+    }
+    // A workspace that the list does not hold is refused as not found
+    // before the budget, which counts switches only.
+    const listed = service
+      .state()
+      .workspaces.some((workspace) => workspace.id === workspaceId);
+    if (!listed) {
+      return NOT_FOUND;
+    }
+    const at = now();
+    while (
+      switches.length > 0 &&
+      at - (switches[0] ?? at) >= WORKSPACE_SWITCH_WINDOW_MS
+    ) {
+      switches.shift();
+    }
+    if (switches.length >= WORKSPACE_SWITCH_BUDGET) {
+      return TOO_SOON;
+    }
+    const runs = selected === null ? [] : leaving.runsAtWork(selected);
+    if (
+      selected !== null &&
+      runs.length > 0 &&
+      (!same ||
+        runs.some((runId) => !agreed.runs.has(runId)) ||
+        leaving.waitingMessages().count > agreed.messages)
+    ) {
+      return { outcome: "ask", selected, runs };
+    }
+    const result = switcher.selectWorkspace(
+      workspaceId,
+      discards() ? DISCARD_WAITING : KEEP_WAITING,
+    );
+    if (result.kind === "switched") {
+      switches.push(at);
+    }
+    return switchResult(result);
+  }
+
+  /**
+   * Asks the person about `first`, and again as long as they choose to
+   * switch and that would end or discard more than the question named.
+   */
+  async function askToLeave(
+    workspaceId: WorkspaceId,
+    first: UnansweredSwitch,
+    discardWaiting: boolean,
+  ): Promise<WorkspaceActionResult> {
+    const status = leaving.accountStatus();
+    const device = signedInDevice(status) ?? pausedDevice(status);
+    let { selected, runs } = first;
+    let waiting = leaving.waitingMessages();
+    // The page has just asked about the messages that it says to discard.
+    let named = discardWaiting ? NONE_WAITING : waiting;
+    for (;;) {
+      const confirmed = await leaving.confirm({
+        runs: runs.length,
+        waiting: named,
+      });
+      // Another account is another device (`heldDevice`).
+      if (
+        !confirmed ||
+        device === null ||
+        heldDevice(device, leaving.accountStatus()) !== device
+      ) {
+        return STAYED;
+      }
+      const result = select(workspaceId, {
+        selected,
+        runs: new Set(runs),
+        messages: waiting.count,
+      });
+      if (result.outcome !== "ask") {
+        return result;
+      }
+      ({ selected, runs } = result);
+      waiting = leaving.waitingMessages();
+      named = waiting;
+    }
+  }
 
   return Object.freeze({
     selectWorkspace: (value: string, options?: WorkspaceSwitchOptions) => {
-      const workspaceId = WorkspaceIdSchema.safeParse(value);
-      if (!workspaceId.success) {
+      const parsed = WorkspaceIdSchema.safeParse(value);
+      if (!parsed.success) {
         return NOT_FOUND;
       }
-      const switchOptions =
-        options?.discardWaiting === true ? DISCARD_WAITING : KEEP_WAITING;
-      if (workspaceId.data === service.selectedWorkspaceId()) {
-        return switchResult(
-          switcher.selectWorkspace(workspaceId.data, switchOptions),
-        );
+      const workspaceId = parsed.data;
+      if (open?.workspaceId === workspaceId) {
+        return open.answer;
       }
-      // A workspace that the list does not hold is refused as not found
-      // before the budget, which counts switches only.
-      const listed = service
-        .state()
-        .workspaces.some((workspace) => workspace.id === workspaceId.data);
-      if (!listed) {
-        return NOT_FOUND;
+      const discardWaiting = options?.discardWaiting === true;
+      const result = select(workspaceId, {
+        selected: service.selectedWorkspaceId(),
+        runs: new Set(),
+        messages: discardWaiting ? Infinity : 0,
+      });
+      if (result.outcome !== "ask") {
+        return result;
       }
-      const at = now();
-      while (
-        switches.length > 0 &&
-        at - (switches[0] ?? at) >= WORKSPACE_SWITCH_WINDOW_MS
-      ) {
-        switches.shift();
+      if (open !== null) {
+        return STAYED;
       }
-      if (switches.length >= WORKSPACE_SWITCH_BUDGET) {
-        return TOO_SOON;
-      }
-      const result = switcher.selectWorkspace(workspaceId.data, switchOptions);
-      if (result.kind === "switched") {
-        switches.push(at);
-      }
-      return switchResult(result);
+      const answer = askToLeave(workspaceId, result, discardWaiting);
+      open = { workspaceId, answer };
+      const close = () => {
+        open = null;
+      };
+      answer.then(close, close);
+      return answer;
     },
     openProject: (value: string | null, options?: WorkspaceSwitchOptions) => {
       const switchOptions =
@@ -211,15 +395,17 @@ export function createWorkspaceActions(
  * }` as well. The actions check the ID with the protocol, a switch counts
  * against the budget, and every switch goes through the chat service's
  * wrappers (`switcher`), which answer `waiting` while chat messages wait to
- * be sent. Only IDs, names, counts, and fixed codes reach the renderer.
- * Call it before the first window loads. `now` is the budget's monotonic
- * clock.
+ * be sent. A `select` that ends runs at work asks the person first
+ * (`leaving`), and answers once they chose. Only IDs, names, counts, and
+ * fixed codes reach the renderer. Call it before the first window loads.
+ * `now` is the budget's monotonic clock.
  */
 export function registerWorkspaceIpc(
   ipc: IpcRegistry,
   appUrl: string,
   service: Pick<WorkspaceService, "state" | "onChange" | "selectedWorkspaceId">,
   switcher: WorkspaceSwitcher,
+  leaving: WorkspaceLeavingQuestion,
   onError: (message: string, error: unknown) => void = (message, error) =>
     console.error(message, error),
   now?: () => number,
@@ -228,7 +414,7 @@ export function registerWorkspaceIpc(
     EVENT_CHANNELS.workspaceStateChanged,
     appUrl,
   );
-  const actions = createWorkspaceActions(service, switcher, now);
+  const actions = createWorkspaceActions(service, switcher, leaving, now);
 
   ipc.handle(
     INVOKE_CHANNELS.getWorkspaceState,
@@ -343,6 +529,100 @@ export function closeProjectWithPage(
   );
   contents.on("render-process-gone", close);
   window.on("closed", close);
+}
+
+/**
+ * The native confirmation before selecting another workspace ends runs at
+ * work (the Project Manager's decision of 2026-12-28 on #606): "Stay" is
+ * the default, also for Escape, because an ended run cannot go on.
+ * `leaveWorkspaceTexts` gives its texts, and `leaveWorkspaceConfirmed`
+ * reads its answer.
+ */
+export const LEAVE_WORKSPACE_CONFIRMATION = Object.freeze({
+  type: "warning",
+  buttons: Object.freeze(["Stay", "Switch workspace"] as const),
+  defaultId: 0,
+  cancelId: 0,
+  noLink: true,
+} as const);
+
+/**
+ * The texts of the confirmation. Each agent has one run at work at a time,
+ * so the count of the runs is that of the agents. A run that waits for its
+ * owner's answer does not end by the switch and is not named. Messages that
+ * may have been sent are not called unsent, as in `closeWithWaitingTexts`.
+ */
+export function leaveWorkspaceTexts({ runs, waiting }: WorkspaceLeaving): {
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+} {
+  const one = runs === 1;
+  const title = one ? "Agent at work" : "Agents at work";
+  const atWork = one
+    ? "An agent is at work in this workspace."
+    : `${runs} agents are at work in this workspace.`;
+  const failed = one
+    ? "The run then shows as failed and cannot be continued."
+    : "The runs then show as failed and cannot be continued.";
+  const finish = one ? "let the agent finish" : "let the agents finish";
+  if (waiting.count === 0) {
+    return {
+      title,
+      message: `${atWork} Selecting another one ends ${one ? "its run" : "their runs"}.`,
+      detail: `${failed} Stay to ${finish}.`,
+    };
+  }
+  const messages = waiting.count === 1 ? "the message" : "the messages";
+  const sent =
+    waiting.mayBeStoredCount > 0
+      ? " Discarding does not take back a message that was already sent."
+      : "";
+  return {
+    title,
+    message: `${atWork} ${describeWaitingMessages(waiting)} Selecting another workspace ends ${one ? "the agent's run" : "the agents' runs"} and discards ${messages}.`,
+    detail: `${failed}${sent} Stay to ${finish} and to keep ${messages}.`,
+  };
+}
+
+/**
+ * Whether the person chose "Switch workspace" in
+ * `LEAVE_WORKSPACE_CONFIRMATION`.
+ */
+export function leaveWorkspaceConfirmed(result: {
+  readonly response: number;
+}): boolean {
+  return result.response === 1;
+}
+
+/** The part of Electron's `BrowserWindow` that `confirmInWindow` uses. */
+export interface AskingWindow {
+  once(event: "closed", listener: () => void): unknown;
+  removeListener(event: "closed", listener: () => void): unknown;
+}
+
+/**
+ * The answer of `ask`, a dialog that belongs to `window`, or false once the
+ * window closes, so that a dialog that never settles does not hold every
+ * later question. Without a window, nobody is asked, and it is false.
+ */
+export async function confirmInWindow<W extends AskingWindow>(
+  window: W | undefined,
+  ask: (window: W) => Promise<boolean>,
+): Promise<boolean> {
+  if (window === undefined) {
+    return false;
+  }
+  let closed: () => void = () => undefined;
+  const closing = new Promise<boolean>((resolve) => {
+    closed = () => resolve(false);
+  });
+  window.once("closed", closed);
+  try {
+    return await Promise.race([ask(window), closing]);
+  } finally {
+    window.removeListener("closed", closed);
+  }
 }
 
 /**

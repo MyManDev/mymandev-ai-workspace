@@ -38,7 +38,7 @@ You ask for a run from one of your own messages, on the computer that runs the a
 
 The run then waits in the queue. It starts by itself when all of this is true:
 
-- The project is open in the application on this computer. A screen outside the project, such as "Home" or "Account", closes it, and a run in the queue then waits until you open the project again. A run that has started goes on when you leave the project, but **it ends when you select another workspace**, unless it waits for your answer.
+- The project is open in the application on this computer. A screen outside the project, such as "Home" or "Account", closes it, and a run in the queue then waits until you open the project again. A run that has started goes on when you leave the project, but **it ends when you select another workspace**, unless it waits for your answer. The application asks before it ends a run in this way.
 - This computer is signed in and connected.
 - The agent has no other run in progress, also not one that waits for your answer. An agent does one run at a time, the oldest first.
 
@@ -83,7 +83,7 @@ The reason of a run is a sentence that says what happened and what you can do. T
 
 - **A permission is missing or ended.** "Failed before the run started because the agent may not use this AI provider connection" means that `provider.use` is missing. "Stopped because a permission that the run relied on was revoked or expired" means that it ended during the run. Grant it on the "Permissions" screen and ask again.
 - **The computer stopped working on it.** The run ends when the application quits, the computer restarts or goes to sleep, or the connection to the server is lost, also for a short time. It also ends when you sign out or your sign-in ends.
-- **You selected another workspace.** The application can check the permissions of an agent only in the selected workspace. The run then shows as "Failed". Select the workspace again, ask again, and stay in it while the run works. Only a run that waits for your answer goes on waiting.
+- **You selected another workspace.** The application can check the permissions of an agent only in the selected workspace, so it asks before you leave the workspace of an agent at work. When you switch all the same, the run shows as "Failed". Select the workspace again, ask again, and stay in it while the run works. Only a run that waits for your answer goes on waiting.
 - **The AI provider said no.** The API key was not accepted, there is a billing problem, the provider is overloaded, or it could not be reached. The sentence says which.
 - **The run reached a limit.** In one run an agent can ask the AI provider at most 8 times and use at most 400,000 tokens. Ask for something smaller, or split the work into several requests. An agent can also use its tools at most 40 times in a run. After that it gets no more from them, but the run goes on. A question to you counts as one use of a tool, and going on after it takes one more of the 8 requests.
 - **You did not answer in time.** The run fails when a question of the agent has no answer after 24 hours.

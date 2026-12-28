@@ -117,7 +117,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   /**
    * Selects a workspace of the list by its ID. While chat messages wait to
    * be sent, it changes nothing and answers how many wait, unless the
-   * option says to discard them.
+   * option says to discard them. While runs are at work in the selected
+   * workspace, the main process asks the person first, in its own dialog.
    */
   selectWorkspace: "workspaces:select",
   /**
@@ -128,8 +129,8 @@ export const INVOKE_CHANNELS = Object.freeze({
   /**
    * Creates a workspace by its name; the account's display name names the
    * account's own person in it, its owner. The new workspace joins the list
-   * and is selected, unless chat messages wait to be sent or another
-   * workspace was selected meanwhile.
+   * and is selected, unless chat messages wait to be sent, a run is at work
+   * in the selected workspace, or another one was selected meanwhile.
    */
   createWorkspace: "workspaces:create",
   /**

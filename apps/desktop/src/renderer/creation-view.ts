@@ -344,9 +344,10 @@ export type CreatedOffer =
  * `workspaces`, or undefined:
  *
  * - "Open this workspace" for a new workspace that the create did not
- *   select, because chat messages wait to be sent or the selection changed
- *   while the create was on its way, while the list holds it and it is not
- *   the selected workspace, like the join screen's button (#249);
+ *   select, because chat messages wait to be sent, a run is at work in the
+ *   selected workspace, or the selection changed while the create was on
+ *   its way, while the list holds it and it is not the selected workspace,
+ *   like the join screen's button (#249);
  * - "Open this project" for a new project once the list of projects holds
  *   it, which its `workspace.project.created` event brings, only while its
  *   workspace is still the selected one, and not while it is the open

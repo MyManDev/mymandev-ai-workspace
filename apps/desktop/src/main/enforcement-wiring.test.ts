@@ -178,6 +178,24 @@ test("the entry point gives the host run supervisor the questions of its runs fr
   expect(closed).toBeLessThan(ENTRY.indexOf("const runSupervisor = "));
 });
 
+test("the entry point asks before a switch and does not select a new workspace by the supervisor's own count of the runs at work (#606)", () => {
+  expect(ENTRY).toMatch(
+    /registerWorkspaceIpc\(ipcMain, rendererUrl, workspaces, chat, \{\n {4}runsAtWork: runSupervisor\.runsAtWork,\n/,
+  );
+  expect(ENTRY).toMatch(
+    /registerCreationIpc\(ipcMain, rendererUrl, \{\n {4}account,\n {4}workspaces,\n {4}switcher: chat,\n {4}runsAtWork: runSupervisor\.runsAtWork,\n/,
+  );
+  // It names the messages that wait, and it ends with the account.
+  expect(ENTRY).toMatch(
+    /\n {4}waitingMessages: \(\) => countWaitingMessages\(chat\.state\(\)\.pending\),\n {4}accountStatus: account\.status,\n {4}confirm: \(leaving\) =>\n/,
+  );
+  // The question belongs to the main window, with its own answers, and its
+  // texts name what the switch ends.
+  expect(ENTRY).toMatch(
+    /confirmInWindow\(mainWindow, async \(window\) =>\n {8}leaveWorkspaceConfirmed\(\n {10}await dialog\.showMessageBox\(window, \{\n {12}\.\.\.LEAVE_WORKSPACE_CONFIRMATION,\n {12}buttons: \[\.\.\.LEAVE_WORKSPACE_CONFIRMATION\.buttons\],\n {12}\.\.\.leaveWorkspaceTexts\(leaving\),\n {10}\}\),\n/,
+  );
+});
+
 /**
  * Requires that `create` is called in the entry point only, outside its own
  * module and the tests, and that every call there gives it the enforcement

@@ -281,6 +281,24 @@
 //   held at that time or later is given up. The run is then aborted and
 //   reported `failed` with `grant_check_unavailable`. No wait survives a
 //   restart, after which the run is reported interrupted.
+// - Runs at work (#606). `runsAtWork(workspaceId)` gives the IDs of the
+//   runs of a workspace that a switch to another one ends, because the grant
+//   store holds the grants of the selected workspace only: a run that
+//   executes, whose next check, or the re-check of an action that it holds,
+//   then denies, and a run whose start is on its way, which `beforeStart`
+//   denies once it is acknowledged. A run whose question is stored does not
+//   count until its return to `running` is on its way, also when its answer
+//   came: it holds no action, and until then the return is held while
+//   another workspace is selected (see "Questions"), so it survives the
+//   switch. One whose question is still being stored counts, because a
+//   refused question lets it go on. A queued run, which stays queued, and a
+//   run that already ended here and is only reported do not count either.
+//   The supervisor does not see that an executor only posts its answer and
+//   checks nothing more, so that short last step counts too, although a
+//   switch does not end it. `index.ts` hands `runsAtWork` to the workspace
+//   IPC, which asks the person before a switch and compares the IDs with
+//   those that its question named, and to the creation IPC, which then does
+//   not select a new workspace. The IDs stay in the main process.
 // - Sends. One transition in flight at a time, at most one send every
 //   `RUN_SUPERVISOR_SEND_INTERVAL_MS`, resends included. The host run model
 //   checks every transition against `RUN_TRANSITIONS` and every reason
@@ -598,6 +616,13 @@ export interface RunSupervisor {
    * server acknowledged it. Never throws.
    */
   readonly stop: (runId: string) => RunStopResult;
+  /**
+   * The runs of `workspaceId` that are at work on this device, so that
+   * selecting another workspace ends them; see "Runs at work". It changes
+   * nothing. An agent has at most one such run at a time, so their number is
+   * also that of the agents at work. The IDs are for the main process only.
+   */
+  readonly runsAtWork: (workspaceId: WorkspaceId) => readonly RunId[];
   /**
    * Stops listening, cancels the timers, and aborts every execution without
    * a report: after the next start, the runs are reported as interrupted.
@@ -978,6 +1003,28 @@ function liveExecutionOf(entry: Entry): Execution | null {
   const stage = entry.stage;
   const execution = stage.kind === "owed" ? undefined : stage.execution;
   return execution === undefined || execution.aborted ? null : execution;
+}
+
+/**
+ * Whether `entry` is at work, so that selecting another workspace ends it;
+ * see "Runs at work".
+ */
+function atWork(entry: Entry): boolean {
+  const { stage } = entry;
+  const execution = liveExecutionOf(entry);
+  if (execution !== null) {
+    const { wait } = execution;
+    return (
+      wait === null ||
+      wait.phase === "storing" ||
+      // Until its return to `running` is sent, a switch holds it.
+      (stage.kind === "sending" && stage.purpose === "resume")
+    );
+  }
+  // A start that was stopped on this device ends without the switch.
+  return (
+    stage.kind === "sending" && stage.start !== null && !entry.stopRequested
+  );
 }
 
 /** The run's state, as the supervisor knows it, while `execution` executes. */
@@ -3015,6 +3062,10 @@ export function createRunSupervisor(
         return stopRefused("unavailable");
       }
     },
+    runsAtWork: (workspaceId: WorkspaceId): readonly RunId[] =>
+      [...entries.values()]
+        .filter((entry) => entry.workspaceId === workspaceId && atWork(entry))
+        .map((entry) => entry.runId),
     close: () => {
       if (closed) {
         return;

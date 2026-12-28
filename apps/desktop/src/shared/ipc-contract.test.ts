@@ -1907,6 +1907,12 @@ test("the copy of the workspace ID answers ok, refused with a known reason, or f
   }
 });
 
+test("a switch whose question the person answered with staying says only that", () => {
+  expect(
+    WorkspaceActionResultSchema.parse({ outcome: "stayed", runs: 1 }),
+  ).toEqual({ outcome: "stayed" });
+});
+
 test("a switch that waits answers the count of waiting chat messages, from 1 to the most that can wait, and how many of them may be stored, and nothing else", () => {
   for (const count of [1, 7, MAX_WAITING_CHAT_MESSAGES]) {
     for (const mayBeStoredCount of [0, count]) {

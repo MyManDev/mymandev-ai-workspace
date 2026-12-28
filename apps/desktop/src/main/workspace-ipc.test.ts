@@ -7,8 +7,10 @@ import {
   WorkspaceIdSchema,
   type MemberId,
   type ProjectId,
+  type RunId,
   type WorkspaceId,
 } from "@mymandev/protocol";
+import { EventEmitter } from "node:events";
 import { expect, test } from "vitest";
 import { EVENT_CHANNELS, INVOKE_CHANNELS } from "../shared/ipc-channels.ts";
 import {
@@ -54,14 +56,20 @@ import {
   closeProjectWithPage,
   closeWithWaitingConfirmed,
   closeWithWaitingTexts,
+  confirmInWindow,
   createWorkspaceActions,
   followQuitRequests,
+  LEAVE_WORKSPACE_CONFIRMATION,
+  leaveWorkspaceConfirmed,
+  leaveWorkspaceTexts,
   NAVIGATION_ABORTED,
   registerWorkspaceIpc,
   WORKSPACE_SWITCH_BUDGET,
   WORKSPACE_SWITCH_WINDOW_MS,
   workspaceView,
   type ClosingWindow,
+  type WorkspaceLeaving,
+  type WorkspaceLeavingQuestion,
   type WorkspacePageWindow,
   type WorkspaceSwitcher,
 } from "./workspace-ipc.ts";
@@ -169,6 +177,7 @@ function fakeService(initial: WorkspaceState = STATE) {
   return {
     calls,
     current: () => state,
+    change,
     emit: (next: unknown) => {
       for (const listener of listeners) {
         listener(next as WorkspaceState);
@@ -237,11 +246,24 @@ function directSwitcher(
   };
 }
 
+/** No run is at work, so nobody is asked before a switch. */
+const NOT_AT_WORK: WorkspaceLeavingQuestion = {
+  runsAtWork: () => [],
+  waitingMessages: () => ({ count: 0, mayBeStoredCount: 0 }),
+  accountStatus: () => {
+    throw new Error("The account was read without a run at work.");
+  },
+  confirm: () => {
+    throw new Error("The person was asked without a run at work.");
+  },
+};
+
 function register(
   fake: { readonly service: SwitchedService },
   appUrl: string = DEV_URL,
   now?: () => number,
   switcher: WorkspaceSwitcher = directSwitcher(fake.service),
+  leaving: WorkspaceLeavingQuestion = NOT_AT_WORK,
 ) {
   const handlers = new Map<string, IpcInvokeListener>();
   const errors: string[] = [];
@@ -250,6 +272,7 @@ function register(
     appUrl,
     fake.service,
     switcher,
+    leaving,
     (message) => errors.push(message),
     now,
   );
@@ -459,6 +482,7 @@ test("the actions check every ID with the protocol's ID schemas, also without th
   const actions = createWorkspaceActions(
     fake.service,
     directSwitcher(fake.service),
+    NOT_AT_WORK,
   );
   const select = actions.selectWorkspace as (value: unknown) => unknown;
   const open = actions.openProject as (value: unknown) => unknown;
@@ -604,7 +628,9 @@ test("a refused close of the open project answers refused, through IPC and the a
   };
 
   expect(
-    createWorkspaceActions(stub, directSwitcher(stub)).openProject(null),
+    createWorkspaceActions(stub, directSwitcher(stub), NOT_AT_WORK).openProject(
+      null,
+    ),
   ).toEqual(NOT_FOUND);
   const { call } = register({ service: stub });
   expect(call(INVOKE_CHANNELS.openProject, null)).toEqual(NOT_FOUND);
@@ -795,6 +821,7 @@ test("a refused select of an unknown workspace does not count against the budget
   const actions = createWorkspaceActions(
     fake.service,
     directSwitcher(fake.service),
+    NOT_AT_WORK,
     () => clock,
   );
   const unknown = "019a5b2c-3d4e-7f62-8a1b-2c3d4e5f6a7b";
@@ -854,7 +881,15 @@ function waitingSwitcher(
       );
     },
   };
-  return { switcher, calls, waiting: () => waiting };
+  return {
+    switcher,
+    calls,
+    waiting: () => waiting,
+    /** `next` messages wait now. */
+    wait: (next: number) => {
+      waiting = next;
+    },
+  };
 }
 
 const KEEP = { discardWaiting: false };
@@ -937,7 +972,11 @@ test("open-project passes the discard option on through IPC, and keeps the messa
 test("closing the open project waits too, and goes ahead once the person discards the messages", () => {
   const fake = fakeService();
   const chat = waitingSwitcher(fake.service, MAX_PENDING_CHAT_MESSAGES);
-  const actions = createWorkspaceActions(fake.service, chat.switcher);
+  const actions = createWorkspaceActions(
+    fake.service,
+    chat.switcher,
+    NOT_AT_WORK,
+  );
 
   expect(actions.openProject(null)).toEqual({
     outcome: "waiting",
@@ -963,6 +1002,7 @@ test("a switch beyond the budget never reaches the wrappers, so no waiting messa
   const actions = createWorkspaceActions(
     fake.service,
     chat.switcher,
+    NOT_AT_WORK,
     () => clock,
   );
 
@@ -1007,10 +1047,14 @@ test("the counts of a waiting switch are capped at the most messages that can wa
     count: 1_000,
     mayBeStoredCount: 900,
   } as const;
-  const actions = createWorkspaceActions(fake.service, {
-    selectWorkspace: () => many,
-    switchProject: () => many,
-  });
+  const actions = createWorkspaceActions(
+    fake.service,
+    {
+      selectWorkspace: () => many,
+      switchProject: () => many,
+    },
+    NOT_AT_WORK,
+  );
 
   expect(actions.selectWorkspace(OTHER_WORKSPACE_ID)).toEqual({
     outcome: "waiting",
@@ -1022,6 +1066,523 @@ test("the counts of a waiting switch are capped at the most messages that can wa
     count: MAX_WAITING_CHAT_MESSAGES,
     mayBeStoredCount: MAX_WAITING_CHAT_MESSAGES,
   });
+});
+
+const THIRD_WORKSPACE_ID =
+  "019a5b2c-3d4e-7f62-8a1b-2c3d4e5f6a7b" as WorkspaceId;
+
+/** The ID of the `n`th run of a test. */
+function runId(n: number): RunId {
+  return `019a5b2c-3d4e-7f70-8a1b-${n.toString(16).padStart(12, "0")}` as RunId;
+}
+
+/** The status of an account that is signed in on `deviceId`. */
+function signedInOn(deviceId: string): AccountStatus {
+  return { ...SIGNED_IN, account: { ...SIGNED_IN.account, deviceId } };
+}
+
+const SIGNED_OUT = {
+  ...SIGNED_IN,
+  account: { kind: "none" },
+  device: "none",
+} as unknown as AccountStatus;
+
+/**
+ * The switches of a page while the runs with the numbers `runs` are at work
+ * in each workspace and `waiting` chat messages wait, with a question that
+ * the test answers.
+ */
+function leavingHarness(
+  options: {
+    readonly runs?: Partial<Record<WorkspaceId, readonly number[]>>;
+    readonly waiting?: number;
+    readonly mayBeStored?: number;
+  } = {},
+) {
+  const fake = fakeService({
+    ...STATE,
+    workspaces: [
+      ...STATE.workspaces,
+      { id: THIRD_WORKSPACE_ID, name: "Third team" },
+    ],
+  });
+  const runs = new Map<WorkspaceId, readonly RunId[]>();
+  const atWork = (workspaceId: WorkspaceId, ...numbers: readonly number[]) => {
+    runs.set(workspaceId, numbers.map(runId));
+  };
+  for (const [workspaceId, numbers] of Object.entries(
+    options.runs ?? { [WORKSPACE_ID]: [1] },
+  )) {
+    atWork(workspaceId as WorkspaceId, ...(numbers ?? []));
+  }
+  const chat = waitingSwitcher(
+    fake.service,
+    options.waiting ?? 0,
+    options.mayBeStored,
+  );
+  const question = fakeQuestion<WorkspaceLeaving>();
+  const account: { status: AccountStatus } = { status: SIGNED_IN };
+  const clock = { now: 0 };
+  const { call } = register(fake, DEV_URL, () => clock.now, chat.switcher, {
+    runsAtWork: (workspaceId) => runs.get(workspaceId) ?? [],
+    waitingMessages: () => ({
+      count: chat.waiting(),
+      mayBeStoredCount: options.mayBeStored ?? 0,
+    }),
+    accountStatus: () => account.status,
+    confirm: question.confirm,
+  });
+  return {
+    fake,
+    atWork,
+    chat,
+    question,
+    account,
+    clock,
+    select: (workspaceId: WorkspaceId, ...rest: unknown[]) =>
+      call(INVOKE_CHANNELS.selectWorkspace, workspaceId, ...rest),
+    call,
+    selected: () => fake.current().selectedWorkspaceId,
+    /** What each question named: the runs, and the waiting messages. */
+    named: () =>
+      question.asked.map(({ runs: count, waiting }) => [count, waiting.count]),
+  };
+}
+
+const STAYED = { outcome: "stayed" };
+const SWITCHED = { outcome: "ok" };
+
+test("without a run at work in the selected workspace, a switch asks nobody in the main process, also with runs in another workspace", () => {
+  const h = leavingHarness({ runs: { [OTHER_WORKSPACE_ID]: [1, 2] } });
+  expect(h.select(OTHER_WORKSPACE_ID)).toEqual(SWITCHED);
+  expect(h.question.asked).toEqual([]);
+
+  // Waiting messages alone stay the page's question.
+  const w = leavingHarness({ runs: {}, waiting: 2 });
+  expect(w.select(OTHER_WORKSPACE_ID)).toEqual({
+    outcome: "waiting",
+    count: 2,
+    mayBeStoredCount: 0,
+  });
+  expect(w.question.asked).toEqual([]);
+});
+
+test("with a run at work, a switch asks first: staying changes nothing, and the next switch asks again and goes ahead once the person chose it", async () => {
+  const h = leavingHarness({ runs: { [WORKSPACE_ID]: [1, 2] } });
+  const before = h.fake.current();
+  const stay = h.select(OTHER_WORKSPACE_ID);
+  expect(h.question.asked).toEqual([
+    { runs: 2, waiting: { count: 0, mayBeStoredCount: 0 } },
+  ]);
+  // Nothing changes while the question is open.
+  expect(h.fake.current()).toBe(before);
+  h.question.answers[0]?.resolve(false);
+  await expect(stay).resolves.toEqual(STAYED);
+  expect(h.fake.current()).toBe(before);
+  expect(h.chat.calls).toEqual([]);
+
+  const go = h.select(OTHER_WORKSPACE_ID);
+  h.question.answers[1]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  expect(h.question.asked).toHaveLength(2);
+  expect(h.selected()).toBe(OTHER_WORKSPACE_ID);
+});
+
+test("only a switch to another listed workspace within the budget asks about runs at work; opening or closing a project does not", async () => {
+  const h = leavingHarness();
+  expect(h.select(WORKSPACE_ID)).toEqual(SWITCHED);
+  expect(
+    h.select("019a5b2c-3d4e-7f63-8a1b-2c3d4e5f6a7b" as WorkspaceId),
+  ).toEqual(NOT_FOUND);
+  expect(h.call(INVOKE_CHANNELS.openProject, null)).toEqual(SWITCHED);
+  expect(h.call(INVOKE_CHANNELS.openProject, PROJECT_ID)).toEqual(SWITCHED);
+  expect(h.question.asked).toEqual([]);
+
+  // A choice to stay does not count against the budget.
+  for (let index = 0; index < WORKSPACE_SWITCH_BUDGET + 1; index += 1) {
+    const stay = h.select(OTHER_WORKSPACE_ID);
+    h.question.answers.at(-1)?.resolve(false);
+    await expect(stay).resolves.toEqual(STAYED);
+  }
+  // A switch that the person chose does.
+  h.atWork(OTHER_WORKSPACE_ID, 2);
+  for (let index = 0; index < WORKSPACE_SWITCH_BUDGET; index += 1) {
+    const go = h.select(index % 2 === 0 ? OTHER_WORKSPACE_ID : WORKSPACE_ID);
+    h.question.answers.at(-1)?.resolve(true);
+    await expect(go).resolves.toEqual(SWITCHED);
+  }
+  const asked = h.question.asked.length;
+  expect(h.select(OTHER_WORKSPACE_ID)).toEqual(TOO_SOON);
+  expect(h.question.asked).toHaveLength(asked);
+});
+
+test("with a run at work and waiting messages, one question names both: staying keeps the messages, and switching discards them without the page's question", async () => {
+  const h = leavingHarness({ waiting: 3, mayBeStored: 1 });
+  const stay = h.select(OTHER_WORKSPACE_ID);
+  expect(h.question.asked).toEqual([
+    { runs: 1, waiting: { count: 3, mayBeStoredCount: 1 } },
+  ]);
+  h.question.answers[0]?.resolve(false);
+  await expect(stay).resolves.toEqual(STAYED);
+  expect(h.chat.waiting()).toBe(3);
+  expect(h.selected()).toBe(WORKSPACE_ID);
+
+  const go = h.select(OTHER_WORKSPACE_ID);
+  h.question.answers[1]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  expect(h.chat.waiting()).toBe(0);
+  expect(h.selected()).toBe(OTHER_WORKSPACE_ID);
+  expect(h.question.asked).toHaveLength(2);
+});
+
+test("a run that began while the page asked about the messages is asked about alone, and staying keeps the messages that the person chose to discard", async () => {
+  const h = leavingHarness({ waiting: 2 });
+  const stay = h.select(OTHER_WORKSPACE_ID, DISCARD);
+  expect(h.question.asked).toEqual([
+    { runs: 1, waiting: { count: 0, mayBeStoredCount: 0 } },
+  ]);
+  h.question.answers[0]?.resolve(false);
+  await expect(stay).resolves.toEqual(STAYED);
+  expect(h.chat.waiting()).toBe(2);
+
+  const go = h.select(OTHER_WORKSPACE_ID, DISCARD);
+  h.question.answers[1]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  expect(h.chat.waiting()).toBe(0);
+});
+
+test("another select of the same workspace while the question is open gets its result, and one of another workspace stays, both without a second question", async () => {
+  for (const [choice, answer, selected] of [
+    [true, SWITCHED, OTHER_WORKSPACE_ID],
+    [false, STAYED, WORKSPACE_ID],
+  ] as const) {
+    const h = leavingHarness();
+    const first = h.select(OTHER_WORKSPACE_ID);
+    let settled = false;
+    const second = Promise.resolve(h.select(OTHER_WORKSPACE_ID)).finally(() => {
+      settled = true;
+    });
+    expect(h.select(THIRD_WORKSPACE_ID)).toEqual(STAYED);
+    await settle();
+    expect(settled).toBe(false);
+    expect(h.question.asked).toHaveLength(1);
+    h.question.answers[0]?.resolve(choice);
+    await expect(first).resolves.toEqual(answer);
+    await expect(second).resolves.toEqual(answer);
+    expect(h.selected()).toBe(selected);
+    // One switch for both, and the next select asks again.
+    expect(h.chat.calls).toHaveLength(choice ? 1 : 0);
+    if (!choice) {
+      void h.select(OTHER_WORKSPACE_ID);
+      expect(h.question.asked).toHaveLength(2);
+    }
+  }
+
+  // A refusal reaches the second select too, so the page shows it.
+  const g = leavingHarness();
+  const first = g.select(OTHER_WORKSPACE_ID);
+  const second = g.select(OTHER_WORKSPACE_ID);
+  g.fake.change({ workspaces: STATE.workspaces.slice(0, 1) });
+  g.question.answers[0]?.resolve(true);
+  await expect(first).resolves.toEqual(NOT_FOUND);
+  await expect(second).resolves.toEqual(NOT_FOUND);
+});
+
+test("a run that ends while the question is open leaves the person's choice as it is, also when another named run is still at work", async () => {
+  for (const [choice, answer, selected] of [
+    [true, SWITCHED, OTHER_WORKSPACE_ID],
+    [false, STAYED, WORKSPACE_ID],
+  ] as const) {
+    for (const left of [[], [2]]) {
+      const h = leavingHarness({ runs: { [WORKSPACE_ID]: [1, 2] } });
+      const switching = h.select(OTHER_WORKSPACE_ID);
+      h.atWork(WORKSPACE_ID, ...left);
+      h.question.answers[0]?.resolve(choice);
+      await expect(switching).resolves.toEqual(answer);
+      expect(h.selected()).toBe(selected);
+      expect(h.question.asked).toHaveLength(1);
+    }
+  }
+});
+
+test("a run at work that the question did not name is asked about before the switch, also when as many runs are at work as before", async () => {
+  const h = leavingHarness({ waiting: 1 });
+  const go = h.select(OTHER_WORKSPACE_ID);
+  // Run 1 ended, and run 2 began.
+  h.atWork(WORKSPACE_ID, 2);
+  h.question.answers[0]?.resolve(true);
+  await settle();
+  expect(h.named()).toEqual([
+    [1, 1],
+    [1, 1],
+  ]);
+  expect(h.chat.calls).toEqual([]);
+  // Another one begins beside it: asked again, with the present state.
+  h.atWork(WORKSPACE_ID, 2, 3);
+  h.question.answers[1]?.resolve(true);
+  await settle();
+  expect(h.named().at(-1)).toEqual([2, 1]);
+  expect(h.selected()).toBe(WORKSPACE_ID);
+  // No select opens a question beside this one.
+  expect(h.select(THIRD_WORKSPACE_ID)).toEqual(STAYED);
+  const same = h.select(OTHER_WORKSPACE_ID);
+  h.question.answers[2]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  await expect(same).resolves.toEqual(SWITCHED);
+  expect(h.question.asked).toHaveLength(3);
+  expect(h.selected()).toBe(OTHER_WORKSPACE_ID);
+
+  // Staying ends the second question too.
+  const g = leavingHarness({ waiting: 1 });
+  const stay = g.select(OTHER_WORKSPACE_ID);
+  g.atWork(WORKSPACE_ID, 1, 2);
+  g.question.answers[0]?.resolve(true);
+  await settle();
+  g.question.answers[1]?.resolve(false);
+  await expect(stay).resolves.toEqual(STAYED);
+  expect(g.question.asked).toHaveLength(2);
+  expect(g.chat.calls).toEqual([]);
+  expect(g.chat.waiting()).toBe(1);
+});
+
+test("messages that began to wait while the question was open are not discarded unasked: a second question names them while the run is at work, and otherwise the page asks", async () => {
+  for (const before of [0, 2]) {
+    const h = leavingHarness({ waiting: before });
+    const go = h.select(OTHER_WORKSPACE_ID);
+    h.chat.wait(before + 1);
+    h.question.answers[0]?.resolve(true);
+    await settle();
+    expect(h.named()).toEqual([
+      [1, before],
+      [1, before + 1],
+    ]);
+    expect(h.chat.calls).toEqual([]);
+    h.question.answers[1]?.resolve(true);
+    await expect(go).resolves.toEqual(SWITCHED);
+    expect(h.chat.waiting()).toBe(0);
+    expect(h.question.asked).toHaveLength(2);
+
+    // The run ended meanwhile.
+    const g = leavingHarness({ waiting: before });
+    const page = g.select(OTHER_WORKSPACE_ID);
+    g.chat.wait(before + 1);
+    g.atWork(WORKSPACE_ID);
+    g.question.answers[0]?.resolve(true);
+    await expect(page).resolves.toEqual({
+      outcome: "waiting",
+      count: before + 1,
+      mayBeStoredCount: 0,
+    });
+    expect(g.chat.waiting()).toBe(before + 1);
+    expect(g.selected()).toBe(WORKSPACE_ID);
+    expect(g.question.asked).toHaveLength(1);
+  }
+
+  // Fewer than the question named: covered by the choice.
+  const f = leavingHarness({ waiting: 2 });
+  const fewer = f.select(OTHER_WORKSPACE_ID);
+  f.chat.wait(1);
+  f.question.answers[0]?.resolve(true);
+  await expect(fewer).resolves.toEqual(SWITCHED);
+  expect(f.chat.waiting()).toBe(0);
+  expect(f.question.asked).toHaveLength(1);
+});
+
+test("messages beyond those that the page asked about are not discarded with them, and a second question names all that wait", async () => {
+  const h = leavingHarness({ waiting: 2 });
+  const go = h.select(OTHER_WORKSPACE_ID, DISCARD);
+  h.chat.wait(3);
+  h.question.answers[0]?.resolve(true);
+  await settle();
+  expect(h.named()).toEqual([
+    [1, 0],
+    [1, 3],
+  ]);
+  expect(h.chat.waiting()).toBe(3);
+  h.question.answers[1]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  expect(h.chat.waiting()).toBe(0);
+
+  // Without a run at work any more, the page asks again.
+  const g = leavingHarness({ waiting: 2 });
+  const page = g.select(OTHER_WORKSPACE_ID, DISCARD);
+  g.chat.wait(3);
+  g.atWork(WORKSPACE_ID);
+  g.question.answers[0]?.resolve(true);
+  await expect(page).resolves.toMatchObject({ outcome: "waiting", count: 3 });
+  expect(g.chat.waiting()).toBe(3);
+});
+
+test("another workspace selected while the question is open: the choice holds for the first one only, and runs at work and messages in the other are asked about", async () => {
+  // Without a run at work or a message there, the switch goes ahead.
+  const h = leavingHarness();
+  const go = h.select(OTHER_WORKSPACE_ID);
+  h.fake.service.select(THIRD_WORKSPACE_ID);
+  h.question.answers[0]?.resolve(true);
+  await expect(go).resolves.toEqual(SWITCHED);
+  expect(h.selected()).toBe(OTHER_WORKSPACE_ID);
+  expect(h.question.asked).toHaveLength(1);
+
+  // With a run, the person is asked again, also about the messages that the
+  // page or the first question named.
+  for (const rest of [[], [DISCARD]]) {
+    const g = leavingHarness({
+      runs: { [WORKSPACE_ID]: [1], [THIRD_WORKSPACE_ID]: [2, 3, 4] },
+      waiting: 1,
+    });
+    const again = g.select(OTHER_WORKSPACE_ID, ...rest);
+    g.fake.service.select(THIRD_WORKSPACE_ID);
+    g.question.answers[0]?.resolve(true);
+    await settle();
+    expect(g.named()).toEqual([
+      [1, rest.length === 0 ? 1 : 0],
+      [3, 1],
+    ]);
+    expect(g.selected()).toBe(THIRD_WORKSPACE_ID);
+    g.question.answers[1]?.resolve(false);
+    await expect(again).resolves.toEqual(STAYED);
+    expect(g.selected()).toBe(THIRD_WORKSPACE_ID);
+    expect(g.chat.waiting()).toBe(1);
+
+    // With messages alone, the page asks.
+    const m = leavingHarness({ waiting: 1 });
+    const page = m.select(OTHER_WORKSPACE_ID, ...rest);
+    m.fake.service.select(THIRD_WORKSPACE_ID);
+    m.question.answers[0]?.resolve(true);
+    await expect(page).resolves.toMatchObject({ outcome: "waiting", count: 1 });
+    expect(m.chat.waiting()).toBe(1);
+    expect(m.selected()).toBe(THIRD_WORKSPACE_ID);
+    expect(m.question.asked).toHaveLength(1);
+  }
+
+  // The asked workspace itself was selected: there is nothing left to do.
+  const same = leavingHarness({
+    runs: { [WORKSPACE_ID]: [1], [OTHER_WORKSPACE_ID]: [2] },
+  });
+  const done = same.select(OTHER_WORKSPACE_ID);
+  same.fake.service.select(OTHER_WORKSPACE_ID);
+  same.question.answers[0]?.resolve(true);
+  await expect(done).resolves.toEqual(SWITCHED);
+  expect(same.question.asked).toHaveLength(1);
+});
+
+test("the choice does not outlast the account: a sign-out, or a sign-in as another account, while the question is open stays, and a pause of the account does not", async () => {
+  for (const status of [
+    SIGNED_OUT,
+    signedInOn("019a5b2c-3d4e-7f80-8a1b-2c3d4e5f6a7b"),
+  ]) {
+    const h = leavingHarness();
+    const out = h.select(OTHER_WORKSPACE_ID);
+    // The other account may be in the same workspaces.
+    h.account.status = status;
+    h.question.answers[0]?.resolve(true);
+    await expect(out).resolves.toEqual(STAYED);
+    expect(h.chat.calls).toEqual([]);
+    expect(h.question.asked).toHaveLength(1);
+  }
+
+  // The device's record cannot be read for a moment: still the same account.
+  const paused = { ...SIGNED_IN, device: "unavailable" } as const;
+  for (const [before, after] of [
+    [SIGNED_IN, paused],
+    [paused, SIGNED_IN],
+  ] as const) {
+    const g = leavingHarness();
+    g.account.status = before;
+    const go = g.select(OTHER_WORKSPACE_ID);
+    g.account.status = after;
+    g.question.answers[0]?.resolve(true);
+    await expect(go).resolves.toEqual(SWITCHED);
+  }
+});
+
+test("a workspace that left the list while the question was open is refused", async () => {
+  const h = leavingHarness();
+  const gone = h.select(OTHER_WORKSPACE_ID);
+  h.fake.change({ workspaces: STATE.workspaces.slice(0, 1) });
+  h.question.answers[0]?.resolve(true);
+  await expect(gone).resolves.toEqual(NOT_FOUND);
+  expect(h.selected()).toBe(WORKSPACE_ID);
+});
+
+test("a question that fails changes nothing and fails the switch, and the next switch asks again", async () => {
+  const h = leavingHarness({ waiting: 1 });
+  const failing = h.select(OTHER_WORKSPACE_ID);
+  h.question.answers[0]?.reject(new Error("no dialog"));
+  await expect(failing).rejects.toThrow("no dialog");
+  expect(h.selected()).toBe(WORKSPACE_ID);
+  expect(h.chat.waiting()).toBe(1);
+  void h.select(OTHER_WORKSPACE_ID);
+  expect(h.question.asked).toHaveLength(2);
+});
+
+test("the question before a switch offers Stay first, as the default and the cancel", () => {
+  expect(LEAVE_WORKSPACE_CONFIRMATION).toEqual({
+    type: "warning",
+    buttons: ["Stay", "Switch workspace"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  expect(leaveWorkspaceConfirmed({ response: 0 })).toBe(false);
+  expect(leaveWorkspaceConfirmed({ response: 1 })).toBe(true);
+});
+
+test("the question before a switch names the agents at work, and the waiting messages only when there are some", () => {
+  expect(leaveWorkspaceTexts({ runs: 1, waiting: waitingFor(0) })).toEqual({
+    title: "Agent at work",
+    message:
+      "An agent is at work in this workspace. Selecting another one ends its run.",
+    detail:
+      "The run then shows as failed and cannot be continued. Stay to let the agent finish.",
+  });
+  expect(leaveWorkspaceTexts({ runs: 2, waiting: waitingFor(0) })).toEqual({
+    title: "Agents at work",
+    message:
+      "2 agents are at work in this workspace. Selecting another one ends their runs.",
+    detail:
+      "The runs then show as failed and cannot be continued. Stay to let the agents finish.",
+  });
+  expect(leaveWorkspaceTexts({ runs: 1, waiting: waitingFor(1) })).toEqual({
+    title: "Agent at work",
+    message:
+      "An agent is at work in this workspace. 1 message has not been sent yet. Selecting another workspace ends the agent's run and discards the message.",
+    detail:
+      "The run then shows as failed and cannot be continued. Stay to let the agent finish and to keep the message.",
+  });
+  expect(leaveWorkspaceTexts({ runs: 2, waiting: waitingFor(3, 1) })).toEqual({
+    title: "Agents at work",
+    message:
+      "2 agents are at work in this workspace. 2 messages have not been sent yet, and 1 may have been sent already. Selecting another workspace ends the agents' runs and discards the messages.",
+    detail:
+      "The runs then show as failed and cannot be continued. Discarding does not take back a message that was already sent. Stay to let the agents finish and to keep the messages.",
+  });
+});
+
+test("a question that belongs to a window answers as the person did, and as Stay once the window closes or without one", async () => {
+  const window = new EventEmitter();
+  await expect(
+    confirmInWindow(window, (given) => Promise.resolve(given === window)),
+  ).resolves.toBe(true);
+  await expect(
+    confirmInWindow(window, () => Promise.resolve(false)),
+  ).resolves.toBe(false);
+  await expect(
+    confirmInWindow(window, () => Promise.reject(new Error("no dialog"))),
+  ).rejects.toThrow("no dialog");
+  expect(window.listenerCount("closed")).toBe(0);
+
+  // The dialog of a closed window may never settle.
+  const open = confirmInWindow(window, () => new Promise(() => undefined));
+  window.emit("closed");
+  await expect(open).resolves.toBe(false);
+  expect(window.listenerCount("closed")).toBe(0);
+
+  await expect(
+    confirmInWindow(undefined, () => {
+      throw new Error("Nobody can be asked without a window.");
+    }),
+  ).resolves.toBe(false);
 });
 
 /**
@@ -1234,14 +1795,14 @@ interface Answer {
 }
 
 /** A question that the test answers, recording what it was asked with. */
-function fakeQuestion() {
-  const asked: WaitingChatMessages[] = [];
+function fakeQuestion<T = WaitingChatMessages>() {
+  const asked: T[] = [];
   const answers: Answer[] = [];
   return {
     asked,
     answers,
-    confirm: (waiting: WaitingChatMessages) => {
-      asked.push(waiting);
+    confirm: (about: T) => {
+      asked.push(about);
       let resolve: (value: boolean) => void = () => undefined;
       let reject: (reason: Error) => void = () => undefined;
       const promise = new Promise<boolean>((onResolve, onReject) => {

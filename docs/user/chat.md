@@ -50,6 +50,7 @@ At most 50 messages can wait.
 The application asks before you do something that would discard waiting messages.
 
 - When you open another project, leave the project for a screen such as "Home", or select another workspace, it asks "Discard the message that was not sent?", or the same about several messages. If one of them may have been sent already, it asks "Discard the waiting message?", and says so. "Keep the message" leaves everything as it is. The other button names what happens, for example "Discard and open project".
+- When you select another workspace while an agent is at work on this computer, one question names the agent and the messages. "Stay" keeps both. "Switch workspace" ends the agent's run and discards the messages. If more messages wait by then, the application asks again before it discards them.
 - When you close the window, it asks whether to close the window and discard the messages. "Keep" leaves the window open. "Close" discards them, and Enter chooses "Close".
 
-It does not ask about a text that is still in the field, and it does not ask when an agent is at work on this computer. Quitting the application or selecting another workspace ends that agent's run (see [What ends a run](agents-and-runs.md#what-ends-a-run)). On Windows and Linux, closing the window quits the application.
+It does not ask about a text that is still in the field. Before you close the window or quit, it does not ask when an agent is at work on this computer, although quitting ends that agent's run (see [What ends a run](agents-and-runs.md#what-ends-a-run)). On Windows and Linux, closing the window quits the application.
