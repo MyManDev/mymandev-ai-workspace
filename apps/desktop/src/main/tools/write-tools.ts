@@ -170,7 +170,8 @@ import {
   READ_TOOL_LIMITS,
   READ_TOOL_SETTLING,
   type ReadToolFileSystem,
-  recordedIdentity,
+  type RepositoryRoot,
+  resolveRepositoryRoot,
   sameEntry,
   settledAt,
   sleepUnlessAborted,
@@ -312,15 +313,6 @@ function failed(
 const ABORTED = failed("aborted");
 const CHANGED = failed("path_refused", "changed");
 
-/** The repository's folder as a write resolved it. */
-interface Root {
-  /** The real path of the repository's top-level folder. */
-  readonly root: string;
-  readonly stat: ToolFileStat;
-  /** The device that the resolution answered for the folder. */
-  readonly dev: bigint;
-}
-
 /** A path that a write may act on, resolved under the repository's folder. */
 interface WriteTarget {
   /** The path as the call named it, for the answer. */
@@ -341,39 +333,8 @@ function isTarget(value: WriteTarget | Failure): value is WriteTarget {
   return "leaf" in value;
 }
 
-function isRoot(value: Root | Failure): value is Root {
+function isRoot(value: RepositoryRoot | Failure): value is RepositoryRoot {
   return "root" in value;
-}
-
-/**
- * The repository's folder, as the read tools check it: the folder that the
- * resolution named, and its real path, must each be a folder, not a link,
- * with the identity that the resolution answered.
- */
-async function resolveRoot(
-  files: WriteToolFileSystem,
-  context: ToolRunContext,
-): Promise<Root | Failure> {
-  const recorded = recordedIdentity(context.folderIdentity);
-  if (recorded === null) {
-    return CHANGED;
-  }
-  const isRecorded = (stat: ToolFileStat) =>
-    stat.kind === "directory" &&
-    stat.dev === recorded.dev &&
-    stat.ino === recorded.ino;
-  let root: string;
-  let stat: ToolFileStat;
-  try {
-    if (!isRecorded(await files.lstat(context.folder))) {
-      return CHANGED;
-    }
-    root = await files.realpath(context.folder);
-    stat = await files.lstat(root);
-  } catch {
-    return failed("read_failed");
-  }
-  return isRecorded(stat) ? { root, stat, dev: recorded.dev } : CHANGED;
 }
 
 /**
@@ -421,7 +382,7 @@ function writableSegments(segments: readonly string[]): Failure | null {
 async function resolveTarget(
   files: WriteToolFileSystem,
   pathApi: PlatformPath,
-  root: Root,
+  root: RepositoryRoot,
   target: RepositoryPath,
 ): Promise<WriteTarget | Failure> {
   // The repository's folder itself is never written, deleted, or moved.
@@ -721,13 +682,15 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
     text: string,
     started: bigint,
   ): Promise<
-    { readonly root: Root; readonly target: WriteTarget } | Failure | Unsettled
+    | { readonly root: RepositoryRoot; readonly target: WriteTarget }
+    | Failure
+    | Unsettled
   > {
     const parsed = parseRepositoryPath(text);
     if (!parsed.ok) {
       return failed("path_refused", parsed.reason);
     }
-    const root = await resolveRoot(files, context);
+    const root = await resolveRepositoryRoot(files, context);
     if (!isRoot(root)) {
       return root;
     }
@@ -756,7 +719,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * replaces whatever regular file the path names.
    */
   async function writeAtomically(
-    root: Root,
+    root: RepositoryRoot,
     target: WriteTarget,
     bytes: Uint8Array,
     context: ToolRunContext,
@@ -917,7 +880,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * module, step 9).
    */
   async function destinationOfWrite(
-    root: Root,
+    root: RepositoryRoot,
     target: WriteTarget,
     replaced?: ToolFileStat,
   ): Promise<Failure | null> {
@@ -984,7 +947,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * null when the move may happen.
    */
   async function movedFolderRefusal(
-    root: Root,
+    root: RepositoryRoot,
     from: WriteTarget,
     to: WriteTarget,
   ): Promise<Failure | null> {
@@ -1131,7 +1094,7 @@ export function createWriteTools(options: WriteToolOptions): readonly Tool[] {
    * (`not_a_file`), since there is no text in it to replace.
    */
   async function readLeaf(
-    root: Root,
+    root: RepositoryRoot,
     target: WriteTarget,
     context: ToolRunContext,
   ): Promise<{ readonly text: string; readonly stat: ToolFileStat } | Failure> {

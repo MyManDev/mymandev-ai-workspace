@@ -281,7 +281,7 @@ interface Resolved {
 const DECIMAL = /^(?:0|[1-9][0-9]{0,39})$/;
 
 /** The recorded identity of the repository's folder as numbers, or null. */
-export function recordedIdentity(
+function recordedIdentity(
   identity: unknown,
 ): { readonly dev: bigint; readonly ino: bigint } | null {
   if (typeof identity !== "object" || identity === null) {
@@ -311,27 +311,30 @@ export function folderRefusal(stat: ToolFileStat, dev: bigint): Failure | null {
   return null;
 }
 
+/** The repository's folder as `resolveRepositoryRoot` checked it. */
+export interface RepositoryRoot {
+  /** The real path of the repository's top-level folder. */
+  readonly root: string;
+  /** The device that the resolution answered for the folder. */
+  readonly dev: bigint;
+  /** The `lstat` of the real folder that was checked. */
+  readonly stat: ToolFileStat;
+}
+
 /**
  * The repository's own folder, checked before anything under it is touched:
  * the folder that the resolution named, and its real path, must each be a
  * folder, not a link, with the identity (device and file number) that the
  * resolution answered (`changed`), so that a folder swapped after the
  * resolution moves nothing. It answers the real path of the folder and the
- * device that every path under it must lie on. The Git tools (`git-tools.ts`) hold the repository's folder to the
- * same check before they run a Git command in it.
+ * device that every path under it must lie on. The write tools
+ * (`write-tools.ts`) and the Git tools (`git-tools.ts`) hold the
+ * repository's folder to this same check before they act in it.
  */
 export async function resolveRepositoryRoot(
   files: Pick<ReadToolFileSystem, "realpath" | "lstat">,
   context: ToolRunContext,
-): Promise<
-  | {
-      readonly root: string;
-      readonly dev: bigint;
-      /** The `lstat` of the real folder that was checked. */
-      readonly stat: ToolFileStat;
-    }
-  | Failure
-> {
+): Promise<RepositoryRoot | Failure> {
   const recorded = recordedIdentity(context.folderIdentity);
   if (recorded === null) {
     return failed("path_refused", "changed");
