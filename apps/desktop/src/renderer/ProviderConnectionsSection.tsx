@@ -793,14 +793,14 @@ export function focusAfterProviderForm(
 
 /**
  * The section's handlers on `controller`: each passes the person's input
- * on. A confirmed removal moves the focus to the section's title once the
- * main process removed the connection, because its "Remove" button leaves
- * the page with it. `acted` remembers the pressed button of a check and of
+ * on. A confirmed removal calls `focusAfterRemoval` once the main process
+ * removed the connection, because its "Remove" button leaves the page with
+ * it. `acted` remembers the pressed button of a check and of
  * both removals, whose leaving the section decides.
  */
 export function providerConnectionHandlers(
   controller: ProviderConnectionActions,
-  focusTitle: () => void,
+  focusAfterRemoval: () => void,
   acted: { current: Element | null },
 ): ProviderConnectionHandlers {
   return {
@@ -836,12 +836,27 @@ export function providerConnectionHandlers(
     onConfirm: () => {
       void controller.confirm().then((removed) => {
         if (removed) {
-          focusTitle();
+          focusAfterRemoval();
         }
       });
     },
     onCancel: controller.cancel,
   };
+}
+
+/**
+ * Moves the focus to the section's title after a confirmed removal, while
+ * it is still on `button`, the "Remove" that opened the question and is
+ * about to leave the page, or on the page. A focus that the person moved to
+ * another control while the removal was on its way stays there.
+ */
+export function focusAfterProviderRemoval(
+  root: Pick<Document, "activeElement" | "body" | "getElementById">,
+  button: Element | null,
+): void {
+  if (focusOnButtonOrPage(root.activeElement, root.body, button)) {
+    focusProviderConnectionsTitle(root);
+  }
 }
 
 /**
@@ -973,7 +988,7 @@ export function ProviderConnectionsSection({
         ? undefined
         : providerConnectionHandlers(
             controller,
-            () => focusProviderConnectionsTitle(document),
+            () => focusAfterProviderRemoval(document, acted.current),
             acted,
           ),
     [controller],

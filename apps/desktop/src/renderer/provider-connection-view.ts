@@ -602,13 +602,20 @@ export const PROVIDER_CHECK_VERDICT_MESSAGES: Readonly<
     "The check could not be completed, so it says nothing about the key. Try again.",
 });
 
-/** The sentence after the answer of a check. */
+/**
+ * The sentence after the answer of a check. A check that did not finish
+ * (`failed`) does not say that the connection was checked.
+ */
 export function describeCheckProviderConnection(
   result: CheckProviderConnectionResult,
 ): string {
-  return result.outcome === "ok"
-    ? `${PROVIDER_CONNECTION_DONE_MESSAGES.check} ${PROVIDER_CHECK_VERDICT_MESSAGES[result.verdict]}`
-    : `${PROVIDER_CONNECTION_NOT_DONE_MESSAGES.check} ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES[result.reason]}`;
+  if (result.outcome !== "ok") {
+    return `${PROVIDER_CONNECTION_NOT_DONE_MESSAGES.check} ${CHECK_PROVIDER_CONNECTION_REFUSAL_MESSAGES[result.reason]}`;
+  }
+  const verdict = PROVIDER_CHECK_VERDICT_MESSAGES[result.verdict];
+  return result.verdict === "failed"
+    ? verdict
+    : `${PROVIDER_CONNECTION_DONE_MESSAGES.check} ${verdict}`;
 }
 
 /** The sentence after the answer of removing a key. */
