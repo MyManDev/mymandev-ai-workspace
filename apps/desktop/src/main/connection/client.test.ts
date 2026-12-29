@@ -2474,6 +2474,39 @@ test("a reconnect is refused while a socket is open, opening, or closing before 
   expect(h.sockets).toHaveLength(1);
 });
 
+test("a reconnect while the client waits is accepted although the lost socket is still closing, and the next socket opens once it has gone", async () => {
+  for (const closeArrives of [true, false]) {
+    const h = harness();
+    await h.authenticate();
+    h.advance(CONNECTION_LIVENESS_BOUND_MS);
+    expect(h.client.status()).toMatchObject({
+      state: "waiting",
+      reason: "connection_lost",
+    });
+    expect(h.last().closes).toEqual([1000]);
+
+    expect(h.client.reconnect()).toEqual({ outcome: "reconnecting" });
+    expect(h.client.status().state).toBe("connecting");
+    expect(h.sockets).toHaveLength(1);
+    // The next socket is about to open: a second press adds nothing.
+    expect(h.client.reconnect()).toEqual({
+      outcome: "refused",
+      reason: "already_open",
+    });
+    if (closeArrives) {
+      h.last().closed(1006);
+    } else {
+      h.advance(CLOSE_WAIT_MS - 1);
+      expect(h.sockets).toHaveLength(1);
+      h.advance(1);
+    }
+    expect(h.sockets).toHaveLength(2);
+    // The wait that the reconnect ended opens no socket of its own.
+    h.advance(CLOSE_WAIT_MS);
+    expect(h.sockets).toHaveLength(2);
+  }
+});
+
 test("at most 10 reconnects within 10 minutes are accepted, so a renderer cannot exceed the API's handshake limit", () => {
   expect(RECONNECT_BUDGET).toBe(10);
   expect(RECONNECT_BUDGET_WINDOW_MS).toBe(10 * 60_000);

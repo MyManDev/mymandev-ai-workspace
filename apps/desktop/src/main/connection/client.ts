@@ -332,9 +332,9 @@ export interface ConnectionClient {
    * without a signed-in device and after the server refused the device
    * (`auth_failed`, `device_revoked`, `sign_in_required`), which only a
    * GitHub sign-in ends; as `update_required` while an update is required;
-   * as `already_open` while a socket is open or opening; and as `too_soon`
-   * within `RECONNECT_COOLDOWN_MS` of the last reconnect or beyond
-   * `RECONNECT_BUDGET` reconnects in `RECONNECT_BUDGET_WINDOW_MS`.
+   * as `already_open` while a socket is open, opening, or about to open; and
+   * as `too_soon` within `RECONNECT_COOLDOWN_MS` of the last reconnect or
+   * beyond `RECONNECT_BUDGET` reconnects in `RECONNECT_BUDGET_WINDOW_MS`.
    */
   readonly reconnect: () => ReconnectResult;
   /**
@@ -1277,12 +1277,10 @@ export function createConnectionClient(
       // and only a GitHub sign-in, which the account panel starts, ends it.
       return Object.freeze({ outcome: "refused", reason: "not_signed_in" });
     }
-    if (
-      live !== null ||
-      draining !== null ||
-      (latch === null && cancelRetry === null)
-    ) {
-      // A socket is open, opening, or about to open.
+    if (live !== null || (latch === null && cancelRetry === null)) {
+      // A socket is open, opening, or about to open. One that is still
+      // closing while the client waits for its next attempt is none of
+      // these: `pump` opens the next one as soon as it has gone.
       return Object.freeze({ outcome: "refused", reason: "already_open" });
     }
     const at = now();
