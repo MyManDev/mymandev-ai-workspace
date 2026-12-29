@@ -10,6 +10,7 @@ import {
 import type { JoinRequestsBridge } from "../shared/desktop-bridge.ts";
 import { focusesTitleAfterAction } from "./device-view.ts";
 import { keepHeldEnter } from "./held-enter.ts";
+import type { InvitationsScreenView } from "./invitations-view.ts";
 import {
   describeJoinRequestQuestion,
   followJoinRequests,
@@ -759,8 +760,9 @@ export function useTitleFocusAfterAction(
 /**
  * The join request actions of the screen while it is shown: `controller`
  * (`createJoinRequestActions`), which the shell holds with its view
- * `actions`, follows every view of the people and the join requests;
- * undefined handlers without it. A question remembers the button that
+ * `actions`, follows every view of the people, the join requests and the
+ * open invitations, and every reading of the clock `now`; undefined
+ * handlers without it. A question remembers the button that
  * opened it, which the dialogs give the focus back to; when the question or
  * the code's dialog closes after that button left the page
  * (`joinRequestDialogsOpen`), the focus moves to the screen's title. After
@@ -774,6 +776,8 @@ export function useJoinRequestActions(
   actions: JoinRequestActionsView,
   people: PeopleScreenView,
   joinRequests: JoinRequestsScreenView,
+  invitations: InvitationsScreenView,
+  now: number,
 ): {
   readonly actions: JoinRequestActionsView;
   readonly handlers: JoinRequestActionHandlers | undefined;
@@ -783,6 +787,10 @@ export function useJoinRequestActions(
   useEffect(
     () => controller?.listChanged(people, joinRequests),
     [controller, people, joinRequests],
+  );
+  useEffect(
+    () => controller?.invitationsChanged(invitations, now),
+    [controller, invitations, now],
   );
   const trigger = useRef<Element | null>(null);
   const wasOpen = useRef(false);

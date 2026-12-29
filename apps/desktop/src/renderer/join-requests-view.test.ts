@@ -8,6 +8,7 @@ import type {
   ApproveJoinRequestResult,
   BlockedJoinRequestView,
   CreateInvitationResult,
+  InvitationsView,
   JoinRequestActionRefusal,
   JoinRequestActionResult,
   JoinRequestLoadResult,
@@ -43,7 +44,10 @@ import {
   type JoinRequestsScreenView,
 } from "./join-requests-view.ts";
 import { MAX_PERSON_NAME_LENGTH } from "./people-actions-view.ts";
-import { INVITATION_ACTION_UNKNOWN_MESSAGES } from "./invitations-view.ts";
+import {
+  INVITATION_ACTION_UNKNOWN_MESSAGES,
+  MAX_LIVE_INVITATIONS,
+} from "./invitations-view.ts";
 import type { PeopleScreenView } from "./people-view.ts";
 
 const WORKSPACE = "0192f2a0-7c3e-7a1b-8c4d-5e6f708192a3";
@@ -1088,6 +1092,47 @@ test("Deny and invite instead: a create that is refused, uncertain, or fails on 
     actions.listChanged(known(), listed({ revision: 30 }));
     await settle();
     expect(calls).toHaveLength(1);
+  }
+});
+
+test("Deny and invite instead: a create refused as rate_limited names the limit of live invitations only when the latest list shows it reached", async () => {
+  const now = Date.parse("2026-11-12T12:00:00.000Z");
+  const invitations = (count: number): InvitationsView => ({
+    revision: 4,
+    status: "ready",
+    workspaceId: WORKSPACE,
+    invitations: Array.from({ length: count }, (_, index) => ({
+      invitationId: `0192f2a0-7c3e-7a1b-8c4d-${String(index).padStart(12, "0")}`,
+      memberId: `0192f2a0-7c3e-7a1b-9c4d-${String(index).padStart(12, "0")}`,
+      creatorName: "Ada",
+      createdAt: "2026-11-12T09:00:00.000Z",
+      expiresAt: CREATED_ENDS_AT,
+    })),
+  });
+  const limit =
+    "The request was not denied. The invitation could not be created. The workspace already has as many open invitations as it allows (50). Revoke one, or wait until one is used or ends, then try again.";
+  const wait =
+    "The request was not denied. The invitation could not be created. The server asked to wait. Try again in 144 hours.";
+  for (const [view, at, sentence] of [
+    [invitations(MAX_LIVE_INVITATIONS), now, limit],
+    [invitations(MAX_LIVE_INVITATIONS - 1), now, wait],
+    // Every invitation of the list has ended by then.
+    [invitations(MAX_LIVE_INVITATIONS), Date.parse(CREATED_ENDS_AT), wait],
+  ] as const) {
+    const { actions, calls, last } = controllerWith({
+      create: () =>
+        Promise.resolve({
+          outcome: "refused",
+          reason: "rate_limited",
+          retryAfterMs: 144 * 3_600_000,
+        }),
+    });
+    actions.invitationsChanged({ kind: "known", state: view }, at);
+    await actions.start(INVITE);
+    actions.choose(UNCLAIMED);
+    expect(await actions.confirm()).toBe(false);
+    expect(calls.map((call) => call.name)).toEqual(["create"]);
+    expect(last().message).toBe(sentence);
   }
 });
 

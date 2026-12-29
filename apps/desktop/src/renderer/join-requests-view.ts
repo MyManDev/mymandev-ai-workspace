@@ -6,6 +6,7 @@ import type {
 import type {
   ApproveJoinRequestResult,
   CreateInvitationResult,
+  InvitationsView,
   JoinRequestActionRefusal,
   JoinRequestActionResult,
   JoinRequestLoadResult,
@@ -20,6 +21,7 @@ import {
   isDemoted,
   removedPeople,
   type InvitationCodeView,
+  type InvitationsScreenView,
 } from "./invitations-view.ts";
 import {
   describeWait,
@@ -846,6 +848,16 @@ export interface JoinRequestActions {
     joinRequests: JoinRequestsScreenView,
   ) => void;
   /**
+   * Follows the screen's open invitations and every reading of the clock
+   * `now`, so that "Deny and invite instead" names the limit of live
+   * invitations when the list shows it reached (`liveLimitReached`), as
+   * "Invite" does.
+   */
+  readonly invitationsChanged: (
+    invitations: InvitationsScreenView,
+    now: number,
+  ) => void;
+  /**
    * The shell no longer shows the screen, so its views end. It counts as a
    * switch away: the question, the code, and the sentence go, "Deny and
    * invite instead" sends no next step, and the code of an invitation that
@@ -888,6 +900,10 @@ export function createJoinRequestActions(
   let code: InvitationCodeView | undefined;
   /** The latest model, for the people whom "Deny and invite instead" may invite. */
   let model: JoinRequestsModel | null = null;
+  /** The latest open invitations, for the limit that a refused create names. */
+  let latestInvitations: InvitationsView | undefined;
+  /** The clock of the latest open invitations, in milliseconds. */
+  let latestNow = 0;
   /** The latest join requests' revision, for the refresh's sentence. */
   let latestRevision: number | undefined;
   /** The selected workspace of the latest people; undefined before any. */
@@ -1077,7 +1093,12 @@ export function createJoinRequestActions(
       const reason =
         created === undefined
           ? `${INVITATION_ACTION_NOT_DONE_MESSAGES.invite} ${PEOPLE_ACTION_NOT_SENT}`
-          : describeInvitationActionResult(invite, created, undefined, 0);
+          : describeInvitationActionResult(
+              invite,
+              created,
+              latestInvitations,
+              latestNow,
+            );
       end(`${INVITE_INSTEAD_MESSAGES.notDenied} ${reason}`);
       return false;
     }
@@ -1320,6 +1341,12 @@ export function createJoinRequestActions(
       }
       if (changed) {
         show();
+      }
+    },
+    invitationsChanged: (invitations: InvitationsScreenView, now: number) => {
+      latestNow = now;
+      if (invitations.kind === "known") {
+        latestInvitations = invitations.state;
       }
     },
     screenLeft: () => {

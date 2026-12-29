@@ -834,6 +834,8 @@ test("the hooks give the end of their sentence with their bridges, and none with
       held.joinRequestsView,
       view,
       { kind: "unavailable" },
+      { kind: "unavailable" },
+      0,
     ).clearMessage;
     ends["copy"] = useWorkspaceIdCopy(
       bridges ? ({} as Pick<WorkspaceBridge, "copyId">) : undefined,
