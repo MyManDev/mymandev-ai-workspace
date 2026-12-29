@@ -635,6 +635,9 @@ function namable(value: string): boolean {
 export type GitFolder =
   { readonly root: string; readonly dev: bigint } | Failure;
 
+/** Where Git holds the branches. */
+const BRANCHES = "refs/heads/";
+
 /**
  * The repository's folder for one call, held to the identity that the
  * resolution answered, the device that its files lie on, and Git's own view: the
@@ -1758,14 +1761,20 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
 
   // ------------------------------------------------------------------ push
 
-  /** The branch that `HEAD` is on, null when `HEAD` is not a branch. */
+  /**
+   * The branch that `HEAD` is on, null when `HEAD` is not a branch. The full
+   * ref is read, and only the line feed that Git writes after it is taken
+   * off: Git allows characters in a branch name that JavaScript counts as
+   * white space, and its short form of a ref can be the name of another
+   * branch. A push of the wrong name would push that other branch.
+   */
   async function currentBranch(
     cwd: string,
     context: ToolRunContext,
   ): Promise<string | null | Failure> {
     const outcome = await git(
       cwd,
-      ["symbolic-ref", "--short", "-q", "HEAD"],
+      ["symbolic-ref", "-q", "HEAD"],
       GIT_TOOL_GIT_LIMITS.query,
       context,
     );
@@ -1775,8 +1784,10 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         ? null
         : outcomeFailure(outcome);
     }
-    const name = outcome.stdout.trim();
-    return name === "" ? null : name;
+    const ref = outcome.stdout.replace(/\n$/, "");
+    return ref.startsWith(BRANCHES) && ref !== BRANCHES
+      ? ref.slice(BRANCHES.length)
+      : null;
   }
 
   /**
@@ -1812,7 +1823,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     }
     // The ref that the push names for the local side is built from this
     // name, so the name must make a branch ref that Git accepts.
-    const localRef = `refs/heads/${branch}`;
+    const localRef = `${BRANCHES}${branch}`;
     if (!isBranchRef(localRef)) {
       return gitFailed("failed");
     }
