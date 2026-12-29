@@ -129,12 +129,17 @@ import {
 // (`src/cascade.ts`). Every agent that they lock is one that the erasure
 // already holds, so the order of `src/cascade.ts`, agents, then grants, then
 // runs, holds for the erasure as a whole; only the grants and runs of one
-// removal come after the runs of the one before. Every other transaction that
-// changes these rows locks the account first (the API's requests of the
-// account, a sign-in, `disableAccount`), or a person of the account first (a
-// removal, and the writers of agents, grants, and runs), so it waits
-// for the erasure at that row, or the erasure waits for it there and then
-// sees what it changed.
+// removal come after the runs of the one before. Almost every other
+// transaction that changes these rows locks the account first (the API's
+// requests of the account, a sign-in, `disableAccount`), or a person of the
+// account first (a removal, and the writers of agents, grants, and runs), so
+// it waits for the erasure at that row, or the erasure waits for it there and
+// then sees what it changed. Two do not, when another member runs them:
+// `disableAgent` on an agent of the account, and `removeRepository` of a
+// repository that grants of the account's agents name. They lock the member
+// who acts. `disableAgent` meets the erasure at the agent, before any grant
+// or run, and `removeRepository` takes its grants last, in one statement in
+// the order of their IDs, all of one workspace.
 //
 // Before all of these, every erasure takes one transaction-level advisory
 // lock with a fixed key (`ERASURE_LOCK_KEY`), so two erasures run one after

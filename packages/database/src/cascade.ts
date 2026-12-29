@@ -47,7 +47,9 @@ import {
 // account before all of them, so no agent comes after a grant or a run, but
 // the grants and runs of one removal come after the runs of the one before.
 // Every other transaction that changes those rows locks the erased account,
-// or one of its people, first, where it waits for the erasure.
+// or one of its people, first, where it waits for the erasure, but for
+// `disableAgent` and `removeRepository` of another member: why their order
+// is safe as well is at the top of `src/account-erasure.ts`.
 
 /**
  * `column = any($1::uuid[])`: the IDs travel as one array parameter, so that
