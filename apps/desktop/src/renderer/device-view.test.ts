@@ -914,6 +914,48 @@ test("a revocation that still runs when the person leaves the section lets nothi
   }
 });
 
+test("a sentence that points to the advice goes once the advice was dismissed, and any other sentence stays", async () => {
+  const cases: [
+    RevokeOtherDeviceResult,
+    OtherDeviceRevocation,
+    string | undefined,
+  ][] = [
+    [{ outcome: "revoked", reason: "lost" }, "lost", undefined],
+    [{ outcome: "unknown" }, "lost", undefined],
+    [
+      { outcome: "revoked", reason: "removed" },
+      "removed",
+      DEVICE_ACTION_RESULT_MESSAGES.removed,
+    ],
+    [
+      { outcome: "unknown" },
+      "removed",
+      DEVICE_ACTION_RESULT_MESSAGES.revokeUnknown,
+    ],
+  ];
+  for (const [result, reason, after] of cases) {
+    const views: DeviceActionsView[] = [];
+    const actions = createDeviceActions(
+      {
+        revokeDevice: () => Promise.resolve(result),
+        liftRegistrationLock: () => Promise.resolve({ outcome: "cancelled" }),
+      },
+      (view) => views.push(view),
+    );
+    actions.listChanged(known({}));
+    await actions.revoke(NEW_LAPTOP.id, reason);
+    const sentence = views.at(-1)?.message;
+    expect(sentence).toBeDefined();
+    // The advice is still to come, comes, and stays with a later list.
+    for (const lostDeviceAdvice of [false, true, true]) {
+      actions.listChanged(known({ lostDeviceAdvice }));
+      expect(views.at(-1)?.message).toBe(sentence);
+    }
+    actions.listChanged(known({ lostDeviceAdvice: false }));
+    expect(views.at(-1)?.message).toBe(after);
+  }
+});
+
 test("a sentence that waited for the section says that the device was revoked as lost without a number of days", async () => {
   const { actions, last, answer } = revokedAndLeft();
   await answer({ outcome: "revoked", reason: "lost" });

@@ -579,3 +579,28 @@ test("the sentence of the last device action sits in its own status paragraph, w
     expect(calls).toEqual(expected);
   }
 });
+
+// The source of the section as text, for the part of the hooks that needs a
+// DOM to run.
+const SOURCES = import.meta.glob<string>("./DevicesSection.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+test("#274: the section remembers the button of a revocation and of a lift, and decides after each list and after the action where a lost focus goes", () => {
+  const code = (SOURCES["./DevicesSection.tsx"] ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/,? \)/g, ")");
+  // `decideFocusAfterLeave` has its own tests in JoinRequests.test.tsx.
+  expect(code).toContain(
+    "useEffect(() => { if (decideFocusAfterLeave(acted, false, heldActions.view.running, document.activeElement, document.body)) { focusTitle(); } }, [view, heldActions.view]);",
+  );
+  expect(code).toContain(
+    "acted.current = button; void controller ?.revoke(deviceId, reason)",
+  );
+  expect(code).toContain("acted.current = button; void controller?.lift()");
+});

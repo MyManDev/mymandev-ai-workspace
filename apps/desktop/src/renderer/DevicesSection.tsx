@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DeviceListBridge } from "../shared/desktop-bridge.ts";
 import type { OtherDeviceRevocation } from "../shared/ipc-contract.ts";
 import type { AccountView } from "./account-view.ts";
@@ -22,6 +22,7 @@ import {
   type DeviceSectionView,
   type NewDeviceRow,
 } from "./device-view.ts";
+import { decideFocusAfterLeave } from "./JoinRequests.tsx";
 
 /** The ID of the section's title. */
 export const DEVICES_TITLE_ID = "devices-title";
@@ -87,7 +88,10 @@ export function useHeldDeviceActions(
  * The section offers the device actions (#95, D1): it revokes another
  * active device as removed or as lost, revokes the device of a notice as
  * lost, and lifts the registration lock; the main process confirms each in
- * a native dialog.
+ * a native dialog. Once the button of the last action has left the page
+ * with a later list, also after an action that was not confirmed, for
+ * example because the device was revoked meanwhile, a focus that fell to
+ * the page moves to the section's title (`decideFocusAfterLeave`, #274).
  */
 export function DevicesSection({
   devices,
@@ -119,12 +123,27 @@ export function DevicesSection({
         : devices.dismissNewDevices(deviceIds).catch(() => false),
     [devices],
   );
+  const acted = useRef<Element | null>(null);
+  useEffect(() => {
+    if (
+      decideFocusAfterLeave(
+        acted,
+        false,
+        heldActions.view.running,
+        document.activeElement,
+        document.body,
+      )
+    ) {
+      focusTitle();
+    }
+  }, [view, heldActions.view]);
   const onRevokeDevice = useCallback(
     (
       deviceId: string,
       reason: OtherDeviceRevocation,
       button: Element | null,
     ) => {
+      acted.current = button;
       void controller
         ?.revoke(deviceId, reason)
         .then((done) => focusAfterAction(done, button));
@@ -133,6 +152,7 @@ export function DevicesSection({
   );
   const onLiftRegistrationLock = useCallback(
     (button: Element | null) => {
+      acted.current = button;
       void controller?.lift().then((done) => focusAfterAction(done, button));
     },
     [controller],
