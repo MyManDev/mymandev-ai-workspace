@@ -107,7 +107,7 @@ export interface ApiCall {
  * once it passes the limit. Null for a body that is too large or not UTF-8.
  * Rejects when the body cannot be read, like a request without an answer.
  */
-async function readBodyText(
+export async function readBodyText(
   response: Response,
   maxBytes: number,
 ): Promise<string | null> {

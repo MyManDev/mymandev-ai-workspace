@@ -28,6 +28,7 @@ export const SCENES = [
   "offline",
   "notes-unreadable",
   "ownership-notices",
+  "new-version",
 ] as const;
 export type Scene = (typeof SCENES)[number];
 
@@ -48,6 +49,7 @@ function fullWorld(): World {
     providerConnections: SAMPLE_CONNECTIONS,
     ownJoinRequests: SAMPLE_OWN_REQUESTS,
     ownershipNotices: [],
+    newVersion: null,
   };
 }
 
@@ -160,6 +162,11 @@ export function worldOf(scene: Scene): World {
       };
     case "ownership-notices":
       return { ...fullWorld(), ownershipNotices: SAMPLE_OWNERSHIP_NOTICES };
+    case "new-version":
+      return {
+        ...fullWorld(),
+        newVersion: { availableVersion: "1.2.0", installedVersion: "1.1.3" },
+      };
   }
 }
 
@@ -173,6 +180,7 @@ export function firstScreen(scene: Scene): ShellView["screen"] {
     case "signed-out":
     case "empty":
     case "ownership-notices":
+    case "new-version":
       return "home";
     case "signing-in":
     case "notes-unreadable":

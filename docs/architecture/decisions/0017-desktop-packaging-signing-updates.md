@@ -51,6 +51,7 @@ The [decision paper on #17](https://github.com/MyManDev/mymandev-ai-workspace/is
 - [`macos-package.ts`](../../../apps/desktop/config/macos-package.ts) and [`linux-package.ts`](../../../apps/desktop/config/linux-package.ts) beside it, and their tests: the configuration of the unsigned test packages for macOS and Linux (#710). They were built for the first time on 2026-12-28, by the release workflow. Nobody has started them yet.
 - [`license-notices.ts`](../../../apps/desktop/config/license-notices.ts) and its test: the license notices of every package (decision 8, #710). The test packages of all three systems have been made with them.
 - [`release.yml`](../../../.github/workflows/release.yml): the part of the release workflow that makes the unsigned packages on the machines of GitHub (decisions 2 and 6, #711). The part that signs and publishes comes with #712.
+- [`new-version/`](../../../apps/desktop/src/main/new-version/service.ts) and its tests: the notice of a new version with a link (decision 5, #713), added on 2026-12-29. It shows on every system until the application installs updates itself.
 - The rest is not built yet.
 
 ## Needs Project Manager decision

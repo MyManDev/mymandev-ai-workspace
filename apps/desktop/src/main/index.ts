@@ -80,6 +80,8 @@ import {
 } from "./guards.ts";
 import { registerRuntimeIpc } from "./ipc.ts";
 import { isAppNavigation, resolveRendererUrl } from "./navigation.ts";
+import { createSystemNewVersionService } from "./new-version/system.ts";
+import { registerNewVersionIpc } from "./new-version-ipc.ts";
 import { registerInvitationActionsIpc } from "./invitation-actions-ipc.ts";
 import { registerInvitationIpc } from "./invitation-ipc.ts";
 import { createInvitationService } from "./invitations/service.ts";
@@ -1103,6 +1105,19 @@ function start(): void {
   });
   closables.add(ownershipNoticeIpc);
 
+  // The notice of a new version (#713; ADR 0017, decision 5): the packaged
+  // application asks GitHub for the latest release shortly after the start
+  // and then every 24 hours, without an account and without the installed
+  // version. It downloads and installs nothing. The renderer learns the two
+  // version numbers only, and the main process opens the release's page. A
+  // failed check is not logged.
+  const newVersion = createSystemNewVersionService();
+  closables.add(newVersion);
+  const newVersionIpc = registerNewVersionIpc(ipcMain, rendererUrl, {
+    newVersion,
+  });
+  closables.add(newVersionIpc);
+
   // The chat reaches the renderer with the authors' names resolved in the
   // main process, within the view's limits and text budget, at most one
   // publish every 50 ms. Its waiting publish is cancelled at quit.
@@ -1260,6 +1275,7 @@ function start(): void {
       followSystemResume(account, connection);
       showMainWindow();
       app.on("activate", showMainWindow);
+      newVersion.start();
     })
     .catch((error: unknown) => {
       console.error("The application failed to start.", error);

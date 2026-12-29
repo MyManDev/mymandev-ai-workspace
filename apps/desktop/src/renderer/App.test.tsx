@@ -15,6 +15,7 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  NewVersionBridge,
   OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
@@ -848,6 +849,25 @@ test("the notices of ownership transfers have their place in the sidebar, also w
     workspaceState(PROJECTS, { openProjectId: PROJECTS[0]?.id ?? null }),
   ]) {
     const html = render({ initialWorkspaceState, ownershipNotices });
+    const sidebar = html.slice(0, html.indexOf('<footer class="shell-status"'));
+    expect(sidebar).toContain(region);
+    expect(html.split(region)).toHaveLength(2);
+  }
+  expect(render()).not.toContain(region);
+});
+
+test("the notice of a new version has its place in the sidebar, also with a project open", () => {
+  const newVersion: NewVersionBridge = {
+    subscribeState: () => () => undefined,
+    openPage: () => Promise.reject(new Error("not called")),
+    dismiss: () => Promise.reject(new Error("not called")),
+  };
+  const region = '<div class="new-version-notice"><div role="status">';
+  for (const initialWorkspaceState of [
+    workspaceState(PROJECTS),
+    workspaceState(PROJECTS, { openProjectId: PROJECTS[0]?.id ?? null }),
+  ]) {
+    const html = render({ initialWorkspaceState, newVersion });
     const sidebar = html.slice(0, html.indexOf('<footer class="shell-status"'));
     expect(sidebar).toContain(region);
     expect(html.split(region)).toHaveLength(2);
