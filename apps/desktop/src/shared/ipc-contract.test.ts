@@ -119,6 +119,7 @@ import {
   OWN_JOIN_REQUEST_STATUSES,
   OwnJoinRequestLoadResultSchema,
   OwnJoinRequestsViewSchema,
+  NewVersionViewSchema,
   OWNERSHIP_NOTICE_LIMITS,
   OwnershipNoticesViewSchema,
   LINK_REPOSITORY_REFUSALS,
@@ -5286,6 +5287,58 @@ test("the dismissal of ownership notices takes one list of the shown notices' nu
   }
   expect(result.parse(true)).toBe(true);
   expect(result.safeParse("true").success).toBe(false);
+});
+
+// The notice of a new version (#713).
+
+test("the new version's subscription answers the state, which the event carries too, and its actions answer a boolean", () => {
+  expect(INVOKE_CONTRACT[INVOKE_CHANNELS.subscribeNewVersion].result).toBe(
+    NewVersionViewSchema,
+  );
+  expect(EVENT_CONTRACT[EVENT_CHANNELS.newVersionChanged]).toBe(
+    NewVersionViewSchema,
+  );
+  for (const channel of [
+    INVOKE_CHANNELS.openNewVersionPage,
+    INVOKE_CHANNELS.dismissNewVersion,
+  ]) {
+    expect(INVOKE_CONTRACT[channel].args.safeParse(["1.2.0"]).success).toBe(
+      false,
+    );
+    expect(INVOKE_CONTRACT[channel].result.parse(true)).toBe(true);
+    expect(INVOKE_CONTRACT[channel].result.safeParse("true").success).toBe(
+      false,
+    );
+  }
+});
+
+test("the notice of a new version holds the two version numbers only, or is null", () => {
+  const notice = { availableVersion: "1.2.0", installedVersion: "0.0.0" };
+  expect(
+    NewVersionViewSchema.parse({
+      revision: 1,
+      notice: { ...notice, url: "https://example.invalid/" },
+    }),
+  ).toEqual({ revision: 1, notice });
+  expect(NewVersionViewSchema.parse({ revision: 0, notice: null })).toEqual({
+    revision: 0,
+    notice: null,
+  });
+  for (const change of [
+    { availableVersion: "v1.2.0" },
+    { availableVersion: "1.2" },
+    { availableVersion: "<b>1</b>" },
+    { installedVersion: "1.2.0-beta.1" },
+    { installedVersion: undefined },
+  ]) {
+    expect(
+      NewVersionViewSchema.safeParse({
+        revision: 1,
+        notice: { ...notice, ...change },
+      }).success,
+      JSON.stringify(change),
+    ).toBe(false);
+  }
 });
 
 // The claim marks of the other workspaces (#271).

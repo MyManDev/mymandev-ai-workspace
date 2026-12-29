@@ -30,6 +30,17 @@ A project also has a side panel with two tabs. "Agents" shows the runs in progre
 
 At the bottom of the sidebar, "Cloud" says whether this computer is connected to the MyManDev server, for example "Cloud: Connected". With "Offline", "Waiting to reconnect", or "Stopped", it also says why. While the application waits to reconnect, "Retry now" tries again at once. When it was tried a moment ago, a note asks you to wait a little. "Local runtime" is a part of the application itself: "Running" there does not mean that an agent is at work.
 
+## New versions
+
+When a newer version of the application was released, a notice appears at the bottom of the sidebar, for example "Version 1.2.0 is available. Version 1.1.0 is installed."
+
+- "Open the release page" opens the page of that version on GitHub in your browser. There you can read what changed and download it.
+- "Hide this notice" hides the notice until you start the application again, or until a still newer version is found.
+
+The application downloads and installs nothing by itself. To use the new version, install it yourself.
+
+To look for a new version, the installed application asks GitHub which version is the latest, about 10 seconds after each start and then every 24 hours while it runs. GitHub sees the IP address that the request comes from and that it comes from this application. The request names no account, not even while you are signed in, and it does not say which version you have. If GitHub cannot be reached, the application says nothing and asks again 24 hours later, or after the next start.
+
 ## Keep your GitHub account safe
 
 You sign in to MyManDev with your GitHub account. MyManDev has no password of its own: whoever can sign in to that GitHub account can use your MyManDev account. Turn on two-factor authentication for that GitHub account in GitHub's settings. The "Account" screen shows the same recommendation.

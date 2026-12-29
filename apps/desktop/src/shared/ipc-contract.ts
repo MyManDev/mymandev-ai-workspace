@@ -2715,6 +2715,36 @@ export const DismissedOwnershipNoticesSchema = z
   .min(1)
   .max(OWNERSHIP_NOTICE_LIMITS.notices);
 
+// The notice of a new version of the application (#713).
+
+/**
+ * A version that the notice compares and shows: `MAJOR.MINOR.PATCH`, each
+ * number with at most 6 digits and no leading zero.
+ */
+export const VERSION_NUMBER_PATTERN =
+  /^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}$/u;
+
+const VersionNumberSchema = z.string().regex(VERSION_NUMBER_PATTERN);
+
+/**
+ * What the renderer may know of a new version: the released version and the
+ * installed one while the notice shows, or null. No address crosses.
+ */
+export const NewVersionViewSchema = z.object({
+  /**
+   * Grows with every change. A receiver keeps the state with the highest
+   * revision, like the runtime status.
+   */
+  revision: z.int().nonnegative(),
+  notice: z
+    .object({
+      availableVersion: VersionNumberSchema,
+      installedVersion: VersionNumberSchema,
+    })
+    .nullable(),
+});
+export type NewVersionView = z.infer<typeof NewVersionViewSchema>;
+
 // The agent activity of the open project (#28).
 
 /**
@@ -5220,6 +5250,18 @@ export const INVOKE_CONTRACT = Object.freeze({
     args: z.tuple([DismissedOwnershipNoticesSchema]),
     result: z.boolean(),
   }),
+  [INVOKE_CHANNELS.subscribeNewVersion]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: NewVersionViewSchema,
+  }),
+  [INVOKE_CHANNELS.openNewVersionPage]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: z.boolean(),
+  }),
+  [INVOKE_CHANNELS.dismissNewVersion]: Object.freeze({
+    args: NoArgumentsSchema,
+    result: z.boolean(),
+  }),
   [INVOKE_CHANNELS.getAgentState]: Object.freeze({
     args: NoArgumentsSchema,
     result: AgentActivityViewSchema,
@@ -5429,6 +5471,7 @@ export const EVENT_CONTRACT = Object.freeze({
   [EVENT_CHANNELS.claimStateChanged]: ClaimsViewSchema,
   [EVENT_CHANNELS.claimMarksChanged]: ClaimMarksViewSchema,
   [EVENT_CHANNELS.ownershipNoticesChanged]: OwnershipNoticesViewSchema,
+  [EVENT_CHANNELS.newVersionChanged]: NewVersionViewSchema,
   [EVENT_CHANNELS.agentStateChanged]: AgentActivityViewSchema,
   [EVENT_CHANNELS.shellActivityChanged]: ShellActivityViewSchema,
   [EVENT_CHANNELS.grantStateChanged]: GrantsViewSchema,

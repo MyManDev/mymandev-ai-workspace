@@ -566,10 +566,12 @@ textarea:disabled {
 }
 
 /*
- * The notices of ownership transfers, above the status. The log region is
- * always rendered, also empty; with many notices it scrolls.
+ * The notices of ownership transfers and of a new version, above the status.
+ * Their live regions are always rendered, also empty; with many notices they
+ * scroll.
  */
-.ownership-notices:has(p) {
+.ownership-notices:has(p),
+.new-version-notice:has(p) {
   display: grid;
   flex: none;
   gap: var(--space-2);
@@ -581,12 +583,14 @@ textarea:disabled {
   font-size: var(--font-size-control);
 }
 
-.ownership-notices p {
+.ownership-notices p,
+.new-version-notice p {
   margin: 0 0 var(--space-2);
   overflow-wrap: anywhere;
 }
 
-.ownership-notices p:last-child {
+.ownership-notices p:last-child,
+.new-version-notice p:last-child {
   margin: 0;
 }
 
@@ -2434,6 +2438,7 @@ textarea:disabled {
   }
 
   .ownership-notices:has(p),
+  .new-version-notice:has(p),
   .shell-status {
     max-height: none;
   }

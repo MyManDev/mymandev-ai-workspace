@@ -3,6 +3,7 @@ import {
   AccountStatusSchema,
   ConnectionStatusSchema,
   DeviceListViewSchema,
+  NewVersionViewSchema,
   PROVIDER_MODEL_VIEWS,
   ProviderConnectionListViewSchema,
   RuntimeStatusSchema,
@@ -10,6 +11,7 @@ import {
   type ProviderConnectionItemView,
   type ConnectionStatus,
   type DeviceListView,
+  type NewVersionView,
   type ProviderConnectionListView,
   type RuntimeStatus,
 } from "../src/shared/ipc-contract.ts";
@@ -27,7 +29,12 @@ const SIGN_IN_WARNING =
 
 type AccountParts = Pick<
   DesktopBridge,
-  "runtime" | "account" | "connection" | "devices" | "providerConnections"
+  | "runtime"
+  | "account"
+  | "connection"
+  | "devices"
+  | "providerConnections"
+  | "newVersion"
 >;
 
 export function accountParts(store: Store): AccountParts {
@@ -72,6 +79,13 @@ export function accountParts(store: Store): AccountParts {
             newDevices: [],
             lostDeviceAdvice: false,
           },
+  );
+  const newVersion = store.topic(
+    NewVersionViewSchema,
+    (world, revision): NewVersionView => ({
+      revision,
+      notice: world.newVersion,
+    }),
   );
   const providers = store.topic(
     ProviderConnectionListViewSchema,
@@ -261,6 +275,16 @@ export function accountParts(store: Store): AccountParts {
       dismissLostDeviceAdvice: () => {
         store.change((world) => ({ ...world, lostDeviceAdvice: false }));
         return answer(true);
+      },
+    },
+    newVersion: {
+      subscribeState: newVersion.subscribe,
+      // No page opens in the preview.
+      openPage: () => answer(false),
+      dismiss: () => {
+        const shown = store.world().newVersion !== null;
+        store.change((world) => ({ ...world, newVersion: null }));
+        return answer(shown);
       },
     },
     providerConnections: {

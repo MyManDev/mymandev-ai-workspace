@@ -13,6 +13,7 @@ import type {
   InvitationView,
   MountedRepository,
   NewDeviceNoticeView,
+  NewVersionView,
   OwnershipNoticeView,
   OwnJoinRequestView,
   PendingJoinRequestView,
@@ -76,6 +77,7 @@ export interface World {
   readonly providerConnections: readonly ProviderConnectionItemView[];
   readonly ownJoinRequests: readonly OwnJoinRequestView[];
   readonly ownershipNotices: readonly OwnershipNoticeView[];
+  readonly newVersion: NewVersionView["notice"];
 }
 
 export function isSignedIn(world: World): boolean {

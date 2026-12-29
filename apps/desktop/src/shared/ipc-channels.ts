@@ -327,6 +327,22 @@ export const INVOKE_CHANNELS = Object.freeze({
   /** Dismisses the notices that the renderer showed, by their IDs. */
   dismissOwnershipNotices: "ownership-notices:dismiss",
   /**
+   * The notice that a newer version of the application was released (#713),
+   * or none. The calling frame then receives every later state on
+   * `EVENT_CHANNELS.newVersionChanged`.
+   */
+  subscribeNewVersion: "new-version:subscribe-state",
+  /**
+   * Opens the page of the shown version in the system browser. The renderer
+   * sends nothing: the main process builds the address.
+   */
+  openNewVersionPage: "new-version:open-page",
+  /**
+   * Hides the notice until the next start or a still newer version. The
+   * renderer sends nothing.
+   */
+  dismissNewVersion: "new-version:dismiss",
+  /**
    * What the renderer may know of the open project's agent activity: its
    * agents with their owners' names, and its newest runs. Read-only.
    */
@@ -592,6 +608,11 @@ export const EVENT_CHANNELS = Object.freeze({
    * 50 ms, to the frames that subscribed.
    */
   ownershipNoticesChanged: "ownership-notices:state-changed",
+  /**
+   * The notice of a new version after every change, to the frames that
+   * subscribed (#713).
+   */
+  newVersionChanged: "new-version:state-changed",
   /**
    * The agent activity after changes, at most one every 50 ms, to the
    * frames that subscribed.

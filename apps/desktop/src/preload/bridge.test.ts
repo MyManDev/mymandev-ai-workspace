@@ -60,7 +60,7 @@ const status = (state: RuntimeStatus["state"], revision: number) => ({
   revision,
 });
 
-test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the ownership notice, the agent, the shell, the grant, the chat, the decision, the device list, and the provider connection functions only, frozen", () => {
+test("the bridge holds the Electron version, the runtime, the repository, the project repository, the account, the connection, the workspace, the people, the people action, the invitation, the invitation action, the join request, the join request action, the own join request, the own join request action, the claim, the claim mark, the ownership notice, the new version, the agent, the shell, the grant, the chat, the decision, the device list, and the provider connection functions only, frozen", () => {
   const bridge = createDesktopBridge("44.9.1", fakeIpc().ipc);
 
   expect(Object.keys(bridge).sort()).toEqual([
@@ -78,6 +78,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "invitations",
     "joinRequestActions",
     "joinRequests",
+    "newVersion",
     "ownJoinRequestActions",
     "ownJoinRequests",
     "ownershipNotices",
@@ -196,6 +197,11 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     "getState",
     "subscribeState",
   ]);
+  expect(Object.keys(bridge.newVersion).sort()).toEqual([
+    "dismiss",
+    "openPage",
+    "subscribeState",
+  ]);
   expect(Object.keys(bridge.agents).sort()).toEqual([
     "createAgent",
     "getState",
@@ -258,6 +264,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
   expect(Object.isFrozen(bridge.claims)).toBe(true);
   expect(Object.isFrozen(bridge.claimMarks)).toBe(true);
   expect(Object.isFrozen(bridge.ownershipNotices)).toBe(true);
+  expect(Object.isFrozen(bridge.newVersion)).toBe(true);
   expect(Object.isFrozen(bridge.agents)).toBe(true);
   expect(Object.isFrozen(bridge.shell)).toBe(true);
   expect(Object.isFrozen(bridge.grants)).toBe(true);
@@ -283,6 +290,7 @@ test("the bridge holds the Electron version, the runtime, the repository, the pr
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
     ...Object.values(bridge.ownershipNotices),
+    ...Object.values(bridge.newVersion),
     ...Object.values(bridge.agents),
     ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
@@ -317,6 +325,7 @@ test("no part of the bridge is the ipc object or a generic invoke", () => {
     ...Object.values(bridge.claims),
     ...Object.values(bridge.claimMarks),
     ...Object.values(bridge.ownershipNotices),
+    ...Object.values(bridge.newVersion),
     ...Object.values(bridge.agents),
     ...Object.values(bridge.shell),
     ...Object.values(bridge.grants),
@@ -3153,4 +3162,58 @@ test("the provider connection subscription delivers the state and every newer on
   expect(seen).toEqual([first, second]);
   stop();
   expect(fake.listenerCount(EVENT_CHANNELS.providerConnectionsChanged)).toBe(0);
+});
+
+test("the new version functions call their channels and pass nothing of the renderer on", async () => {
+  const fake = fakeIpc();
+  const { newVersion } = createDesktopBridge("44.9.1", fake.ipc);
+  const loose = newVersion as unknown as Record<
+    string,
+    (...args: unknown[]) => Promise<unknown> | (() => void)
+  >;
+  const address = "https://example.invalid/";
+  loose["subscribeState"]?.(() => undefined, undefined, address);
+  const opened = loose["openPage"]?.(address);
+  const hidden = loose["dismiss"]?.("1.2.0");
+  expect(fake.invoked).toEqual([
+    { channel: INVOKE_CHANNELS.subscribeNewVersion, args: [] },
+    { channel: INVOKE_CHANNELS.openNewVersionPage, args: [] },
+    { channel: INVOKE_CHANNELS.dismissNewVersion, args: [] },
+  ]);
+  fake.answers[1]?.resolve(true);
+  fake.answers[2]?.resolve(false);
+  await expect(opened).resolves.toBe(true);
+  await expect(hidden).resolves.toBe(false);
+});
+
+test("the new version subscription delivers the state and every newer one, and reports a listener that fails and a refusal", async () => {
+  const fake = fakeIpc();
+  const reported: string[] = [];
+  const { newVersion } = createDesktopBridge("44.9.1", fake.ipc, (message) =>
+    reported.push(message),
+  );
+  const calls: unknown[][] = [];
+  const unsubscribe = newVersion.subscribeState((...args) => calls.push(args));
+  const notice = { availableVersion: "1.2.0", installedVersion: "1.1.0" };
+  fake.emit(EVENT_CHANNELS.newVersionChanged, { revision: 2, notice });
+  fake.answers[0]?.resolve({ revision: 1, notice: null });
+  await settle();
+  expect(calls).toEqual([[{ revision: 2, notice }]]);
+  unsubscribe();
+  expect(fake.listenerCount(EVENT_CHANNELS.newVersionChanged)).toBe(0);
+
+  let refused = 0;
+  newVersion.subscribeState(
+    () => {
+      throw new Error("broken");
+    },
+    () => {
+      refused += 1;
+    },
+  );
+  fake.emit(EVENT_CHANNELS.newVersionChanged, { revision: 3, notice: null });
+  expect(reported).toEqual(["A new version callback failed."]);
+  fake.answers[1]?.reject(new Error("refused"));
+  await settle();
+  expect(refused).toBe(1);
 });

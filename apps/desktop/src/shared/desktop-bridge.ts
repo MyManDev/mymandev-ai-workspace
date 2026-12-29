@@ -36,6 +36,7 @@ import type {
   LiftRegistrationLockResult,
   LinkRepositoryResult,
   MountResult,
+  NewVersionView,
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
@@ -124,6 +125,8 @@ export interface DesktopBridge {
   readonly claimMarks: ClaimMarksBridge;
   /** The notices of ownership transfers, and dismissing them. */
   readonly ownershipNotices: OwnershipNoticesBridge;
+  /** The notice of a new version, opening its page, and hiding it. */
+  readonly newVersion: NewVersionBridge;
   /** The agent activity of the open project, and requesting a run. */
   readonly agents: AgentBridge;
   /** The commands of the shell tool that run now, and stopping one. */
@@ -832,6 +835,34 @@ export interface OwnershipNoticesBridge {
    * numbers. Resolves to false when none of them was held.
    */
   readonly dismiss: (ids: readonly number[]) => Promise<boolean>;
+}
+
+/**
+ * The notice that a newer version of the application was released (#713).
+ * The main process looks for it, holds it, and knows its page; the renderer
+ * passes no address and no version. Nothing is downloaded or installed.
+ */
+export interface NewVersionBridge {
+  /**
+   * Calls `listener` with the current state and then after every change. A
+   * state older than the last one delivered is dropped. `onError` is called
+   * when the main process refuses the subscription. Returns a function that
+   * ends the subscription.
+   */
+  readonly subscribeState: (
+    listener: (state: NewVersionView) => void,
+    onError?: () => void,
+  ) => () => void;
+  /**
+   * Opens the page of the shown version in the system browser. Resolves to
+   * false when no notice is shown or the browser did not open.
+   */
+  readonly openPage: () => Promise<boolean>;
+  /**
+   * Hides the notice until the next start of the application, or until a
+   * still newer version was found. Resolves to false when none was shown.
+   */
+  readonly dismiss: () => Promise<boolean>;
 }
 
 /**

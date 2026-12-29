@@ -15,6 +15,7 @@ import type {
   InvitationsBridge,
   JoinRequestActionsBridge,
   JoinRequestsBridge,
+  NewVersionBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
   OwnershipNoticesBridge,
@@ -69,6 +70,7 @@ import type {
   LiftRegistrationLockResult,
   LinkRepositoryResult,
   MountResult,
+  NewVersionView,
   OtherDeviceRevocation,
   OwnJoinRequestLoadResult,
   OwnJoinRequestsView,
@@ -873,6 +875,28 @@ export function createDesktopBridge(
           ),
   });
 
+  // Nothing of the renderer goes on: the main process knows the version that
+  // it shows and builds the address of its page.
+  const newVersion: NewVersionBridge = Object.freeze({
+    subscribeState: (
+      listener: (state: NewVersionView) => void,
+      onError?: () => void,
+    ) =>
+      subscribeRevisions(
+        ipc,
+        INVOKE_CHANNELS.subscribeNewVersion,
+        EVENT_CHANNELS.newVersionChanged,
+        "A new version callback failed.",
+        reportError,
+        listener,
+        onError,
+      ),
+    openPage: () =>
+      ipc.invoke(INVOKE_CHANNELS.openNewVersionPage) as Promise<boolean>,
+    dismiss: () =>
+      ipc.invoke(INVOKE_CHANNELS.dismissNewVersion) as Promise<boolean>,
+  });
+
   // Only a new object with the four IDs of a run request goes on, each a
   // string, a project ID string for a kept outcome, a run ID string for a
   // stop, and a project ID and a name string for a new agent; the main
@@ -1262,6 +1286,7 @@ export function createDesktopBridge(
     claims,
     claimMarks,
     ownershipNotices,
+    newVersion,
     agents,
     shell,
     grants,

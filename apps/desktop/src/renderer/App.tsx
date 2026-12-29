@@ -24,6 +24,7 @@ import type {
   JoinRequestsBridge,
   OwnJoinRequestActionsBridge,
   OwnJoinRequestsBridge,
+  NewVersionBridge,
   OwnershipNoticesBridge,
   PeopleActionsBridge,
   PeopleBridge,
@@ -107,6 +108,7 @@ import {
   WorkspaceNav,
   type WorkspaceSidebar,
 } from "./Navigation.tsx";
+import { NewVersionNotice } from "./NewVersionNotice.tsx";
 import { OwnershipNotices } from "./OwnershipNotices.tsx";
 import {
   PeopleScreen,
@@ -206,6 +208,8 @@ export interface AppProps {
   readonly claimMarks?: ClaimMarksBridge | undefined;
   /** The notices of ownership transfers; undefined outside Electron. */
   readonly ownershipNotices?: OwnershipNoticesBridge | undefined;
+  /** The notice of a new version; undefined outside Electron. */
+  readonly newVersion?: NewVersionBridge | undefined;
   /** The account's own join requests from the preload script; undefined outside Electron. */
   readonly ownJoinRequests?: OwnJoinRequestsBridge | undefined;
   /** The own join request actions from the preload script; undefined outside Electron. */
@@ -267,6 +271,7 @@ export function App({
   claims,
   claimMarks,
   ownershipNotices,
+  newVersion,
   ownJoinRequests,
   ownJoinRequestActions,
   agents,
@@ -420,6 +425,7 @@ export function App({
           markedWorkspaces={marked}
         />
         <OwnershipNotices bridge={ownershipNotices} />
+        <NewVersionNotice bridge={newVersion} />
         <footer className="shell-status">
           <ConnectionStatusIndicator
             view={connectionView}

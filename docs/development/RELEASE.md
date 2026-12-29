@@ -14,6 +14,10 @@ gh workflow run release.yml --ref develop
 
 The page of the run then lists the packages of each system under "Artifacts", for 7 days. Everybody with a GitHub account can download them. The log shows the SHA-256 of each package, under "Show the packages and their SHA-256". What to know before you use one is in [Test packages](../../apps/desktop/docs/development-and-testing.md#test-packages).
 
+## The version and the tag
+
+The tag of a release is `v` and the version in `apps/desktop/package.json`, for example `v1.2.0`. The installed application looks for the latest release on GitHub and says when its version is higher than its own ([The notice of a new version](../../apps/desktop/docs/shell.md)). It takes a tag of exactly this form, and says nothing about a release with another tag, a draft, or a pre-release.
+
 ## Steps of the Project Manager
 
 Signing and publishing do not exist yet (#712). These steps need an account, an identity check, a payment, or a setting of the repository, so only the Project Manager does them.
