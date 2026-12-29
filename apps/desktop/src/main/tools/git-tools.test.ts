@@ -844,6 +844,113 @@ test("git_diff leaves out a secret path, a hard link, a file on another device, 
   ]);
 });
 
+/** The stats of a file at `/repo/dir/sub/a.ts`, one folder of which is this. */
+function behind(folder: ToolFileStat | Error, at = "/repo/dir") {
+  return {
+    "/repo/dir": statOf({ kind: "directory" }),
+    "/repo/dir/sub": statOf({ kind: "directory" }),
+    "/repo/dir/sub/a.ts": statOf(),
+    [at]: folder,
+  };
+}
+
+const NOT_OF_THE_REPOSITORY = [
+  [statOf({ kind: "link" }), { code: "path_refused", reason: "alias" }],
+  [
+    statOf({ kind: "directory", dev: 8n }),
+    { code: "path_refused", reason: "other_device" },
+  ],
+  [
+    Object.assign(new Error("denied"), { code: "EACCES" }),
+    { code: "read_failed" },
+  ],
+] as const;
+
+test("git_diff leaves out a path that no folder of the repository leads to, and counts it", async () => {
+  for (const [dir] of NOT_OF_THE_REPOSITORY) {
+    const harness = setup({ ...behind(dir), "/repo/b.ts": statOf() });
+    // The deleted file is below the link too, so nothing says it is gone.
+    harness.read.answer(
+      "--name-only",
+      ok("dir/sub/a.ts\0dir/deleted.ts\0b.ts\0"),
+    );
+    expect(await call(harness, "git_diff")).toMatchObject({
+      ok: true,
+      result: { files: 1, omitted: 2 },
+    });
+    const patch = harness.read.calls.at(-1) as GitCall;
+    expect(patch.args.slice(patch.args.indexOf("--"))).toEqual(["--", "b.ts"]);
+  }
+});
+
+test("git_commit refuses a tracked path that no folder of the repository leads to, and writes nothing", async () => {
+  for (const [dir, refusal] of NOT_OF_THE_REPOSITORY) {
+    const harness = setup({ ...behind(dir), "/repo/b.ts": statOf() });
+    readyToCommit(harness, [
+      changed(".M", "b.ts"),
+      changed(".M", "dir/sub/a.ts"),
+    ]);
+    expect(
+      await call(harness, "git_commit", {
+        message: "m",
+        paths: ["b.ts", "dir/sub/a.ts"],
+      }),
+    ).toEqual({ ok: false, ...refusal });
+    const ran = harness.read.calls.map((one) => commandOf(one).name);
+    for (const writes of ["add", "commit", "reset"]) {
+      expect(ran).not.toContain(writes);
+    }
+  }
+
+  // The folder of the repository itself, and a folder that is gone.
+  for (const stats of [behind(statOf({ kind: "directory" })), {}]) {
+    const harness = setup(stats);
+    readyToCommit(harness, [changed(".M", "dir/sub/a.ts")]);
+    expect(
+      await call(harness, "git_commit", {
+        message: "m",
+        paths: ["dir/sub/a.ts"],
+      }),
+    ).toMatchObject({ ok: true });
+  }
+});
+
+test("a diff and a commit hold every folder above a tracked path to its real path, and take another case of it", async () => {
+  const real = statOf({ kind: "directory" });
+  for (const [stats, reals, allowed] of [
+    // The link is not the first folder.
+    [behind(statOf({ kind: "link" }), "/repo/dir/sub"), {}, false],
+    // A junction to a volume's GUID path is a folder for Node.js.
+    [behind(real), { "/repo/dir": "/outside" }, false],
+    [behind(real), { "/repo/dir/sub": "/repo/other" }, false],
+    [
+      behind(real),
+      { "/repo/dir": "/repo/Dir", "/repo/dir/sub": "/repo/Dir/SUB" },
+      true,
+    ],
+  ] as const) {
+    const diff = setup(stats, IDENTITY, reals);
+    diff.read.answer("--name-only", ok("dir/sub/a.ts\0"));
+    expect(await call(diff, "git_diff")).toMatchObject({
+      ok: true,
+      result: allowed ? { files: 1, omitted: 0 } : { files: 0, omitted: 1 },
+    });
+
+    const commit = setup(stats, IDENTITY, reals);
+    readyToCommit(commit, [changed(".M", "dir/sub/a.ts")]);
+    expect(
+      await call(commit, "git_commit", {
+        message: "m",
+        paths: ["dir/sub/a.ts"],
+      }),
+    ).toMatchObject(
+      allowed
+        ? { ok: true }
+        : { ok: false, code: "path_refused", reason: "alias" },
+    );
+  }
+});
+
 test("git_diff answers nothing to show without running a patch command", async () => {
   const harness = setup();
   harness.read.answer("--name-only", ok(""));

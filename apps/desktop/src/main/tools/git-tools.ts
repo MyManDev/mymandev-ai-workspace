@@ -930,12 +930,69 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     };
   }
 
+  /** A path without the differences of case and of Unicode form. */
+  function foldedPath(value: string): string {
+    return value.normalize("NFC").toLowerCase().normalize("NFC");
+  }
+
+  /**
+   * Whether every folder above a path is a folder of this repository: null
+   * when it is, a refusal when one of them is a link (`alias`), lies on
+   * another device (`other_device`), or cannot be read. Git for Windows does
+   * not take a junction for a link: where a tracked folder was replaced by
+   * one, it lists the files behind the junction as changes, and it would show
+   * and commit their content, which may lie outside the repository.
+   *
+   * The real path is compared as well, because Node.js calls a junction a
+   * folder when its target is not written with a drive letter (a volume's
+   * GUID path). The comparison ignores case and the Unicode form, in which
+   * Git may hold a tracked path otherwise than the file system does.
+   *
+   * Below a name that holds nothing there is nothing to read, so the path is
+   * a deletion. `seen` keeps the answer for a folder during one call.
+   */
+  async function linkedFolderRefusal(
+    root: string,
+    dev: bigint,
+    target: RepositoryPath,
+    seen: Map<string, Failure | null>,
+  ): Promise<Failure | null> {
+    let folder = root;
+    for (const segment of target.segments.slice(0, -1)) {
+      folder = pathApi.join(folder, segment);
+      let refusal = seen.get(folder);
+      if (refusal === undefined) {
+        try {
+          const stat = await files.lstat(folder);
+          refusal =
+            stat.kind === "link" ||
+            foldedPath(await files.realpath(folder)) !== foldedPath(folder)
+              ? failed("path_refused", "alias")
+              : stat.dev !== dev
+                ? failed("path_refused", "other_device")
+                : null;
+        } catch (error) {
+          if (isMissing(error)) {
+            return null;
+          }
+          refusal = failed("read_failed");
+        }
+        seen.set(folder, refusal);
+      }
+      if (refusal !== null) {
+        return refusal;
+      }
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------ diff
 
   /**
    * The changed paths that a diff may show: each must pass the lexical path
-   * rules, and, where it still exists in the working tree, be a regular file
-   * with one hard link on the repository's device. A hard-linked file is
+   * rules, be reached through folders of the repository only
+   * (`linkedFolderRefusal`), and, where it still exists in the working tree,
+   * be a regular file with one hard link on the repository's device. A hard-linked file is
    * left out for the reason that `read_file` refuses one: another name of it
    * may lie outside the repository, and the diff would show its content.
    * Everything left out this way is counted in `omitted`; a path that the
@@ -952,12 +1009,17 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     readonly truncated: boolean;
   }> {
     const paths: string[] = [];
+    const seen = new Map<string, Failure | null>();
     let omitted = 0;
     let truncated = false;
     let bytes = 0;
     for (const candidate of candidates) {
       const parsed = parseRepositoryPath(candidate);
       if (!parsed.ok) {
+        omitted += 1;
+        continue;
+      }
+      if ((await linkedFolderRefusal(root, dev, parsed.path, seen)) !== null) {
         omitted += 1;
         continue;
       }
@@ -1509,6 +1571,22 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // repository, reached through no link.
       for (const target of fresh) {
         const refusal = await newFileRefusal(root, folder.dev, target);
+        if (refusal !== null) {
+          return refusal;
+        }
+      }
+      // A path that Git tracks may be a deletion, and may be spelled in
+      // another case than the file system has, so it is not held to all of
+      // that. But no link may lead to it: the commit would store the content
+      // of a file that may lie outside the repository.
+      const seen = new Map<string, Failure | null>();
+      for (const target of targets) {
+        const refusal = await linkedFolderRefusal(
+          root,
+          folder.dev,
+          target,
+          seen,
+        );
         if (refusal !== null) {
           return refusal;
         }
