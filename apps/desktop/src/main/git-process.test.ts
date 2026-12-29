@@ -469,6 +469,24 @@ test("the runner runs Git by its absolute path, without a shell, with the fixed 
   });
 });
 
+test("an answer keeps a byte order mark that a path begins with", async () => {
+  const names = `${String.fromCodePoint(0xfeff)}conf/a\0b\0`;
+  const fake = fakeExecFile(() => [
+    null,
+    Buffer.from(names, "utf8"),
+    Buffer.alloc(0),
+  ]);
+  const runner = createGitRunner({
+    execFile: fake.execFile,
+    environment: ENVIRONMENT,
+    locateGit: async () => "/usr/bin/git",
+  });
+  expect(await runner.run("/repo", ["ls-files", "-z"], LIMITS)).toEqual({
+    ok: true,
+    stdout: names,
+  });
+});
+
 test("the runner reports a missing Git without starting a process, and looks again next time", async () => {
   const fake = fakeExecFile(() => [null, "", ""]);
   let lookups = 0;

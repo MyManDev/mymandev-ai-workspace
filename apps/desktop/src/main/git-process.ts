@@ -456,7 +456,11 @@ export interface GitRunnerOptions {
   readonly globalArgs?: readonly string[];
 }
 
-const decoder = new TextDecoder("utf-8");
+/**
+ * A byte order mark at the start is kept: an answer can begin with a path, and
+ * without its mark the path would be another one.
+ */
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function decode(output: Buffer | string): string {
   return typeof output === "string" ? output : decoder.decode(output);
