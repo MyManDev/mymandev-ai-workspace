@@ -1060,6 +1060,39 @@ function remoteHead(remote: string, home: string): string | null {
 }
 
 test(
+  "a push takes no other branch than the one that HEAD is on",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const { repo, remote } = await withRemote(base, home);
+    const tools = toolsFor(home);
+    git(repo, home, "push", "--quiet", "--set-upstream", "origin", "main");
+    const pushed = remoteHead(remote, home);
+    git(repo, home, "commit", "--quiet", "--allow-empty", "-m", "chore: local");
+    const local = head(repo, home);
+    for (const [name, reason] of [
+      // A no-break space, which Git allows and JavaScript trims.
+      [`refs/heads/main${String.fromCodePoint(0xa0)}`, "failed"],
+      // Git's short form of this ref is `main` as well.
+      ["refs/main", "detached_head"],
+    ] as const) {
+      git(repo, home, "update-ref", name, "HEAD");
+      git(repo, home, "symbolic-ref", "HEAD", name);
+      expect(await run(tools, "git_push", repo)).toEqual({
+        ok: false,
+        code: "git_failed",
+        reason,
+      });
+      expect(remoteHead(remote, home)).toBe(pushed);
+    }
+    // The control: on the branch itself, the push is made.
+    git(repo, home, "symbolic-ref", "HEAD", "refs/heads/main");
+    expect(await run(tools, "git_push", repo)).toMatchObject({ ok: true });
+    expect(remoteHead(remote, home)).toBe(local);
+  },
+);
+
+test(
   "a push without a configured upstream is refused, and one with it arrives at the remote",
   { timeout: TIMEOUT },
   async () => {

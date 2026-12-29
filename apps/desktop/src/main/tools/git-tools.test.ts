@@ -930,7 +930,7 @@ function readyToCommit(
   harness.read.answer("--get", ok("set\0"));
   harness.read.answer("status", ok(porcelain(records)));
   harness.read.answer("--verify", ok(`${SHA}\n`));
-  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
 }
 
 test("git_commit commits what is staged with the hooks off, never amends, never signs, and never names an author", async () => {
@@ -1895,7 +1895,7 @@ test("a message of nothing but whitespace and invisible characters is invalid in
 
 test("git_push goes only to the branch's configured upstream, with no force of any kind", async () => {
   const harness = setup();
-  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   harness.read.answer("--get", (callArgs) =>
     callArgs.args.includes("branch.main.remote")
       ? ok("origin\0")
@@ -1948,7 +1948,7 @@ test("git_push goes only to the branch's configured upstream, with no force of a
 
 test("git_push answers that the upstream was already up to date", async () => {
   const harness = setup();
-  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   harness.read.answer("--get", (callArgs) =>
     callArgs.args.includes("branch.main.remote")
       ? ok("origin\0")
@@ -1975,7 +1975,7 @@ test("git_push refuses a detached HEAD, a branch with no upstream, and a remote 
 
   for (const missing of ["branch.main.remote", "branch.main.merge"]) {
     const harness = setup();
-    harness.read.answer("symbolic-ref", ok("main\n"));
+    harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
     harness.read.answer("--get", (callArgs) =>
       callArgs.args.includes(missing) ? exited(1) : ok("origin\0"),
     );
@@ -1988,7 +1988,7 @@ test("git_push refuses a detached HEAD, a branch with no upstream, and a remote 
   }
 
   const odd = setup();
-  odd.read.answer("symbolic-ref", ok("main\n"));
+  odd.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   odd.read.answer("--get", (callArgs) =>
     callArgs.args.includes("branch.main.remote")
       ? ok("--upload-pack=touch x\0")
@@ -1998,9 +1998,33 @@ test("git_push refuses a detached HEAD, a branch with no upstream, and a remote 
   expect(odd.push.calls).toHaveLength(0);
 });
 
+test("git_push takes the branch that HEAD names and no other one that is written almost alike", async () => {
+  const space = String.fromCodePoint(0xa0);
+  const mark = String.fromCodePoint(0xfeff);
+  for (const [ref, reason] of [
+    // Git allows these characters; JavaScript trims them.
+    [`refs/heads/main${space}`, "failed"],
+    [`refs/heads/${mark}main`, "failed"],
+    [`refs/heads/main${mark}`, "failed"],
+    // Not branches: the short form of these is the name of one.
+    ["refs/remotes/main", "detached_head"],
+    ["refs/heads/", "detached_head"],
+    ["main", "detached_head"],
+  ] as const) {
+    const harness = setup();
+    harness.read.answer("symbolic-ref", ok(`${ref}\n`));
+    expect(await call(harness, "git_push")).toEqual({
+      ok: false,
+      code: "git_failed",
+      reason,
+    });
+    expect(harness.push.calls).toHaveLength(0);
+  }
+});
+
 test("git_push refuses a branch that is behind its upstream instead of bringing it up to date", async () => {
   const harness = setup();
-  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   harness.read.answer("--get", (callArgs) =>
     callArgs.args.includes("branch.main.remote")
       ? ok("origin\0")
@@ -2037,7 +2061,7 @@ test("git_push refuses a branch that is behind its upstream instead of bringing 
 
 test("a remote that refuses the update is a rejection, whether Git says so in its output or on exit", async () => {
   const ready = (harness: Harness) => {
-    harness.read.answer("symbolic-ref", ok("main\n"));
+    harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
     harness.read.answer("--get", (callArgs) =>
       callArgs.args.includes("branch.main.remote")
         ? ok("origin\0")
@@ -2430,7 +2454,7 @@ test("every command of the four tools that writes the index or a ref runs with t
 
   const push = setup();
   filterConfigured(push);
-  push.read.answer("symbolic-ref", ok("main\n"));
+  push.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   push.read.answer("--get", (callArgs) =>
     callArgs.args.includes("branch.main.remote")
       ? ok("origin\0")
@@ -2500,7 +2524,7 @@ function readyToPush(
   harness: Harness,
   values: Readonly<Record<string, GitOutcome>> = {},
 ) {
-  harness.read.answer("symbolic-ref", ok("main\n"));
+  harness.read.answer("symbolic-ref", ok("refs/heads/main\n"));
   harness.read.answer("--get", (callArgs) => {
     for (const [key, reply] of Object.entries(values)) {
       if (callArgs.args.includes(key)) {
