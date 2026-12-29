@@ -199,7 +199,7 @@ export function revokeDeviceOutcome(
       return {
         message:
           reason === "lost"
-            ? `${DEVICE_ACTION_RESULT_MESSAGES.revokeUnknown} ${DEVICE_ACTION_RESULT_MESSAGES.adviceFollows}`
+            ? REVOKE_AS_LOST_UNKNOWN
             : DEVICE_ACTION_RESULT_MESSAGES.revokeUnknown,
         done: false,
       };
@@ -255,6 +255,16 @@ export function liftRegistrationLockOutcome(
 const REVOKED_AS_LOST_BEFORE =
   "The device was revoked as lost. Follow the advice below.";
 
+/** The sentence after a revocation as lost whose answer did not show whether the server acted. */
+const REVOKE_AS_LOST_UNKNOWN = `${DEVICE_ACTION_RESULT_MESSAGES.revokeUnknown} ${DEVICE_ACTION_RESULT_MESSAGES.adviceFollows}`;
+
+/** The sentences that point to the advice after a lost device. */
+const SENTENCES_WITH_ADVICE: ReadonlySet<string | undefined> = new Set([
+  DEVICE_ACTION_RESULT_MESSAGES.revokedAsLost,
+  REVOKE_AS_LOST_UNKNOWN,
+  REVOKED_AS_LOST_BEFORE,
+]);
+
 /**
  * The device that `account` names as signed in, null when it names none,
  * and undefined when the shell does not know. Another account always comes
@@ -307,7 +317,9 @@ export interface DeviceActions {
    * `ready` or `unavailable`), and when it names another device as this
    * one. An action whose answer comes after such a drop shows no sentence.
    * The list's first load for a device keeps the sentence of an action that
-   * ran before it, such as a notice's action. The first view of the list
+   * ran before it, such as a notice's action. A sentence that points to the
+   * advice after a lost device goes once the person dismissed the advice
+   * (`lostDeviceAdvice` ends). The first view of the list
    * also shows a sentence that waited for the section (`screenLeft`).
    */
   readonly listChanged: (view: DeviceSectionView) => void;
@@ -344,6 +356,8 @@ export function createDeviceActions(
    * undefined.
    */
   let thisDevice: string | undefined;
+  /** Whether the last list held the advice after a lost device. */
+  let advised = false;
   /** The status of the last list, or undefined before the first one. */
   let lastStatus: DeviceListView["status"] | undefined;
   /**
@@ -442,10 +456,14 @@ export function createDeviceActions(
           (lastStatus === "ready" || lastStatus === "unavailable"));
       const other =
         named !== undefined && thisDevice !== undefined && named !== thisDevice;
+      const dismissed = advised && !state.lostDeviceAdvice;
+      advised = state.lostDeviceAdvice;
       lastStatus = state.status;
       thisDevice = dropped ? undefined : (named ?? thisDevice);
       if (!dropped && !other) {
-        if (waited) {
+        const ended =
+          dismissed && SENTENCES_WITH_ADVICE.has(message) && endSentence();
+        if (waited || ended) {
           show();
         }
         return;
