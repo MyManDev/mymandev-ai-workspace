@@ -333,6 +333,8 @@ export function PeopleScreen({
     heldActions.joinRequestsView,
     view,
     joinRequestsView,
+    invitationsView,
+    now,
   );
   const claimParts = useRecentClaims(claims);
   // The claims that this render shows: each view goes in whole.
