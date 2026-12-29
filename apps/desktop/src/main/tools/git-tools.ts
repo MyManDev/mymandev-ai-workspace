@@ -91,9 +91,9 @@
 // (`--intent-to-add`), which is what `git commit --only` needs to take its
 // content; the entries are removed again when no commit was made. Nothing
 // else about a commit changes: no content is staged, the identity stays the
-// repository's own, the hooks stay off, and with that one refusal in place
-// `--only` over the named paths covers those paths and nothing else, so no
-// change that the call did not name reaches the commit or the index.
+// repository's own, and the hooks stay off. The same refusal holds where a
+// file and a folder of one name replaced each other and the commit would take
+// a change of the one that the call does not name (`unnamedChange`).
 //
 // The Project Manager's second decision of 2026-12-16: the message that
 // `git_commit` accepts refuses AI attribution, rather than only being asked
@@ -1331,6 +1331,92 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
   }
 
   /**
+   * Refuses the commit when it would take a change that the call does not name
+   * (`not_tracked`). A file and a folder of one name cannot both be in a
+   * commit, so where one replaced the other, a commit of the one that is there
+   * records the deletion of the other, or drops what is staged of it, and the
+   * record of the commit would name one path only.
+   *
+   * A change below a named path always counts. One above it counts when
+   * something lies at the named path: a commit of a deletion touches nothing
+   * above. That is the way for a file that replaced a folder: the deletions
+   * first, in as many commits as they need, and then the file. Git takes no
+   * name of a deleted file where a folder is now, so a folder that replaced a
+   * file is committed without paths, once it is staged.
+   *
+   * The status of these tools leaves submodules out, so the staged changes are
+   * listed once more with them. This command compares the index with `HEAD`
+   * and starts no Git in a submodule. The names are for this check only: they
+   * do not make a submodule a path that a call may name.
+   */
+  async function unnamedChange(
+    root: string,
+    targets: readonly RepositoryPath[],
+    tracked: ReadonlySet<string>,
+    overrides: readonly string[],
+    context: ToolRunContext,
+  ): Promise<Failure | null> {
+    const staged = await git(
+      root,
+      [
+        "--literal-pathspecs",
+        ...hooksOff(root),
+        ...overrides,
+        "diff",
+        "--staged",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        ...DIFF_ARGS,
+        // The last one of these options counts.
+        "--ignore-submodules=none",
+      ],
+      // As much as the status may list, so that a large staged change does
+      // not refuse a commit of other paths.
+      GIT_TOOL_GIT_LIMITS.status,
+      context,
+    );
+    if (!staged.ok) {
+      return outcomeFailure(staged);
+    }
+    const named = new Set(targets.map((target) => target.text));
+    const aboveNamed = new Set<string>();
+    for (const target of targets) {
+      const above = [...namesAbove(target.text)];
+      if (above.length === 0) {
+        continue;
+      }
+      try {
+        await files.lstat(pathApi.join(root, ...target.segments));
+      } catch (error) {
+        if (isMissing(error)) {
+          continue;
+        }
+        // What cannot be read may be there.
+      }
+      for (const name of above) {
+        aboveNamed.add(name);
+      }
+    }
+    for (const names of [tracked, staged.stdout.split("\0")]) {
+      for (const name of names) {
+        if (named.has(name)) {
+          continue;
+        }
+        if (aboveNamed.has(name)) {
+          return gitFailed("not_tracked");
+        }
+        for (const above of namesAbove(name)) {
+          if (named.has(above)) {
+            return gitFailed("not_tracked");
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * Refuses the commit when the attribute `filter` of one of these paths
    * names a driver that the configuration holds. Such a file is stored in
    * another form than it has in the working tree: Git LFS stores a pointer,
@@ -1544,6 +1630,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
      * name alone before it (`--intent-to-add`).
      */
     const fresh: RepositoryPath[] = [];
+    /** Every path of a change that the status lists and that Git tracks. */
+    const tracked = new Set<string>();
     if (paths.length === 0) {
       if (summarizeChanges(read.entries).staged === 0) {
         return gitFailed("nothing_staged");
@@ -1557,7 +1645,6 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
       // reason to commit the others: one such path refuses the whole commit,
       // so a commit can never reach a path that these tools may not name, a
       // tracked `.env` among them.
-      const tracked = new Set<string>();
       const untracked = new Set<string>();
       // The folders that the status collapsed: with `--untracked-files=normal`
       // Git answers a folder whose every entry is untracked as that folder
@@ -1591,7 +1678,7 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
           untracked.has(target.text) ||
           collapsed.some((folder) => target.text.startsWith(folder));
         if (isTracked && isNew) {
-          // The one state that stays `not_tracked`: the status lists the name
+          // A state that stays `not_tracked`: the status lists the name
           // twice, as a change of the index and as an untracked file, which
           // is what a staged deletion of a file that is there again looks
           // like. Git tracks no such path, so `--only` cannot take it, and an
@@ -1642,8 +1729,8 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
         }
       }
       // And Git's own index: a name that holds tracked paths under it would
-      // carry their deletion into the commit, which is the one way a commit
-      // of named paths could reach a path that the call did not name.
+      // carry their deletion into the commit, also those that no change of the
+      // status lists.
       if (fresh.length > 0) {
         const refusal = await tracksUnderName(root, fresh, context);
         if (refusal !== null) {
@@ -1669,6 +1756,18 @@ export function createGitTools(options: GitToolOptions): readonly Tool[] {
     );
     if (!overrides.ok) {
       return overrides;
+    }
+    if (targets.length > 0) {
+      const refusal = await unnamedChange(
+        root,
+        targets,
+        tracked,
+        overrides.args,
+        context,
+      );
+      if (refusal !== null) {
+        return refusal;
+      }
     }
     const filtered = await filteredPath(
       root,

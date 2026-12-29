@@ -1428,11 +1428,8 @@ test("git_commit refuses a new file that Git tracks paths under, and asks Git it
   // `git add` would replace the entries under it and the commit would record
   // their deletion, so one named path would commit a whole folder away.
   const harness = setup({ "/repo/lib": statOf() });
-  readyToCommit(harness, [
-    changed(".D", "lib/a.ts"),
-    changed(".D", "lib/b.ts"),
-    "? lib",
-  ]);
+  // Here no change of the status lists the entries (`assume-unchanged`).
+  readyToCommit(harness, ["? lib"]);
   harness.read.answer("ls-files", ok("lib/a.ts\0lib/b.ts\0"));
   expect(
     await call(harness, "git_commit", { message: "feat: lib", paths: ["lib"] }),
@@ -1463,6 +1460,79 @@ test("git_commit refuses a new file that Git tracks paths under, and asks Git it
     await call(unread, "git_commit", { message: "feat: lib", paths: ["lib"] }),
   ).toMatchObject({ ok: false, code: "answer_too_large" });
   expect(unread.read.calls.some((one) => one.args.includes("add"))).toBe(false);
+});
+
+test("git_commit refuses a path when a change above or below it is not named", async () => {
+  for (const [records, paths, allowed] of [
+    // A file replaced a folder, and both are staged.
+    [["A. conf", "D. conf/x", "D. conf/.env"], ["conf"], false],
+    [["A. conf", "D. conf/x", "D. conf/.env"], ["conf", "conf/x"], false],
+    [["A. conf", "D. conf/x"], ["conf", "conf/x"], true],
+    // A folder replaced a file.
+    [["D. conf", "A. conf/sub/x"], ["conf/sub/x"], false],
+    [["D. conf", "A. conf/sub/x"], ["conf"], false],
+    // Nothing lies at the path, so its commit touches nothing above it.
+    [["A. conf", "D. conf/x", "D. conf/y"], ["conf/x"], true],
+    // A name that only begins alike is another path.
+    [["M. conf", "M. conf.ts", "M. config/x"], ["conf"], true],
+  ] as const) {
+    const harness = setup({ "/repo/conf/sub/x": statOf() });
+    readyToCommit(
+      harness,
+      records.map((record) => changed(record.slice(0, 2), record.slice(3))),
+    );
+    expect(await call(harness, "git_commit", { message: "m", paths })).toEqual(
+      allowed
+        ? expect.objectContaining({ ok: true })
+        : { ok: false, code: "git_failed", reason: "not_tracked" },
+    );
+    expect(harness.read.calls.some((one) => one.args.includes("commit"))).toBe(
+      allowed,
+    );
+  }
+
+  // A submodule is in no change of the status, only in the staged changes.
+  for (const [record, submodule, named] of [
+    ["A. lib/x", "lib", "lib/x"],
+    ["A. lib", "lib/sub", "lib"],
+  ] as const) {
+    const harness = setup({ "/repo/lib/x": statOf() });
+    readyToCommit(harness, [changed(record.slice(0, 2), record.slice(3))]);
+    harness.read.answer("--staged", ok(`${named}\0${submodule}\0`));
+    expect(
+      await call(harness, "git_commit", { message: "m", paths: [named] }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+    const { args } = harness.read.call("--staged");
+    expect(args.lastIndexOf("--ignore-submodules=none")).toBeGreaterThan(
+      args.lastIndexOf("--ignore-submodules=all"),
+    );
+  }
+  const unread = setup();
+  readyToCommit(unread);
+  unread.read.answer("--staged", broke("too-large"));
+  expect(
+    await call(unread, "git_commit", { message: "m", paths: ["a.ts"] }),
+  ).toMatchObject({ ok: false, code: "answer_too_large" });
+  // It may list as much as the status before it.
+  expect(unread.read.call("--staged").limits).toEqual(
+    unread.read.call("status").limits,
+  );
+
+  // The new file of a folder that replaced a file whose deletion is staged,
+  // and the old name of a rename.
+  for (const records of [
+    [changed("D.", "conf"), "? conf/"],
+    [
+      `2 R. N... 100644 100644 100644 ${SHA} ${SHA} R100 new.ts\0conf`,
+      "? conf/",
+    ],
+  ]) {
+    const harness = setup({ "/repo/conf/x": statOf() });
+    readyToCommit(harness, records);
+    expect(
+      await call(harness, "git_commit", { message: "m", paths: ["conf/x"] }),
+    ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+  }
 });
 
 test("a commit that failed while HEAD moved puts the index back as well, without reading which commit it was", async () => {
@@ -1548,9 +1618,10 @@ test("every command that turns the hooks off names a folder of its own, so none 
   );
   const folder = `core.hooksPath=/repo/.git/${NO_HOOKS_FOLDER}`;
   expect(folders).toEqual([
-    ["add", `${folder}-uuid-1`],
-    ["commit", `${folder}-uuid-2`],
-    ["reset", `${folder}-uuid-3`],
+    ["diff", `${folder}-uuid-1`],
+    ["add", `${folder}-uuid-2`],
+    ["commit", `${folder}-uuid-3`],
+    ["reset", `${folder}-uuid-4`],
   ]);
 
   // Without a source of its own, the tools take a random UUID each time.
@@ -1563,8 +1634,8 @@ test("every command that turns the hooks off names a folder of its own, so none 
   const names = random.read.calls.flatMap((one) =>
     commandOf(one).settings.filter((setting) => setting.startsWith(folder)),
   );
-  expect(names).toHaveLength(2);
-  expect(new Set(names).size).toBe(2);
+  expect(names).toHaveLength(3);
+  expect(new Set(names).size).toBe(3);
   for (const name of names) {
     expect(name.slice(folder.length)).toMatch(
       /^-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u,
@@ -1609,6 +1680,7 @@ test("every command that is passed `core.hooksPath` turns off each hook of the c
   commit.read.answer("commit", exited(1, "fatal: something"));
   await call(commit, "git_commit", { message: "feat: x", paths: ["fresh.ts"] });
   expect(hooksOffIn(commit.read.calls)).toEqual([
+    ["diff", CONFIGURED_OFF],
     ["add", CONFIGURED_OFF],
     ["commit", CONFIGURED_OFF],
     ["reset", CONFIGURED_OFF],

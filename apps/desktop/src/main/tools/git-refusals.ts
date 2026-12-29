@@ -40,13 +40,16 @@
  *   Git would expand over everything under it, a path with no change, and a
  *   new file that is gone or is a folder when it is read are all refused.
  *   The Git tools stage no content.
- * - `not_tracked`: a commit names a path that Git does not track and cannot
- *   take as a new file either, because Git holds something else under that
- *   name. Two states, and no other reaches it: the status lists the name
+ * - `not_tracked`: a commit names a path that it cannot take alone, because
+ *   Git holds something else under that name. Three states, and no other
+ *   reaches it: the status lists the name
  *   twice, as a change of the index and as an untracked file, which is what
  *   a staged deletion of a file that is there again looks like, where
  *   `--only` can take no such path and an entry of the name would commit the
- *   file back as `HEAD` already holds it; or Git tracks paths under the name
+ *   file back as `HEAD` already holds it; a file replaced a folder of its
+ *   name, or a submodule, or the reverse, and the commit would take a change
+ *   of the other one that the call does not name; or Git tracks paths under
+ *   the name
  *   (`ls-files --cached`), which a tracked folder deleted and replaced by a
  *   file of its name does, where the commit would record the deletion of
  *   every one of them. A path that is only untracked is committed by name

@@ -1927,6 +1927,125 @@ test(
   },
 );
 
+test(
+  "a commit of a file that replaced a folder, or the reverse, carries no change that the call did not name",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const conf = path.join(repo, "conf");
+    await mkdir(conf);
+    await writeFile(path.join(conf, "x"), "x\n");
+    git(repo, home, "add", "--all");
+    git(repo, home, "commit", "--quiet", "-m", "chore: folder");
+
+    const commitBoth = async (
+      one: string,
+      both: readonly string[] | undefined,
+      changes: string,
+    ): Promise<void> => {
+      git(repo, home, "add", "--all");
+      const before = head(repo, home);
+      const status = git(repo, home, "status", "--porcelain", "--no-renames");
+      expect(
+        await run(tools, "git_commit", repo, { message: "m", paths: [one] }),
+      ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+      expect(head(repo, home)).toBe(before);
+      expect(git(repo, home, "status", "--porcelain", "--no-renames")).toBe(
+        status,
+      );
+      expect(
+        await run(tools, "git_commit", repo, { message: "m", paths: both }),
+      ).toMatchObject({ ok: true });
+      expect(
+        git(
+          repo,
+          home,
+          ...["diff", "--name-status", "--no-renames", before, "HEAD"],
+        ),
+      ).toBe(changes);
+    };
+
+    await rm(conf, { recursive: true });
+    await writeFile(conf, "a file\n");
+    await commitBoth("conf", ["conf", "conf/x"], "A\tconf\nD\tconf/x\n");
+
+    // The same by the deletion first and the file after it.
+    git(repo, home, "reset", "--quiet", "--soft", "HEAD~1");
+    for (const [name, change] of [
+      ["conf/x", "D\tconf/x\n"],
+      ["conf", "A\tconf\n"],
+    ] as const) {
+      expect(
+        await run(tools, "git_commit", repo, { message: "m", paths: [name] }),
+      ).toMatchObject({ ok: true });
+      expect(
+        git(
+          repo,
+          home,
+          "diff",
+          "--name-status",
+          "--no-renames",
+          "HEAD~1",
+          "HEAD",
+        ),
+      ).toBe(change);
+    }
+
+    await rm(conf);
+    await mkdir(conf);
+    await writeFile(path.join(conf, "y"), "another\n");
+    // Git takes no name of a deleted file where a folder is now, so this
+    // change is committed as it was staged.
+    await commitBoth("conf/y", undefined, "D\tconf\nA\tconf/y\n");
+  },
+);
+
+test(
+  "a commit takes no deletion of a submodule above or below a path that the call names",
+  { timeout: TIMEOUT },
+  async () => {
+    const { base, home } = await layout();
+    const repo = await repository(base, home, "project");
+    const tools = toolsFor(home);
+    const commit = git(repo, home, "rev-parse", "HEAD").trim();
+    const submodule = (name: string): string =>
+      git(
+        repo,
+        home,
+        ...["update-index", "--add", "--cacheinfo", `160000,${commit},${name}`],
+      );
+    const expectRefused = async (name: string): Promise<void> => {
+      const before = head(repo, home);
+      const index = git(repo, home, "ls-files", "--stage");
+      expect(
+        await run(tools, "git_commit", repo, { message: "m", paths: [name] }),
+      ).toEqual({ ok: false, code: "git_failed", reason: "not_tracked" });
+      expect(head(repo, home)).toBe(before);
+      expect(git(repo, home, "ls-files", "--stage")).toBe(index);
+    };
+
+    // Plain files took the place of the submodule, untracked and staged.
+    submodule("lib");
+    submodule("other/sub");
+    git(repo, home, "commit", "--quiet", "-m", "chore: submodules");
+    git(repo, home, "rm", "--quiet", "--cached", "lib");
+    await mkdir(path.join(repo, "lib"));
+    await writeFile(path.join(repo, "lib", "x"), "x\n");
+    await expectRefused("lib/x");
+    git(repo, home, "add", "lib/x");
+    await expectRefused("lib/x");
+
+    // A file took the place of the folder that the submodule was in.
+    git(repo, home, "rm", "--quiet", "--cached", "other/sub");
+    await writeFile(path.join(repo, "other"), "a file\n");
+    await expectRefused("other");
+    git(repo, home, "add", "other");
+    await expectRefused("other");
+  },
+);
+
 /**
  * A file's path as the shell that runs a hook or a filter driver takes it on
  * every platform: with forward slashes, which it reads on Windows as well.
