@@ -456,8 +456,10 @@ const START_AGAIN_OUTCOMES: ReadonlySet<SignInOutcomeCode> =
  * the refusal stays as it is. The outcome of a sign-in that succeeded is
  * shown only while the device is signed in (`deviceSignedIn`): the status
  * keeps it when the device is removed or revoked later, or when the server
- * asks for a new sign-in, and the panel then says that instead. While the
- * device's notes let no sign-in start, no outcome asks for one
+ * asks for a new sign-in, and the panel then says that instead. For the
+ * same reason, "This installation belongs to the GitHub account" is not shown
+ * once the device was removed or revoked: the installation then belongs to no
+ * account, and any account may sign in. While the device's notes let no sign-in start, no outcome asks for one
  * (`SIGN_IN_BLOCKED_BY_NOTES_MESSAGE`).
  */
 export function describeLastOutcome(
@@ -469,6 +471,12 @@ export function describeLastOutcome(
     return undefined;
   }
   if (outcome.code === "signed_in" && !deviceSignedIn(status)) {
+    return undefined;
+  }
+  if (
+    outcome.code === "device_account_mismatch" &&
+    (status.device === "removed" || status.device === "revoked")
+  ) {
     return undefined;
   }
   if (START_AGAIN_OUTCOMES.has(outcome.code) && notesRefuseSignIn(status)) {

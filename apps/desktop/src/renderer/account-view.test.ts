@@ -474,6 +474,24 @@ test("the outcome of a sign-in that succeeded is shown only while the device is 
   }
 });
 
+test("the outcome of a sign-in with another account is not shown once the device was removed or revoked", () => {
+  const now = Date.parse("2026-11-06T10:00:00.000Z");
+  const status: AccountStatus = {
+    ...IDLE,
+    lastOutcome: { code: "device_account_mismatch", deviceLogin: "octocat" },
+  };
+  // Any account may sign in then; in every other state, the installation
+  // still belongs to its account.
+  expect(
+    DEVICE_STATES.filter(
+      (device) => describeLastOutcome({ ...status, device }, now) === undefined,
+    ).toSorted(),
+  ).toEqual(["removed", "revoked"]);
+  expect(
+    describeLastOutcome({ ...status, device: "signed_out" }, now)?.text,
+  ).toContain("octocat");
+});
+
 /** A clock whose time the test sets and whose timers fire when the test says so. */
 function fakeRetryClock(start: number) {
   const timers: { run: () => void; delayMs: number }[] = [];
