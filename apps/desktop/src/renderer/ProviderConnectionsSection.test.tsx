@@ -18,6 +18,7 @@ import {
   PROVIDER_MODEL_INPUT_ID,
   ProviderConnectionQuestionContent,
   ProviderConnectionsContent,
+  focusAfterProviderRemoval,
   providerConnectionHandlers,
   providerConnectionNameId,
   providerFormOpenerId,
@@ -565,6 +566,28 @@ test("a confirmed removal moves the focus to the title only once the connection 
   expect(focused).toEqual(["title"]);
 });
 
+test("a confirmed removal moves the focus from its button or the page to the title, and leaves a focus on another control alone", () => {
+  const body = {} as HTMLElement;
+  const button = {} as HTMLElement;
+  const after = (active: Element | null) => {
+    const focused: string[] = [];
+    focusAfterProviderRemoval(
+      {
+        activeElement: active,
+        body,
+        getElementById: (id: string) =>
+          ({ focus: () => focused.push(id) }) as unknown as HTMLElement,
+      },
+      button,
+    );
+    return focused;
+  };
+  for (const active of [button, body, null]) {
+    expect(after(active)).toEqual([PROVIDER_CONNECTIONS_TITLE_ID]);
+  }
+  expect(after({} as HTMLElement)).toEqual([]);
+});
+
 test("a form that opens takes the focus on its first field: the model of a connection that needs one, otherwise the key", () => {
   const focused = (actions: Partial<ProviderConnectionActionsView>) =>
     elementsOf(
@@ -692,7 +715,7 @@ test("the section looks after each change whether a form closed or the pressed b
     "useEffect(() => { if (decideFocusAfterLeave(acted, actions.question !== undefined, actions.running, document.activeElement, document.body)) { focusProviderConnectionsTitle(document); } }, [actions, model]);",
   );
   expect(code).toContain(
-    "providerConnectionHandlers(controller, () => focusProviderConnectionsTitle(document), acted)",
+    "providerConnectionHandlers(controller, () => focusAfterProviderRemoval(document, acted.current), acted)",
   );
   // The actions that the shell holds follow every view of the section, and
   // the section alone follows the typed key.

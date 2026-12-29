@@ -1499,7 +1499,9 @@ test("the sentence after a check says what the provider answered, or why nothing
       verdict,
     });
     expect(sentence, verdict).toBe(
-      `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES[verdict]}`,
+      verdict === "failed"
+        ? "The check could not be completed, so it says nothing about the key. Try again."
+        : `The connection was checked. ${PROVIDER_CHECK_VERDICT_MESSAGES[verdict]}`,
     );
   }
   for (const reason of CHECK_PROVIDER_CONNECTION_REFUSALS) {
